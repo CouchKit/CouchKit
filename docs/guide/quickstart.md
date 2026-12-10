@@ -1,0 +1,278 @@
+# Quickstart
+
+This guide gets a CouchKit example running on your Mac with your phone as a controller, walks through writing your own `game.ts` or `game.js`, gates its frame budget headlessly, and installs a Release build on an Apple TV.
+
+| Requirement | Details |
+|---|---|
+| Toolchain | Mac with Xcode 15+ (Swift 5.9+, macOS 13+) |
+| Targets | tvOS 15+ (`CouchKit`), macOS 13+ (`couchkit-preview`, `couchkit-harness`) |
+| Dependencies | Core package has zero third-party Swift or JS dependencies |
+| Phones | Any modern mobile browser on the same Wi-Fi/LAN as your Mac or Apple TV |
+
+## 0. Run an example on your Mac
+
+No Apple TV is needed for this step — only a Mac with Xcode 15+. Clone the repository and launch the interactive showcase:
+
+```bash
+git clone https://github.com/CouchKit/CouchKit.git && cd CouchKit
+swift run couchkit-preview Examples/CouchShowcase/game.ts --watch
+```
+
+The first `swift run` compiles the Swift package (subsequent runs open right away). A 1280×720 window opens and the terminal prints `CouchKit Phone Pad URL: http://<ip>:7742/pad` — press `2` in `CouchShowcase` to open the **Pads** tab with the on-screen QR code (or run `Examples/CouchPoker/game.ts` to boot straight into a QR lobby), scan from your phone on the same Wi-Fi, or play with the Mac keyboard (`WASD` / Arrows + `Space`).
+
+All remaining commands below run from the `CouchKit` package root unless noted.
+
+## 1. Write a game
+
+**No build step is required** — write either plain `game.js` or single-file erasable TypeScript (`game.ts`) and run it directly:
+
+- **Zero-build TypeScript (`game.ts`):** `couchkit-preview`, `couchkit-harness`, and `CouchGameViewController` automatically strip erasable TypeScript (`interface`, `type` aliases, annotations, generics, `as const`, `satisfies`, `import type`, empty `export {}`) while preserving exact 1:1 line and column numbers in stack traces. See [Examples/CouchDotsTS/game.ts](https://github.com/CouchKit/CouchKit/tree/main/Examples/CouchDotsTS) for a complete runnable starter.
+- **Zero-build JavaScript (`game.js`):** plain JS works directly and still gets full TypeScript type checking and autocomplete with `// @ts-check` + `couchkit.d.ts`.
+- **Optional build step:** if your game outgrows one file or uses runtime-emitting TypeScript (`enum`, runtime `namespace`, constructor parameter properties, decorators, or multi-file `import`s), bundle to `game.js` with `esbuild src/main.ts --bundle --format=iife --outfile=game.js --watch`.
+
+Your script runs in JavaScriptCore on top of `couchkit-shim.js` — a browser-shaped Canvas2D shim, not a web view:
+
+| Available on the TV | Not available on the TV |
+|---|---|
+| 1280×720 `CouchKit.canvas` (`getContext('2d')`), offscreen canvases, `Path2D`, `DOMMatrix` | HTML/CSS DOM layout |
+| `requestAnimationFrame`, `performance.now()`, `localStorage` | `fetch`, `XMLHttpRequest`, or client `WebSocket` |
+| `navigator.getGamepads()`, `new Image()` (base64 `data:` URLs), `CouchKit.*` | `setTimeout` / `setInterval` (use `requestAnimationFrame`), browser `AudioContext` |
+
+```js
+// game.js
+// @ts-check
+/// <reference path="Sources/CouchKit/Resources/couchkit.d.ts" />
+const ctx = CouchKit.canvas.getContext('2d');
+const players = [0, 1, 2, 3].map((i) => ({ x: 340 + i * 200, y: 360, wasA: false }));
+
+function frame(now) {
+  const pads = navigator.getGamepads();
+  for (let s = 0; s < 4; s++) {
+    const gp = pads[s];
+    if (!gp) continue;
+    const p = players[s];
+    p.x = Math.max(24, Math.min(1256, p.x + gp.axes[0] * 6));
+    p.y = Math.max(24, Math.min(696, p.y + gp.axes[1] * 6));
+    const a = gp.buttons[0].pressed;
+    if (a && !p.wasA) { CouchKit.playFoley('confirm'); CouchKit.haptic('light'); }
+    p.wasA = a;
+  }
+
+  ctx.fillStyle = '#0b1020';
+  ctx.fillRect(0, 0, 1280, 720);
+  players.forEach((p, s) => {
+    if (!pads[s]) return;
+    ctx.fillStyle = ['#f5d365', '#5ce1ff', '#6ef57a', '#ff7396'][s];
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, 24, 0, Math.PI * 2);
+    ctx.fill();
+  });
+
+  const url = CouchKit.padUrl(); // '' until the pad server is listening
+  if (url) CouchKit.drawQR(ctx, url, 1136, 24, 120);
+
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+```
+
+::: tip TypeScript guardrails & optional build step
+`Sources/CouchKit/Resources/couchkit.d.ts` declares the full TV runtime (`CouchKit`, `CouchPadLayoutSpec` widgets, `CouchLobby`, `CouchGamepad`, and experimental `CouchKit3D` members), and `couchkit-phone.d.ts` types `window.CouchPhone` for custom phone controllers.
+
+- **Editor guardrail (`Templates/DownstreamGame/tsconfig.json`):** set `"erasableSyntaxOnly": true` and `"noEmit": true` (TypeScript 5.8+) so your editor and `tsc --noEmit` immediately flag constructs that require bundling (`enum`, runtime `namespace`, constructor parameter properties).
+- **Static tvOS build-time check / pre-strip:** run `couchkit-harness --check-ts game.ts` (or `--strip-ts game.ts --out build/game.js` in an Xcode Run Script Build Phase). Unsupported TS constructs fail the build statically with an Xcode-clickable `file:line:col: error:` message and exact workaround, and pre-stripping ships zero-overhead `.js` in your Apple TV app bundle.
+- **Optional bundler:** when you want `enum`, multi-file ES module `import`s, or npm packages, add `esbuild` or Vite — the build step is always optional until you need it.
+
+Because `couchkit.d.ts` references TypeScript's `dom` library for Canvas2D types, check [JavaScript API → Environment (TV)](/reference/js-api#environment-tv) for which browser globals exist at runtime.
+:::
+
+## 2. Preview with hot reload
+
+```bash
+swift run couchkit-preview game.js --watch
+```
+
+This opens a 1280×720 macOS window and starts the pad server on port `7742`. After about 300 ms, the console prints the join URL:
+
+```
+CouchKit Phone Pad URL: http://192.0.2.23:7742/pad
+[couchkit-preview] Watching game.js for changes
+```
+
+What `--watch` does on each save:
+
+- Builds a new JavaScriptCore context from disk and swaps it in. Game state resets. `localStorage` is kept in memory for the whole preview session.
+- Keeps the **previous** version running if the new script throws during evaluation. The error goes to stderr.
+- Leaves the pad server running, so connected phones keep their seats.
+- Stops music, because the old context can no longer stop it.
+
+It detects saves from editors that write atomically and rename, such as Vim, VS Code, and Xcode.
+
+The keyboard drives gamepad slot 0:
+
+| Keys | Gamepad |
+|---|---|
+| Arrows / `WASD` | `axes[0..1]` and D-pad buttons 12–15 |
+| `Space` / `Enter` / `Z` | button 0 (A) |
+| `X` / `Backspace` | button 1 (B) |
+| `C` / `Left Shift` | button 2 (X) |
+| `V` | button 3 (Y) |
+| `P` / `Escape` | button 9 (Start) |
+
+The game also receives `keydown` and `keyup` events with `key` and `code`. Preview flags: `--port`, `--title`, `--max-seats`, `--headless`, `--frames`, `--out`. See [CLI & CI](/reference/cli-and-ci#couchkit-preview).
+
+::: tip Live reload in depth
+What survives a reload, how to keep your place in the game while you iterate, and how to pair the preview with the headless harness are covered in [Live Reload & Dev Loop](/guide/live-reload).
+:::
+
+## 3. Connect a phone or iPad
+
+Scan the QR code on screen, or open the printed URL. The phone loads `GET /pad`, opens a WebSocket, and takes the next free seat. In the preview, phones fill gamepad slots 1–3 after the keyboard (pass `--max-seats 8` to test bigger parties).
+
+By default, phones get the built-in pad from `CouchPadConfig`: a stick, a D-pad, four face buttons, SELECT, and PAUSE. To serve a game-specific controller, describe it once at startup:
+
+```js
+CouchKit.setPadLayout({
+  title: 'Dots',
+  orientation: 'landscape',
+  widgets: [
+    { type: 'joystick', zone: 'left' },
+    { type: 'buttons', zone: 'right', layout: 'grid-2x2', items: [
+      { label: 'A', bit: 0, color: 'green' },
+      { label: 'B', bit: 1, color: 'red' },
+    ] },
+  ],
+});
+```
+
+Phones that are already connected pick up the new layout on their next reload. See [Gamepads & Phone Controllers](/guide/controllers) for complete recipes.
+
+## 4. Check the frame budget headlessly
+
+`couchkit-harness` runs the bundle against the real `CouchCanvasEngine` with no window, simulator, or Xcode UI. It writes a PNG keyframe and exits non-zero when the budget is exceeded:
+
+```bash
+swift run -c release couchkit-harness \
+  --bundle game.js \
+  --out-dir /tmp/game-snapshots \
+  --frames 60 --measure 30 \
+  --budget-avg 12 --budget-max 45
+```
+
+```
+  ok   default                  avg= 0.84ms max= 1.92ms hash=4be1c0a39f2d7e15 -> /tmp/game-snapshots/frame.png
+```
+
+Exit codes: `0` pass, `1` JS exception, `2` usage error, `10` failed probe (blank frame or assertion), `11` average budget exceeded, `12` max budget exceeded. Add `--probes` for multi-scene checks and `--json` for CI. See [CLI & CI](/reference/cli-and-ci#couchkit-harness).
+
+## 5. Ship to Apple TV (Release only)
+
+::: tip First time deploying to Apple TV?
+See [Apple TV Setup & Troubleshooting](/guide/apple-tv-setup) for wireless Xcode 15+ pairing, free Personal Team vs. Apple Developer Program signing, caching provisioning profiles for CLI deploys, and Wi-Fi troubleshooting.
+:::
+
+**Add the package.** Add CouchKit via Swift Package Manager, either from GitHub (**File → Add Package Dependencies…** with `https://github.com/CouchKit/CouchKit.git`, `from: "0.2.0"`, or `branch: "main"` to track unreleased commits) or as a local checkout (**Add Local…**; the CI templates in `Templates/DownstreamGame/` assume `Packages/CouchKit`). Link the `CouchKit` library product to your tvOS app target:
+
+```swift
+// Package.swift (when declaring CouchKit as a remote dependency)
+.package(url: "https://github.com/CouchKit/CouchKit.git", from: "0.2.0")
+// Or track the latest unreleased commits on main:
+// .package(url: "https://github.com/CouchKit/CouchKit.git", branch: "main")
+```
+
+**Bundle the script.** Add `game.ts` or `game.js` to your app target's **Copy Bundle Resources** phase. `CouchCanvasConfig.scriptResource` is the file name without an extension (for example `"game"` — `CouchGameViewController` checks `game.js` first, then `game.ts`, and strips erasable TypeScript natively at launch; you may also pass `"game.ts"` or `"game.js"` explicitly).
+
+For zero launch-time stripping overhead and Xcode-clickable compile errors (`file:line:col: error:`), instead of adding raw `game.ts` to **Copy Bundle Resources**, add a **Run Script Build Phase** that pre-strips `game.ts` into the app bundle using [`scripts/bundle-game-script.sh`](https://github.com/CouchKit/CouchKit/blob/main/scripts/bundle-game-script.sh) (for a local checkout at `Packages/CouchKit`, or copy the script into your repo when using a remote SwiftPM dependency):
+
+```bash
+"$SRCROOT/Packages/CouchKit/scripts/bundle-game-script.sh" \
+  "$SRCROOT/game.ts" \
+  "$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/game.js"
+```
+
+The script runs `couchkit-harness --strip-ts` when a built binary is present, falls back to Node 22.6+ `module.stripTypeScriptTypes`, or copies the raw `.ts` file for runtime stripping. On Xcode 15+, declare `$(SRCROOT)/game.ts` in **Input Files** and `$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/game.js` in **Output Files** (or set `ENABLE_USER_SCRIPT_SANDBOXING = NO`) so User Script Sandboxing allows the script to read and write those paths.
+
+**Host it.**
+
+::: warning Remove Xcode's default SwiftUI `@main` file
+Xcode's tvOS App template creates a SwiftUI `@main struct <AppName>App: App`. Delete that file (or remove its `@main` attribute) before adding `@main final class AppDelegate` below, otherwise Swift fails to compile due to duplicate `@main` entry points.
+:::
+
+```swift
+import UIKit
+import CouchKit
+
+@main
+final class AppDelegate: UIResponder, UIApplicationDelegate {
+    var window: UIWindow?
+
+    func application(
+        _ application: UIApplication,
+        didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
+    ) -> Bool {
+        var pad = CouchPadConfig.default
+        pad.pageTitle = "Dots"
+
+        let cfg = CouchCanvasConfig(
+            scriptResource: "game",          // game.js or game.ts in the app bundle
+            logTag: "Dots",
+            localStoragePrefix: "dots_",
+            pixelated: false,
+            padConfig: pad
+        )
+
+        let win = UIWindow(frame: UIScreen.main.bounds)
+        win.rootViewController = CouchGameViewController(config: cfg, audioBridge: CouchAudioEngine())
+        win.makeKeyAndVisible()
+        window = win
+        return true
+    }
+}
+```
+
+`CouchGameViewController` evaluates your `shimResource` from the main bundle, or the bundled `couchkit-shim.js` if there is none. It then evaluates your script (stripping erasable `.ts` if needed), starts the pad server, and drives `__CK_TICK` from a `CADisplayLink`.
+
+**Info.plist.** Phones connect over the local network:
+
+```xml
+<key>NSLocalNetworkUsageDescription</key>
+<string>Dots runs a local controller server so phones on your Wi-Fi can join.</string>
+<key>NSAppTransportSecurity</key>
+<dict>
+  <key>NSAllowsLocalNetworking</key>
+  <true/>
+</dict>
+```
+
+**Find your Apple TV identifier (`$DEVICE_ID`):**
+
+```bash
+xcrun xctrace list devices        # Xcode hardware UDID (required by xcodebuild -destination)
+xcrun devicectl list devices      # CoreDevice UUID (accepted by xcrun devicectl)
+```
+
+::: tip CoreDevice UUID vs. Xcode hardware UDID
+`xcrun devicectl list devices` prints a **CoreDevice UUID** (`XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX`), whereas `xcodebuild -destination "id=..."` requires the **Xcode hardware UDID** shown in **Window → Devices and Simulators** (`Identifier`) or `xcrun xctrace list devices`. `xcrun devicectl device install app --device` accepts either ID, so setting `DEVICE_ID` to the **hardware UDID** works for both commands below.
+:::
+
+**Build Release and install:**
+
+```bash
+xcodebuild -project Dots.xcodeproj -scheme Dots \
+  -destination "id=$DEVICE_ID" -configuration Release \
+  -derivedDataPath /tmp/Dots-ReleaseDD build -quiet
+
+xcrun devicectl device install app --device "$DEVICE_ID" \
+  /tmp/Dots-ReleaseDD/Build/Products/Release-appletvos/Dots.app
+```
+
+::: danger Never test performance on Debug
+`CouchCanvasEngine` rasterizes on the CPU. Debug (`-Onone`) builds fall far below 60 fps on Apple TV hardware, and `CouchGameViewController` logs a warning at launch in `DEBUG`. Always deploy with `-configuration Release`. `Templates/DownstreamGame/deploy-tvos.sh` runs the harness gate first and then builds Release. See [CLI & CI](/reference/cli-and-ci#downstream-game-template).
+:::
+
+## Next steps
+
+- [Live Reload & Dev Loop](/guide/live-reload): iterate fast with phones connected.
+- [Gamepads & Phone Controllers](/guide/controllers): Bluetooth gamepads, phone layouts, phases, live patches, the lobby, and profiles.
+- [Rendering & Performance](/guide/rendering-and-perf): sprite caching, telemetry, and the Canvas2D subset.
+- [JavaScript API](/reference/js-api): every `CouchKit.*` and `CouchPhone.*` member.

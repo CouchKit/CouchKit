@@ -1,0 +1,2840 @@
+// CouchKit default DOM, Canvas2D, Gamepad, Storage, Audio & Haptics shim for JavaScriptCore.
+(function (global) {
+  'use strict';
+
+  const __now = typeof global.__CK_NOW === 'function' ? global.__CK_NOW : () => Date.now();
+  const __log = typeof global.__CK_LOG === 'function' ? global.__CK_LOG : () => {};
+
+  // ---- Console & Performance ----
+  if (!global.console) {
+    global.console = {
+      log: (...a) => __log(a.map(String).join(' ')),
+      warn: (...a) => __log('WARN: ' + a.map(String).join(' ')),
+      error: (...a) => __log('ERROR: ' + a.map(String).join(' ')),
+    };
+  }
+  if (!global.performance) {
+    global.performance = { now: () => __now() };
+  }
+
+  // ---- Color Parser ----
+  // CSS Color 4 subset: hex (#rgb, #rgba, #rrggbb, #rrggbbaa), rgb()/rgba() and hsl()/hsla() in comma or space
+  // syntax (with optional "/ alpha" and percentages), the 148 CSS named colors, and "transparent".
+  // Returns [r, g, b, a] (0-255) or null for an unparseable string (Canvas2D ignores such assignments).
+  const NAMED_COLORS = Object.create(null);
+  (
+    'aliceblue:f0f8ff antiquewhite:faebd7 aqua:00ffff aquamarine:7fffd4 azure:f0ffff beige:f5f5dc ' +
+    'bisque:ffe4c4 black:000000 blanchedalmond:ffebcd blue:0000ff blueviolet:8a2be2 brown:a52a2a ' +
+    'burlywood:deb887 cadetblue:5f9ea0 chartreuse:7fff00 chocolate:d2691e coral:ff7f50 ' +
+    'cornflowerblue:6495ed cornsilk:fff8dc crimson:dc143c cyan:00ffff darkblue:00008b darkcyan:008b8b ' +
+    'darkgoldenrod:b8860b darkgray:a9a9a9 darkgreen:006400 darkgrey:a9a9a9 darkkhaki:bdb76b ' +
+    'darkmagenta:8b008b darkolivegreen:556b2f darkorange:ff8c00 darkorchid:9932cc darkred:8b0000 ' +
+    'darksalmon:e9967a darkseagreen:8fbc8f darkslateblue:483d8b darkslategray:2f4f4f darkslategrey:2f4f4f ' +
+    'darkturquoise:00ced1 darkviolet:9400d3 deeppink:ff1493 deepskyblue:00bfff dimgray:696969 ' +
+    'dimgrey:696969 dodgerblue:1e90ff firebrick:b22222 floralwhite:fffaf0 forestgreen:228b22 ' +
+    'fuchsia:ff00ff gainsboro:dcdcdc ghostwhite:f8f8ff gold:ffd700 goldenrod:daa520 gray:808080 ' +
+    'green:008000 greenyellow:adff2f grey:808080 honeydew:f0fff0 hotpink:ff69b4 indianred:cd5c5c ' +
+    'indigo:4b0082 ivory:fffff0 khaki:f0e68c lavender:e6e6fa lavenderblush:fff0f5 lawngreen:7cfc00 ' +
+    'lemonchiffon:fffacd lightblue:add8e6 lightcoral:f08080 lightcyan:e0ffff lightgoldenrodyellow:fafad2 ' +
+    'lightgray:d3d3d3 lightgreen:90ee90 lightgrey:d3d3d3 lightpink:ffb6c1 lightsalmon:ffa07a ' +
+    'lightseagreen:20b2aa lightskyblue:87cefa lightslategray:778899 lightslategrey:778899 ' +
+    'lightsteelblue:b0c4de lightyellow:ffffe0 lime:00ff00 limegreen:32cd32 linen:faf0e6 magenta:ff00ff ' +
+    'maroon:800000 mediumaquamarine:66cdaa mediumblue:0000cd mediumorchid:ba55d3 mediumpurple:9370db ' +
+    'mediumseagreen:3cb371 mediumslateblue:7b68ee mediumspringgreen:00fa9a mediumturquoise:48d1cc ' +
+    'mediumvioletred:c71585 midnightblue:191970 mintcream:f5fffa mistyrose:ffe4e1 moccasin:ffe4b5 ' +
+    'navajowhite:ffdead navy:000080 oldlace:fdf5e6 olive:808000 olivedrab:6b8e23 orange:ffa500 ' +
+    'orangered:ff4500 orchid:da70d6 palegoldenrod:eee8aa palegreen:98fb98 paleturquoise:afeeee ' +
+    'palevioletred:db7093 papayawhip:ffefd5 peachpuff:ffdab9 peru:cd853f pink:ffc0cb plum:dda0dd ' +
+    'powderblue:b0e0e6 purple:800080 rebeccapurple:663399 red:ff0000 rosybrown:bc8f8f royalblue:4169e1 ' +
+    'saddlebrown:8b4513 salmon:fa8072 sandybrown:f4a460 seagreen:2e8b57 seashell:fff5ee sienna:a0522d ' +
+    'silver:c0c0c0 skyblue:87ceeb slateblue:6a5acd slategray:708090 slategrey:708090 snow:fffafa ' +
+    'springgreen:00ff7f steelblue:4682b4 tan:d2b48c teal:008080 thistle:d8bfd8 tomato:ff6347 ' +
+    'turquoise:40e0d0 violet:ee82ee wheat:f5deb3 white:ffffff whitesmoke:f5f5f5 yellow:ffff00 ' +
+    'yellowgreen:9acd32 ' +
+    ''
+  ).trim().split(' ').forEach((pair) => {
+    const i = pair.indexOf(':');
+    const h = parseInt(pair.slice(i + 1), 16);
+    NAMED_COLORS[pair.slice(0, i)] = [(h >> 16) & 255, (h >> 8) & 255, h & 255, 255];
+  });
+  NAMED_COLORS.transparent = [0, 0, 0, 0];
+  NAMED_COLORS.currentcolor = [0, 0, 0, 255];
+
+  const colorCache = Object.create(null);
+  let colorCacheSize = 0;
+  const HEX_RE = /^[0-9a-f]+$/;
+  const clamp01 = (v) => (v < 0 ? 0 : v > 1 ? 1 : v);
+
+  // One CSS <number> | <percentage> | none component; `pctScale` maps 100% to the component's range.
+  function cssNumber(tok, pctScale) {
+    if (tok === 'none') return 0;
+    if (tok.endsWith('%')) {
+      const n = parseFloat(tok);
+      return Number.isFinite(n) && /^[-+]?[0-9.]+(e[-+]?[0-9]+)?%$/.test(tok) ? (n / 100) * pctScale : NaN;
+    }
+    return /^[-+]?([0-9]*\.)?[0-9]+(e[-+]?[0-9]+)?$/.test(tok) ? parseFloat(tok) : NaN;
+  }
+
+  function cssHue(tok) {
+    if (tok === 'none') return 0;
+    const m = tok.match(/^([-+]?(?:[0-9]*\.)?[0-9]+(?:e[-+]?[0-9]+)?)(deg|rad|grad|turn)?$/);
+    if (!m) return NaN;
+    const n = parseFloat(m[1]);
+    switch (m[2]) {
+      case 'rad': return n * 180 / Math.PI;
+      case 'grad': return n * 0.9;
+      case 'turn': return n * 360;
+      default: return n;
+    }
+  }
+
+  function splitColorArgs(body) {
+    let main = body, alpha = null;
+    if (body.indexOf(',') >= 0) {
+      const parts = body.split(',').map((p) => p.trim());
+      if (parts.length === 4) alpha = parts.pop();
+      return parts.length === 3 && parts.every((p) => p.length) ? { parts, alpha } : null;
+    }
+    const slash = body.indexOf('/');
+    if (slash >= 0) {
+      main = body.slice(0, slash);
+      alpha = body.slice(slash + 1).trim();
+      if (!alpha) return null;
+    }
+    const parts = main.trim().split(/\s+/);
+    return parts.length === 3 ? { parts, alpha } : null;
+  }
+
+  function hslToRgb(h, s, l) {
+    h = ((h % 360) + 360) % 360;
+    s = clamp01(s);
+    l = clamp01(l);
+    const k = (n) => (n + h / 30) % 12;
+    const a = s * Math.min(l, 1 - l);
+    const f = (n) => l - a * Math.max(-1, Math.min(k(n) - 3, 9 - k(n), 1));
+    return [f(0) * 255, f(8) * 255, f(4) * 255];
+  }
+
+  function parseColorUncached(s) {
+    const named = NAMED_COLORS[s];
+    if (named) return named;
+    if (s[0] === '#') {
+      const hex = s.slice(1);
+      if (!HEX_RE.test(hex)) return null;
+      if (hex.length === 3 || hex.length === 4) {
+        const d = (i) => parseInt(hex[i] + hex[i], 16);
+        return [d(0), d(1), d(2), hex.length === 4 ? d(3) : 255];
+      }
+      if (hex.length === 6 || hex.length === 8) {
+        const d = (i) => parseInt(hex.slice(i, i + 2), 16);
+        return [d(0), d(2), d(4), hex.length === 8 ? d(6) : 255];
+      }
+      return null;
+    }
+    const fn = s.match(/^(rgba?|hsla?)\(\s*(.*?)\s*\)$/);
+    if (!fn) return null;
+    const args = splitColorArgs(fn[2]);
+    if (!args) return null;
+    let a = 1;
+    if (args.alpha !== null) {
+      a = cssNumber(args.alpha, 1);
+      if (Number.isNaN(a)) return null;
+    }
+    let rgb;
+    if (fn[1][0] === 'r') {
+      rgb = args.parts.map((p) => cssNumber(p, 255));
+    } else {
+      const h = cssHue(args.parts[0]);
+      const sat = cssNumber(args.parts[1], 1);
+      const lig = cssNumber(args.parts[2], 1);
+      // Modern syntax allows bare numbers on the 0-100 scale for saturation / lightness.
+      const scale = (tok, v) => (tok.endsWith('%') || tok === 'none' ? v : v / 100);
+      rgb = hslToRgb(h, scale(args.parts[1], sat), scale(args.parts[2], lig));
+      if (Number.isNaN(h) || Number.isNaN(sat) || Number.isNaN(lig)) return null;
+    }
+    if (rgb.some(Number.isNaN)) return null;
+    const c8 = (v) => Math.round(v < 0 ? 0 : v > 255 ? 255 : v);
+    return [c8(rgb[0]), c8(rgb[1]), c8(rgb[2]), Math.round(clamp01(a) * 255)];
+  }
+
+  function parseColor(str) {
+    if (typeof str !== 'string') return null;
+    const cached = colorCache[str];
+    if (cached !== undefined) return cached || null;
+    const res = parseColorUncached(str.trim().toLowerCase());
+    if (colorCacheSize < 512) {
+      colorCache[str] = res || false;
+      colorCacheSize++;
+    }
+    return res;
+  }
+
+  // Canvas2D color serialization: "#rrggbb" when opaque, otherwise "rgba(r, g, b, a)".
+  function serializeColor(c) {
+    if (c[3] === 255) {
+      return '#' + ((1 << 24) | (c[0] << 16) | (c[1] << 8) | c[2]).toString(16).slice(1);
+    }
+    let a = Math.round((c[3] / 255) * 100) / 100;
+    if (Math.round(a * 255) !== c[3]) a = Math.round((c[3] / 255) * 1000) / 1000;
+    return 'rgba(' + c[0] + ', ' + c[1] + ', ' + c[2] + ', ' + a + ')';
+  }
+
+  function parseFont(fontStr) {
+    const s = String(fontStr || '16px sans-serif');
+    let weight = 400;
+    const numW = s.match(/(?:^|\s)([1-9]00)(?=\s)/);
+    if (numW) {
+      weight = parseInt(numW[1], 10);
+    } else if (/\b(bold|bolder)\b/i.test(s)) {
+      weight = 700;
+    } else if (/\blighter\b/i.test(s)) {
+      weight = 300;
+    }
+    const italic = /\b(italic|oblique)\b/i.test(s);
+    const tabular = /\btabular-nums\b/i.test(s);
+    const sizeMatch = s.match(/([0-9.]+)\s*px/i);
+    const size = sizeMatch ? parseFloat(sizeMatch[1]) : 16;
+    let family = 'sans-serif';
+    if (sizeMatch) {
+      const rest = s.slice(sizeMatch.index + sizeMatch[0].length)
+        .replace(/^\s*\/\s*\S+/, '')
+        .replace(/\btabular-nums\b/ig, '')
+        .trim();
+      if (rest) family = rest;
+    }
+    return { family, size, weight, italic, tabular };
+  }
+
+  // CSS <length> parser for ctx.letterSpacing: accepts a bare 0 or a number followed by `px`.
+  // Returns the value in pixels, or NaN for anything else (invalid values leave the current spacing).
+  function parseLetterSpacing(v) {
+    const s = String(v).trim().toLowerCase();
+    if (s === '0' || s === '' || s === 'normal') return 0;
+    const m = /^([-+]?(?:[0-9]*\.)?[0-9]+(?:e[-+]?[0-9]+)?)px$/.exec(s);
+    return m ? parseFloat(m[1]) : NaN;
+  }
+
+  function domError(name, message) {
+    if (typeof global.DOMException === 'function') return new global.DOMException(message, name);
+    const e = new Error(message);
+    e.name = name;
+    return e;
+  }
+
+  const finite = (...v) => v.every(Number.isFinite);
+
+  // ---- Gradients & Patterns ----
+  class CanvasGradientShim {
+    constructor(type, params) {
+      this._type = type;
+      this._params = params;
+      this._stops = [];
+      this._ver = 0;
+    }
+    addColorStop(offset, color) {
+      const o = +offset;
+      if (!(o >= 0 && o <= 1)) throw domError('IndexSizeError', 'addColorStop: offset must be in [0, 1]');
+      const c = parseColor(String(color));
+      if (!c) throw domError('SyntaxError', 'addColorStop: invalid color ' + color);
+      this._stops.push(o, c[0], c[1], c[2], c[3]);
+      this._ver++;
+    }
+  }
+
+  const PATTERN_REPETITION = { repeat: 0, 'repeat-x': 1, 'repeat-y': 2, 'no-repeat': 3, '': 0 };
+  const patternRegistry = typeof global.FinalizationRegistry === 'function'
+    ? new global.FinalizationRegistry((pid) => { if (global.__CK_C_RELEASE_PATTERN) global.__CK_C_RELEASE_PATTERN(pid); })
+    : null;
+
+  class CanvasPatternShim {
+    constructor(pid) {
+      this._pid = pid;
+      // The pattern's local transform ([a, b, c, d, e, f]). Identity by default; _syncPaint re-sends it
+      // alongside the native paint whenever `_ver` has changed since the last sync.
+      this._tx = IDENTITY_2D.slice();
+      this._ver = 0;
+      if (patternRegistry) patternRegistry.register(this, pid);
+    }
+    // setTransform(matrix?): accepts a DOMMatrix / DOMMatrixReadOnly / {a, b, c, d, e, f}. A missing or
+    // non-finite matrix resets to identity, as in browsers.
+    setTransform(m) {
+      let next;
+      if (m === undefined || m === null) {
+        next = IDENTITY_2D.slice();
+      } else if (typeof m === 'object') {
+        next = matrixArgs(m);
+        if (!finite(...next)) next = IDENTITY_2D.slice();
+      } else {
+        return;
+      }
+      const cur = this._tx;
+      if (cur[0] === next[0] && cur[1] === next[1] && cur[2] === next[2] &&
+          cur[3] === next[3] && cur[4] === next[4] && cur[5] === next[5]) return;
+      this._tx = next;
+      this._ver++;
+    }
+  }
+
+  // ---- DOMMatrix / DOMMatrixReadOnly (2D) ----
+  // Matrices are stored as [a, b, c, d, e, f]; 3D components read back as identity. A 2D matrix maps
+  // (x, y) to (a*x + c*y + e, b*x + d*y + f), and m.multiply(n) applies n first.
+  const RAD_PER_DEG = Math.PI / 180;
+  const IDENTITY_2D = [1, 0, 0, 1, 0, 0];
+
+  function matrixArgs(m) {
+    const pick = (k, alt, dflt) => (m[k] !== undefined ? +m[k] : m[alt] !== undefined ? +m[alt] : dflt);
+    return [pick('a', 'm11', 1), pick('b', 'm12', 0), pick('c', 'm21', 0), pick('d', 'm22', 1), pick('e', 'm41', 0), pick('f', 'm42', 0)];
+  }
+
+  function mul2d(m, n) {
+    return [
+      m[0] * n[0] + m[2] * n[1], m[1] * n[0] + m[3] * n[1],
+      m[0] * n[2] + m[2] * n[3], m[1] * n[2] + m[3] * n[3],
+      m[0] * n[4] + m[2] * n[5] + m[4], m[1] * n[4] + m[3] * n[5] + m[5],
+    ];
+  }
+
+  function invert2d(m) {
+    const det = m[0] * m[3] - m[1] * m[2];
+    if (det === 0 || !Number.isFinite(det)) return [NaN, NaN, NaN, NaN, NaN, NaN];
+    return [m[3] / det, -m[1] / det, -m[2] / det, m[0] / det, (m[2] * m[5] - m[3] * m[4]) / det, (m[1] * m[4] - m[0] * m[5]) / det];
+  }
+
+  // CSS <transform-list> subset accepted by the DOMMatrix string constructor and setMatrixValue().
+  function cssLengthPx(tok) {
+    const m = /^([-+]?(?:[0-9]*\.)?[0-9]+(?:e[-+]?[0-9]+)?)(px)?$/.exec(tok);
+    return m ? parseFloat(m[1]) : NaN;
+  }
+  function cssAngleRad(tok) {
+    const deg = cssHue(tok);
+    return deg * RAD_PER_DEG;
+  }
+  function parseTransformList(str) {
+    const s = String(str).trim().toLowerCase();
+    if (s === '' || s === 'none') return IDENTITY_2D.slice();
+    const re = /\s*([a-z0-9]+)\(\s*([^()]*?)\s*\)\s*/y;
+    let m = IDENTITY_2D.slice();
+    let pos = 0;
+    while (pos < s.length) {
+      re.lastIndex = pos;
+      const fn = re.exec(s);
+      if (!fn) throw domError('SyntaxError', 'DOMMatrix: invalid transform list ' + str);
+      pos = re.lastIndex;
+      const args = fn[2] === '' ? [] : fn[2].split(/\s*,\s*|\s+/);
+      const n = (i, f, dflt) => (args[i] === undefined ? dflt : f(args[i]));
+      let t;
+      switch (fn[1]) {
+        case 'matrix': t = args.length === 6 ? args.map(Number) : null; break;
+        case 'translate': t = [1, 0, 0, 1, n(0, cssLengthPx), n(1, cssLengthPx, 0)]; break;
+        case 'translatex': t = [1, 0, 0, 1, n(0, cssLengthPx), 0]; break;
+        case 'translatey': t = [1, 0, 0, 1, 0, n(0, cssLengthPx)]; break;
+        case 'scale': { const x = n(0, Number); t = [x, 0, 0, n(1, Number, x), 0, 0]; break; }
+        case 'scalex': t = [n(0, Number), 0, 0, 1, 0, 0]; break;
+        case 'scaley': t = [1, 0, 0, n(0, Number), 0, 0]; break;
+        case 'rotate': { const r = n(0, cssAngleRad); t = [Math.cos(r), Math.sin(r), -Math.sin(r), Math.cos(r), 0, 0]; break; }
+        case 'skew': t = [1, Math.tan(n(1, cssAngleRad, 0)), Math.tan(n(0, cssAngleRad)), 1, 0, 0]; break;
+        case 'skewx': t = [1, 0, Math.tan(n(0, cssAngleRad)), 1, 0, 0]; break;
+        case 'skewy': t = [1, Math.tan(n(0, cssAngleRad)), 0, 1, 0, 0]; break;
+        default: t = null;
+      }
+      if (!t || args.length === 0 || !finite(...t)) throw domError('SyntaxError', 'DOMMatrix: invalid transform list ' + str);
+      m = mul2d(m, t);
+    }
+    return m;
+  }
+
+  function matrixInit(init) {
+    if (init === undefined) return IDENTITY_2D.slice();
+    if (typeof init === 'string') return parseTransformList(init);
+    if (init !== null && typeof init === 'object') {
+      if (Array.isArray(init) || ArrayBuffer.isView(init)) {
+        const v = Array.from(init, Number);
+        if (v.length === 6) return v;
+        if (v.length === 16) return [v[0], v[1], v[4], v[5], v[12], v[13]];
+        throw new TypeError('DOMMatrix: sequence must have 6 or 16 elements');
+      }
+      return matrixArgs(init);
+    }
+    throw new TypeError('DOMMatrix: unsupported initializer');
+  }
+
+  class DOMMatrixReadOnlyShim {
+    constructor(init) { this._m = matrixInit(init); }
+    static fromMatrix(other) { return new this(other === undefined ? undefined : matrixArgs(other)); }
+    static fromFloat32Array(arr) { return new this(Array.from(arr)); }
+    static fromFloat64Array(arr) { return new this(Array.from(arr)); }
+
+    get a() { return this._m[0]; }
+    get b() { return this._m[1]; }
+    get c() { return this._m[2]; }
+    get d() { return this._m[3]; }
+    get e() { return this._m[4]; }
+    get f() { return this._m[5]; }
+    get m11() { return this._m[0]; }
+    get m12() { return this._m[1]; }
+    get m21() { return this._m[2]; }
+    get m22() { return this._m[3]; }
+    get m41() { return this._m[4]; }
+    get m42() { return this._m[5]; }
+    get m13() { return 0; }
+    get m14() { return 0; }
+    get m23() { return 0; }
+    get m24() { return 0; }
+    get m31() { return 0; }
+    get m32() { return 0; }
+    get m33() { return 1; }
+    get m34() { return 0; }
+    get m43() { return 0; }
+    get m44() { return 1; }
+    get is2D() { return true; }
+    get isIdentity() {
+      const m = this._m;
+      return m[0] === 1 && m[1] === 0 && m[2] === 0 && m[3] === 1 && m[4] === 0 && m[5] === 0;
+    }
+
+    translate(tx, ty) { return new DOMMatrixShim(this._m).translateSelf(tx, ty); }
+    scale(sx, sy, sz, ox, oy) { return new DOMMatrixShim(this._m).scaleSelf(sx, sy, sz, ox, oy); }
+    scaleNonUniform(sx, sy) { return new DOMMatrixShim(this._m).scaleSelf(sx === undefined ? 1 : sx, sy === undefined ? 1 : sy); }
+    rotate(rx, ry, rz) { return new DOMMatrixShim(this._m).rotateSelf(rx, ry, rz); }
+    rotateFromVector(x, y) { return new DOMMatrixShim(this._m).rotateFromVectorSelf(x, y); }
+    skewX(sx) { return new DOMMatrixShim(this._m).skewXSelf(sx); }
+    skewY(sy) { return new DOMMatrixShim(this._m).skewYSelf(sy); }
+    multiply(other) { return new DOMMatrixShim(this._m).multiplySelf(other); }
+    flipX() { return new DOMMatrixShim(mul2d(this._m, [-1, 0, 0, 1, 0, 0])); }
+    flipY() { return new DOMMatrixShim(mul2d(this._m, [1, 0, 0, -1, 0, 0])); }
+    inverse() { return new DOMMatrixShim(this._m).invertSelf(); }
+    transformPoint(p) {
+      const m = this._m;
+      const x = p && p.x !== undefined ? +p.x : 0;
+      const y = p && p.y !== undefined ? +p.y : 0;
+      const z = p && p.z !== undefined ? +p.z : 0;
+      const w = p && p.w !== undefined ? +p.w : 1;
+      return { x: m[0] * x + m[2] * y + m[4] * w, y: m[1] * x + m[3] * y + m[5] * w, z, w };
+    }
+    toFloat32Array() { return Float32Array.from(this._column16()); }
+    toFloat64Array() { return Float64Array.from(this._column16()); }
+    _column16() {
+      const m = this._m;
+      return [m[0], m[1], 0, 0, m[2], m[3], 0, 0, 0, 0, 1, 0, m[4], m[5], 0, 1];
+    }
+    toString() { return 'matrix(' + this._m.join(', ') + ')'; }
+    toJSON() {
+      const o = { is2D: true, isIdentity: this.isIdentity };
+      ['a', 'b', 'c', 'd', 'e', 'f', 'm11', 'm12', 'm13', 'm14', 'm21', 'm22', 'm23', 'm24', 'm31', 'm32', 'm33', 'm34', 'm41', 'm42', 'm43', 'm44']
+        .forEach((k) => { o[k] = this[k]; });
+      return o;
+    }
+  }
+
+  class DOMMatrixShim extends DOMMatrixReadOnlyShim {
+    translateSelf(tx, ty) {
+      this._m = mul2d(this._m, [1, 0, 0, 1, +tx || 0, +ty || 0]);
+      return this;
+    }
+    scaleSelf(sx, sy, sz, ox, oy) {
+      const x = sx === undefined ? 1 : +sx;
+      const y = sy === undefined ? x : +sy;
+      const tx = +ox || 0, ty = +oy || 0;
+      this._m = mul2d(mul2d(mul2d(this._m, [1, 0, 0, 1, tx, ty]), [x, 0, 0, y, 0, 0]), [1, 0, 0, 1, -tx, -ty]);
+      return this;
+    }
+    // Angles in degrees. With one argument it is the Z rotation (the only one a 2D matrix can hold).
+    rotateSelf(rx, ry, rz) {
+      const deg = ry === undefined && rz === undefined ? +rx || 0 : +rz || 0;
+      const r = deg * RAD_PER_DEG, cs = Math.cos(r), sn = Math.sin(r);
+      this._m = mul2d(this._m, [cs, sn, -sn, cs, 0, 0]);
+      return this;
+    }
+    rotateFromVectorSelf(x, y) {
+      const r = Math.atan2(+y || 0, +x || 0);
+      this._m = mul2d(this._m, [Math.cos(r), Math.sin(r), -Math.sin(r), Math.cos(r), 0, 0]);
+      return this;
+    }
+    skewXSelf(sx) {
+      this._m = mul2d(this._m, [1, 0, Math.tan((+sx || 0) * RAD_PER_DEG), 1, 0, 0]);
+      return this;
+    }
+    skewYSelf(sy) {
+      this._m = mul2d(this._m, [1, Math.tan((+sy || 0) * RAD_PER_DEG), 0, 1, 0, 0]);
+      return this;
+    }
+    multiplySelf(other) {
+      this._m = mul2d(this._m, other === undefined ? IDENTITY_2D : matrixArgs(other));
+      return this;
+    }
+    preMultiplySelf(other) {
+      this._m = mul2d(other === undefined ? IDENTITY_2D : matrixArgs(other), this._m);
+      return this;
+    }
+    invertSelf() {
+      this._m = invert2d(this._m);
+      return this;
+    }
+    setMatrixValue(str) {
+      this._m = parseTransformList(str);
+      return this;
+    }
+  }
+  ['a', 'b', 'c', 'd', 'e', 'f'].forEach((k, i) => {
+    const set = function (v) { this._m[i] = +v; };
+    Object.defineProperty(DOMMatrixShim.prototype, k, { get() { return this._m[i]; }, set, configurable: true });
+    Object.defineProperty(DOMMatrixShim.prototype, ['m11', 'm12', 'm21', 'm22', 'm41', 'm42'][i],
+      { get() { return this._m[i]; }, set, configurable: true });
+  });
+
+  // ---- Path2D ----
+  // Recorded path commands replayed into the context's native path at fill/stroke/clip time, so they pick up
+  // the current transform exactly as Canvas2D specifies. `new Path2D(svgPathData)` parses SVG path strings.
+  class Path2DShim {
+    constructor(src) {
+      this._ops = src instanceof Path2DShim ? src._ops.slice() : [];
+      if (typeof src === 'string') parseSvgPath(this, src);
+    }
+    addPath(path, m) {
+      if (!(path instanceof Path2DShim)) throw new TypeError('Path2D.addPath: argument is not a Path2D');
+      if (m && typeof m === 'object') {
+        const args = matrixArgs(m);
+        if (!finite(...args)) return;
+        this._ops.push(['addPath', args, path._ops.slice()]);
+      } else {
+        for (let i = 0; i < path._ops.length; i++) this._ops.push(path._ops[i]);
+      }
+    }
+    _replay(ctx, ops = this._ops) {
+      for (let i = 0; i < ops.length; i++) {
+        const op = ops[i];
+        if (op[0] === 'addPath') {
+          const m = op[1];
+          ctx.save();
+          ctx.transform(m[0], m[1], m[2], m[3], m[4], m[5]);
+          this._replay(ctx, op[2]);
+          ctx.restore();
+        } else {
+          ctx[op[0]].apply(ctx, op[1]);
+        }
+      }
+    }
+  }
+  ['moveTo', 'lineTo', 'closePath', 'quadraticCurveTo', 'bezierCurveTo', 'arcTo', 'arc', 'ellipse', 'rect', 'roundRect']
+    .forEach((name) => {
+      Path2DShim.prototype[name] = function (...args) {
+        if ((name === 'arc' || name === 'arcTo') && +args[name === 'arc' ? 2 : 4] < 0) {
+          throw domError('IndexSizeError', name + ': negative radius');
+        }
+        if (name === 'ellipse' && (+args[2] < 0 || +args[3] < 0)) throw domError('IndexSizeError', 'ellipse: negative radius');
+        this._ops.push([name, args]);
+      };
+    });
+
+  // ---- SVG path data ----
+  // Full SVG path grammar: M L H V C S Q T A Z in absolute and relative forms, implicit command repetition
+  // (extra moveto pairs become linetos), compact numbers ("1.5.5", "1e-3") and packed arc flags ("a1 1 0 01 5 5").
+  // Parsing stops at the first error and keeps the segments before it, as SVG specifies.
+  const SVG_ARG_COUNT = { m: 2, l: 2, h: 1, v: 1, c: 6, s: 4, q: 4, t: 2, a: 7, z: 0 };
+  const SVG_NUMBER_RE = /[-+]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][-+]?[0-9]+)?/y;
+
+  // Endpoint-to-center arc conversion (SVG 2 implementation notes, B.2.4), emitted as one ellipse() segment.
+  function svgArc(path, x1, y1, rx, ry, rotDeg, large, sweep, x2, y2) {
+    if (x1 === x2 && y1 === y2) return;
+    rx = Math.abs(rx);
+    ry = Math.abs(ry);
+    if (rx === 0 || ry === 0) { path.lineTo(x2, y2); return; }
+    const phi = (rotDeg % 360) * RAD_PER_DEG, cs = Math.cos(phi), sn = Math.sin(phi);
+    const hx = (x1 - x2) / 2, hy = (y1 - y2) / 2;
+    const x1p = cs * hx + sn * hy, y1p = -sn * hx + cs * hy;
+    const lambda = (x1p * x1p) / (rx * rx) + (y1p * y1p) / (ry * ry);
+    if (lambda > 1) { const k = Math.sqrt(lambda); rx *= k; ry *= k; }
+    const rx2 = rx * rx, ry2 = ry * ry;
+    const den = rx2 * y1p * y1p + ry2 * x1p * x1p;
+    let coef = Math.sqrt(Math.max(0, (rx2 * ry2 - den) / den));
+    if (large === sweep) coef = -coef;
+    const cxp = (coef * rx * y1p) / ry, cyp = (-coef * ry * x1p) / rx;
+    const cx = cs * cxp - sn * cyp + (x1 + x2) / 2, cy = sn * cxp + cs * cyp + (y1 + y2) / 2;
+    const ux = (x1p - cxp) / rx, uy = (y1p - cyp) / ry;
+    const vx = (-x1p - cxp) / rx, vy = (-y1p - cyp) / ry;
+    const start = Math.atan2(uy, ux);
+    let delta = Math.atan2(ux * vy - uy * vx, ux * vx + uy * vy);
+    if (!sweep && delta > 0) delta -= 2 * Math.PI;
+    else if (sweep && delta < 0) delta += 2 * Math.PI;
+    path.ellipse(cx, cy, rx, ry, phi, start, start + delta, !sweep);
+  }
+
+  function parseSvgPath(path, d) {
+    const n = d.length;
+    let i = 0;
+    const isWsp = (ch) => ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f';
+    const skipWsp = () => { while (i < n && isWsp(d[i])) i++; };
+    const number = () => {
+      SVG_NUMBER_RE.lastIndex = i;
+      const m = SVG_NUMBER_RE.exec(d);
+      if (!m) return NaN;
+      i = SVG_NUMBER_RE.lastIndex;
+      return parseFloat(m[0]);
+    };
+    const flag = () => {
+      const ch = d[i];
+      if (ch !== '0' && ch !== '1') return NaN;
+      i++;
+      return ch === '1';
+    };
+    // Current point, subpath start, and the last cubic / quadratic control points (for S / T reflection).
+    let x = 0, y = 0, sx = 0, sy = 0, cx2 = 0, cy2 = 0, qx = 0, qy = 0;
+    let cmd = '', prev = '';
+    const args = [0, 0, 0, 0, 0, 0, 0];
+    for (;;) {
+      skipWsp();
+      if (i >= n) return;
+      const ch = d[i];
+      if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')) {
+        const lc = ch.toLowerCase();
+        if (SVG_ARG_COUNT[lc] === undefined || (cmd === '' && lc !== 'm')) return;
+        cmd = ch;
+        i++;
+      } else if (cmd === '' || cmd === 'z' || cmd === 'Z') {
+        return;
+      }
+      const lc = cmd.toLowerCase();
+      const rel = cmd === lc;
+      const count = SVG_ARG_COUNT[lc];
+      for (let k = 0; k < count; k++) {
+        skipWsp();
+        if (k > 0 && d[i] === ',') { i++; skipWsp(); }
+        const v = lc === 'a' && (k === 3 || k === 4) ? flag() : number();
+        if (typeof v === 'number' && Number.isNaN(v)) return;
+        args[k] = v;
+      }
+      const ox = rel ? x : 0, oy = rel ? y : 0;
+      switch (lc) {
+        case 'm':
+          x = sx = args[0] + ox; y = sy = args[1] + oy;
+          path.moveTo(x, y);
+          cmd = rel ? 'l' : 'L';
+          break;
+        case 'l':
+          x = args[0] + ox; y = args[1] + oy;
+          path.lineTo(x, y);
+          break;
+        case 'h':
+          x = args[0] + ox;
+          path.lineTo(x, y);
+          break;
+        case 'v':
+          y = args[0] + oy;
+          path.lineTo(x, y);
+          break;
+        case 'c':
+          cx2 = args[2] + ox; cy2 = args[3] + oy;
+          path.bezierCurveTo(args[0] + ox, args[1] + oy, cx2, cy2, x = args[4] + ox, y = args[5] + oy);
+          break;
+        case 's': {
+          const r = prev === 'c' || prev === 's';
+          const c1x = r ? 2 * x - cx2 : x, c1y = r ? 2 * y - cy2 : y;
+          cx2 = args[0] + ox; cy2 = args[1] + oy;
+          path.bezierCurveTo(c1x, c1y, cx2, cy2, x = args[2] + ox, y = args[3] + oy);
+          break;
+        }
+        case 'q':
+          qx = args[0] + ox; qy = args[1] + oy;
+          path.quadraticCurveTo(qx, qy, x = args[2] + ox, y = args[3] + oy);
+          break;
+        case 't': {
+          const r = prev === 'q' || prev === 't';
+          qx = r ? 2 * x - qx : x; qy = r ? 2 * y - qy : y;
+          path.quadraticCurveTo(qx, qy, x = args[0] + ox, y = args[1] + oy);
+          break;
+        }
+        case 'a': {
+          const x2 = args[5] + ox, y2 = args[6] + oy;
+          svgArc(path, x, y, args[0], args[1], args[2], args[3], args[4], x2, y2);
+          x = x2; y = y2;
+          break;
+        }
+        default: // 'z'
+          path.closePath();
+          x = sx; y = sy;
+      }
+      prev = lc;
+      skipWsp();
+      if (d[i] === ',' && lc !== 'z') i++;
+    }
+  }
+
+  const COMPOSITE_OPS = Object.create(null);
+  [
+    'source-over', 'lighter', 'destination-out', 'source-in', 'source-out', 'source-atop', 'destination-over',
+    'destination-in', 'destination-atop', 'copy', 'xor', 'multiply', 'screen', 'overlay', 'darken', 'lighten',
+    'color-dodge', 'color-burn', 'hard-light', 'soft-light', 'difference', 'exclusion', 'hue', 'saturation',
+    'color', 'luminosity',
+  ].forEach((name, i) => { COMPOSITE_OPS[name] = i; });
+  const LINE_CAPS = { butt: 0, round: 1, square: 2 };
+  const LINE_JOINS = { miter: 0, round: 1, bevel: 2 };
+  const TEXT_ALIGNS = { start: 0, left: 0, center: 1, right: 2, end: 2 };
+  const TEXT_BASELINES = { alphabetic: 0, top: 1, hanging: 1, middle: 2, bottom: 3, ideographic: 3 };
+
+  // ---- CSS filter lists (ctx.filter) ----
+  // Encodes a <filter-value-list> as [opcode, amount]* pairs for __CK_C_SET_FILTER, with amounts validated and
+  // clamped (blur in px, hue-rotate in radians). Identity functions are dropped, so 'none', 'blur(0)' or
+  // 'brightness(1)' encode as [] and leave the native filter off. Returns null for an invalid or unsupported list.
+  const FILTER_OPCODES = Object.create(null);
+  ['blur', 'brightness', 'contrast', 'grayscale', 'saturate', 'sepia', 'hue-rotate', 'invert', 'opacity']
+    .forEach((name, i) => { FILTER_OPCODES[name] = i; });
+  const FILTER_DEFAULT = [0, 1, 1, 1, 1, 1, 0, 1, 1];
+  const FILTER_IDENTITY = [0, 1, 1, 0, 1, 0, 0, 0, 1];
+  const FILTER_CLAMPED = [false, false, false, true, false, true, false, true, true];
+  const FILTER_FN_RE = /\s*([a-z-]+)\(\s*([^()]*?)\s*\)\s*/y;
+  const filterCache = Object.create(null);
+  let filterCacheSize = 0;
+
+  function parseFilterUncached(s) {
+    if (s === 'none') return [];
+    if (s === '') return null;
+    const out = [];
+    let pos = 0;
+    while (pos < s.length) {
+      FILTER_FN_RE.lastIndex = pos;
+      const m = FILTER_FN_RE.exec(s);
+      if (!m) return null;
+      pos = FILTER_FN_RE.lastIndex;
+      const op = FILTER_OPCODES[m[1]];
+      if (op === undefined) return null;
+      const arg = m[2];
+      let v;
+      if (arg === '') v = FILTER_DEFAULT[op];
+      else if (op === 0) v = arg === '0' ? 0 : /px$/.test(arg) ? cssLengthPx(arg) : NaN;
+      else if (op === 6) v = arg === '0' || /[a-z]$/.test(arg) ? cssHue(arg) * RAD_PER_DEG : NaN;
+      else v = cssNumber(arg, 1);
+      if (!Number.isFinite(v) || (op !== 6 && v < 0)) return null;
+      if (FILTER_CLAMPED[op] && v > 1) v = 1;
+      if (v !== FILTER_IDENTITY[op]) out.push(op, v);
+    }
+    return out;
+  }
+
+  function parseFilter(str) {
+    const cached = filterCache[str];
+    if (cached !== undefined) return cached || null;
+    const res = parseFilterUncached(str.trim().toLowerCase());
+    if (filterCacheSize < 128) {
+      filterCache[str] = res || false;
+      filterCacheSize++;
+    }
+    return res;
+  }
+
+  // ---- TextMetrics ----
+  // `width` is measured eagerly (hot path); glyph-bounds metrics are computed on first access with the
+  // font / textAlign / textBaseline that were current when measureText() was called.
+  const TEXT_METRIC_INDEX = {
+    actualBoundingBoxLeft: 1, actualBoundingBoxRight: 2, actualBoundingBoxAscent: 3, actualBoundingBoxDescent: 4,
+    fontBoundingBoxAscent: 5, fontBoundingBoxDescent: 6, emHeightAscent: 5, emHeightDescent: 6,
+  };
+  class TextMetricsShim {
+    constructor(ctx, text, width) {
+      this.width = width;
+      this._ctx = ctx;
+      this._text = text;
+      this._font = ctx._font;
+      this._align = ctx._textAlign;
+      this._baseline = ctx._textBaseline;
+      this._m = null;
+    }
+    _metrics() {
+      if (this._m) return this._m;
+      const ctx = this._ctx;
+      if (!global.__CK_C_MEASURE_TEXT_EX) {
+        this._m = [this.width, 0, this.width, 0, 0, 0, 0];
+      } else if (ctx._font === this._font && ctx._textAlign === this._align && ctx._textBaseline === this._baseline) {
+        this._m = global.__CK_C_MEASURE_TEXT_EX(ctx._id, this._text);
+      } else {
+        ctx.save();
+        ctx.font = this._font;
+        ctx.textAlign = this._align;
+        ctx.textBaseline = this._baseline;
+        this._m = global.__CK_C_MEASURE_TEXT_EX(ctx._id, this._text);
+        ctx.restore();
+      }
+      return this._m;
+    }
+    get alphabeticBaseline() { return 0; }
+    get hangingBaseline() { return 0; }
+    get ideographicBaseline() { return 0; }
+  }
+  Object.keys(TEXT_METRIC_INDEX).forEach((name) => {
+    Object.defineProperty(TextMetricsShim.prototype, name, {
+      get() { return this._metrics()[TEXT_METRIC_INDEX[name]]; },
+    });
+  });
+
+  // ---- Path command queue ----
+  // Path building is most of a HUD's native calls, and every JS-to-native call is costly under JavaScriptCore's
+  // interpreter (tvOS has no JIT). Path calls queue here as [opcode, canvasId, args...] and cross in one
+  // __CK_C_PATH_BATCH call. Every other native canvas function flushes the queue first, so native calls still
+  // run in program order. Opcodes and arities must match pathBatchFn in CouchCanvasBridge.swift.
+  const PATH_OPS = { begin: 1, moveTo: 2, lineTo: 3, close: 4, quadTo: 5, bezierTo: 6, arcTo: 7, rect: 8,
+    arc: 9, ellipse: 10, roundRect: 11, roundRect4: 12 };
+  const PQ_CAP = 8192;
+  const PQ = new Float64Array(PQ_CAP);
+  let pqLen = 0;
+  const pathBatchNative = global.__CK_C_PATH_BATCH;
+  function pqFlush() {
+    if (pqLen === 0) return;
+    const n = pqLen;
+    pqLen = 0;
+    pathBatchNative(PQ, n);
+  }
+  function pqReserve(n) {
+    if (pqLen + n > PQ_CAP) pqFlush();
+    const at = pqLen;
+    pqLen = at + n;
+    return at;
+  }
+  for (const name of pathBatchNative ? Object.getOwnPropertyNames(global) : []) {
+    if (name.indexOf('__CK_C_') !== 0 || name === '__CK_C_PATH_BATCH') continue;
+    const native = global[name];
+    if (typeof native !== 'function') continue;
+    global[name] = function (a, b, c, d, e, f, g, h, i, j) {
+      if (pqLen !== 0) pqFlush();
+      return native(a, b, c, d, e, f, g, h, i, j);
+    };
+  }
+
+  // ---- CanvasRenderingContext2D ----
+  class Canvas2DShim {
+    constructor(canvas, id) {
+      this.canvas = canvas;
+      this._id = id;
+      this._stack = [];
+      this._depth = 0;
+      this._initState();
+    }
+
+    // Resizing a canvas resets its context state (the native side resets its GState in resize()).
+    _resetForResize() {
+      this._depth = 0;
+      this._stack.length = 0;
+      this._initState();
+    }
+
+    _initState() {
+      this._fillStyle = '#000000';
+      this._fillVer = -1;
+      this._strokeStyle = '#000000';
+      this._strokeVer = -1;
+      this._lineWidth = 1;
+      this._globalAlpha = 1;
+      this._globalCompositeOperation = 'source-over';
+      this._imageSmoothingEnabled = false;
+      this._imageSmoothingQuality = 'low';
+      this._font = '16px sans-serif';
+      this._textAlign = 'start';
+      this._textBaseline = 'alphabetic';
+      this._lineCap = 'butt';
+      this._lineJoin = 'miter';
+      this._miterLimit = 10;
+      this._lineDash = [];
+      this._lineDashOffset = 0;
+      this._shadowBlur = 0;
+      this._shadowColor = 'rgba(0, 0, 0, 0)';
+      this._shadowOffsetX = 0;
+      this._shadowOffsetY = 0;
+      this._direction = 'inherit';
+      this._filter = 'none';
+      this._letterSpacing = '0px';
+      this._fontVariantNumeric = 'normal';
+    }
+
+    // fillStyle / strokeStyle: colors go straight to native; gradients and patterns become native paint state,
+    // re-sent lazily if a gradient gained color stops after assignment.
+    _setStyle(v, isStroke) {
+      if (typeof v === 'string') {
+        const c = parseColor(v);
+        if (!c) return;
+        if (isStroke) {
+          this._strokeStyle = v;
+          this._strokeVer = -1;
+          global.__CK_C_SET_STROKE(this._id, c[0], c[1], c[2], c[3]);
+        } else {
+          this._fillStyle = v;
+          this._fillVer = -1;
+          global.__CK_C_SET_FILL(this._id, c[0], c[1], c[2], c[3]);
+        }
+      } else if (v instanceof CanvasGradientShim || v instanceof CanvasPatternShim) {
+        if (isStroke) this._strokeStyle = v; else this._fillStyle = v;
+        this._syncPaint(isStroke);
+      }
+    }
+
+    _syncPaint(isStroke) {
+      const v = isStroke ? this._strokeStyle : this._fillStyle;
+      if (v instanceof CanvasGradientShim) {
+        global.__CK_C_SET_PAINT_GRADIENT(this._id, isStroke, v._type === 'radial' ? 1 : 0, v._params, v._stops);
+      } else if (v instanceof CanvasPatternShim) {
+        global.__CK_C_SET_PAINT_PATTERN(this._id, isStroke, v._pid, v._tx);
+      } else {
+        return;
+      }
+      if (isStroke) this._strokeVer = v._ver; else this._fillVer = v._ver;
+    }
+
+    _prepFill() {
+      const v = this._fillStyle;
+      if (typeof v !== 'string' && v._ver !== this._fillVer) this._syncPaint(false);
+    }
+
+    _prepStroke() {
+      const v = this._strokeStyle;
+      if (typeof v !== 'string' && v._ver !== this._strokeVer) this._syncPaint(true);
+    }
+
+    get fillStyle() { const v = this._fillStyle; return typeof v === 'string' ? serializeColor(parseColor(v)) : v; }
+    set fillStyle(v) { this._setStyle(v, false); }
+
+    get strokeStyle() { const v = this._strokeStyle; return typeof v === 'string' ? serializeColor(parseColor(v)) : v; }
+    set strokeStyle(v) { this._setStyle(v, true); }
+
+    get lineWidth() { return this._lineWidth; }
+    set lineWidth(v) {
+      const n = +v;
+      if (!(n > 0) || n === Infinity) return;
+      this._lineWidth = n;
+      global.__CK_C_SET_LW(this._id, n);
+    }
+
+    get globalAlpha() { return this._globalAlpha; }
+    set globalAlpha(v) {
+      const n = +v;
+      if (!(n >= 0 && n <= 1)) return;
+      this._globalAlpha = n;
+      global.__CK_C_SET_ALPHA(this._id, n);
+    }
+
+    get globalCompositeOperation() { return this._globalCompositeOperation; }
+    set globalCompositeOperation(v) {
+      const op = COMPOSITE_OPS[v];
+      if (op === undefined) return;
+      this._globalCompositeOperation = v;
+      global.__CK_C_SET_COMP(this._id, op);
+    }
+
+    get imageSmoothingEnabled() { return this._imageSmoothingEnabled; }
+    set imageSmoothingEnabled(v) { this._imageSmoothingEnabled = !!v; global.__CK_C_SET_SMOOTH(this._id, this._imageSmoothingEnabled); }
+
+    get imageSmoothingQuality() { return this._imageSmoothingQuality; }
+    set imageSmoothingQuality(v) { if (v === 'low' || v === 'medium' || v === 'high') this._imageSmoothingQuality = v; }
+
+    get font() { return this._font; }
+    set font(v) {
+      this._font = String(v);
+      const f = parseFont(this._font);
+      if (global.__CK_C_SET_FONT) global.__CK_C_SET_FONT(this._id, f.family, f.size, f.weight, f.italic);
+      if (global.__CK_C_SET_TABULAR_NUMS) {
+        global.__CK_C_SET_TABULAR_NUMS(this._id, f.tabular || this._fontVariantNumeric === 'tabular-nums');
+      }
+    }
+
+    get fontVariantNumeric() { return this._fontVariantNumeric; }
+    set fontVariantNumeric(v) {
+      const s = String(v || '').trim().toLowerCase();
+      if (s !== 'normal' && s !== 'tabular-nums') return;
+      this._fontVariantNumeric = s;
+      if (global.__CK_C_SET_TABULAR_NUMS) {
+        const f = parseFont(this._font);
+        global.__CK_C_SET_TABULAR_NUMS(this._id, f.tabular || s === 'tabular-nums');
+      }
+    }
+
+    get textAlign() { return this._textAlign; }
+    set textAlign(v) {
+      const m = TEXT_ALIGNS[v];
+      if (m === undefined || !Object.prototype.hasOwnProperty.call(TEXT_ALIGNS, v)) return;
+      this._textAlign = v;
+      if (global.__CK_C_SET_TEXT_ALIGN) global.__CK_C_SET_TEXT_ALIGN(this._id, m);
+    }
+
+    get textBaseline() { return this._textBaseline; }
+    set textBaseline(v) {
+      const m = TEXT_BASELINES[v];
+      if (m === undefined || !Object.prototype.hasOwnProperty.call(TEXT_BASELINES, v)) return;
+      this._textBaseline = v;
+      if (global.__CK_C_SET_TEXT_BASELINE) global.__CK_C_SET_TEXT_BASELINE(this._id, m);
+    }
+
+    get lineCap() { return this._lineCap; }
+    set lineCap(v) {
+      const m = LINE_CAPS[v];
+      if (m === undefined || !Object.prototype.hasOwnProperty.call(LINE_CAPS, v)) return;
+      this._lineCap = v;
+      if (global.__CK_C_SET_LINE_CAP) global.__CK_C_SET_LINE_CAP(this._id, m);
+    }
+
+    get lineJoin() { return this._lineJoin; }
+    set lineJoin(v) {
+      const m = LINE_JOINS[v];
+      if (m === undefined || !Object.prototype.hasOwnProperty.call(LINE_JOINS, v)) return;
+      this._lineJoin = v;
+      if (global.__CK_C_SET_LINE_JOIN) global.__CK_C_SET_LINE_JOIN(this._id, m);
+    }
+
+    get miterLimit() { return this._miterLimit; }
+    set miterLimit(v) {
+      const n = +v;
+      if (!(n > 0) || n === Infinity) return;
+      this._miterLimit = n;
+      global.__CK_C_SET_MITER(this._id, n);
+    }
+
+    setLineDash(segments) {
+      if (segments == null || typeof segments[Symbol.iterator] !== 'function') {
+        throw new TypeError('setLineDash: argument must be an iterable of numbers');
+      }
+      const list = Array.from(segments, Number);
+      for (let i = 0; i < list.length; i++) if (!(list[i] >= 0) || list[i] === Infinity) return;
+      this._lineDash = list.length % 2 ? list.concat(list) : list;
+      global.__CK_C_SET_DASH(this._id, this._lineDash, this._lineDashOffset);
+    }
+    getLineDash() { return this._lineDash.slice(); }
+
+    get lineDashOffset() { return this._lineDashOffset; }
+    set lineDashOffset(v) {
+      const n = +v;
+      if (!Number.isFinite(n)) return;
+      this._lineDashOffset = n;
+      global.__CK_C_SET_DASH(this._id, this._lineDash, n);
+    }
+
+    _syncShadow() {
+      const c = parseColor(this._shadowColor) || [0, 0, 0, 0];
+      global.__CK_C_SET_SHADOW(this._id, this._shadowBlur, this._shadowOffsetX, this._shadowOffsetY, c[0], c[1], c[2], c[3]);
+    }
+
+    get shadowBlur() { return this._shadowBlur; }
+    set shadowBlur(v) {
+      const n = +v;
+      if (!(n >= 0) || n === Infinity) return;
+      this._shadowBlur = n;
+      this._syncShadow();
+    }
+
+    get shadowColor() { return serializeColor(parseColor(this._shadowColor) || [0, 0, 0, 0]); }
+    set shadowColor(v) {
+      if (typeof v !== 'string' || !parseColor(v)) return;
+      this._shadowColor = v;
+      this._syncShadow();
+    }
+
+    get shadowOffsetX() { return this._shadowOffsetX; }
+    set shadowOffsetX(v) {
+      const n = +v;
+      if (!Number.isFinite(n)) return;
+      this._shadowOffsetX = n;
+      this._syncShadow();
+    }
+
+    get shadowOffsetY() { return this._shadowOffsetY; }
+    set shadowOffsetY(v) {
+      const n = +v;
+      if (!Number.isFinite(n)) return;
+      this._shadowOffsetY = n;
+      this._syncShadow();
+    }
+
+    // Reads back exactly as assigned; unparseable or unsupported filter lists are ignored.
+    get filter() { return this._filter; }
+    set filter(v) {
+      const s = String(v);
+      if (s === this._filter) return;
+      const encoded = parseFilter(s);
+      if (!encoded) return;
+      this._filter = s;
+      if (global.__CK_C_SET_FILTER) global.__CK_C_SET_FILTER(this._id, encoded);
+    }
+
+    // Stored for API compatibility; not rendered.
+    get direction() { return this._direction; }
+    set direction(v) { if (v === 'ltr' || v === 'rtl' || v === 'inherit') this._direction = v; }
+    // Accepts a CSS length (bare 0 or `<n>px`); invalid values leave the current spacing unchanged.
+    get letterSpacing() { return this._letterSpacing; }
+    set letterSpacing(v) {
+      const px = parseLetterSpacing(v);
+      if (!Number.isFinite(px)) return;
+      this._letterSpacing = px === 0 ? '0px' : px + 'px';
+      if (global.__CK_C_SET_LETTER_SPACING) global.__CK_C_SET_LETTER_SPACING(this._id, px);
+    }
+
+    // Snapshots every JS-side state property (unrolled for monomorphic access); the native side keeps a
+    // parallel GState stack.
+    save() {
+      let snap = this._stack[this._depth];
+      if (!snap) {
+        snap = {};
+        this._stack[this._depth] = snap;
+      }
+      snap._fillStyle = this._fillStyle;
+      snap._fillVer = this._fillVer;
+      snap._strokeStyle = this._strokeStyle;
+      snap._strokeVer = this._strokeVer;
+      snap._lineWidth = this._lineWidth;
+      snap._globalAlpha = this._globalAlpha;
+      snap._globalCompositeOperation = this._globalCompositeOperation;
+      snap._imageSmoothingEnabled = this._imageSmoothingEnabled;
+      snap._imageSmoothingQuality = this._imageSmoothingQuality;
+      snap._font = this._font;
+      snap._textAlign = this._textAlign;
+      snap._textBaseline = this._textBaseline;
+      snap._lineCap = this._lineCap;
+      snap._lineJoin = this._lineJoin;
+      snap._miterLimit = this._miterLimit;
+      snap._lineDash = this._lineDash;
+      snap._lineDashOffset = this._lineDashOffset;
+      snap._shadowBlur = this._shadowBlur;
+      snap._shadowColor = this._shadowColor;
+      snap._shadowOffsetX = this._shadowOffsetX;
+      snap._shadowOffsetY = this._shadowOffsetY;
+      snap._direction = this._direction;
+      snap._filter = this._filter;
+      snap._letterSpacing = this._letterSpacing;
+      snap._fontVariantNumeric = this._fontVariantNumeric;
+      this._depth++;
+      global.__CK_C_SAVE(this._id);
+    }
+    restore() {
+      if (this._depth === 0) return;
+      this._depth--;
+      const snap = this._stack[this._depth];
+      this._fillStyle = snap._fillStyle;
+      this._fillVer = snap._fillVer;
+      this._strokeStyle = snap._strokeStyle;
+      this._strokeVer = snap._strokeVer;
+      this._lineWidth = snap._lineWidth;
+      this._globalAlpha = snap._globalAlpha;
+      this._globalCompositeOperation = snap._globalCompositeOperation;
+      this._imageSmoothingEnabled = snap._imageSmoothingEnabled;
+      this._imageSmoothingQuality = snap._imageSmoothingQuality;
+      this._font = snap._font;
+      this._textAlign = snap._textAlign;
+      this._textBaseline = snap._textBaseline;
+      this._lineCap = snap._lineCap;
+      this._lineJoin = snap._lineJoin;
+      this._miterLimit = snap._miterLimit;
+      this._lineDash = snap._lineDash;
+      this._lineDashOffset = snap._lineDashOffset;
+      this._shadowBlur = snap._shadowBlur;
+      this._shadowColor = snap._shadowColor;
+      this._shadowOffsetX = snap._shadowOffsetX;
+      this._shadowOffsetY = snap._shadowOffsetY;
+      this._direction = snap._direction;
+      this._filter = snap._filter;
+      this._letterSpacing = snap._letterSpacing;
+      this._fontVariantNumeric = snap._fontVariantNumeric;
+      snap._fillStyle = snap._strokeStyle = null;
+      global.__CK_C_RESTORE(this._id);
+    }
+    // __CK_C_RESTORE restores font + letter-spacing on the native side alongside the rest of the GState.
+    reset() {
+      this._depth = 0;
+      this._stack.length = 0;
+      this._initState();
+      if (global.__CK_C_RESET) global.__CK_C_RESET(this._id);
+    }
+    getContextAttributes() {
+      return { alpha: true, colorSpace: 'srgb', desynchronized: false, willReadFrequently: false };
+    }
+
+    translate(x, y) { global.__CK_C_TRANSLATE(this._id, +x || 0, +y || 0); }
+    scale(x, y) { global.__CK_C_SCALE(this._id, +x, +y); }
+    rotate(a) { global.__CK_C_ROTATE(this._id, +a || 0); }
+    transform(a, b, c, d, e, f) {
+      a = +a; b = +b; c = +c; d = +d; e = +e; f = +f;
+      if (!finite(a, b, c, d, e, f)) return;
+      global.__CK_C_TRANSFORM(this._id, a, b, c, d, e, f);
+    }
+    setTransform(a, b, c, d, e, f) {
+      let m;
+      if (arguments.length === 0 || a === undefined || a === null) m = [1, 0, 0, 1, 0, 0];
+      else if (typeof a === 'object') m = matrixArgs(a);
+      else m = [+a, +b, +c, +d, +e, +f];
+      if (!finite(...m)) return;
+      global.__CK_C_SET_TRANSFORM(this._id, m[0], m[1], m[2], m[3], m[4], m[5]);
+    }
+    resetTransform() { global.__CK_C_SET_TRANSFORM(this._id, 1, 0, 0, 1, 0, 0); }
+    getTransform() { return new DOMMatrixShim(global.__CK_C_GET_TRANSFORM(this._id)); }
+
+    createRadialGradient(x0, y0, r0, x1, y1, r1) {
+      const p = [+x0, +y0, +r0, +x1, +y1, +r1];
+      if (!finite(...p)) throw new TypeError('createRadialGradient: non-finite argument');
+      if (p[2] < 0 || p[5] < 0) throw domError('IndexSizeError', 'createRadialGradient: negative radius');
+      return new CanvasGradientShim('radial', p);
+    }
+    createLinearGradient(x0, y0, x1, y1) {
+      const p = [+x0, +y0, +x1, +y1];
+      if (!finite(...p)) throw new TypeError('createLinearGradient: non-finite argument');
+      return new CanvasGradientShim('linear', p);
+    }
+    createPattern(image, repetition) {
+      const key = repetition === null || repetition === undefined ? '' : String(repetition);
+      if (!Object.prototype.hasOwnProperty.call(PATTERN_REPETITION, key)) {
+        throw domError('SyntaxError', 'createPattern: invalid repetition ' + repetition);
+      }
+      const rep = PATTERN_REPETITION[key];
+      let src = image instanceof Canvas2DShim ? image.canvas : image;
+      // An Image whose native pixel buffer id is in `__imgId` (a loaded `new Image()`), or a CouchKit.loadImage
+      // result (already has `_id`), both pattern straight from their backing offscreen canvas.
+      if (src && !src._id && src.__imgId) src = { _id: src.__imgId, width: src.width, height: src.height };
+      if (!src || !src._id || !(src.width > 0) || !(src.height > 0)) return null;
+      const pid = global.__CK_C_CREATE_PATTERN ? global.__CK_C_CREATE_PATTERN(src._id, rep) : 0;
+      return pid ? new CanvasPatternShim(pid) : null;
+    }
+
+    clearRect(x, y, w, h) { global.__CK_C_CLEAR_RECT(this._id, +x || 0, +y || 0, +w || 0, +h || 0); }
+    fillRect(x, y, w, h) {
+      if (typeof this._fillStyle !== 'string') this._prepFill();
+      global.__CK_C_FILL_RECT(this._id, +x || 0, +y || 0, +w || 0, +h || 0);
+    }
+    strokeRect(x, y, w, h) {
+      if (typeof this._strokeStyle !== 'string') this._prepStroke();
+      global.__CK_C_STROKE_RECT(this._id, +x || 0, +y || 0, +w || 0, +h || 0);
+    }
+
+    beginPath() {
+      const q = pqReserve(2);
+      PQ[q] = PATH_OPS.begin; PQ[q + 1] = this._id;
+    }
+    moveTo(x, y) {
+      const q = pqReserve(4);
+      PQ[q] = PATH_OPS.moveTo; PQ[q + 1] = this._id; PQ[q + 2] = +x; PQ[q + 3] = +y;
+    }
+    lineTo(x, y) {
+      const q = pqReserve(4);
+      PQ[q] = PATH_OPS.lineTo; PQ[q + 1] = this._id; PQ[q + 2] = +x; PQ[q + 3] = +y;
+    }
+    closePath() {
+      const q = pqReserve(2);
+      PQ[q] = PATH_OPS.close; PQ[q + 1] = this._id;
+    }
+    quadraticCurveTo(cpx, cpy, x, y) {
+      const q = pqReserve(6);
+      PQ[q] = PATH_OPS.quadTo; PQ[q + 1] = this._id; PQ[q + 2] = +cpx; PQ[q + 3] = +cpy; PQ[q + 4] = +x; PQ[q + 5] = +y;
+    }
+    bezierCurveTo(cp1x, cp1y, cp2x, cp2y, x, y) {
+      const q = pqReserve(8);
+      PQ[q] = PATH_OPS.bezierTo; PQ[q + 1] = this._id; PQ[q + 2] = +cp1x; PQ[q + 3] = +cp1y;
+      PQ[q + 4] = +cp2x; PQ[q + 5] = +cp2y; PQ[q + 6] = +x; PQ[q + 7] = +y;
+    }
+    arcTo(x1, y1, x2, y2, r) {
+      if (+r < 0) throw domError('IndexSizeError', 'arcTo: negative radius');
+      const q = pqReserve(7);
+      PQ[q] = PATH_OPS.arcTo; PQ[q + 1] = this._id; PQ[q + 2] = +x1; PQ[q + 3] = +y1;
+      PQ[q + 4] = +x2; PQ[q + 5] = +y2; PQ[q + 6] = +r;
+    }
+    rect(x, y, w, h) {
+      const q = pqReserve(6);
+      PQ[q] = PATH_OPS.rect; PQ[q + 1] = this._id; PQ[q + 2] = +x; PQ[q + 3] = +y; PQ[q + 4] = +w; PQ[q + 5] = +h;
+    }
+    roundRect(x, y, w, h, radii) {
+      let list = radii === undefined ? [0] : (typeof radii === 'object' && radii !== null && typeof radii[Symbol.iterator] === 'function') ? Array.from(radii) : [radii];
+      if (list.length < 1 || list.length > 4) throw new RangeError('roundRect: radii must have 1 to 4 entries');
+      list = list.map((r) => (r !== null && typeof r === 'object' ? +r.x : +r));
+      if (!finite(+x, +y, +w, +h, ...list)) return;
+      if (list.some((r) => r < 0)) throw new RangeError('roundRect: negative radius');
+      if (list.length === 1) {
+        const q = pqReserve(7);
+        PQ[q] = PATH_OPS.roundRect; PQ[q + 1] = this._id; PQ[q + 2] = +x; PQ[q + 3] = +y;
+        PQ[q + 4] = +w; PQ[q + 5] = +h; PQ[q + 6] = list[0];
+        return;
+      }
+      const [a, b, c, d] = list;
+      // Expansion: [tl/br, tr/bl], [tl, tr/bl, br], [tl, tr, br, bl].
+      const corners = list.length === 2 ? [a, b, a, b] : list.length === 3 ? [a, b, c, b] : [a, b, c, d];
+      const q = pqReserve(10);
+      PQ[q] = PATH_OPS.roundRect4; PQ[q + 1] = this._id; PQ[q + 2] = +x; PQ[q + 3] = +y; PQ[q + 4] = +w; PQ[q + 5] = +h;
+      PQ[q + 6] = corners[0]; PQ[q + 7] = corners[1]; PQ[q + 8] = corners[2]; PQ[q + 9] = corners[3];
+    }
+    arc(cx, cy, r, sa, ea, ccw) {
+      if (+r < 0) throw domError('IndexSizeError', 'arc: negative radius');
+      const q = pqReserve(8);
+      PQ[q] = PATH_OPS.arc; PQ[q + 1] = this._id; PQ[q + 2] = +cx || 0; PQ[q + 3] = +cy || 0; PQ[q + 4] = +r || 0;
+      PQ[q + 5] = +sa || 0; PQ[q + 6] = +ea || 0; PQ[q + 7] = ccw ? 1 : 0;
+    }
+    ellipse(cx, cy, rx, ry, rot, sa, ea, ccw) {
+      if (+rx < 0 || +ry < 0) throw domError('IndexSizeError', 'ellipse: negative radius');
+      const q = pqReserve(10);
+      PQ[q] = PATH_OPS.ellipse; PQ[q + 1] = this._id; PQ[q + 2] = +cx; PQ[q + 3] = +cy; PQ[q + 4] = +rx; PQ[q + 5] = +ry;
+      PQ[q + 6] = +rot || 0; PQ[q + 7] = +sa || 0; PQ[q + 8] = ea === undefined ? Math.PI * 2 : +ea; PQ[q + 9] = ccw ? 1 : 0;
+    }
+
+    // Runs `draw` against `path` (a Path2D) without disturbing the current path, or directly when no path is given.
+    _withPath(path, draw) {
+      if (!path) { draw(); return; }
+      global.__CK_C_PATH_STASH(this._id);
+      try {
+        path._replay(this);
+        draw();
+      } finally {
+        global.__CK_C_PATH_UNSTASH(this._id);
+      }
+    }
+
+    fill(a, b) {
+      const path = a instanceof Path2DShim ? a : null;
+      const rule = (path ? b : a) === 'evenodd' ? 1 : 0;
+      if (typeof this._fillStyle !== 'string') this._prepFill();
+      if (path) this._withPath(path, () => global.__CK_C_FILL(this._id, rule));
+      else global.__CK_C_FILL(this._id, rule);
+    }
+    stroke(path) {
+      if (typeof this._strokeStyle !== 'string') this._prepStroke();
+      if (path instanceof Path2DShim) this._withPath(path, () => global.__CK_C_STROKE(this._id));
+      else global.__CK_C_STROKE(this._id);
+    }
+    clip(a, b) {
+      const path = a instanceof Path2DShim ? a : null;
+      const rule = (path ? b : a) === 'evenodd' ? 1 : 0;
+      this._withPath(path, () => global.__CK_C_CLIP(this._id, rule));
+    }
+    isPointInPath(a, b, c, d) {
+      const path = a instanceof Path2DShim ? a : null;
+      const x = +(path ? b : a), y = +(path ? c : b);
+      const rule = (path ? d : c) === 'evenodd' ? 1 : 0;
+      let hit = false;
+      this._withPath(path, () => { hit = !!global.__CK_C_IS_POINT_IN_PATH(this._id, x, y, rule); });
+      return hit;
+    }
+    isPointInStroke(a, b, c) {
+      const path = a instanceof Path2DShim ? a : null;
+      const x = +(path ? b : a), y = +(path ? c : b);
+      let hit = false;
+      this._withPath(path, () => { hit = !!global.__CK_C_IS_POINT_IN_STROKE(this._id, x, y); });
+      return hit;
+    }
+
+    // maxWidth: when given, <= 0 / NaN draws nothing; otherwise text wider than maxWidth is squeezed to fit.
+    fillText(text, x, y, maxWidth) {
+      let mw = -1;
+      if (maxWidth !== undefined) {
+        mw = +maxWidth;
+        if (!(mw > 0)) return;
+      }
+      if (typeof this._fillStyle !== 'string') this._prepFill();
+      if (global.__CK_C_FILL_TEXT) global.__CK_C_FILL_TEXT(this._id, String(text), +x || 0, +y || 0, mw);
+    }
+    strokeText(text, x, y, maxWidth) {
+      let mw = -1;
+      if (maxWidth !== undefined) {
+        mw = +maxWidth;
+        if (!(mw > 0)) return;
+      }
+      if (typeof this._strokeStyle !== 'string') this._prepStroke();
+      if (global.__CK_C_STROKE_TEXT) global.__CK_C_STROKE_TEXT(this._id, String(text), +x || 0, +y || 0, mw);
+    }
+    measureText(text) {
+      const s = String(text);
+      const w = global.__CK_C_MEASURE_TEXT ? global.__CK_C_MEASURE_TEXT(this._id, s) : s.length * 8;
+      return new TextMetricsShim(this, s, w);
+    }
+
+    drawImage(src, a, b, c, d, e, f, g, h) {
+      if (src instanceof Canvas2DShim) src = src.canvas;
+      // Image instances from `new Image()` store the native pixel-buffer id in `__imgId` once loaded;
+      // treat an unloaded or errored Image as a no-op, as browsers do (drawImage of a broken image is silent).
+      if (src && !src._id && src.__imgId) src = { _id: src.__imgId, width: src.width, height: src.height };
+      if (!src || !src._id) return;
+      if (arguments.length === 3) {
+        global.__CK_C_DRAW_IMG(this._id, src._id, 0, 0, src.width, src.height, a, b, src.width, src.height);
+      } else if (arguments.length === 5) {
+        global.__CK_C_DRAW_IMG(this._id, src._id, 0, 0, src.width, src.height, a, b, c, d);
+      } else if (arguments.length === 9) {
+        global.__CK_C_DRAW_IMG(this._id, src._id, a, b, c, d, e, f, g, h);
+      }
+    }
+
+    createImageData(w, h) {
+      if (w && typeof w === 'object') { h = w.height; w = w.width; }
+      return { width: w, height: h, data: new Uint8ClampedArray(w * h * 4) };
+    }
+    getImageData(x, y, w, h) {
+      const data = new Uint8ClampedArray(w * h * 4);
+      global.__CK_C_GET_IMG(this._id, data, x | 0, y | 0, w | 0, h | 0);
+      return { width: w, height: h, data };
+    }
+    putImageData(imgData, dx, dy, dirtyX, dirtyY, dirtyW, dirtyH) {
+      const sw = imgData.width | 0, sh = imgData.height | 0;
+      const dX = dirtyX !== undefined ? (dirtyX | 0) : 0;
+      const dY = dirtyY !== undefined ? (dirtyY | 0) : 0;
+      const dW = dirtyW !== undefined ? (dirtyW | 0) : sw;
+      const dH = dirtyH !== undefined ? (dirtyH | 0) : sh;
+      global.__CK_C_PUT_IMG(this._id, imgData.data, sw, sh, dx | 0, dy | 0, dX, dY, dW, dH);
+    }
+  }
+
+  // Hosts without __CK_C_PATH_BATCH (or with COUCHKIT_PATH_BATCH=0) send each path call straight to native.
+  if (!pathBatchNative) {
+    const roundRectQueued = Canvas2DShim.prototype.roundRect;
+    Object.assign(Canvas2DShim.prototype, {
+      beginPath() { global.__CK_C_BEGIN_PATH(this._id); },
+      moveTo(x, y) { global.__CK_C_MOVE_TO(this._id, +x, +y); },
+      lineTo(x, y) { global.__CK_C_LINE_TO(this._id, +x, +y); },
+      closePath() { global.__CK_C_CLOSE_PATH(this._id); },
+      quadraticCurveTo(cpx, cpy, x, y) { global.__CK_C_QUAD_TO(this._id, +cpx, +cpy, +x, +y); },
+      bezierCurveTo(cp1x, cp1y, cp2x, cp2y, x, y) { global.__CK_C_BEZIER_TO(this._id, +cp1x, +cp1y, +cp2x, +cp2y, +x, +y); },
+      arcTo(x1, y1, x2, y2, r) {
+        if (+r < 0) throw domError('IndexSizeError', 'arcTo: negative radius');
+        global.__CK_C_ARC_TO(this._id, +x1, +y1, +x2, +y2, +r);
+      },
+      rect(x, y, w, h) { global.__CK_C_RECT(this._id, +x, +y, +w, +h); },
+      roundRect(x, y, w, h, radii) {
+        roundRectQueued.call(this, x, y, w, h, radii);
+        if (pqLen === 0) return;
+        const op = PQ[0], a = PQ;
+        pqLen = 0;
+        if (op === PATH_OPS.roundRect) global.__CK_C_ROUND_RECT(this._id, a[2], a[3], a[4], a[5], a[6]);
+        else global.__CK_C_ROUND_RECT4(this._id, a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9]);
+      },
+      arc(cx, cy, r, sa, ea, ccw) {
+        if (+r < 0) throw domError('IndexSizeError', 'arc: negative radius');
+        global.__CK_C_ARC(this._id, +cx || 0, +cy || 0, +r || 0, +sa || 0, +ea || 0, !!ccw);
+      },
+      ellipse(cx, cy, rx, ry, rot, sa, ea, ccw) {
+        if (+rx < 0 || +ry < 0) throw domError('IndexSizeError', 'ellipse: negative radius');
+        global.__CK_C_ELLIPSE(this._id, +cx, +cy, +rx, +ry, +rot || 0, +sa || 0, ea === undefined ? Math.PI * 2 : +ea, !!ccw);
+      },
+    });
+  }
+
+  if (typeof global.Path2D === 'undefined') global.Path2D = Path2DShim;
+  if (typeof global.DOMMatrixReadOnly === 'undefined') global.DOMMatrixReadOnly = DOMMatrixReadOnlyShim;
+  if (typeof global.DOMMatrix === 'undefined') global.DOMMatrix = DOMMatrixShim;
+  if (typeof global.CanvasGradient === 'undefined') global.CanvasGradient = CanvasGradientShim;
+  if (typeof global.CanvasPattern === 'undefined') global.CanvasPattern = CanvasPatternShim;
+  if (typeof global.CanvasRenderingContext2D === 'undefined') global.CanvasRenderingContext2D = Canvas2DShim;
+
+  // ---- HTMLImageElement (`new Image()`) ----
+  // Browser-shaped Image: assigning `src` loads the backing bitmap through CouchKit.loadImage (which handles
+  // `data:` URLs and bundled asset names). `__CK_C_LOAD_IMAGE` is synchronous here, so dimensions and the
+  // underlying native id (`__imgId`) land before the setter returns — `drawImage(img)` works right away —
+  // while `onload` / `onerror` fire on a microtask, as in a browser, so `img.src = x; img.onload = fn` also
+  // works in either order.
+  class HTMLImageElementShim {
+    constructor(width, height) {
+      this._src = '';
+      this.width = width | 0 || 0;
+      this.height = height | 0 || 0;
+      this.naturalWidth = 0;
+      this.naturalHeight = 0;
+      this.complete = false;
+      this.onload = null;
+      this.onerror = null;
+      this.__imgId = 0;
+      this._listeners = { load: [], error: [] };
+    }
+    addEventListener(type, fn) {
+      if (typeof fn !== 'function') return;
+      const bucket = this._listeners[type];
+      if (bucket) bucket.push(fn);
+    }
+    removeEventListener(type, fn) {
+      const bucket = this._listeners[type];
+      if (!bucket) return;
+      const i = bucket.indexOf(fn);
+      if (i >= 0) bucket.splice(i, 1);
+    }
+    _dispatch(type) {
+      const ev = { type, target: this, currentTarget: this };
+      const handler = type === 'load' ? this.onload : this.onerror;
+      try { if (typeof handler === 'function') handler.call(this, ev); } catch (_) {}
+      const bucket = this._listeners[type];
+      if (!bucket) return;
+      for (let i = 0; i < bucket.length; i++) {
+        try { bucket[i].call(this, ev); } catch (_) {}
+      }
+    }
+    get src() { return this._src; }
+    set src(v) {
+      const value = v == null ? '' : String(v);
+      this._src = value;
+      // An empty src resets the image, as browsers do; neither event fires.
+      if (value === '') {
+        this.__imgId = 0;
+        this.naturalWidth = 0;
+        this.naturalHeight = 0;
+        this.complete = false;
+        return;
+      }
+      const img = value.indexOf('data:') === 0 ? loadImageFromDataUrl(value) : CouchKit.loadImage(value);
+      if (img && img._id) {
+        this.__imgId = img._id;
+        this.naturalWidth = img.width;
+        this.naturalHeight = img.height;
+        if (!this.width) this.width = img.width;
+        if (!this.height) this.height = img.height;
+        this.complete = true;
+        Promise.resolve().then(() => this._dispatch('load'));
+      } else {
+        this.__imgId = 0;
+        this.naturalWidth = 0;
+        this.naturalHeight = 0;
+        this.complete = true;
+        Promise.resolve().then(() => this._dispatch('error'));
+      }
+    }
+  }
+  if (typeof global.HTMLImageElement === 'undefined') global.HTMLImageElement = HTMLImageElementShim;
+  if (typeof global.Image === 'undefined') global.Image = HTMLImageElementShim;
+
+  // ---- Canvas Element ----
+  class CanvasElementShim {
+    constructor(isMain) {
+      this._id = global.__CK_C_CREATE(isMain ? 1 : 0);
+      this._width = 0;
+      this._height = 0;
+      this._ctx = null;
+      this.style = {};
+    }
+    get width() { return this._width; }
+    set width(v) {
+      this._width = v | 0;
+      if (this._width > 0 && this._height > 0) global.__CK_C_RESIZE(this._id, this._width, this._height);
+      else if (this._width <= 0 && this._height <= 0) global.__CK_C_RESIZE(this._id, 0, 0);
+      if (this._ctx) this._ctx._resetForResize();
+    }
+    get height() { return this._height; }
+    set height(v) {
+      this._height = v | 0;
+      if (this._width > 0 && this._height > 0) global.__CK_C_RESIZE(this._id, this._width, this._height);
+      else if (this._width <= 0 && this._height <= 0) global.__CK_C_RESIZE(this._id, 0, 0);
+      if (this._ctx) this._ctx._resetForResize();
+    }
+    getContext(kind) {
+      if (kind !== '2d') return null;
+      if (!this._ctx) this._ctx = new Canvas2DShim(this, this._id);
+      return this._ctx;
+    }
+    toDataURL(type, quality) {
+      if (!(this._width > 0 && this._height > 0) || typeof global.__CK_C_TO_DATA_URL !== 'function') return 'data:,';
+      return global.__CK_C_TO_DATA_URL(this._id, type === undefined ? 'image/png' : String(type), quality === undefined ? -1 : +quality);
+    }
+  }
+
+  const mainCanvas = new CanvasElementShim(true);
+  mainCanvas.width = 1280;
+  mainCanvas.height = 720;
+
+  // ---- Events & rAF ----
+  const listeners = Object.create(null);
+  function addEventListener(type, fn) {
+    if (!listeners[type]) listeners[type] = [];
+    listeners[type].push(fn);
+  }
+  function removeEventListener(type, fn) {
+    const arr = listeners[type];
+    if (!arr) return;
+    const i = arr.indexOf(fn);
+    if (i >= 0) arr.splice(i, 1);
+  }
+  function dispatchEvent(type, payload) {
+    const arr = listeners[type];
+    if (!arr) return;
+    const ev = payload && typeof payload === 'object' ? payload : { type };
+    for (let i = 0; i < arr.length; i++) arr[i](ev);
+  }
+  global.__CK_DISPATCH = dispatchEvent;
+
+  let rafNextId = 1;
+  let rafQueue = [];
+  global.requestAnimationFrame = function (cb) {
+    const id = rafNextId++;
+    rafQueue.push({ id, cb });
+    return id;
+  };
+  global.cancelAnimationFrame = function (id) {
+    rafQueue = rafQueue.filter((item) => item.id !== id);
+  };
+  global.__CK_TICK = function (nowMs) {
+    const current = rafQueue;
+    rafQueue = [];
+    for (let i = 0; i < current.length; i++) {
+      current[i].cb(nowMs);
+    }
+  };
+
+  // ---- Storage ----
+  const memStore = Object.create(null);
+  global.localStorage = {
+    getItem(k) {
+      if (typeof global.__CK_STORAGE_GET === 'function') {
+        const v = global.__CK_STORAGE_GET(String(k));
+        return v === undefined || v === null ? null : String(v);
+      }
+      return k in memStore ? memStore[k] : null;
+    },
+    setItem(k, v) {
+      const s = String(v);
+      memStore[k] = s;
+      if (typeof global.__CK_STORAGE_SET === 'function') global.__CK_STORAGE_SET(String(k), s);
+    },
+    removeItem(k) {
+      delete memStore[k];
+      if (typeof global.__CK_STORAGE_REMOVE === 'function') global.__CK_STORAGE_REMOVE(String(k));
+    },
+  };
+
+  // ---- Gamepads (MAX_PADS x 23 Float64Array) ----
+  const MAX_PADS = Math.max(1, Math.min(16, (typeof global.__CK_MAX_PADS === 'function' ? (global.__CK_MAX_PADS() | 0) : 4) || 4));
+  const PAD_STRIDE = 23;
+  const padBuf = new Float64Array(MAX_PADS * PAD_STRIDE);
+  let lastMetaVersion = -1;
+  let padMeta = Array.from({ length: MAX_PADS }, () => (
+    { id: '', mapping: 'standard', remote: false, isMicroGamepad: false, style: 'xbox' }
+  ));
+  const padObjects = Array.from({ length: MAX_PADS }, () => ({
+    connected: false,
+    index: -1,
+    id: '',
+    mapping: 'standard',
+    remote: false,
+    isMicroGamepad: false,
+    style: 'xbox',
+    axes: [0, 0, 0, 0],
+    buttons: Array.from({ length: 17 }, () => ({ pressed: false, value: 0 })),
+  }));
+
+  global.navigator = {
+    getGamepads() {
+      if (typeof global.__CK_POLL_PADS !== 'function') return new Array(MAX_PADS).fill(null);
+      const ver = global.__CK_POLL_PADS(padBuf);
+      if (ver !== lastMetaVersion && typeof global.__CK_GET_PAD_META === 'function') {
+        lastMetaVersion = ver;
+        const m = global.__CK_GET_PAD_META();
+        if (Array.isArray(m)) padMeta = m;
+      }
+      const out = new Array(MAX_PADS).fill(null);
+      for (let s = 0; s < MAX_PADS; s++) {
+        const base = s * PAD_STRIDE;
+        if (padBuf[base] > 0.5) {
+          const gp = padObjects[s];
+          const meta = padMeta[s] || {};
+          gp.connected = true;
+          gp.index = padBuf[base + 1] | 0;
+          gp.id = meta.id || ('Controller ' + (s + 1));
+          gp.mapping = meta.mapping || 'standard';
+          gp.remote = !!meta.remote;
+          gp.isMicroGamepad = !!meta.isMicroGamepad;
+          gp.style = meta.style || (gp.remote ? 'phone' : gp.isMicroGamepad ? 'siri' : 'xbox');
+          gp.axes[0] = padBuf[base + 2];
+          gp.axes[1] = padBuf[base + 3];
+          gp.axes[2] = padBuf[base + 4];
+          gp.axes[3] = padBuf[base + 5];
+          for (let b = 0; b < 17; b++) {
+            const v = padBuf[base + 6 + b];
+            gp.buttons[b].value = v;
+            gp.buttons[b].pressed = v > 0.5;
+          }
+          out[s] = gp;
+        } else {
+          const gp = padObjects[s];
+          if (gp.connected) {
+            gp.connected = false;
+            gp.index = -1;
+            gp.axes[0] = 0;
+            gp.axes[1] = 0;
+            gp.axes[2] = 0;
+            gp.axes[3] = 0;
+            for (let b = 0; b < 17; b++) {
+              gp.buttons[b].value = 0;
+              gp.buttons[b].pressed = false;
+            }
+          }
+        }
+      }
+      return out;
+    },
+  };
+
+  // ---- Minimal Document / Window ----
+  global.window = global;
+  global.innerWidth = mainCanvas.width;
+  global.innerHeight = mainCanvas.height;
+  global.addEventListener = addEventListener;
+  global.removeEventListener = removeEventListener;
+  global.document = {
+    getElementById(id) {
+      if (id === 'game' || id === 'canvas' || id === 'screen') return mainCanvas;
+      return null;
+    },
+    querySelector(sel) {
+      if (sel === 'canvas' || sel === '#game' || sel === '#canvas') return mainCanvas;
+      return null;
+    },
+    createElement(tag) {
+      if (String(tag).toLowerCase() === 'canvas') return new CanvasElementShim(false);
+      return { style: {} };
+    },
+    addEventListener,
+    removeEventListener,
+    body: { appendChild() {}, style: {} },
+  };
+
+  // ---- Shared Pad Profile & Image Cache ----
+  const padProfiles = Object.create(null);
+  const padProfileListeners = [];
+  const imageCache = Object.create(null);
+  const imageCacheOrder = [];
+  const MAX_CACHED_IMAGES = 64;
+
+  function loadImageFromDataUrl(dataUrl) {
+    if (!dataUrl || typeof dataUrl !== 'string') return null;
+    if (imageCache[dataUrl]) {
+      const idx = imageCacheOrder.indexOf(dataUrl);
+      if (idx >= 0) { imageCacheOrder.splice(idx, 1); imageCacheOrder.push(dataUrl); }
+      return imageCache[dataUrl];
+    }
+    if (typeof global.__CK_C_LOAD_IMAGE !== 'function') return null;
+    const meta = global.__CK_C_LOAD_IMAGE(dataUrl);
+    if (!meta || meta.length < 3 || !meta[0]) return null;
+    const img = {
+      _id: meta[0] | 0,
+      width: meta[1] | 0,
+      height: meta[2] | 0,
+      complete: true,
+    };
+    imageCache[dataUrl] = img;
+    imageCacheOrder.push(dataUrl);
+    while (imageCacheOrder.length > MAX_CACHED_IMAGES) {
+      const oldKey = imageCacheOrder.shift();
+      const oldImg = imageCache[oldKey];
+      delete imageCache[oldKey];
+      if (oldImg && oldImg._id && typeof global.__CK_C_RESIZE === 'function') {
+        global.__CK_C_RESIZE(oldImg._id, 0, 0);
+      }
+    }
+    return img;
+  }
+
+  // Occupant ids tracked strictly on the main-queue event stream so lobby/profile bindings
+  // never race ahead of a queued `padreplaced` event by polling synchronous __CK_PAD_OCCUPANT.
+  const padEventOccupants = Object.create(null);
+  const padProfileOccupants = Object.create(null);
+
+  function eventOrLiveOccupant(slot) {
+    const s = slot | 0;
+    if (Object.prototype.hasOwnProperty.call(padEventOccupants, s)) {
+      return padEventOccupants[s] | 0;
+    }
+    return global.CouchKit.padOccupant(s);
+  }
+
+  function handleProfilePayload(slot, parsed, occupant) {
+    if (!parsed || parsed.type !== 'couchkit:profile') return false;
+    const s = slot | 0;
+    const occ = occupant | 0;
+    const prevOcc = padProfileOccupants[s] | 0;
+    if (prevOcc > 0 && occ > 0 && occ < prevOcc) return false;
+    const sameOcc = !prevOcc || !occ || prevOcc === occ;
+    const prev = (sameOcc && padProfiles[s]) ? padProfiles[s] : {};
+    const name = typeof parsed.name === 'string' ? parsed.name.trim().slice(0, 18) : (prev.name || '');
+    const emoji = typeof parsed.emoji === 'string' ? parsed.emoji.trim().slice(0, 8) : (prev.emoji || '');
+    const color = typeof parsed.color === 'string' ? parsed.color.trim().slice(0, 24) : (prev.color || '');
+    const photo = typeof parsed.photo === 'string' ? parsed.photo : (parsed.photo === null ? '' : (prev.photo || ''));
+    const avatarImage = photo ? loadImageFromDataUrl(photo) : null;
+    const profile = { slot: s, name, emoji, color, photo, avatarImage };
+    padProfiles[s] = profile;
+    if (occ > 0) padProfileOccupants[s] = occ;
+    else if (!sameOcc) delete padProfileOccupants[s];
+    for (let i = 0; i < padProfileListeners.length; i++) {
+      try { padProfileListeners[i](s, profile); } catch (_) {}
+    }
+    return true;
+  }
+
+  addEventListener('padconnect', (ev) => {
+    const s = ev.slot | 0;
+    const occ = ev.occupant | 0;
+    if (occ > 0) padEventOccupants[s] = occ;
+  });
+
+  addEventListener('paddisconnect', (ev) => {
+    const s = ev.slot | 0;
+    const occ = ev.occupant | 0;
+    if (!occ || padEventOccupants[s] === occ) padEventOccupants[s] = 0;
+  });
+
+  addEventListener('padmessage', (ev) => {
+    let parsed = null;
+    try { parsed = JSON.parse(ev.raw); } catch (_) {}
+    if (parsed && parsed.type === 'couchkit:profile') {
+      handleProfilePayload(ev.slot | 0, parsed, ev.occupant | 0);
+    }
+  });
+
+  // A different phone took the seat: it must not inherit the previous player's profile.
+  addEventListener('padreplaced', (ev) => {
+    const s = ev.slot | 0;
+    const occ = ev.occupant | 0;
+    delete padProfiles[s];
+    delete padProfileOccupants[s];
+    if (occ > 0) padEventOccupants[s] = occ;
+  });
+
+  // Seat index for sendToPad: -1 broadcasts, null for anything that does not name a seat.
+  function padSendTarget(slot) {
+    const n = typeof slot === 'string' && slot.trim() !== '' ? Number(slot) : slot;
+    if (typeof n !== 'number' || !Number.isFinite(n)) return null;
+    return n < 0 ? -1 : Math.trunc(n);
+  }
+
+  // ---- High-level CouchKit Helper Namespace ----
+  global.CouchKit = {
+    canvas: mainCanvas,
+    padUrl() {
+      return typeof global.__CK_PAD_URL === 'function' ? global.__CK_PAD_URL() : '';
+    },
+    haptic(kindOrMs, slot) {
+      let targetSlot = -1;
+      if (slot !== undefined && slot !== null) {
+        const n = Number(slot);
+        if (!Number.isFinite(n)) return;
+        targetSlot = n < 0 ? -1 : (n | 0);
+      }
+      if (typeof kindOrMs === 'string' && typeof global.__CK_HAPTIC_PATTERN === 'function') {
+        global.__CK_HAPTIC_PATTERN(kindOrMs, targetSlot);
+      } else if (typeof kindOrMs === 'number' && typeof global.__CK_REMOTE_HAPTIC === 'function') {
+        global.__CK_REMOTE_HAPTIC(kindOrMs | 0, targetSlot);
+      }
+    },
+    // With an options object, a tone becomes a mixed voice: it overlaps other sounds and can start at an
+    // exact audioTime(). Without one it keeps the legacy behavior of queueing behind earlier tones.
+    playTone(freq, durationMs, wave, volume, endFreq, opts) {
+      if (opts && typeof opts === 'object' && typeof global.__CK_AUDIO_VOICE_TONE === 'function') {
+        global.__CK_AUDIO_VOICE_TONE(freq || 440, durationMs || 100, wave === 1 || wave === 2 || wave === 3 ? wave : 0, volume !== undefined ? volume : 0.25, endFreq || 0,
+          +opts.at || 0, opts.attack != null ? +opts.attack : -1, opts.release != null ? +opts.release : -1,
+          +opts.decay || 0, opts.bus === 'music' ? 1 : 0);
+        return;
+      }
+      if (typeof global.__CK_AUDIO_TONE === 'function') {
+        global.__CK_AUDIO_TONE(freq || 440, durationMs || 100, wave | 0, volume !== undefined ? volume : 0.25, endFreq || 0);
+      }
+    },
+    playNoise(durationMs, volume, cutoffHz, opts) {
+      if (opts && typeof opts === 'object' && typeof global.__CK_AUDIO_VOICE_NOISE === 'function') {
+        global.__CK_AUDIO_VOICE_NOISE(durationMs || 80, volume !== undefined ? volume : 0.2, cutoffHz || 0,
+          +opts.at || 0, opts.attack != null ? +opts.attack : -1, opts.bus === 'music' ? 1 : 0);
+        return;
+      }
+      if (typeof global.__CK_AUDIO_NOISE === 'function') {
+        global.__CK_AUDIO_NOISE(durationMs || 80, volume !== undefined ? volume : 0.2, cutoffHz || 0);
+      }
+    },
+    // Seconds on the clock mixed voices schedule against, or -1 when the host has no audio clock.
+    audioTime() {
+      return typeof global.__CK_AUDIO_TIME === 'function' ? +global.__CK_AUDIO_TIME() : -1;
+    },
+    // Bumps on background pause/resume and engine (re)start; when it changes, re-anchor any sequencer.
+    audioEpoch() {
+      return typeof global.__CK_AUDIO_EPOCH === 'function' ? +global.__CK_AUDIO_EPOCH() : 0;
+    },
+    // Fades out (~30 ms) and drops pending and sounding mixed voices, all or one bus ('music' | 'sfx').
+    cancelVoices(bus) {
+      if (typeof global.__CK_AUDIO_CANCEL_VOICES === 'function') {
+        global.__CK_AUDIO_CANCEL_VOICES(bus === 'music' || bus === 'sfx' ? bus : undefined);
+      }
+    },
+    playSound(name, volume) {
+      if (typeof global.__CK_AUDIO_SAMPLE === 'function') {
+        global.__CK_AUDIO_SAMPLE(String(name || ''), volume !== undefined ? +volume : 1.0);
+      }
+    },
+    setSfxVolume(volume) {
+      if (typeof global.__CK_AUDIO_SFX_VOL === 'function') {
+        global.__CK_AUDIO_SFX_VOL(Math.max(0, Math.min(1, +volume || 0)));
+      }
+    },
+    playMusic(name, volume) {
+      if (typeof global.__CK_AUDIO_MUSIC_PLAY === 'function') {
+        global.__CK_AUDIO_MUSIC_PLAY(String(name || 'jazz'), volume !== undefined ? Math.max(0, Math.min(1, +volume)) : -1);
+      }
+    },
+    setMusicVolume(volume) {
+      if (typeof global.__CK_AUDIO_MUSIC_VOL === 'function') {
+        global.__CK_AUDIO_MUSIC_VOL(Math.max(0, Math.min(1, +volume || 0)));
+      }
+    },
+    stopMusic() {
+      if (typeof global.__CK_AUDIO_MUSIC_STOP === 'function') {
+        global.__CK_AUDIO_MUSIC_STOP();
+      }
+    },
+    drawQR(ctx, text, x, y, size, darkColor, lightColor) {
+      if (!ctx || !ctx._id || typeof global.__CK_C_DRAW_QR !== 'function') return false;
+      const d = parseColor(darkColor || '#111111') || [17, 17, 17, 255];
+      const l = parseColor(lightColor || '#ffffff') || [255, 255, 255, 255];
+      const darkRGB = ((d[0] & 0xff) << 16) | ((d[1] & 0xff) << 8) | (d[2] & 0xff);
+      const lightRGB = ((l[0] & 0xff) << 16) | ((l[1] & 0xff) << 8) | (l[2] & 0xff);
+      return !!global.__CK_C_DRAW_QR(ctx._id, String(text || ''), +x || 0, +y || 0, +size || 120, darkRGB, lightRGB);
+    },
+    loadImage(dataUrl) {
+      return loadImageFromDataUrl(dataUrl);
+    },
+    getPadProfile(slot) {
+      return padProfiles[slot | 0] || null;
+    },
+    onPadProfile(cb) {
+      if (typeof cb === 'function') padProfileListeners.push(cb);
+    },
+    hostProfile() {
+      if (typeof global.__CK_GC_HOST_PROFILE !== 'function') return null;
+      const p = global.__CK_GC_HOST_PROFILE();
+      if (!p || !p.name) return null;
+      return {
+        name: String(p.name),
+        photo: p.photo || '',
+        avatarImage: p.photo ? loadImageFromDataUrl(p.photo) : null,
+      };
+    },
+    submitScore(leaderboardId, value) {
+      if (typeof global.__CK_GC_SUBMIT_SCORE === 'function') {
+        global.__CK_GC_SUBMIT_SCORE(String(leaderboardId || ''), value | 0);
+      }
+    },
+    unlockAchievement(achievementId, percent) {
+      if (typeof global.__CK_GC_ACHIEVEMENT === 'function') {
+        const p = percent !== undefined ? +percent : 100;
+        global.__CK_GC_ACHIEVEMENT(String(achievementId || ''), Number.isFinite(p) ? Math.max(0, Math.min(100, p)) : 100);
+      }
+    },
+    showGameCenter() {
+      if (typeof global.__CK_GC_SHOW === 'function') {
+        global.__CK_GC_SHOW();
+      }
+    },
+    perf() {
+      return typeof global.__CK_PERF === 'function' ? global.__CK_PERF() : null;
+    },
+    drawPadBadge(ctx, x, y, r, button, style) {
+      if (!ctx) return;
+      const st = String(style || 'xbox').toLowerCase();
+      const btn = String(button || 'A').toUpperCase();
+      const rad = Math.max(6, +r || 12);
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(x, y, rad, 0, Math.PI * 2);
+      if (st === 'ps') {
+        ctx.fillStyle = '#262930';
+        ctx.fill();
+        ctx.strokeStyle = 'rgba(255,255,255,0.28)';
+        ctx.lineWidth = Math.max(1, rad * 0.11);
+        ctx.stroke();
+        const k = rad * 0.45;
+        ctx.lineWidth = Math.max(1.5, rad * 0.16);
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        if (btn === 'A' || btn === 'CROSS' || btn === 'X_PS') {
+          ctx.strokeStyle = '#6da8ff';
+          ctx.beginPath(); ctx.moveTo(x - k, y - k); ctx.lineTo(x + k, y + k); ctx.moveTo(x + k, y - k); ctx.lineTo(x - k, y + k); ctx.stroke();
+        } else if (btn === 'B' || btn === 'CIRCLE') {
+          ctx.strokeStyle = '#ff6b6b';
+          ctx.beginPath(); ctx.arc(x, y, k * 1.05, 0, Math.PI * 2); ctx.stroke();
+        } else if (btn === 'X' || btn === 'SQUARE') {
+          ctx.strokeStyle = '#e58ad8';
+          ctx.strokeRect(x - k, y - k, k * 2, k * 2);
+        } else {
+          ctx.strokeStyle = '#5ee0c4';
+          ctx.beginPath(); ctx.moveTo(x, y - k * 1.05); ctx.lineTo(x + k * 1.05, y + k * 0.9); ctx.lineTo(x - k * 1.05, y + k * 0.9); ctx.closePath(); ctx.stroke();
+        }
+      } else {
+        const colors = st === 'xbox'
+          ? { A: '#3ab54a', B: '#e0483e', X: '#2d7ff9', Y: '#e8b931' }
+          : st === 'nintendo'
+          ? { A: '#e0483e', B: '#e8b931', X: '#2d7ff9', Y: '#3ab54a' }
+          : { A: '#2c2f36', B: '#2c2f36', X: '#2c2f36', Y: '#2c2f36' };
+        ctx.fillStyle = colors[btn] || '#2c2f36';
+        ctx.fill();
+        ctx.strokeStyle = 'rgba(255,255,255,0.32)';
+        ctx.lineWidth = Math.max(1, rad * 0.11);
+        ctx.stroke();
+        if (st === 'siri' && (btn === 'A' || btn === 'SELECT')) {
+          ctx.fillStyle = '#ffffff';
+          ctx.beginPath();
+          ctx.arc(x, y, rad * 0.38, 0, Math.PI * 2);
+          ctx.fill();
+        } else if (st === 'siri' && (btn === 'X' || btn === 'PLAY' || btn === 'PLAYPAUSE')) {
+          const k = rad * 0.44;
+          ctx.fillStyle = '#ffffff';
+          ctx.beginPath();
+          ctx.moveTo(x - k * 0.65, y - k);
+          ctx.lineTo(x + k * 0.95, y);
+          ctx.lineTo(x - k * 0.65, y + k);
+          ctx.closePath();
+          ctx.fill();
+        } else if (st === 'siri' && (btn === 'MENU' || btn === 'BACK')) {
+          const k = rad * 0.44;
+          ctx.strokeStyle = '#ffffff';
+          ctx.lineWidth = Math.max(1.5, rad * 0.16);
+          ctx.lineCap = 'round';
+          ctx.lineJoin = 'round';
+          ctx.beginPath();
+          ctx.moveTo(x + k * 0.45, y - k);
+          ctx.lineTo(x - k * 0.55, y);
+          ctx.lineTo(x + k * 0.45, y + k);
+          ctx.stroke();
+        } else {
+          const fontScale = btn.length >= 4 ? 0.58 : btn.length > 2 ? 0.72 : 1.15;
+          ctx.fillStyle = '#ffffff';
+          ctx.font = 'bold ' + Math.max(8, Math.round(rad * fontScale)) + 'px sans-serif';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(btn, x, y + 0.5, rad * 1.68);
+        }
+      }
+      ctx.restore();
+    },
+    setMenuExitsApp(exits) {
+      if (typeof global.__CK_SET_MENU_EXITS === 'function') {
+        global.__CK_SET_MENU_EXITS(!!exits);
+      }
+    },
+    setPadHTML(html) {
+      if (typeof global.__CK_PAD_SET_HTML === 'function') {
+        global.__CK_PAD_SET_HTML(String(html));
+      }
+    },
+    setPadLayout(spec) {
+      if (typeof global.__CK_PAD_SET_LAYOUT === 'function') {
+        global.__CK_PAD_SET_LAYOUT(typeof spec === 'string' ? spec : JSON.stringify(spec || {}));
+      }
+    },
+    sendToPad(slot, payload, opts) {
+      const target = padSendTarget(slot);
+      if (target === null) return false;
+      const json = typeof payload === 'string' ? payload : JSON.stringify(payload);
+      if (opts && typeof opts === 'object' && 'occupant' in opts) {
+        // Guarded: one seat, and only while that occupant holds it. Fails closed on hosts without the check.
+        const occupant = opts.occupant;
+        if (target < 0 || typeof occupant !== 'number' || !(occupant > 0)) return false;
+        if (typeof global.__CK_PAD_SEND_TO !== 'function') return false;
+        return !!global.__CK_PAD_SEND_TO(target, json, occupant);
+      }
+      if (typeof global.__CK_PAD_SEND !== 'function') return false;
+      global.__CK_PAD_SEND(target, json);
+      return true;
+    },
+    padOccupant(slot) {
+      const target = padSendTarget(slot);
+      if (target === null || target < 0 || typeof global.__CK_PAD_OCCUPANT !== 'function') return 0;
+      return global.__CK_PAD_OCCUPANT(target) | 0;
+    },
+    onPadMessage(cb) {
+      if (typeof cb !== 'function') return;
+      addEventListener('padmessage', (ev) => {
+        let parsed = null;
+        try { parsed = JSON.parse(ev.raw); } catch (_) {}
+        cb(ev.slot | 0, parsed, ev.raw, ev.occupant | 0);
+      });
+    },
+    loadText(filename) {
+      if (typeof global.__CK_LOAD_TEXT === 'function') {
+        const v = global.__CK_LOAD_TEXT(String(filename));
+        return v === undefined || v === null ? null : String(v);
+      }
+      return null;
+    },
+    playFoley(name) {
+      if (typeof global.__CK_PLAY_FOLEY === 'function' && typeof name === 'string') {
+        global.__CK_PLAY_FOLEY(name);
+      }
+    },
+    duckMusic(factor, durationMs) {
+      if (typeof global.__CK_DUCK_MUSIC === 'function') {
+        global.__CK_DUCK_MUSIC(
+          typeof factor === 'number' ? factor : 0.35,
+          typeof durationMs === 'number' ? durationMs : 450
+        );
+      }
+    },
+
+    // Headless lobby state machine plus a Canvas2D TV renderer and a cooperating phone widget.
+    // Seats track connected phones/gamepads (via navigator.getGamepads()); open seats are filled
+    // with bots at start() when `fillBots` is true. Phones receive per-slot snapshots so each
+    // sees its own `isHost` / `mySeat`. See docs/guide/controllers.md for the full contract.
+    // Register a bundled or filesystem .ttf/.otf font for the current process and return its family name.
+    loadFont(path) {
+      if (!global.__CK_C_LOAD_FONT || typeof path !== 'string') return null;
+      return global.__CK_C_LOAD_FONT(path) || null;
+    },
+
+    createLobby(opts) {
+      opts = opts || {};
+      const LOBBY_SEAT_COLORS = ['#f5d365', '#5ce1ff', '#6ef57a', '#ff7396', '#c586ff', '#ffb27a', '#7affdb', '#ff8cc1'];
+      const LOBBY_BOT_NAMES = ['Ada', 'Milo', 'Nora', 'Cleo', 'Sam', 'Jules', 'Tess', 'Leo'];
+      const title = String(opts.title == null ? 'Lobby' : opts.title);
+      const subtitle = opts.subtitle == null ? '' : String(opts.subtitle);
+      const minPlayers = Math.max(1, (opts.minPlayers | 0) || 1);
+      const maxPlayers = Math.min(16, Math.max(1, (opts.maxPlayers | 0) || 4));
+      const fillBots = opts.fillBots !== false;
+      const botNames = (Array.isArray(opts.botNames) && opts.botNames.length
+        ? opts.botNames.slice()
+        : LOBBY_BOT_NAMES.slice()).map(String);
+      const settingsSpec = Array.isArray(opts.settings)
+        ? opts.settings
+            .filter((s) => s && typeof s.key === 'string' && Array.isArray(s.options) && s.options.length)
+            .map((s) => ({
+              key: s.key,
+              label: String(s.label == null ? s.key : s.label),
+              options: s.options.map(String),
+              value: s.value != null && s.options.indexOf(s.value) >= 0 ? String(s.value) : String(s.options[0]),
+            }))
+        : [];
+      const playPhase = typeof opts.playPhase === 'string' ? opts.playPhase : null;
+      const manageMenuExit = opts.manageMenuExit !== false;
+      const ignoreMicroGamepads = !!opts.ignoreMicroGamepads;
+      const onChange = typeof opts.onChange === 'function' ? opts.onChange : null;
+      const onStart = typeof opts.onStart === 'function' ? opts.onStart : null;
+
+      const settings = Object.create(null);
+      settingsSpec.forEach((s) => { settings[s.key] = s.value; });
+
+      const seats = [];
+      for (let i = 0; i < maxPlayers; i++) {
+        seats.push({
+          index: i,
+          kind: 'open',
+          slot: -1,
+          name: '',
+          color: LOBBY_SEAT_COLORS[i % LOBBY_SEAT_COLORS.length],
+          avatar: null,
+          ready: false,
+          remote: false,
+          occupant: 0,
+        });
+      }
+
+      // ('r:' | 'h:') + pad.index -> { name, color, avatar, ready, remote, occupant }.
+      // Separated by remote vs hardware so a Siri Remote lending its slot to a joining phone
+      // (or stepping back into a vacated phone slot) never leaks ready/profile/occupant state.
+      const infoByPad = Object.create(null);
+      // seat index -> pad.index currently claiming it (-1 = open), plus whether that occupant is a phone.
+      const padSlotOf = new Array(maxPlayers).fill(-1);
+      const padRemoteOf = new Array(maxPlayers).fill(false);
+
+      function padKey(slot, remote) {
+        return (remote ? 'r:' : 'h:') + (slot | 0);
+      }
+
+      function findSeat(slot, remote) {
+        const s = slot | 0;
+        const r = !!remote;
+        for (let j = 0; j < maxPlayers; j++) {
+          if (padSlotOf[j] === s && padRemoteOf[j] === r) return j;
+        }
+        return -1;
+      }
+
+      let isOpen = false;
+      let selIndex = settingsSpec.length; // START button is the last navigable row.
+      let destroyed = false;
+
+      function clipStr(s, n) {
+        return typeof s === 'string' ? s.trim().slice(0, n) : '';
+      }
+
+      function humanSeats() {
+        const out = [];
+        for (let i = 0; i < seats.length; i++) if (seats[i].kind === 'human') out.push(seats[i]);
+        return out;
+      }
+
+      function hostSeat() {
+        for (let i = 0; i < seats.length; i++) if (seats[i].kind === 'human') return seats[i];
+        return null;
+      }
+
+      function canStartNow() {
+        const humans = humanSeats();
+        if (humans.length < minPlayers) return false;
+        for (let i = 0; i < humans.length; i++) if (!humans[i].ready) return false;
+        return true;
+      }
+
+      function freshSnapshot() {
+        const humans = humanSeats();
+        let readyCount = 0;
+        for (let i = 0; i < humans.length; i++) if (humans[i].ready) readyCount++;
+        return {
+          open: isOpen,
+          title,
+          subtitle,
+          seats: seats.map((s) => ({
+            index: s.index, kind: s.kind, slot: s.slot, name: s.name,
+            color: s.color, avatar: s.avatar, ready: s.ready, remote: s.remote, occupant: s.occupant,
+          })),
+          settings: Object.assign({}, settings),
+          canStart: canStartNow(),
+          humanCount: humans.length,
+          readyCount: readyCount,
+        };
+      }
+
+      function setStateSnapshot() {
+        lobby.state = freshSnapshot();
+      }
+
+      function fireChange() {
+        if (!onChange) return;
+        try { onChange(lobby.state); } catch (e) { if (global.console) global.console.error(e); }
+      }
+
+      function snapshotForPhone(padIdx, wireSeats) {
+        const host = hostSeat();
+        const isHost = !!(host && host.remote && host.slot === padIdx);
+        const mySeat = findSeat(padIdx, true);
+        const state = lobby.state;
+        return {
+          title, subtitle,
+          seats: wireSeats,
+          settings: state.settings,
+          canStart: state.canStart,
+          humanCount: state.humanCount,
+          readyCount: state.readyCount,
+          isHost: isHost,
+          mySeat: mySeat,
+        };
+      }
+
+      function broadcast() {
+        // Occupant ids stay on the TV.
+        const wireSeats = lobby.state.seats.map((s) => ({
+          index: s.index, kind: s.kind, slot: s.slot, name: s.name,
+          color: s.color, avatar: s.avatar, ready: s.ready, remote: s.remote,
+        }));
+        for (let i = 0; i < maxPlayers; i++) {
+          const padIdx = padSlotOf[i];
+          if (padIdx < 0 || !seats[i].remote) continue;
+          global.CouchKit.sendToPad(padIdx, { couchPatch: { lobby: snapshotForPhone(padIdx, wireSeats) } });
+        }
+      }
+
+      function ensureSeatForSlot(slot) {
+        const existing = findSeat(slot, true);
+        if (existing >= 0) return existing;
+        for (let j = 0; j < maxPlayers; j++) {
+          if (padSlotOf[j] < 0) {
+            padSlotOf[j] = slot;
+            padRemoteOf[j] = true;
+            return j;
+          }
+        }
+        return -1;
+      }
+
+      function syncPadAssignments(pads) {
+        const list = pads || (global.navigator && global.navigator.getGamepads
+          ? global.navigator.getGamepads()
+          : []);
+        const connected = [];
+        for (let i = 0; i < list.length; i++) {
+          const p = list[i];
+          if (!p || !p.connected) continue;
+          if (ignoreMicroGamepads && (p.isMicroGamepad || p.style === 'siri')) continue;
+          connected.push(p);
+        }
+        // Release seats whose (pad.index, remote) pair disconnected or handed off to a different device kind.
+        for (let i = 0; i < maxPlayers; i++) {
+          if (padSlotOf[i] < 0) continue;
+          let still = false;
+          for (let j = 0; j < connected.length; j++) {
+            if ((connected[j].index | 0) === padSlotOf[i] && !!connected[j].remote === padRemoteOf[i]) {
+              still = true;
+              break;
+            }
+          }
+          if (!still) {
+            padSlotOf[i] = -1;
+            padRemoteOf[i] = false;
+          }
+        }
+        // Assign new pads to the lowest free seat in pad.index order (stable).
+        connected.sort((a, b) => (a.index | 0) - (b.index | 0) || (a.remote ? 0 : 1) - (b.remote ? 0 : 1));
+        for (let i = 0; i < connected.length; i++) {
+          const p = connected[i];
+          const idx = p.index | 0;
+          const isRemote = !!p.remote;
+          if (findSeat(idx, isRemote) >= 0) continue;
+          const free = padSlotOf.indexOf(-1);
+          if (free < 0) continue;
+          padSlotOf[free] = idx;
+          padRemoteOf[free] = isRemote;
+          const key = padKey(idx, isRemote);
+          if (!infoByPad[key]) {
+            const occ = isRemote ? eventOrLiveOccupant(idx) : 0;
+            const prof = isRemote ? global.CouchKit.getPadProfile(idx) : null;
+            const profOcc = isRemote ? (padProfileOccupants[idx] | 0) : 0;
+            const profOk = isRemote && prof && (!profOcc || profOcc === occ);
+            infoByPad[key] = {
+              name: (profOk && prof.name) || '',
+              color: (profOk && prof.color) || '',
+              avatar: (profOk && prof.avatarImage) || null,
+              ready: !isRemote,
+              remote: isRemote,
+              occupant: occ,
+            };
+          } else if (isRemote) {
+            const info = infoByPad[key];
+            if (!info.occupant) {
+              const occ = eventOrLiveOccupant(idx);
+              if (occ > 0) info.occupant = occ;
+            }
+            const prof = global.CouchKit.getPadProfile(idx);
+            const profOcc = padProfileOccupants[idx] | 0;
+            const profOk = prof && (!profOcc || profOcc === info.occupant);
+            if (profOk) {
+              if (!info.name && prof.name) info.name = prof.name;
+              if (!info.color && prof.color) info.color = prof.color;
+              if (!info.avatar && prof.avatarImage) info.avatar = prof.avatarImage;
+            }
+          }
+        }
+      }
+
+      function rebuildSeats() {
+        for (let i = 0; i < maxPlayers; i++) {
+          const padIdx = padSlotOf[i];
+          const seat = seats[i];
+          if (padIdx < 0) {
+            seat.kind = 'open';
+            seat.slot = -1;
+            seat.name = '';
+            seat.color = LOBBY_SEAT_COLORS[i % LOBBY_SEAT_COLORS.length];
+            seat.avatar = null;
+            seat.ready = false;
+            seat.remote = false;
+            seat.occupant = 0;
+          } else {
+            const isRemote = padRemoteOf[i];
+            const info = infoByPad[padKey(padIdx, isRemote)] || {};
+            seat.kind = 'human';
+            seat.slot = padIdx;
+            seat.name = info.name || ('Player ' + (i + 1));
+            seat.color = info.color || LOBBY_SEAT_COLORS[i % LOBBY_SEAT_COLORS.length];
+            seat.avatar = info.avatar || null;
+            seat.ready = !!info.ready;
+            seat.remote = isRemote;
+            seat.occupant = isRemote ? (info.occupant | 0) : 0;
+          }
+        }
+      }
+
+      function seatSignature() {
+        const out = [];
+        for (let i = 0; i < seats.length; i++) {
+          const s = seats[i];
+          out.push(s.kind + '|' + s.slot + '|' + (s.remote ? 1 : 0) + '|' + s.name + '|' + s.color + '|' + (s.ready ? 1 : 0) + '|' + s.occupant);
+        }
+        return out.join(';');
+      }
+
+      // ---- Pad message / profile listeners ----
+      function padMessageHandler(ev) {
+        if (destroyed || !isOpen) return;
+        let data = null;
+        try { data = JSON.parse(ev.raw); } catch (_) { return; }
+        if (!data || typeof data !== 'object' || data.couchLobby == null) return;
+        const slot = ev.slot | 0;
+        const evOcc = ev.occupant | 0;
+        const kind = typeof data.couchLobby === 'string' ? data.couchLobby : (data.couchLobby && data.couchLobby.action);
+        if (!kind) return;
+        const key = padKey(slot, true);
+        const existing = infoByPad[key];
+        if (existing && existing.occupant > 0 && evOcc > 0 && evOcc !== existing.occupant) {
+          if (evOcc < existing.occupant) return;
+          infoByPad[key] = { name: '', color: '', avatar: null, ready: false, remote: true, occupant: evOcc };
+        }
+        if (kind === 'start') {
+          const host = hostSeat();
+          if (host && host.remote && host.slot === slot && (!evOcc || !host.occupant || host.occupant === evOcc)) lobby.start();
+          return;
+        }
+        ensureSeatForSlot(slot);
+        const info = infoByPad[key] || (infoByPad[key] = { name: '', color: '', avatar: null, ready: false, remote: true, occupant: evOcc });
+        info.remote = true;
+        if (!info.occupant && evOcc > 0) info.occupant = evOcc;
+        if (kind === 'ready') {
+          if (typeof data.name === 'string') info.name = clipStr(data.name, 18);
+          if (typeof data.color === 'string') info.color = clipStr(data.color, 24);
+          info.ready = !!data.ready;
+        } else if (kind === 'name') {
+          if (typeof data.name === 'string') info.name = clipStr(data.name, 18);
+        } else if (kind === 'color') {
+          if (typeof data.color === 'string') info.color = clipStr(data.color, 24);
+        } else {
+          return;
+        }
+        rebuildSeats();
+        setStateSnapshot();
+        fireChange();
+        broadcast();
+      }
+
+      function padProfileHandler(slot, profile) {
+        if (destroyed) return;
+        const padIdx = slot | 0;
+        const profOcc = padProfileOccupants[padIdx] | 0;
+        const key = padKey(padIdx, true);
+        const existing = infoByPad[key];
+        if (existing && existing.occupant > 0 && profOcc > 0 && profOcc !== existing.occupant) {
+          if (profOcc < existing.occupant) return;
+          infoByPad[key] = { name: '', color: '', avatar: null, ready: false, remote: true, occupant: profOcc };
+        }
+        const info = infoByPad[key] || (infoByPad[key] = { name: '', color: '', avatar: null, ready: false, remote: true, occupant: profOcc });
+        if (!info.occupant && profOcc > 0) info.occupant = profOcc;
+        if (!info.name && profile && profile.name) info.name = String(profile.name);
+        if (!info.color && profile && profile.color) info.color = String(profile.color);
+        if (profile && profile.avatarImage) info.avatar = profile.avatarImage;
+        if (findSeat(padIdx, true) < 0) return;
+        rebuildSeats();
+        setStateSnapshot();
+        if (!isOpen) return;
+        fireChange();
+        broadcast();
+      }
+
+      function padConnectHandler(ev) {
+        if (destroyed) return;
+        const padIdx = ev.slot | 0;
+        const occ = ev.occupant | 0;
+        if (!(occ > 0)) return;
+        const prof = global.CouchKit.getPadProfile(padIdx);
+        const profOcc = padProfileOccupants[padIdx] | 0;
+        const profOk = prof && (!profOcc || profOcc === occ);
+        const key = padKey(padIdx, true);
+        const existing = infoByPad[key];
+        if (!existing) {
+          infoByPad[key] = {
+            name: (profOk && prof.name) || '',
+            color: (profOk && prof.color) || '',
+            avatar: (profOk && prof.avatarImage) || null,
+            ready: false,
+            remote: true,
+            occupant: occ,
+          };
+        } else if (existing.occupant > 0 && existing.occupant !== occ) {
+          if (occ < existing.occupant) return;
+          infoByPad[key] = {
+            name: (profOk && prof.name) || '',
+            color: (profOk && prof.color) || '',
+            avatar: (profOk && prof.avatarImage) || null,
+            ready: false,
+            remote: true,
+            occupant: occ,
+          };
+        } else {
+          existing.remote = true;
+          existing.occupant = occ;
+          if (profOk) {
+            if (!existing.name && prof.name) existing.name = prof.name;
+            if (!existing.color && prof.color) existing.color = prof.color;
+            if (!existing.avatar && prof.avatarImage) existing.avatar = prof.avatarImage;
+          }
+        }
+        if (findSeat(padIdx, true) < 0) return;
+        rebuildSeats();
+        setStateSnapshot();
+        if (!isOpen) return;
+        fireChange();
+        broadcast();
+      }
+
+      // A different phone took the seat: start it from a blank, not-ready player.
+      function padReplacedHandler(ev) {
+        if (destroyed) return;
+        const padIdx = ev.slot | 0;
+        const occ = ev.occupant | 0;
+        const key = padKey(padIdx, true);
+        const existing = infoByPad[key];
+        if (existing && existing.occupant > 0 && occ > 0 && occ < existing.occupant) return;
+        infoByPad[key] = { name: '', color: '', avatar: null, ready: false, remote: true, occupant: occ > 0 ? occ : 0 };
+        if (findSeat(padIdx, true) < 0) return;
+        rebuildSeats();
+        setStateSnapshot();
+        if (!isOpen) return;
+        fireChange();
+        broadcast();
+      }
+
+      addEventListener('padmessage', padMessageHandler);
+      addEventListener('padconnect', padConnectHandler);
+      addEventListener('padreplaced', padReplacedHandler);
+      global.CouchKit.onPadProfile(padProfileHandler);
+
+      // ---- Drawing ----
+      function themed(theme, key, dflt) {
+        return (theme && typeof theme[key] === 'string' && theme[key]) ? theme[key] : dflt;
+      }
+
+      function startCtaText(theme) {
+        const state = lobby.state;
+        const humans = state.humanCount;
+        const ready = state.readyCount;
+        const bots = fillBots ? Math.max(0, maxPlayers - humans) : 0;
+        if (humans === 0) return 'WAITING FOR PLAYERS';
+        if (humans < minPlayers) return humans + ' / ' + minPlayers + ' PLAYERS NEEDED';
+        if (ready < humans) return ready + ' / ' + humans + ' READY';
+        if (bots === 0) return humans === 1 ? 'START GAME' : 'START ' + humans + ' PLAYERS';
+        if (humans === 1) return 'START SOLO (1 + ' + bots + ' BOT' + (bots === 1 ? '' : 'S') + ')';
+        return 'START MATCH (' + humans + ' PLAYERS + ' + bots + ' BOT' + (bots === 1 ? '' : 'S') + ')';
+      }
+
+      function roundRectPath(ctx, x, y, w, h, r) {
+        const rr = Math.min(r, w / 2, h / 2);
+        ctx.beginPath();
+        ctx.moveTo(x + rr, y);
+        ctx.lineTo(x + w - rr, y);
+        ctx.arcTo(x + w, y, x + w, y + rr, rr);
+        ctx.lineTo(x + w, y + h - rr);
+        ctx.arcTo(x + w, y + h, x + w - rr, y + h, rr);
+        ctx.lineTo(x + rr, y + h);
+        ctx.arcTo(x, y + h, x, y + h - rr, rr);
+        ctx.lineTo(x, y + rr);
+        ctx.arcTo(x, y, x + rr, y, rr);
+        ctx.closePath();
+      }
+
+      function drawLobby(ctx, themeOpt) {
+        if (!ctx || typeof ctx.fillRect !== 'function') return;
+        const theme = themeOpt || {};
+        const bg = themed(theme, 'bg', '#0b0d12');
+        const panel = themed(theme, 'panel', '#161a24');
+        const accent = themed(theme, 'accent', '#5ce1ff');
+        const text = themed(theme, 'text', '#f2f4f8');
+        const dim = themed(theme, 'dim', 'rgba(242,244,248,0.55)');
+        const panelHi = 'rgba(255,255,255,0.06)';
+
+        ctx.save();
+        ctx.fillStyle = bg;
+        ctx.fillRect(0, 0, 1280, 720);
+
+        // Title
+        ctx.fillStyle = text;
+        ctx.font = '800 56px system-ui, sans-serif';
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'top';
+        ctx.fillText(title, 60, 52);
+        if (subtitle) {
+          ctx.fillStyle = dim;
+          ctx.font = '500 22px system-ui, sans-serif';
+          ctx.fillText(subtitle, 60, 124);
+        }
+
+        // Left column: QR card + roster
+        const leftX = 60, leftY = 180, leftW = 560;
+        ctx.fillStyle = panel;
+        roundRectPath(ctx, leftX, leftY, leftW, 230, 20);
+        ctx.fill();
+        ctx.strokeStyle = panelHi;
+        ctx.lineWidth = 1;
+        ctx.stroke();
+
+        const padUrl = typeof global.CouchKit.padUrl === 'function' ? global.CouchKit.padUrl() : '';
+        const qrSize = 180;
+        const qrX = leftX + 25, qrY = leftY + 25;
+        ctx.fillStyle = '#ffffff';
+        roundRectPath(ctx, qrX - 8, qrY - 8, qrSize + 16, qrSize + 16, 12);
+        ctx.fill();
+        let drewQR = false;
+        if (typeof global.CouchKit.drawQR === 'function') {
+          drewQR = !!global.CouchKit.drawQR(ctx, padUrl || 'http://example.invalid/pad', qrX, qrY, qrSize, '#111111', '#ffffff');
+        }
+        if (!drewQR) {
+          ctx.fillStyle = '#111111';
+          ctx.font = 'bold 14px sans-serif';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText('QR', qrX + qrSize / 2, qrY + qrSize / 2);
+        }
+
+        // Join URL + instructions
+        ctx.fillStyle = text;
+        ctx.font = 'bold 20px sans-serif';
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'top';
+        ctx.fillText('JOIN WITH YOUR PHONE', qrX + qrSize + 32, qrY + 20);
+        ctx.fillStyle = accent;
+        ctx.font = 'bold 22px sans-serif';
+        ctx.fillText(padUrl || 'SCANNING…', qrX + qrSize + 32, qrY + 54);
+        ctx.fillStyle = dim;
+        ctx.font = '16px sans-serif';
+        ctx.fillText('Scan the code, or', qrX + qrSize + 32, qrY + 92);
+        ctx.fillText('open the URL in Safari.', qrX + qrSize + 32, qrY + 114);
+
+        // Seat roster (adapt row height when >4 seats so 6+ players stay inside 720p safe area)
+        const rosterY = leftY + 248;
+        ctx.fillStyle = dim;
+        ctx.font = 'bold 14px sans-serif';
+        ctx.textBaseline = 'top';
+        ctx.fillText('PLAYERS', leftX, rosterY);
+        const rosterTop = rosterY + 22;
+        const rowGap = maxPlayers > 4 ? 5 : 8;
+        const availH = 700 - rosterTop;
+        const rowH = maxPlayers > 4
+          ? Math.max(30, Math.min(44, Math.floor((availH - (maxPlayers - 1) * rowGap) / maxPlayers)))
+          : 44;
+        const badgeSz = Math.min(28, rowH - 10);
+        const pillH = Math.min(24, rowH - 10);
+        for (let i = 0; i < maxPlayers; i++) {
+          const seat = seats[i];
+          const y = rosterTop + i * (rowH + rowGap);
+          ctx.fillStyle = panel;
+          roundRectPath(ctx, leftX, y, leftW, rowH, 10);
+          ctx.fill();
+          // Color badge
+          ctx.fillStyle = seat.kind === 'open' ? '#2a2f3b' : seat.color;
+          roundRectPath(ctx, leftX + 10, y + (rowH - badgeSz) / 2, badgeSz, badgeSz, 6);
+          ctx.fill();
+          // Seat label
+          ctx.fillStyle = text;
+          ctx.font = (rowH < 38 ? 'bold 16px' : 'bold 18px') + ' sans-serif';
+          ctx.textBaseline = 'middle';
+          ctx.textAlign = 'left';
+          const seatLabel = 'Seat ' + (i + 1);
+          ctx.fillText(seatLabel, leftX + 48, y + rowH / 2);
+          const nameText = seat.kind === 'human' ? (seat.name || ('Player ' + (i + 1)))
+            : seat.kind === 'bot' ? (seat.name || 'Bot') : 'OPEN';
+          ctx.fillStyle = seat.kind === 'open' ? dim : text;
+          const nameSz = rowH < 38 ? 15 : 18;
+          ctx.font = (seat.kind === 'open' ? 'italic ' + (nameSz - 1) + 'px' : nameSz + 'px') + ' sans-serif';
+          ctx.fillText(nameText, leftX + 144, y + rowH / 2);
+          // Tag
+          let tag;
+          if (seat.kind === 'bot') tag = 'BOT';
+          else if (seat.kind === 'open') tag = 'OPEN';
+          else tag = seat.remote ? 'PHONE' : 'TV';
+          ctx.font = 'bold 11px sans-serif';
+          ctx.textAlign = 'right';
+          ctx.fillStyle = dim;
+          ctx.fillText(tag, leftX + leftW - 108, y + rowH / 2);
+          // Ready pill
+          if (seat.ready && seat.kind === 'human') {
+            ctx.fillStyle = '#1f9b55';
+            roundRectPath(ctx, leftX + leftW - 88, y + (rowH - pillH) / 2, 74, pillH, pillH / 2);
+            ctx.fill();
+            ctx.fillStyle = '#ffffff';
+            ctx.font = 'bold 11px sans-serif';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText('READY', leftX + leftW - 51, y + rowH / 2);
+          }
+        }
+
+        // Right column (height 500 aligns with left roster; adapts row pitch for 5+ settings)
+        const rightX = 680, rightY = 180, rightW = 540, rightH = 500;
+        ctx.fillStyle = panel;
+        roundRectPath(ctx, rightX, rightY, rightW, rightH, 20);
+        ctx.fill();
+        ctx.strokeStyle = panelHi;
+        ctx.stroke();
+
+        const compactSettings = settingsSpec.length > 4;
+        const settingStep = compactSettings ? 54 : 68;
+        const settingRowH = compactSettings ? 46 : 60;
+        const settingMid = settingRowH / 2;
+        let cursorY = rightY + (compactSettings ? 24 : 32);
+        // Settings
+        for (let i = 0; i < settingsSpec.length; i++) {
+          const spec = settingsSpec[i];
+          const sel = selIndex === i;
+          const value = settings[spec.key];
+          const rowX = rightX + 24, rowW = rightW - 48;
+          if (sel) {
+            ctx.fillStyle = 'rgba(92,225,255,0.14)';
+            roundRectPath(ctx, rowX - 8, cursorY - 4, rowW + 16, settingRowH, 12);
+            ctx.fill();
+          }
+          ctx.fillStyle = text;
+          ctx.font = (compactSettings ? 'bold 19px' : 'bold 20px') + ' sans-serif';
+          ctx.textAlign = 'left';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(spec.label, rowX, cursorY + settingMid - 4);
+          ctx.fillStyle = sel ? accent : dim;
+          ctx.font = 'bold 18px sans-serif';
+          ctx.textAlign = 'center';
+          ctx.fillText('‹', rowX + rowW - 224, cursorY + settingMid - 4);
+          ctx.fillText('›', rowX + rowW - 8, cursorY + settingMid - 4);
+          ctx.fillStyle = sel ? accent : text;
+          ctx.font = (compactSettings ? 'bold 19px' : 'bold 20px') + ' sans-serif';
+          ctx.textAlign = 'center';
+          ctx.fillText(String(value), rowX + rowW - 116, cursorY + settingMid - 4);
+          cursorY += settingStep;
+        }
+
+        // Start button (anchored cleanly above footer)
+        const btnH = compactSettings ? 78 : 92;
+        const btnY = Math.max(cursorY + 14, rightY + rightH - 44 - btnH);
+        const btnX = rightX + 24;
+        const btnW = rightW - 48;
+        const canStart = lobby.state.canStart;
+        const isStartFocused = selIndex === settingsSpec.length;
+        ctx.fillStyle = canStart ? '#1f9b55' : '#2a2f3b';
+        roundRectPath(ctx, btnX, btnY, btnW, btnH, 18);
+        ctx.fill();
+        if (isStartFocused) {
+          ctx.strokeStyle = accent;
+          ctx.lineWidth = 3;
+          roundRectPath(ctx, btnX - 2, btnY - 2, btnW + 4, btnH + 4, 20);
+          ctx.stroke();
+        }
+        ctx.fillStyle = canStart ? '#ffffff' : dim;
+        ctx.font = 'bold 26px sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(startCtaText(theme), btnX + btnW / 2, btnY + btnH / 2);
+
+        // Footer
+        ctx.fillStyle = dim;
+        ctx.font = 'bold 14px sans-serif';
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'alphabetic';
+        ctx.fillText('[MENU] HOME SCREEN', rightX + 24, rightY + rightH - 18);
+
+        ctx.restore();
+      }
+
+      const lobby = {
+        state: null,
+        open() {
+          if (destroyed || isOpen) return;
+          isOpen = true;
+          selIndex = settingsSpec.length;
+          if (manageMenuExit) global.CouchKit.setMenuExitsApp(true);
+          syncPadAssignments();
+          rebuildSeats();
+          setStateSnapshot();
+          fireChange();
+          broadcast();
+        },
+        close() {
+          if (destroyed || !isOpen) return;
+          isOpen = false;
+          if (manageMenuExit) global.CouchKit.setMenuExitsApp(false);
+          setStateSnapshot();
+          fireChange();
+        },
+        start() {
+          if (destroyed) return;
+          const humans = humanSeats().map((s) => ({
+            index: s.index, kind: 'human', slot: s.slot, name: s.name,
+            color: s.color, avatar: s.avatar, ready: s.ready, remote: s.remote, occupant: s.occupant,
+          }));
+          const roster = humans.slice();
+          if (fillBots && roster.length < maxPlayers) {
+            const needed = maxPlayers - roster.length;
+            const openIndices = [];
+            for (let i = 0; i < maxPlayers; i++) if (seats[i].kind !== 'human') openIndices.push(i);
+            for (let i = 0; i < needed && i < openIndices.length; i++) {
+              const idx = openIndices[i];
+              roster.push({
+                index: idx, kind: 'bot', slot: -1,
+                name: botNames[i % botNames.length],
+                color: LOBBY_SEAT_COLORS[idx % LOBBY_SEAT_COLORS.length],
+                avatar: null, ready: true, remote: false, occupant: 0,
+              });
+            }
+          }
+          roster.sort((a, b) => a.index - b.index);
+          isOpen = false;
+          if (manageMenuExit) global.CouchKit.setMenuExitsApp(false);
+          if (playPhase) global.CouchKit.sendToPad(-1, { couchLayout: playPhase });
+          setStateSnapshot();
+          fireChange();
+          if (onStart) {
+            try { onStart(roster, Object.assign({}, settings)); } catch (e) { if (global.console) global.console.error(e); }
+          }
+        },
+        setSetting(key, value) {
+          const spec = settingsSpec.find((s) => s.key === key);
+          if (!spec) return;
+          const v = String(value);
+          if (spec.options.indexOf(v) < 0) return;
+          if (settings[key] === v) return;
+          settings[key] = v;
+          spec.value = v;
+          setStateSnapshot();
+          fireChange();
+          broadcast();
+        },
+        cycleSetting(key, dir) {
+          const spec = settingsSpec.find((s) => s.key === key);
+          if (!spec) return;
+          const cur = Math.max(0, spec.options.indexOf(settings[key]));
+          const step = (dir | 0) < 0 ? -1 : 1;
+          const n = spec.options.length;
+          const next = (((cur + step) % n) + n) % n;
+          this.setSetting(key, spec.options[next]);
+        },
+        handleInput(action) {
+          if (destroyed) return;
+          const rows = settingsSpec.length + 1;
+          const maxIdx = rows - 1;
+          if (action === 'up') {
+            if (selIndex > 0) { selIndex--; global.CouchKit.playFoley('uiTick'); }
+          } else if (action === 'down') {
+            if (selIndex < maxIdx) { selIndex++; global.CouchKit.playFoley('uiTick'); }
+          } else if (action === 'left' || action === 'right') {
+            if (selIndex < settingsSpec.length) {
+              const spec = settingsSpec[selIndex];
+              this.cycleSetting(spec.key, action === 'left' ? -1 : 1);
+              global.CouchKit.playFoley('uiTick');
+            }
+          } else if (action === 'select') {
+            if (selIndex < settingsSpec.length) {
+              const spec = settingsSpec[selIndex];
+              this.cycleSetting(spec.key, 1);
+              global.CouchKit.playFoley('uiTick');
+            } else if (selIndex === settingsSpec.length) {
+              if (lobby.state && lobby.state.canStart) {
+                global.CouchKit.playFoley('confirm');
+                this.start();
+              }
+            }
+          } else if (action === 'back') {
+            this.close();
+          }
+        },
+        update(pads) {
+          if (destroyed) return;
+          if (!isOpen) {
+            syncPadAssignments(pads);
+            rebuildSeats();
+            setStateSnapshot();
+            return;
+          }
+          const before = seatSignature();
+          syncPadAssignments(pads);
+          rebuildSeats();
+          const after = seatSignature();
+          if (before !== after) {
+            setStateSnapshot();
+            fireChange();
+            broadcast();
+          } else {
+            setStateSnapshot();
+          }
+        },
+        draw(ctx, theme) {
+          if (!lobby.state) setStateSnapshot();
+          drawLobby(ctx, theme);
+        },
+        destroy() {
+          if (destroyed) return;
+          const wasOpen = isOpen;
+          isOpen = false;
+          destroyed = true;
+          if (wasOpen && manageMenuExit) global.CouchKit.setMenuExitsApp(false);
+          removeEventListener('padmessage', padMessageHandler);
+          removeEventListener('padconnect', padConnectHandler);
+          removeEventListener('padreplaced', padReplacedHandler);
+          // CouchKit.onPadProfile has no public remove; padProfileHandler now bails via `destroyed`.
+        },
+      };
+
+      setStateSnapshot();
+      return lobby;
+    },
+  };
+})(typeof globalThis !== 'undefined' ? globalThis : this);

@@ -1,0 +1,18 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": ["ES2022", "DOM"],
+    "strict": true,
+    "noEmit": true,
+    "erasableSyntaxOnly": true,
+    "noImplicitOverride": true,
+    "noFallthroughCasesInSwitch": true,
+    "skipLibCheck": true
+  },
+  "include": [
+    "Sources/CouchKit/Resources/couchkit.d.ts",
+    "Sources/CouchKit/Resources/couchkit-phone.d.ts",
+    "Examples/Couch*/game.ts",
+    "Tests/TypeChecks/**/*.ts"
+  ]
+}

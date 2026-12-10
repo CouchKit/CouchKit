@@ -1,0 +1,1689 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 96 96'%3E%3Crect width='96' height='96' rx='22' fill='%230b1020'/%3E%3Cg transform='translate(48 50) scale(1.08) translate(-48 -50)'%3E%3Crect x='20' y='24' width='56' height='35' rx='11' fill='%237cf0c8'/%3E%3Crect x='23' y='53' width='50' height='16' rx='5' fill='%2346cfa2'/%3E%3Crect x='25' y='68' width='5' height='6' rx='1.5' fill='%2346cfa2'/%3E%3Crect x='66' y='68' width='5' height='6' rx='1.5' fill='%2346cfa2'/%3E%3Crect x='10' y='41' width='17' height='30' rx='8.5' fill='%237cf0c8' stroke='%230b1020' stroke-width='2.5'/%3E%3Crect x='69' y='41' width='17' height='30' rx='8.5' fill='%237cf0c8' stroke='%230b1020' stroke-width='2.5'/%3E%3Crect x='30.5' y='37' width='15' height='5' rx='1.5' fill='%230b1020'/%3E%3Crect x='35.5' y='32' width='5' height='15' rx='1.5' fill='%230b1020'/%3E%3Ccircle cx='57' cy='43' r='3.6' fill='%230b1020'/%3E%3Ccircle cx='65.5' cy='36' r='3.6' fill='%230b1020'/%3E%3C/g%3E%3C/svg%3E">
+<title>CouchKit Browser Player</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%;
+    background: #060a14; color: #e2ecf8;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
+    display: flex; flex-direction: column; overflow: hidden;
+  }
+  .bar {
+    min-height: 42px; padding: 6px 14px; background: #0c1322;
+    border-bottom: 1px solid rgba(124, 240, 200, 0.16);
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px;
+    font-size: 12.5px;
+  }
+  body.embed .bar { display: none; }
+  body.embed .stage { padding: 0; }
+  body.embed canvas {
+    border-radius: 0;
+    box-shadow: none;
+    width: min(100%, calc(100vh * 16 / 9));
+    height: min(100%, calc(100vw * 9 / 16));
+    object-fit: contain;
+  }
+  .left-group { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
+  .brand-mark { display: inline-flex; align-items: center; gap: 7px; font-weight: 700; font-size: 13px; color: #f1f5f9; letter-spacing: -0.01em; margin-right: 4px; }
+  .brand-mark svg { display: block; height: 18px; width: auto; }
+  .edition-pill {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 3px 9px; border-radius: 999px;
+    font-size: 10.5px; font-weight: 800; letter-spacing: 0.06em; text-transform: uppercase;
+    color: #7cf0c8; background: rgba(124, 240, 200, 0.11);
+    border: 1px solid rgba(124, 240, 200, 0.28); white-space: nowrap;
+  }
+  .tabs { display: flex; flex-wrap: wrap; gap: 4px; }
+  .tabs a {
+    color: #9bb4d8; text-decoration: none; padding: 4px 9px; border-radius: 6px;
+    font-weight: 600; font-size: 12px; transition: background 0.14s, color 0.14s;
+  }
+  .tabs a.active { background: rgba(124, 240, 200, 0.16); color: #7cf0c8; border: 1px solid rgba(124, 240, 200, 0.34); }
+  .tabs a:hover:not(.active) { background: #18233a; color: #fff; }
+  .tabs a:focus-visible, .mute-btn:focus-visible { outline: 2px solid #7cf0c8; outline-offset: 2px; }
+  .right-group { display: flex; align-items: center; gap: 10px; margin-left: auto; }
+  .hint { color: #95abc9; font-size: 11.5px; line-height: 1.35; }
+  .mute-btn {
+    padding: 4px 10px; border-radius: 7px; border: 1px solid #243452;
+    background: #121c30; color: #dbe7f7; font-size: 11.5px; font-weight: 650;
+    cursor: pointer; white-space: nowrap;
+  }
+  .mute-btn:hover { border-color: #7cf0c8; }
+  .mute-btn.muted { opacity: 0.72; color: #9bb4d8; }
+  .stage {
+    flex: 1; display: flex; align-items: center; justify-content: center;
+    padding: 8px; min-height: 0; position: relative;
+  }
+  canvas {
+    max-width: 100%; max-height: 100%; aspect-ratio: 16 / 9;
+    background: #000; border-radius: 8px; box-shadow: 0 14px 44px rgba(0, 0, 0, 0.68);
+    outline: 2px solid transparent; outline-offset: 2px;
+    transition: outline-color 0.15s;
+  }
+  canvas:focus-visible {
+    outline-color: rgba(124, 240, 200, 0.65);
+  }
+  .error-card {
+    display: none; position: absolute; inset: 24px; margin: auto;
+    max-width: 480px; max-height: 180px; padding: 20px 22px;
+    border-radius: 14px; background: #131c2e; border: 1px solid rgba(248, 113, 113, 0.45);
+    color: #f8fafc; text-align: center; box-shadow: 0 18px 48px rgba(0, 0, 0, 0.6);
+  }
+  .error-card.show { display: flex; flex-direction: column; justify-content: center; gap: 8px; }
+  .error-card h2 { margin: 0; font-size: 16px; color: #fca5a5; }
+  .error-card p { margin: 0; font-size: 13px; color: #cbd5e1; line-height: 1.45; }
+  @media (prefers-reduced-motion: reduce) {
+    .tabs a, canvas { transition: none !important; }
+  }
+</style>
+</head>
+<body>
+<div class="bar">
+  <div class="left-group">
+    <span class="brand-mark" aria-hidden="true">
+      <svg viewBox="8 22 80 54" fill="none" xmlns="http://www.w3.org/2000/svg"><defs><mask id="ck-bar-cut"><rect x="0" y="0" width="96" height="96" fill="#fff"/><rect x="8.4" y="39.4" width="20.2" height="33.2" rx="10.1" fill="#000"/><rect x="67.4" y="39.4" width="20.2" height="33.2" rx="10.1" fill="#000"/><rect x="30.5" y="37" width="15" height="5" rx="1.5" fill="#000"/><rect x="35.5" y="32" width="5" height="15" rx="1.5" fill="#000"/><circle cx="57" cy="43" r="3.6" fill="#000"/><circle cx="65.5" cy="36" r="3.6" fill="#000"/></mask></defs><g mask="url(#ck-bar-cut)"><rect x="20" y="24" width="56" height="35" rx="11" fill="#7cf0c8"/><rect x="23" y="53" width="50" height="16" rx="5" fill="#46cfa2"/><rect x="25" y="68" width="5" height="6" rx="1.5" fill="#46cfa2"/><rect x="66" y="68" width="5" height="6" rx="1.5" fill="#46cfa2"/></g><rect x="10" y="41" width="17" height="30" rx="8.5" fill="#7cf0c8"/><rect x="69" y="41" width="17" height="30" rx="8.5" fill="#7cf0c8"/></svg>
+      CouchKit
+    </span>
+    <span class="edition-pill">Single-Screen Browser Edition</span>
+    <nav class="tabs" id="tabs" aria-label="Showcase games"></nav>
+  </div>
+  <div class="right-group">
+    <div class="hint" id="hint"></div>
+    <button type="button" class="mute-btn" id="muteBtn" aria-pressed="false">🔊 Sound</button>
+  </div>
+</div>
+<div class="stage">
+  <canvas id="game" width="1280" height="720" tabindex="0" aria-label="CouchKit 1280 by 720 game canvas"></canvas>
+  <div class="error-card" id="errorCard" role="alert">
+    <h2 id="errorTitle">Could not load demo script</h2>
+    <p id="errorBody">Check that the example script exists or run <code>swift run couchkit-preview</code> locally.</p>
+  </div>
+</div>
+<script>
+(() => {
+  'use strict';
+
+  const CATALOG = [
+    {
+      id: 'CouchPoker',
+      title: 'Card Night',
+      controls: 'Lobby: Arrows + Enter · Table: P Peek · F Fold · C/Space Call · R Raise · ↑/↓ Bet · Esc Setup',
+    },
+    {
+      id: 'Tsumiki',
+      title: 'Tsumiki',
+      controls: 'Enter Start · ←/→ Move · ↓ Soft · Space Drop · ↑/X CW · Z CCW · C Hold · F Focus',
+    },
+    {
+      id: 'CouchWords',
+      title: 'CouchWords',
+      controls: 'Lobby: Arrows + Enter · Board: Arrows Move · A–Z Place · Space Flip Dir · Backspace Undo · Enter Play',
+    },
+    {
+      id: 'CouchSudoku',
+      title: 'CouchSudoku',
+      controls: 'Lobby: Arrows + Enter · Grid: Arrows/WASD · 1–9 Digit · Shift+1–9 Note · N Notes · H Hint',
+    },
+    {
+      id: 'CouchShowcase',
+      title: 'CouchShowcase',
+      controls: '1–4 Switch Page · Arrows Navigate · Enter Trigger · Space Alt · M Jazz Loop',
+    },
+  ];
+
+  const params = new URLSearchParams(location.search);
+  const requested = params.get('game') || '';
+  const entry = CATALOG.find((g) => g.id === requested) || CATALOG[0];
+  const game = entry.id;
+  const isEmbed = params.get('embed') === '1';
+  if (isEmbed) document.body.classList.add('embed');
+  document.title = entry.title + ' — CouchKit Browser Edition';
+
+  const tabsEl = document.getElementById('tabs');
+  CATALOG.forEach((g) => {
+    const a = document.createElement('a');
+    a.href = '?game=' + encodeURIComponent(g.id);
+    a.textContent = g.title;
+    if (g.id === game) {
+      a.className = 'active';
+      a.setAttribute('aria-current', 'page');
+    }
+    tabsEl.appendChild(a);
+  });
+
+  const hintEl = document.getElementById('hint');
+  hintEl.textContent = entry.controls;
+
+  const canvas = document.getElementById('game');
+  canvas.focus();
+
+  // Keyboard modal boundaries in embedded mode (Shift+Escape closes; Tab cycles to parent modal controls).
+  window.addEventListener('keydown', (e) => {
+    if (!window.parent || window.parent === window) return;
+    if (e.key === 'Escape' && e.shiftKey) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      window.parent.postMessage({ type: 'couchkit-close-modal' }, window.location.origin);
+      return;
+    }
+    if (isEmbed && e.key === 'Tab') {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      window.parent.postMessage({ type: 'couchkit-iframe-tab', shiftKey: !!e.shiftKey }, window.location.origin);
+    }
+  }, true);
+
+  // ---- Procedural Web Audio Engine (port of CouchAudioEngine.swift) ----
+  let audioCtx = null;
+  let masterGain = null;
+  let sfxGain = null;
+  let musicGain = null;
+  let jazzBuffer = null;
+  let musicSource = null;
+  let musicPlaying = false;
+  let muted = params.get('muted') === '1';
+  let sfxVolume = 1.0;
+  let musicVolume = 0.4;
+  let duckFactor = 1.0;
+  let activeDuck = null;
+  let duckTimer = null;
+  let sfxNextTime = 0;
+  // musicRequested: playMusic was called and stopMusic wasn't (like native's loaded music buffer).
+  // wantsMusic: requested and audible, so the loop should be playing whenever audio is ready.
+  let musicRequested = false;
+  let wantsMusic = false;
+  const pendingFoley = [];
+
+  const muteBtn = document.getElementById('muteBtn');
+  function syncMuteUi() {
+    if (!muteBtn) return;
+    muteBtn.textContent = muted ? '🔇 Muted' : '🔊 Sound';
+    muteBtn.classList.toggle('muted', muted);
+    muteBtn.setAttribute('aria-pressed', muted ? 'true' : 'false');
+    muteBtn.setAttribute('aria-label', muted ? 'Unmute game audio' : 'Mute game audio');
+  }
+  syncMuteUi();
+
+  function applyAudioGains() {
+    if (sfxGain) sfxGain.gain.value = muted ? 0 : sfxVolume;
+    if (musicGain) musicGain.gain.value = muted ? 0 : musicVolume * duckFactor;
+    if (voiceSfxGain) voiceSfxGain.gain.value = muted ? 0 : sfxVolume;
+    if (voiceMusicGain) voiceMusicGain.gain.value = muted ? 0 : musicVolume * duckFactor;
+  }
+
+  // Mixed voices get their own bus pair into a zero-look-ahead soft clip (the native knee above 0.8), so
+  // stacked chords never pass full scale. Legacy queued tones, foley and the jazz loop keep direct paths.
+  let voiceSfxGain = null, voiceMusicGain = null;
+  // The shaper curve covers inputs in [-VOICE_CLIP_RANGE, VOICE_CLIP_RANGE] (64 full-volume voices);
+  // anything louder clamps to the curve's end, which is just under 1.
+  const VOICE_CLIP_RANGE = 64;
+  function voiceClipCurve(points) {
+    const curve = new Float32Array(points);
+    for (let i = 0; i < points; i++) {
+      const u = (i / (points - 1) * 2 - 1) * VOICE_CLIP_RANGE;
+      const a = Math.abs(u);
+      curve[i] = a <= 0.8 ? u : Math.sign(u) * Math.min(1, 0.8 + 0.2 * Math.tanh((a - 0.8) / 0.2));
+    }
+    return curve;
+  }
+
+  // Audio state machine. Desired: a gesture has unlocked audio and the page is visible (mute only zeroes
+  // gains and closes admission). Actual: the context state plus the latest resume()/suspend() request.
+  // reconcileAudio() runs after every trigger and every async completion. Mixed audio is ready only when
+  // desired, running and the latest request has settled; each transition into ready bumps the epoch, as
+  // does the background flush. A trusted gesture always retries resume(), even with an earlier one still
+  // pending (browsers can hold a pre-gesture resume() unresolved indefinitely).
+  let audioGestured = false;
+  let audioReady = false;
+  let audioRequest = null;       // 'resume' | 'suspend' | null: the latest request issued
+  let audioRequestSeq = 0;
+  let audioRequestPending = false; // the latest request has not settled yet
+  function audioDesired() { return audioGestured && !document.hidden; }
+  function issueAudioRequest(kind) {
+    const id = ++audioRequestSeq;
+    audioRequest = kind;
+    audioRequestPending = true;
+    const settle = () => {
+      if (id === audioRequestSeq) audioRequestPending = false;
+      reconcileAudio(false);
+    };
+    let promise;
+    try { promise = kind === 'resume' ? audioCtx.resume() : audioCtx.suspend(); } catch (_) { promise = null; }
+    Promise.resolve(promise).then(settle, settle);
+  }
+  // `trigger` is true for gestures, visibility and state changes (which may issue requests) and false for
+  // request completions, which only re-evaluate readiness so a failing request can't loop.
+  function reconcileAudio(trigger, gesture) {
+    if (!audioCtx) return;
+    const state = audioCtx.state;
+    const want = audioDesired();
+    if (trigger && state !== 'closed') {
+      const target = want ? 'resume' : 'suspend';
+      const settledAt = target === 'resume' ? state === 'running' : state !== 'running';
+      const overriding = audioRequestPending && audioRequest !== target;
+      const mismatched = !audioRequestPending && !settledAt;
+      const retry = gesture && target === 'resume' && state !== 'running';
+      if (overriding || mismatched || retry) issueAudioRequest(target);
+    }
+    const ready = want && state === 'running' && !audioRequestPending;
+    const becameReady = ready && !audioReady;
+    if (becameReady) audioEpoch++;
+    audioReady = ready;
+    if (becameReady) {
+      startWantedMusic();
+      flushPendingFoley();
+    } else if (ready && pendingFoley.length > 0) {
+      flushPendingFoley();
+    }
+  }
+  // Music requested before audio could start (no gesture yet, hidden, mid-transition) begins once ready.
+  function startWantedMusic() {
+    if (audioReady && wantsMusic && !musicPlaying && window.CouchKit) window.CouchKit.playMusic('jazz', musicVolume);
+  }
+
+  function flushPendingFoley() {
+    if (!audioCtx || !audioReady || audioCtx.state !== 'running') return;
+    if (pendingFoley.length > 0 && !muted && sfxVolume > 0.001) {
+      const now = performance.now();
+      const queued = pendingFoley.splice(0, pendingFoley.length);
+      for (let i = 0; i < queued.length; i++) {
+        if (now - queued[i].at <= 750) {
+          renderAndScheduleFoley(queued[i].key);
+        }
+      }
+    }
+  }
+
+  function unlockAudio() {
+    audioGestured = true;
+    if (!audioCtx) {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return null;
+      audioCtx = new AC();
+      masterGain = audioCtx.createGain();
+      masterGain.gain.value = 0.85;
+      masterGain.connect(audioCtx.destination);
+      sfxGain = audioCtx.createGain();
+      sfxGain.connect(masterGain);
+      musicGain = audioCtx.createGain();
+      musicGain.connect(masterGain);
+      const voicePreGain = audioCtx.createGain();
+      voicePreGain.gain.value = 1 / VOICE_CLIP_RANGE;
+      const voiceClip = audioCtx.createWaveShaper();
+      voiceClip.curve = voiceClipCurve(8193);
+      voiceClip.oversample = 'none';
+      voicePreGain.connect(voiceClip);
+      voiceClip.connect(masterGain);
+      voiceSfxGain = audioCtx.createGain();
+      voiceSfxGain.connect(voicePreGain);
+      voiceMusicGain = audioCtx.createGain();
+      voiceMusicGain.connect(voicePreGain);
+      audioCtx.onstatechange = () => reconcileAudio(true);
+      applyAudioGains();
+    }
+    reconcileAudio(true, true);
+    return audioCtx;
+  }
+
+  function setMutedState(nextMuted) {
+    muted = !!nextMuted;
+    if (!muted) unlockAudio();
+    applyAudioGains();
+    syncMuteUi();
+    if (window.parent && window.parent !== window) {
+      try {
+        window.parent.postMessage({ type: 'couchkit-mute-changed', muted }, window.location.origin);
+      } catch (_) {}
+    }
+  }
+  function toggleMute() {
+    setMutedState(!muted);
+    canvas.focus();
+  }
+  muteBtn.addEventListener('click', toggleMute);
+
+  window.addEventListener('message', (e) => {
+    if (e.origin !== window.location.origin || e.source !== window.parent) return;
+    if (!e.data || typeof e.data !== 'object') return;
+    if (e.data.type === 'couchkit-set-muted') {
+      setMutedState(!!e.data.muted);
+    } else if (e.data.type === 'couchkit-focus-canvas') {
+      canvas.focus();
+    } else if (e.data.type === 'couchkit-key' && (e.data.eventType === 'keydown' || e.data.eventType === 'keyup')) {
+      unlockAudio();
+      if (e.data.code) heldCodes[e.data.code] = e.data.eventType === 'keydown';
+      const ev = new KeyboardEvent(e.data.eventType, {
+        key: e.data.key || '',
+        code: e.data.code || '',
+        shiftKey: !!e.data.shiftKey,
+        bubbles: true,
+        cancelable: true,
+      });
+      window.dispatchEvent(ev);
+    }
+  });
+
+  window.addEventListener('pointerdown', (e) => {
+    if (e.target !== muteBtn && !tabsEl.contains(e.target)) canvas.focus();
+    unlockAudio();
+  }, { capture: true });
+  // Any of these can be the first trusted gesture a browser accepts for starting audio (iOS Safari counts
+  // touchend and pointerup, not pointerdown).
+  window.addEventListener('keydown', () => unlockAudio(), { capture: true });
+  window.addEventListener('pointerup', () => unlockAudio(), { capture: true });
+  window.addEventListener('touchstart', () => unlockAudio(), { capture: true, passive: true });
+  window.addEventListener('touchend', () => unlockAudio(), { capture: true, passive: true });
+  document.addEventListener('visibilitychange', () => {
+    if (!audioCtx) return;
+    if (document.hidden) flushVoices();
+    reconcileAudio(true);
+  });
+
+  function nextLcg(seed) {
+    return (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+  }
+  function lcgSigned(seed) {
+    return (seed | 0) / 2147483647.0;
+  }
+
+  function renderToneInto(ch, offset, sr, f0, f1, wave, n, vol, decay) {
+    if (n <= 0) return;
+    const cap = ch.length;
+    const attack = Math.max(1, Math.min(Math.floor(n / 6), Math.floor(sr * 0.006)));
+    const release = Math.max(1, Math.min(Math.floor(n / 2), Math.floor(sr * 0.035)));
+    let phase = 0;
+    const twoPi = Math.PI * 2;
+    const denom = Math.max(1, n - 1);
+    for (let i = 0; i < n; i++) {
+      const idx = offset + i;
+      if (idx >= cap) break;
+      const t = i / denom;
+      const f = f0 + (f1 - f0) * t;
+      phase += (twoPi * f) / sr;
+      if (phase > twoPi) phase -= twoPi;
+      let s;
+      if (wave === 1) s = phase < Math.PI ? 0.8 : -0.8;
+      else if (wave === 2) {
+        const u = phase / twoPi;
+        s = u < 0.5 ? 4 * u - 1 : 3 - 4 * u;
+      } else if (wave === 3) s = phase / Math.PI - 1;
+      else s = Math.sin(phase);
+      let env = 1;
+      if (i < attack) env = i / attack;
+      else if (i > n - release) env = (n - i) / release;
+      if (decay > 0) env *= Math.exp((-i / sr) * decay);
+      ch[idx] += s * env * vol;
+    }
+  }
+
+  // Mixed-voice tone: attack and release scale down together to fit the duration, so the envelope never
+  // steps and the last sample is exactly 0. Mirrors MixedVoiceSpec / VoiceMixer.renderVoice natively.
+  function renderVoiceToneInto(ch, sr, f0, f1, wave, n, vol, decay, attackMs, releaseMs) {
+    let a = Math.max(1, Math.round((Math.max(0.5, attackMs) / 1000) * sr));
+    let r = Math.max(1, Math.round((Math.max(1, releaseMs) / 1000) * sr));
+    if (a + r > n) { const k = n / (a + r); a = Math.max(1, Math.floor(a * k)); r = Math.max(1, n - a); }
+    const twoPi = Math.PI * 2, span = Math.max(1, n - 1), step = Math.exp(-decay / sr);
+    let phase = 0, dec = 1;
+    for (let i = 0; i < n; i++) {
+      phase += (twoPi * (f0 + (f1 - f0) * (i / span))) / sr;
+      if (phase > twoPi) phase -= twoPi;
+      let s;
+      if (wave === 1) s = phase < Math.PI ? 0.8 : -0.8;
+      else if (wave === 2) { const u = phase / twoPi; s = u < 0.5 ? 4 * u - 1 : 3 - 4 * u; }
+      else if (wave === 3) s = phase / Math.PI - 1;
+      else s = Math.sin(phase);
+      let env = i < a ? i / a : 1;
+      const fromEnd = n - 1 - i;
+      if (fromEnd < r) env = Math.min(env, fromEnd / r);
+      ch[i] += s * env * dec * vol;
+      dec *= step;
+    }
+  }
+  function voiceMs(v, fallback) {
+    return v != null && Number.isFinite(+v) && +v >= 0 ? Math.min(2000, +v) : fallback;
+  }
+
+  function renderNoiseInto(ch, offset, sr, n, vol, lowpassHz, highpassHz, swell, initialSeed, endAtZero) {
+    if (n <= 0) return;
+    const cap = ch.length;
+    const dt = 1 / sr;
+    let lpAlpha = 1;
+    if (lowpassHz > 20 && lowpassHz < sr * 0.45) {
+      const rc = 1 / (2 * Math.PI * lowpassHz);
+      lpAlpha = dt / (rc + dt);
+    }
+    let hpAlpha = null;
+    if (highpassHz > 20 && highpassHz < sr * 0.45) {
+      const rc = 1 / (2 * Math.PI * highpassHz);
+      hpAlpha = rc / (rc + dt);
+    }
+    const rise = Math.max(0, Math.min(0.95, swell || 0));
+    let seed = initialSeed >>> 0;
+    let lp = 0, hp = 0, prevLp = 0;
+    const onset = Math.max(1, Math.min(Math.floor(n / 4), Math.floor(0.0015 * sr)));
+    for (let i = 0; i < n; i++) {
+      const idx = offset + i;
+      if (idx >= cap) break;
+      seed = nextLcg(seed);
+      const rnd = lcgSigned(seed);
+      lp += lpAlpha * (rnd - lp);
+      let x = lp;
+      if (hpAlpha !== null) {
+        hp = hpAlpha * (hp + lp - prevLp);
+        prevLp = lp;
+        x = hp;
+      }
+      const u = i / Math.max(1, endAtZero ? n - 1 : n);
+      let env;
+      // Mixed noise only (endAtZero): a ~1.5 ms onset ramp so a default burst never clicks in.
+      if (rise > 0 && u < rise) {
+        const s = Math.sin((u / rise) * Math.PI * 0.5);
+        env = s * s;
+      } else {
+        env = Math.pow(1 - (u - rise) / (1 - rise), 1.8);
+      }
+      if (endAtZero && i < onset) env *= i / onset;
+      ch[idx] += x * env * vol;
+    }
+  }
+
+  const FOLEY_TABLE = {
+    uiTick: {
+      jitter: 0.018,
+      voices: [
+        ['tone', 980, 460, 0, 24, 0.16, 115, 0],
+        ['tone', 2240, 1720, 0, 14, 0.055, 185, 0],
+        ['noise', 9, 0.045, 6200, 1800, 0, 0],
+      ],
+    },
+    confirm: {
+      voices: [
+        ['tone', 523.25, 0, 0, 170, 0.19, 10, 0],
+        ['tone', 1046.5, 0, 2, 120, 0.06, 16, 0],
+        ['noise', 8, 0.03, 3200, 900, 0, 0],
+        ['tone', 659.26, 0, 0, 240, 0.14, 8, 55],
+        ['tone', 783.99, 0, 0, 360, 0.21, 5.5, 95],
+        ['tone', 1567.98, 0, 0, 260, 0.055, 9, 95],
+        ['tone', 1174.66, 0, 0, 280, 0.04, 7.5, 95],
+      ],
+    },
+    error: {
+      voices: [
+        ['tone', 220, 168, 2, 105, 0.26, 22, 0],
+        ['tone', 440, 310, 0, 55, 0.08, 38, 0],
+        ['noise', 24, 0.07, 1100, 240, 0, 0],
+        ['tone', 172, 124, 2, 145, 0.28, 16, 118],
+        ['tone', 344, 230, 0, 70, 0.075, 30, 118],
+        ['noise', 30, 0.06, 850, 180, 0, 118],
+      ],
+    },
+    cardSlide: {
+      jitter: 0.025,
+      voices: [
+        ['noise', 18, 0.065, 3400, 1200, 0, 0],
+        ['tone', 1100, 560, 0, 18, 0.025, 130, 0],
+        ['noise', 140, 0.12, 2600, 650, 0.42, 10],
+        ['noise', 44, 0.055, 900, 180, 0, 110],
+      ],
+    },
+    chipClink: {
+      jitter: 0.022,
+      voices: [
+        ['tone', 2420, 2380, 0, 58, 0.13, 68, 0],
+        ['tone', 3560, 3510, 0, 44, 0.095, 92, 0],
+        ['tone', 5150, 0, 0, 28, 0.055, 135, 0],
+        ['noise', 6, 0.085, 9000, 4200, 0, 0],
+        ['tone', 2610, 2570, 0, 64, 0.11, 62, 48],
+        ['tone', 3840, 3790, 0, 46, 0.08, 86, 48],
+        ['tone', 5540, 0, 0, 26, 0.045, 130, 48],
+        ['noise', 6, 0.065, 8800, 4000, 0, 48],
+      ],
+    },
+    buzzer: {
+      voices: [
+        ['tone', 196.0, 190.0, 2, 110, 0.24, 12.0, 0],
+        ['tone', 277.18, 268.0, 2, 105, 0.13, 14.0, 0],
+        ['tone', 392.0, 380.0, 0, 90, 0.07, 16.0, 0],
+        ['noise', 14, 0.06, 2000, 400, 0, 0],
+        ['tone', 146.83, 132.0, 2, 250, 0.27, 5.2, 125],
+        ['tone', 207.65, 186.0, 2, 240, 0.15, 5.8, 125],
+        ['tone', 293.66, 264.0, 3, 210, 0.065, 6.5, 125],
+        ['noise', 18, 0.06, 1700, 320, 0, 125],
+      ],
+    },
+    fanfare: {
+      duck: [0.4, 650],
+      voices: [
+        ['tone', 392.0, 0, 0, 120, 0.16, 14, 0],
+        ['tone', 783.99, 0, 2, 90, 0.05, 18, 0],
+        ['tone', 493.88, 0, 0, 120, 0.16, 14, 75],
+        ['tone', 587.33, 0, 0, 140, 0.17, 12, 150],
+        ['tone', 130.81, 0, 0, 720, 0.22, 2.2, 240],
+        ['tone', 261.63, 0, 2, 650, 0.12, 2.8, 240],
+        ['tone', 329.63, 0, 0, 640, 0.13, 2.6, 245],
+        ['tone', 493.88, 0, 0, 620, 0.12, 2.8, 252],
+        ['tone', 587.33, 0, 0, 600, 0.13, 2.8, 260],
+        ['tone', 783.99, 0, 0, 560, 0.11, 3.2, 268],
+        ['tone', 1174.66, 0, 0, 420, 0.055, 4.6, 278],
+        ['noise', 35, 0.04, 6500, 2400, 0.2, 240],
+      ],
+    },
+  };
+
+  function scheduleSamples(samples, queued) {
+    if (!audioCtx || audioCtx.state !== 'running' || muted || sfxVolume <= 0.001 || !sfxGain) return;
+    const buf = audioCtx.createBuffer(1, samples.length, audioCtx.sampleRate);
+    buf.getChannelData(0).set(samples);
+    const src = audioCtx.createBufferSource();
+    src.buffer = buf;
+    src.connect(sfxGain);
+    if (queued) {
+      const now = audioCtx.currentTime;
+      const startAt = Math.max(now, sfxNextTime);
+      sfxNextTime = Math.min(now + 1.2, startAt + buf.duration);
+      src.start(startAt);
+    } else {
+      src.start();
+    }
+  }
+
+  // Mixed voice (playTone/playNoise with options): overlaps other sounds and starts at opts.at on the
+  // audioTime() clock, mirroring CouchAudioEngine.playVoiceTone. Lead is capped at 2 s like native.
+  // Overload policy matches native: at MAX_VOICES pending-or-sounding voices, the newest is dropped.
+  const MAX_VOICES = 64;
+  const liveVoices = new Map(); // source -> { gain, music, startAt }
+  let audioEpoch = 0;
+  function voiceAdmissible(music) {
+    if (!audioCtx || !audioReady || audioCtx.state !== 'running' || muted) return false;
+    if ((music ? musicVolume : sfxVolume) <= 0.001) return false;
+    return liveVoices.size < MAX_VOICES;
+  }
+  function scheduleVoice(samples, opts) {
+    const music = opts.bus === 'music';
+    const gain = music ? voiceMusicGain : voiceSfxGain;
+    if (!gain || !voiceAdmissible(music)) return;
+    const buf = audioCtx.createBuffer(1, samples.length, audioCtx.sampleRate);
+    buf.getChannelData(0).set(samples);
+    const src = audioCtx.createBufferSource();
+    src.buffer = buf;
+    const g = audioCtx.createGain();
+    src.connect(g);
+    g.connect(gain);
+    const now = audioCtx.currentTime;
+    const at = Number.isFinite(+opts.at) && +opts.at > 0 ? Math.min(+opts.at, now + 2) : 0;
+    liveVoices.set(src, { gain: g, music, startAt: at > now ? at : now, fading: false });
+    src.onended = () => { liveVoices.delete(src); try { src.disconnect(); g.disconnect(); } catch (_) {} };
+    src.start(at > now ? at : 0);
+  }
+  // cancelVoices(bus?): 30 ms linear fade then stop for sounding voices; voices not yet started never play.
+  function cancelVoices(bus) {
+    if (!audioCtx) return;
+    const now = audioCtx.currentTime;
+    for (const [src, v] of liveVoices) {
+      if (bus === 'music' && !v.music) continue;
+      if (bus === 'sfx' && v.music) continue;
+      if (v.fading) continue; // a second cancel keeps the first fade's deadline
+      try {
+        if (v.startAt > now) { src.onended = null; src.stop(); src.disconnect(); v.gain.disconnect(); liveVoices.delete(src); continue; }
+        v.gain.gain.cancelScheduledValues(now);
+        v.gain.gain.setValueAtTime(v.gain.gain.value, now);
+        v.gain.gain.linearRampToValueAtTime(0, now + 0.03);
+        src.stop(now + 0.035);
+        v.fading = true;
+      } catch (_) {}
+    }
+  }
+  // Background pause drops every pending and sounding mixed voice and bumps the epoch, like native.
+  function flushVoices() {
+    for (const [src, v] of liveVoices) { try { src.onended = null; src.stop(); src.disconnect(); v.gain.disconnect(); } catch (_) {} }
+    liveVoices.clear();
+    audioEpoch++;
+  }
+
+  function buildJazzBuffer(sr) {
+    const bpm = 70, beatSec = 60 / bpm, bars = 8;
+    const totalFrames = Math.round(bars * 4 * beatSec * sr);
+    const ch = new Float32Array(totalFrames);
+    const midiToHz = (m) => 440 * Math.pow(2, (m - 69) / 12);
+    const chords = [
+      [62, 65, 69, 72, 76], [62, 65, 69, 71, 76], [60, 64, 67, 71, 74], [61, 64, 67, 70, 74],
+      [62, 65, 69, 72, 76], [60, 63, 68, 70, 74], [60, 64, 67, 71, 74], [59, 64, 67, 70, 73],
+    ];
+    const bassWalk = [
+      [38, 41, 45, 44], [43, 47, 50, 49], [48, 43, 45, 47], [45, 43, 41, 40],
+      [38, 45, 43, 41], [43, 41, 39, 43], [48, 47, 45, 43], [45, 40, 43, 39],
+    ];
+    const twoPi = Math.PI * 2;
+    for (let bar = 0; bar < bars; bar++) {
+      const voicing = chords[bar];
+      const hits = [[bar * 4, 3.3 * beatSec, 0.052], [bar * 4 + 2.66, 1.3 * beatSec, 0.028]];
+      for (let h = 0; h < hits.length; h++) {
+        const startSample = Math.round(hits[h][0] * beatSec * sr);
+        const len = Math.round(hits[h][1] * sr);
+        const amp = hits[h][2];
+        for (let nIdx = 0; nIdx < voicing.length; nIdx++) {
+          const f = midiToHz(voicing[nIdx]);
+          const s0 = startSample + Math.floor(nIdx * 0.014 * sr);
+          for (let i = 0; i < len; i++) {
+            const idx = (s0 + i) % totalFrames;
+            const t = i / sr;
+            const attack = Math.min(1, t / 0.025);
+            const decay = Math.exp(-t * 1.15);
+            const trem = 0.9 + 0.1 * Math.sin(twoPi * 3.4 * t);
+            const tine = 0.24 * Math.sin(twoPi * f * 2 * t) * Math.exp(-t * 5.5);
+            const body = Math.sin(twoPi * f * t) + 0.14 * Math.sin(twoPi * f * 3 * t) * Math.exp(-t * 2.8);
+            ch[idx] += (body + tine) * attack * decay * trem * amp;
+          }
+        }
+      }
+    }
+    for (let bar = 0; bar < bars; bar++) {
+      for (let b = 0; b < 4; b++) {
+        const f = midiToHz(bassWalk[bar][b]);
+        const startSample = Math.round((bar * 4 + b) * beatSec * sr);
+        const len = Math.round(beatSec * 0.96 * sr);
+        for (let i = 0; i < len; i++) {
+          const idx = (startSample + i) % totalFrames;
+          const t = i / sr;
+          const s = Math.sin(twoPi * f * t) + 0.32 * Math.sin(twoPi * f * 2 * t) * Math.exp(-t * 6);
+          ch[idx] += s * Math.min(1, t / 0.012) * Math.exp(-t * 2.8) * 0.14;
+        }
+      }
+    }
+    let seed = 0x5a179c3d >>> 0;
+    const swingHits = [[0, 0.022], [1.0, 0.018], [1.67, 0.014], [2.0, 0.02], [3.0, 0.018], [3.67, 0.014]];
+    for (let bar = 0; bar < bars; bar++) {
+      for (let s = 0; s < swingHits.length; s++) {
+        const s0 = Math.round((bar * 4 + swingHits[s][0]) * beatSec * sr);
+        const amp = swingHits[s][1];
+        const len = Math.round(0.065 * sr);
+        let prev = 0, lp = 0;
+        for (let i = 0; i < len; i++) {
+          const idx = (s0 + i) % totalFrames;
+          seed = nextLcg(seed);
+          const rnd = lcgSigned(seed);
+          const hp = rnd - prev * 0.82;
+          prev = rnd;
+          lp += 0.35 * (hp - lp);
+          ch[idx] += lp * Math.pow(1 - i / len, 2.4) * amp;
+        }
+      }
+    }
+    let warmLp = 0;
+    for (let i = 0; i < totalFrames; i++) {
+      warmLp += 0.42 * (ch[i] - warmLp);
+      ch[i] = Math.tanh(warmLp * 1.15) * 0.72;
+    }
+    const buf = audioCtx.createBuffer(1, totalFrames, sr);
+    buf.getChannelData(0).set(ch);
+    return buf;
+  }
+
+  function startDuck(factor, durationMs) {
+    const f = Number.isFinite(factor) ? Math.max(0.05, Math.min(1.0, factor)) : 0.35;
+    const dMs = Number.isFinite(durationMs) ? Math.max(50, Math.min(5000, durationMs)) : 450;
+    const d = dMs / 1000;
+    const nowSec = performance.now() / 1000;
+    let target = f;
+    if (activeDuck) {
+      const elapsed = nowSec - activeDuck.startedAt;
+      if (elapsed < activeDuck.attack + activeDuck.hold) target = Math.min(target, activeDuck.target);
+    }
+    const attack = Math.max(0.02, Math.min(0.15, d * 0.2));
+    const release = Math.max(0.03, Math.min(0.4, d * 0.35));
+    const hold = Math.max(0, d - attack - release);
+    activeDuck = { startFactor: duckFactor, target, attack, hold, release, startedAt: nowSec };
+    if (!duckTimer) {
+      duckTimer = setInterval(() => {
+        if (!activeDuck) return;
+        const t = performance.now() / 1000 - activeDuck.startedAt;
+        const smooth = (x) => { const c = Math.max(0, Math.min(1, x)); return c * c * (3 - 2 * c); };
+        if (t < activeDuck.attack) {
+          duckFactor = activeDuck.startFactor + (activeDuck.target - activeDuck.startFactor) * smooth(t / activeDuck.attack);
+        } else if (t < activeDuck.attack + activeDuck.hold) {
+          duckFactor = activeDuck.target;
+        } else {
+          const r = t - activeDuck.attack - activeDuck.hold;
+          if (r < activeDuck.release) {
+            duckFactor = activeDuck.target + (1 - activeDuck.target) * smooth(r / activeDuck.release);
+          } else {
+            duckFactor = 1;
+            activeDuck = null;
+            clearInterval(duckTimer);
+            duckTimer = null;
+          }
+        }
+        applyAudioGains();
+      }, 10);
+    }
+  }
+
+  // ---- Virtual Local Keyboard Gamepad + Browser Gamepad Merge ----
+  // Every showcase game already handles keydown/keyup directly. Exposing a connected
+  // 'Mac Keyboard' pad at index 100 gives createLobby an active ready local human seat
+  // ('START GAME' / 'START SOLO') without double-triggering keydown + pollPads.
+  // In CouchShowcase (which ignores gp.id === 'Mac Keyboard' for actions while drawing
+  // live button/axis indicators on Page 2) and CouchPoker (hold-Enter on TV buttons),
+  // we mirror held keys onto the virtual pad.
+  const heldCodes = Object.create(null);
+  window.addEventListener('keydown', (e) => { if (e && e.code) heldCodes[e.code] = true; }, true);
+  window.addEventListener('keyup', (e) => { if (e && e.code) heldCodes[e.code] = false; }, true);
+  const clearHeldCodes = () => { for (const k in heldCodes) heldCodes[k] = false; };
+  window.addEventListener('blur', clearHeldCodes);
+  canvas.addEventListener('blur', clearHeldCodes);
+
+  const origGetGamepads = navigator.getGamepads ? navigator.getGamepads.bind(navigator) : () => [];
+  function makeButton(pressed) {
+    return { pressed: !!pressed, touched: !!pressed, value: pressed ? 1 : 0 };
+  }
+  function buildVirtualKeyboardPad() {
+    const mirrorFull = game === 'CouchShowcase';
+    const mirrorSelect = mirrorFull || game === 'CouchPoker';
+    const left = mirrorFull && !!(heldCodes.ArrowLeft || heldCodes.KeyA);
+    const right = mirrorFull && !!(heldCodes.ArrowRight || heldCodes.KeyD);
+    const up = mirrorFull && !!(heldCodes.ArrowUp || heldCodes.KeyW);
+    const down = mirrorFull && !!(heldCodes.ArrowDown || heldCodes.KeyS);
+    const btns = new Array(17);
+    for (let i = 0; i < 17; i++) btns[i] = makeButton(false);
+    if (mirrorSelect && (heldCodes.Enter || heldCodes.Space || heldCodes.KeyZ)) btns[0] = makeButton(true);
+    if (mirrorFull) {
+      if (heldCodes.KeyX || heldCodes.Backspace) btns[1] = makeButton(true);
+      if (heldCodes.KeyC || heldCodes.ShiftLeft) btns[2] = makeButton(true);
+      if (heldCodes.KeyV) btns[3] = makeButton(true);
+      if (heldCodes.KeyP || heldCodes.Escape) btns[9] = makeButton(true);
+      if (up) btns[12] = makeButton(true);
+      if (down) btns[13] = makeButton(true);
+      if (left) btns[14] = makeButton(true);
+      if (right) btns[15] = makeButton(true);
+    }
+    return {
+      index: 100,
+      id: 'Mac Keyboard',
+      connected: true,
+      mapping: 'standard',
+      remote: false,
+      isMicroGamepad: false,
+      style: 'xbox',
+      timestamp: performance.now(),
+      axes: [(right ? 1 : 0) - (left ? 1 : 0), (down ? 1 : 0) - (up ? 1 : 0), 0, 0],
+      buttons: btns,
+    };
+  }
+
+  try {
+    Object.defineProperty(navigator, 'getGamepads', {
+      configurable: true,
+      writable: true,
+      value: function getGamepads() {
+        const nativePads = [];
+        try {
+          const raw = origGetGamepads() || [];
+          for (let i = 0; i < raw.length; i++) {
+            if (raw[i] && raw[i].connected) nativePads.push(raw[i]);
+          }
+        } catch (_) {}
+        // Physical controllers always come first; for lobby games, only synthesize a
+        // keyboard seat when no physical controller is connected (except CouchShowcase,
+        // which visualizes 'Mac Keyboard' on its Connected Pads page).
+        if (nativePads.length > 0 && game !== 'CouchShowcase') return nativePads;
+        return [...nativePads, buildVirtualKeyboardPad()];
+      },
+    });
+  } catch (_) {}
+
+  // ---- Helpers for QR, Pad Badges, and createLobby ----
+  const padProfileListeners = [];
+  const padMessageListeners = [];
+
+  function drawSchematicQR(ctx, text, x, y, size, darkColor, lightColor) {
+    if (!ctx || !text) return false;
+    const cells = 21;
+    const cell = size / cells;
+    ctx.save();
+    ctx.fillStyle = lightColor || '#ffffff';
+    ctx.fillRect(x, y, size, size);
+    ctx.fillStyle = darkColor || '#111111';
+    const finder = (ox, oy) => {
+      ctx.fillRect(x + ox * cell, y + oy * cell, 7 * cell, 7 * cell);
+      ctx.fillStyle = lightColor || '#ffffff';
+      ctx.fillRect(x + (ox + 1) * cell, y + (oy + 1) * cell, 5 * cell, 5 * cell);
+      ctx.fillStyle = darkColor || '#111111';
+      ctx.fillRect(x + (ox + 2) * cell, y + (oy + 2) * cell, 3 * cell, 3 * cell);
+    };
+    finder(0, 0);
+    finder(cells - 7, 0);
+    finder(0, cells - 7);
+    let h = 2166136261 >>> 0;
+    const s = String(text);
+    for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 16777619) >>> 0;
+    for (let r = 0; r < cells; r++) {
+      for (let c = 0; c < cells; c++) {
+        const inFinder = (r < 8 && c < 8) || (r < 8 && c >= cells - 8) || (r >= cells - 8 && c < 8);
+        if (inFinder) continue;
+        h = nextLcg(h);
+        if ((h >>> 24) & 1) ctx.fillRect(x + c * cell, y + r * cell, Math.ceil(cell), Math.ceil(cell));
+      }
+    }
+    ctx.restore();
+    return true;
+  }
+
+  function roundRectPath(ctx, x, y, w, h, r) {
+    const rr = Math.min(r, w / 2, h / 2);
+    ctx.beginPath();
+    ctx.moveTo(x + rr, y);
+    ctx.lineTo(x + w - rr, y);
+    ctx.arcTo(x + w, y, x + w, y + rr, rr);
+    ctx.lineTo(x + w, y + h - rr);
+    ctx.arcTo(x + w, y + h, x + w - rr, y + h, rr);
+    ctx.lineTo(x + rr, y + h);
+    ctx.arcTo(x, y + h, x, y + h - rr, rr);
+    ctx.lineTo(x, y + rr);
+    ctx.arcTo(x, y, x + rr, y, rr);
+    ctx.closePath();
+  }
+
+  function stopMusicPlayback() {
+    if (musicSource) {
+      try { musicSource.stop(); musicSource.disconnect(); } catch (_) {}
+      musicSource = null;
+    }
+    musicPlaying = false;
+  }
+
+  function renderAndScheduleFoley(key) {
+    const preset = FOLEY_TABLE[key];
+    if (!preset || !audioCtx || audioCtx.state !== 'running' || muted || sfxVolume <= 0.001) return;
+    const sr = audioCtx.sampleRate;
+    const frames = (ms) => Math.max(0, Math.floor((ms / 1000) * sr));
+    let total = 0;
+    for (let i = 0; i < preset.voices.length; i++) {
+      const v = preset.voices[i];
+      if (v[0] === 'tone') total = Math.max(total, frames(v[7]) + frames(Math.max(10, Math.min(2000, v[4]))));
+      else total = Math.max(total, frames(v[6]) + frames(Math.max(10, Math.min(1000, v[1]))));
+    }
+    if (total <= 0) return;
+    const ch = new Float32Array(total);
+    let seed = (Math.floor(performance.now() * 1000) ^ 0x12345678) >>> 0;
+    let pitchScale = 1;
+    if (preset.jitter > 0) {
+      seed = nextLcg(seed);
+      pitchScale = 1 + ((seed & 0xffff) / 32767.5 - 1) * preset.jitter;
+    }
+    for (let i = 0; i < preset.voices.length; i++) {
+      const v = preset.voices[i];
+      if (v[0] === 'tone') {
+        const f0 = Math.max(40, Math.min(8000, v[1] * pitchScale));
+        const f1 = v[2] > 0 ? Math.max(40, Math.min(8000, v[2] * pitchScale)) : f0;
+        renderToneInto(ch, frames(v[7]), sr, f0, f1, v[3], frames(Math.max(10, Math.min(2000, v[4]))), v[5], v[6]);
+      } else {
+        seed = nextLcg(seed);
+        renderNoiseInto(ch, frames(v[6]), sr, frames(Math.max(10, Math.min(1000, v[1]))), v[2], v[3], v[4], v[5], seed);
+      }
+    }
+    let peak = 0;
+    for (let i = 0; i < total; i++) {
+      const s = Math.tanh(ch[i] * 1.12) / 1.12;
+      ch[i] = s;
+      const a = Math.abs(s);
+      if (a > peak) peak = a;
+    }
+    if (peak > 0.95) {
+      const g = 0.95 / peak;
+      for (let i = 0; i < total; i++) ch[i] *= g;
+    }
+    scheduleSamples(ch);
+  }
+
+  // Preload demo selfie avatars (works both from docs /play/ and standalone fallback)
+  const demoSelfies = { ada: null, maya: null, milo: null, cleo: null };
+  const selfieReady = Promise.all(
+    ['ada', 'maya', 'milo', 'cleo'].map((key, idx) => new Promise((resolve) => {
+      const img = new Image();
+      img._id = idx + 1;
+      img.onload = () => {
+        demoSelfies[key] = img;
+        resolve();
+      };
+      img.onerror = () => resolve();
+      img.src = '../images/avatars/' + key + '.webp';
+    }))
+  );
+
+  window.CouchKit = {
+    canvas,
+    padUrl() { return ''; },
+    haptic() {},
+    setMenuExitsApp() {},
+    setPadHTML() {},
+    setPadLayout() {},
+    sendToPad() {},
+    onPadMessage(cb) { if (typeof cb === 'function') padMessageListeners.push(cb); },
+    getPadProfile() { return null; },
+    onPadProfile(cb) { if (typeof cb === 'function') padProfileListeners.push(cb); },
+    hostProfile() {
+      if (!demoSelfies.ada) return null;
+      return { name: 'Ada', color: '#f5d365', avatarImage: demoSelfies.ada };
+    },
+    submitScore() {},
+    unlockAchievement() {},
+    showGameCenter() {},
+    perf() { return null; },
+    loadFont() { return null; },
+    loadImage(dataUrl) {
+      const img = new Image();
+      img.src = String(dataUrl || '');
+      return img;
+    },
+    loadText(filename) {
+      try {
+        const xhr = new XMLHttpRequest();
+        xhr.open('GET', './' + game + '/' + filename, false);
+        xhr.send(null);
+        return xhr.status >= 200 && xhr.status < 300 ? xhr.responseText : null;
+      } catch (_) {
+        return null;
+      }
+    },
+    drawQR() {
+      // Browser single-screen mode has no native QR encoder or LAN pad server.
+      return false;
+    },
+    drawPadBadge(ctx, x, y, r, button, style) {
+      if (!ctx) return;
+      const st = String(style || 'xbox').toLowerCase();
+      const btn = String(button || 'A').toUpperCase();
+      const rad = Math.max(6, +r || 12);
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(x, y, rad, 0, Math.PI * 2);
+      if (st === 'ps') {
+        ctx.fillStyle = '#262930';
+        ctx.fill();
+        ctx.strokeStyle = 'rgba(255,255,255,0.28)';
+        ctx.lineWidth = Math.max(1, rad * 0.11);
+        ctx.stroke();
+        const k = rad * 0.45;
+        ctx.lineWidth = Math.max(1.5, rad * 0.16);
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        if (btn === 'A' || btn === 'CROSS' || btn === 'X_PS') {
+          ctx.strokeStyle = '#6da8ff';
+          ctx.beginPath(); ctx.moveTo(x - k, y - k); ctx.lineTo(x + k, y + k); ctx.moveTo(x + k, y - k); ctx.lineTo(x - k, y + k); ctx.stroke();
+        } else if (btn === 'B' || btn === 'CIRCLE') {
+          ctx.strokeStyle = '#ff6b6b';
+          ctx.beginPath(); ctx.arc(x, y, k * 1.05, 0, Math.PI * 2); ctx.stroke();
+        } else if (btn === 'X' || btn === 'SQUARE') {
+          ctx.strokeStyle = '#e58ad8';
+          ctx.strokeRect(x - k, y - k, k * 2, k * 2);
+        } else {
+          ctx.strokeStyle = '#5ee0c4';
+          ctx.beginPath(); ctx.moveTo(x, y - k * 1.05); ctx.lineTo(x + k * 1.05, y + k * 0.9); ctx.lineTo(x - k * 1.05, y + k * 0.9); ctx.closePath(); ctx.stroke();
+        }
+      } else {
+        const colors = st === 'xbox'
+          ? { A: '#3ab54a', B: '#e0483e', X: '#2d7ff9', Y: '#e8b931' }
+          : st === 'nintendo'
+          ? { A: '#e0483e', B: '#e8b931', X: '#2d7ff9', Y: '#3ab54a' }
+          : { A: '#2c2f36', B: '#2c2f36', X: '#2c2f36', Y: '#2c2f36' };
+        ctx.fillStyle = colors[btn] || '#2c2f36';
+        ctx.fill();
+        ctx.strokeStyle = 'rgba(255,255,255,0.32)';
+        ctx.lineWidth = Math.max(1, rad * 0.11);
+        ctx.stroke();
+        const glyph = st === 'siri' ? (btn === 'A' ? '●' : btn === 'X' ? '▶' : btn === 'MENU' ? '‹' : btn) : btn;
+        ctx.fillStyle = '#ffffff';
+        ctx.font = 'bold ' + Math.round(rad * 1.15) + 'px sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(glyph, x, y + 0.5);
+      }
+      ctx.restore();
+    },
+    playTone(freq, durationMs, wave, volume, endFreq, opts) {
+      const dur = Math.max(0.01, Math.min(2.0, (+durationMs || 100) / 1000));
+      const vol = Math.max(0, Math.min(1, volume !== undefined ? +volume : 0.25));
+      if (opts && typeof opts === 'object') {
+        if (!(vol > 0) || !voiceAdmissible(opts.bus === 'music')) return;
+        const sr = audioCtx.sampleRate;
+        const f0 = Math.max(40, Math.min(8000, +freq || 440));
+        const f1 = +endFreq > 0 ? Math.max(40, Math.min(8000, +endFreq)) : f0;
+        const n = Math.max(2, Math.floor(sr * dur));
+        const ch = new Float32Array(n);
+        const decay = Number.isFinite(+opts.decay) ? Math.max(0, Math.min(200, +opts.decay)) : 0;
+        const w = wave === 0 || wave === 1 || wave === 2 || wave === 3 ? wave : 0;
+        renderVoiceToneInto(ch, sr, f0, f1, w, n, vol, decay, voiceMs(opts.attack, 6), voiceMs(opts.release, 35));
+        scheduleVoice(ch, opts);
+        return;
+      }
+      if (!audioCtx || audioCtx.state !== 'running' || muted || sfxVolume <= 0.001) return;
+      if (vol <= 0) {
+        const now = audioCtx.currentTime;
+        sfxNextTime = Math.min(now + 1.2, Math.max(now, sfxNextTime) + dur);
+        return;
+      }
+      const sr = audioCtx.sampleRate;
+      const f0 = Math.max(40, Math.min(8000, +freq || 440));
+      const f1 = +endFreq > 0 ? Math.max(40, Math.min(8000, +endFreq)) : f0;
+      const n = Math.max(1, Math.floor(sr * dur));
+      const ch = new Float32Array(n);
+      renderToneInto(ch, 0, sr, f0, f1, wave | 0, n, vol, 0);
+      scheduleSamples(ch, true);
+    },
+    playNoise(durationMs, volume, cutoffHz, opts) {
+      const dur = Math.max(0.01, Math.min(1.0, (+durationMs || 80) / 1000));
+      const vol = Math.max(0, Math.min(1, volume !== undefined ? +volume : 0.2));
+      if (opts && typeof opts === 'object') {
+        if (!(vol > 0) || !voiceAdmissible(opts.bus === 'music')) return;
+        const sr = audioCtx.sampleRate;
+        const n = Math.max(2, Math.floor(sr * dur));
+        const ch = new Float32Array(n);
+        const swell = Math.min(0.95, voiceMs(opts.attack, 0) / 1000 / dur);
+        const seed = (Math.floor(performance.now() * 1000) ^ 0x12345678) >>> 0;
+        renderNoiseInto(ch, 0, sr, n, vol, Number.isFinite(+cutoffHz) ? +cutoffHz : 0, 0, swell, seed, true);
+        scheduleVoice(ch, opts);
+        return;
+      }
+      if (!audioCtx || audioCtx.state !== 'running' || muted || sfxVolume <= 0.001) return;
+      if (vol <= 0) {
+        const now = audioCtx.currentTime;
+        sfxNextTime = Math.min(now + 1.2, Math.max(now, sfxNextTime) + dur);
+        return;
+      }
+      const sr = audioCtx.sampleRate;
+      const n = Math.max(1, Math.floor(sr * dur));
+      const ch = new Float32Array(n);
+      const seed = (Math.floor(performance.now() * 1000) ^ 0x12345678) >>> 0;
+      renderNoiseInto(ch, 0, sr, n, vol, +cutoffHz || 0, 0, 0, seed);
+      scheduleSamples(ch, true);
+    },
+    playFoley(name) {
+      const key = typeof name === 'string' ? name.trim() : '';
+      const preset = FOLEY_TABLE[key];
+      if (!preset) return;
+      if (preset.duck) startDuck(preset.duck[0], preset.duck[1]);
+      if (muted || sfxVolume <= 0.001) return;
+      if (!audioCtx || !audioReady || audioCtx.state !== 'running') {
+        if (pendingFoley.length >= 4) pendingFoley.shift();
+        pendingFoley.push({ key, at: performance.now() });
+        if (audioCtx && audioDesired()) reconcileAudio(true);
+        return;
+      }
+      renderAndScheduleFoley(key);
+    },
+    audioTime() { return audioCtx && audioReady && audioCtx.state === 'running' ? audioCtx.currentTime : -1; },
+    audioEpoch() { return audioEpoch; },
+    cancelVoices(bus) { cancelVoices(bus === 'music' || bus === 'sfx' ? bus : undefined); },
+    playSound() {},
+    setSfxVolume(v) {
+      sfxVolume = Math.max(0, Math.min(1, +v || 0));
+      applyAudioGains();
+    },
+    playMusic(name, volume) {
+      if (volume !== undefined && Number.isFinite(+volume) && +volume >= 0) {
+        musicVolume = Math.max(0, Math.min(1, +volume));
+      }
+      musicRequested = true;
+      wantsMusic = musicVolume > 0.001;
+      applyAudioGains();
+      if (!wantsMusic) { stopMusicPlayback(); return; }
+      if (!audioCtx || !audioReady || audioCtx.state !== 'running' || !musicGain) {
+        if (audioCtx && audioDesired()) reconcileAudio(true);
+        return;
+      }
+      if (musicPlaying && musicSource) { applyAudioGains(); return; }
+      if (!jazzBuffer) jazzBuffer = buildJazzBuffer(audioCtx.sampleRate);
+      const src = audioCtx.createBufferSource();
+      src.buffer = jazzBuffer;
+      src.loop = true;
+      src.connect(musicGain);
+      src.start();
+      musicSource = src;
+      musicPlaying = true;
+      applyAudioGains();
+    },
+    setMusicVolume(v) {
+      musicVolume = Math.max(0, Math.min(1, +v || 0));
+      wantsMusic = musicRequested && musicVolume > 0.001;
+      applyAudioGains();
+      if (!wantsMusic) stopMusicPlayback();
+      else startWantedMusic();   // volume restored from 0 while audio is ready: resume the loop now
+    },
+    stopMusic() {
+      musicRequested = false;
+      wantsMusic = false;
+      stopMusicPlayback();
+    },
+    duckMusic(factor, durationMs) {
+      startDuck(typeof factor === 'number' ? factor : 0.35, typeof durationMs === 'number' ? durationMs : 450);
+    },
+    createLobby(opts) {
+      opts = opts || {};
+      const LOBBY_SEAT_COLORS = ['#f5d365', '#5ce1ff', '#6ef57a', '#ff7396', '#c586ff', '#ffb27a', '#7affdb', '#ff8cc1'];
+      const LOBBY_BOT_NAMES = ['Ada', 'Milo', 'Nora', 'Cleo', 'Sam', 'Jules', 'Tess', 'Leo'];
+      const title = String(opts.title == null ? 'Lobby' : opts.title);
+      const subtitle = opts.subtitle == null ? '' : String(opts.subtitle);
+      const minPlayers = Math.max(1, (opts.minPlayers | 0) || 1);
+      const maxPlayers = Math.min(16, Math.max(1, (opts.maxPlayers | 0) || 4));
+      const fillBots = opts.fillBots !== false;
+      const botNames = (Array.isArray(opts.botNames) && opts.botNames.length ? opts.botNames.slice() : LOBBY_BOT_NAMES.slice()).map(String);
+      const settingsSpec = Array.isArray(opts.settings)
+        ? opts.settings
+            .filter((s) => s && typeof s.key === 'string' && Array.isArray(s.options) && s.options.length)
+            .map((s) => ({
+              key: s.key,
+              label: String(s.label == null ? s.key : s.label),
+              options: s.options.map(String),
+              value: s.value != null && s.options.indexOf(s.value) >= 0 ? String(s.value) : String(s.options[0]),
+            }))
+        : [];
+      const ignoreMicroGamepads = !!opts.ignoreMicroGamepads;
+      const onChange = typeof opts.onChange === 'function' ? opts.onChange : null;
+      const onStart = typeof opts.onStart === 'function' ? opts.onStart : null;
+
+      const settings = Object.create(null);
+      settingsSpec.forEach((s) => { settings[s.key] = s.value; });
+
+      const seats = [];
+      for (let i = 0; i < maxPlayers; i++) {
+        seats.push({
+          index: i, kind: 'open', slot: -1, name: '',
+          color: LOBBY_SEAT_COLORS[i % LOBBY_SEAT_COLORS.length],
+          avatar: null, ready: false, remote: false,
+        });
+      }
+
+      const infoByPad = Object.create(null);
+      const padSlotOf = new Array(maxPlayers).fill(-1);
+      let isOpen = false;
+      let selIndex = settingsSpec.length;
+      let lastHitboxes = { start: null, rows: [] };
+      const canvasPointFromEvent = (e) => {
+        const rect = canvas.getBoundingClientRect();
+        if (!rect.width || !rect.height) return null;
+        return {
+          x: ((e.clientX - rect.left) / rect.width) * 1280,
+          y: ((e.clientY - rect.top) / rect.height) * 720,
+        };
+      };
+      const hitRect = (pt, r) => !!r && pt.x >= r.x && pt.x <= r.x + r.w && pt.y >= r.y && pt.y <= r.y + r.h;
+      const onLobbyPointerMove = (e) => {
+        if (destroyed || !isOpen) {
+          if (canvas.style.cursor === 'pointer') canvas.style.cursor = '';
+          return;
+        }
+        if (!lastHitboxes.start && !lastHitboxes.rows.length) return;
+        const pt = canvasPointFromEvent(e);
+        if (!pt) return;
+        const over = hitRect(pt, lastHitboxes.start) || lastHitboxes.rows.some((r) => hitRect(pt, r));
+        canvas.style.cursor = over ? 'pointer' : '';
+      };
+      const onLobbyPointerDown = (e) => {
+        if (destroyed || !isOpen) return;
+        const pt = canvasPointFromEvent(e);
+        if (!pt) return;
+        if (hitRect(pt, lastHitboxes.start)) {
+          selIndex = settingsSpec.length;
+          if (lobby.state && lobby.state.canStart) {
+            window.CouchKit.playFoley('confirm');
+            lobby.start();
+          }
+          return;
+        }
+        for (let i = 0; i < lastHitboxes.rows.length; i++) {
+          const r = lastHitboxes.rows[i];
+          if (hitRect(pt, r)) {
+            selIndex = i;
+            const dir = pt.x < r.midX ? -1 : 1;
+            lobby.cycleSetting(r.key, dir);
+            window.CouchKit.playFoley('uiTick');
+            return;
+          }
+        }
+      };
+      canvas.addEventListener('pointermove', onLobbyPointerMove);
+      canvas.addEventListener('pointerdown', onLobbyPointerDown);
+      let destroyed = false;
+
+      function humanSeats() {
+        return seats.filter((s) => s.kind === 'human');
+      }
+      function canStartNow() {
+        const humans = humanSeats();
+        if (humans.length < minPlayers) return false;
+        for (let i = 0; i < humans.length; i++) if (!humans[i].ready) return false;
+        return true;
+      }
+      function freshSnapshot() {
+        const humans = humanSeats();
+        let readyCount = 0;
+        for (let i = 0; i < humans.length; i++) if (humans[i].ready) readyCount++;
+        return {
+          open: isOpen,
+          title,
+          subtitle,
+          seats: seats.map((s) => ({
+            index: s.index, kind: s.kind, slot: s.slot, name: s.name,
+            color: s.color, avatar: s.avatar, ready: s.ready, remote: s.remote,
+          })),
+          settings: Object.assign({}, settings),
+          canStart: canStartNow(),
+          humanCount: humans.length,
+          readyCount,
+        };
+      }
+      function setStateSnapshot() { lobby.state = freshSnapshot(); }
+      function fireChange() {
+        if (!onChange) return;
+        try { onChange(lobby.state); } catch (e) { console.error(e); }
+      }
+      function syncPadAssignments(pads) {
+        const list = pads || (navigator.getGamepads ? navigator.getGamepads() : []);
+        const connected = [];
+        for (let i = 0; i < list.length; i++) {
+          const p = list[i];
+          if (!p || !p.connected) continue;
+          if (ignoreMicroGamepads && (p.isMicroGamepad || p.style === 'siri')) continue;
+          connected.push(p);
+        }
+        for (let i = 0; i < maxPlayers; i++) {
+          if (padSlotOf[i] < 0) continue;
+          if (!connected.some((c) => c.index === padSlotOf[i])) padSlotOf[i] = -1;
+        }
+        connected.sort((a, b) => (a.index | 0) - (b.index | 0));
+        for (let i = 0; i < connected.length; i++) {
+          const p = connected[i];
+          if (padSlotOf.indexOf(p.index) >= 0) continue;
+          const free = padSlotOf.indexOf(-1);
+          if (free < 0) continue;
+          padSlotOf[free] = p.index;
+          if (!infoByPad[p.index]) {
+            infoByPad[p.index] = {
+              name: p.id === 'Mac Keyboard' ? 'Ada (Keyboard)' : '',
+              color: '',
+              avatar: p.id === 'Mac Keyboard' ? demoSelfies.ada : null,
+              ready: !p.remote,
+              remote: !!p.remote,
+            };
+          }
+        }
+      }
+      function rebuildSeats() {
+        for (let i = 0; i < maxPlayers; i++) {
+          const padIdx = padSlotOf[i];
+          const seat = seats[i];
+          if (padIdx < 0) {
+            seat.kind = 'open'; seat.slot = -1; seat.name = '';
+            seat.color = LOBBY_SEAT_COLORS[i % LOBBY_SEAT_COLORS.length];
+            seat.avatar = null; seat.ready = false; seat.remote = false;
+          } else {
+            const info = infoByPad[padIdx] || {};
+            seat.kind = 'human'; seat.slot = padIdx;
+            seat.name = info.name || ('Player ' + (i + 1));
+            seat.color = info.color || LOBBY_SEAT_COLORS[i % LOBBY_SEAT_COLORS.length];
+            seat.avatar = info.avatar || null;
+            seat.ready = !!info.ready; seat.remote = !!info.remote;
+          }
+        }
+      }
+      function seatSignature() {
+        return seats.map((s) => s.kind + '|' + s.slot + '|' + s.name + '|' + (s.ready ? 1 : 0)).join(';');
+      }
+      function themed(theme, key, dflt) {
+        return theme && typeof theme[key] === 'string' && theme[key] ? theme[key] : dflt;
+      }
+      function startCtaText() {
+        const state = lobby.state;
+        const humans = state.humanCount;
+        const ready = state.readyCount;
+        const bots = fillBots ? Math.max(0, maxPlayers - humans) : 0;
+        if (humans === 0) return 'WAITING FOR PLAYERS';
+        if (humans < minPlayers) return humans + ' / ' + minPlayers + ' PLAYERS NEEDED';
+        if (ready < humans) return ready + ' / ' + humans + ' READY';
+        if (bots === 0) return humans === 1 ? 'START GAME' : 'START ' + humans + ' PLAYERS';
+        if (humans === 1) return 'START SOLO (1 + ' + bots + ' BOT' + (bots === 1 ? '' : 'S') + ')';
+        return 'START MATCH (' + humans + ' PLAYERS + ' + bots + ' BOT' + (bots === 1 ? '' : 'S') + ')';
+      }
+
+      function drawLobby(ctx, themeOpt) {
+        if (!ctx || typeof ctx.fillRect !== 'function') return;
+        const theme = themeOpt || {};
+        const bg = themed(theme, 'bg', '#0b0d12');
+        const panel = themed(theme, 'panel', '#161a24');
+        const accent = themed(theme, 'accent', '#5ce1ff');
+        const text = themed(theme, 'text', '#f2f4f8');
+        const dim = themed(theme, 'dim', 'rgba(242,244,248,0.55)');
+        const panelHi = 'rgba(255,255,255,0.06)';
+
+        ctx.save();
+        ctx.fillStyle = bg;
+        ctx.fillRect(0, 0, 1280, 720);
+
+        ctx.fillStyle = text;
+        ctx.font = '800 56px system-ui, sans-serif';
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'top';
+        ctx.fillText(title, 60, 52);
+        if (subtitle) {
+          ctx.fillStyle = dim;
+          ctx.font = '500 22px system-ui, sans-serif';
+          ctx.fillText(subtitle, 60, 124);
+        }
+
+        const leftX = 60, leftY = 180, leftW = 560;
+        ctx.fillStyle = panel;
+        roundRectPath(ctx, leftX, leftY, leftW, 230, 20);
+        ctx.fill();
+        ctx.strokeStyle = panelHi;
+        ctx.lineWidth = 1;
+        ctx.stroke();
+
+        const qrSize = 180, qrX = leftX + 25, qrY = leftY + 25;
+        ctx.fillStyle = 'rgba(255,255,255,0.05)';
+        roundRectPath(ctx, qrX - 4, qrY - 4, qrSize + 8, qrSize + 8, 14);
+        ctx.fill();
+        ctx.strokeStyle = 'rgba(255,255,255,0.12)';
+        ctx.stroke();
+        ctx.fillStyle = accent;
+        ctx.font = '800 15px system-ui, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText('BROWSER DEMO', qrX + qrSize / 2, qrY + qrSize / 2 - 14);
+        ctx.fillStyle = dim;
+        ctx.font = '600 13px system-ui, sans-serif';
+        ctx.fillText('PAD SERVER OFF', qrX + qrSize / 2, qrY + qrSize / 2 + 12);
+
+        ctx.fillStyle = text;
+        ctx.font = 'bold 20px sans-serif';
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'top';
+        ctx.fillText('SINGLE-SCREEN EDITION', qrX + qrSize + 30, qrY + 18);
+        ctx.fillStyle = accent;
+        ctx.font = 'bold 21px sans-serif';
+        ctx.fillText('KEYBOARD & PAD READY', qrX + qrSize + 30, qrY + 50);
+        ctx.fillStyle = dim;
+        ctx.font = '15.5px sans-serif';
+        ctx.fillText('Press Enter or Space to play solo.', qrX + qrSize + 30, qrY + 90);
+        ctx.fillText('Run couchkit-preview on Mac for', qrX + qrSize + 30, qrY + 116);
+        ctx.fillText('live Wi-Fi phone QR controllers.', qrX + qrSize + 30, qrY + 138);
+
+        const rosterY = leftY + 248;
+        ctx.fillStyle = dim;
+        ctx.font = 'bold 14px sans-serif';
+        ctx.textBaseline = 'top';
+        ctx.fillText('PLAYERS', leftX, rosterY);
+        const rosterTop = rosterY + 22;
+        const rowGap = maxPlayers > 4 ? 5 : 8;
+        const availH = 700 - rosterTop;
+        const rowH = maxPlayers > 4
+          ? Math.max(30, Math.min(44, Math.floor((availH - (maxPlayers - 1) * rowGap) / maxPlayers)))
+          : 44;
+        const badgeSz = Math.min(28, rowH - 10);
+        const pillH = Math.min(24, rowH - 10);
+        for (let i = 0; i < maxPlayers; i++) {
+          const seat = seats[i];
+          const y = rosterTop + i * (rowH + rowGap);
+          ctx.fillStyle = panel;
+          roundRectPath(ctx, leftX, y, leftW, rowH, 10);
+          ctx.fill();
+          const bx = leftX + 10;
+          const by = y + (rowH - badgeSz) / 2;
+          if (seat.avatar && seat.avatar.complete && seat.avatar.naturalWidth > 0) {
+            ctx.save();
+            roundRectPath(ctx, bx, by, badgeSz, badgeSz, badgeSz / 2);
+            ctx.clip();
+            ctx.drawImage(seat.avatar, bx, by, badgeSz, badgeSz);
+            ctx.restore();
+            ctx.strokeStyle = seat.color;
+            ctx.lineWidth = 1.5;
+            roundRectPath(ctx, bx, by, badgeSz, badgeSz, badgeSz / 2);
+            ctx.stroke();
+          } else {
+            ctx.fillStyle = seat.kind === 'open' ? '#2a2f3b' : seat.color;
+            roundRectPath(ctx, bx, by, badgeSz, badgeSz, 6);
+            ctx.fill();
+          }
+          ctx.fillStyle = text;
+          ctx.font = (rowH < 38 ? 'bold 16px' : 'bold 18px') + ' sans-serif';
+          ctx.textBaseline = 'middle';
+          ctx.textAlign = 'left';
+          ctx.fillText('Seat ' + (i + 1), leftX + 48, y + rowH / 2);
+          const nameText = seat.kind === 'human' ? (seat.name || ('Player ' + (i + 1)))
+            : seat.kind === 'bot' ? (seat.name || 'Bot') : 'OPEN';
+          ctx.fillStyle = seat.kind === 'open' ? dim : text;
+          const nameSz = rowH < 38 ? 15 : 18;
+          ctx.font = (seat.kind === 'open' ? 'italic ' + (nameSz - 1) + 'px' : nameSz + 'px') + ' sans-serif';
+          ctx.fillText(nameText, leftX + 144, y + rowH / 2);
+          const tag = seat.kind === 'bot' ? 'BOT' : seat.kind === 'open' ? 'OPEN' : 'LOCAL';
+          ctx.font = 'bold 11px sans-serif';
+          ctx.textAlign = 'right';
+          ctx.fillStyle = dim;
+          ctx.fillText(tag, leftX + leftW - 108, y + rowH / 2);
+          if (seat.ready && seat.kind === 'human') {
+            ctx.fillStyle = '#1f9b55';
+            roundRectPath(ctx, leftX + leftW - 88, y + (rowH - pillH) / 2, 74, pillH, pillH / 2);
+            ctx.fill();
+            ctx.fillStyle = '#ffffff';
+            ctx.font = 'bold 11px sans-serif';
+            ctx.textAlign = 'center';
+            ctx.fillText('READY', leftX + leftW - 51, y + rowH / 2);
+          }
+        }
+
+        const rightX = 680, rightY = 180, rightW = 540, rightH = 500;
+        ctx.fillStyle = panel;
+        roundRectPath(ctx, rightX, rightY, rightW, rightH, 20);
+        ctx.fill();
+        ctx.strokeStyle = panelHi;
+        ctx.stroke();
+
+        const compactSettings = settingsSpec.length > 4;
+        const settingStep = compactSettings ? 54 : 68;
+        const settingRowH = compactSettings ? 46 : 60;
+        const settingMid = settingRowH / 2;
+        let cursorY = rightY + (compactSettings ? 24 : 32);
+        const hitRows = [];
+        for (let i = 0; i < settingsSpec.length; i++) {
+          const spec = settingsSpec[i];
+          const sel = selIndex === i;
+          const value = settings[spec.key];
+          const rowX = rightX + 24, rowW = rightW - 48;
+          hitRows.push({
+            key: spec.key,
+            x: rowX - 8,
+            y: cursorY - 4,
+            w: rowW + 16,
+            h: settingRowH,
+            midX: rowX + rowW - 116,
+          });
+          if (sel) {
+            ctx.fillStyle = 'rgba(92,225,255,0.14)';
+            roundRectPath(ctx, rowX - 8, cursorY - 4, rowW + 16, settingRowH, 12);
+            ctx.fill();
+          }
+          ctx.fillStyle = text;
+          ctx.font = (compactSettings ? 'bold 19px' : 'bold 20px') + ' sans-serif';
+          ctx.textAlign = 'left';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(spec.label, rowX, cursorY + settingMid - 4);
+          ctx.fillStyle = sel ? accent : dim;
+          ctx.font = 'bold 18px sans-serif';
+          ctx.textAlign = 'center';
+          ctx.fillText('‹', rowX + rowW - 224, cursorY + settingMid - 4);
+          ctx.fillText('›', rowX + rowW - 8, cursorY + settingMid - 4);
+          ctx.fillStyle = sel ? accent : text;
+          ctx.font = (compactSettings ? 'bold 19px' : 'bold 20px') + ' sans-serif';
+          ctx.fillText(String(value), rowX + rowW - 116, cursorY + settingMid - 4);
+          cursorY += settingStep;
+        }
+
+        const btnH = compactSettings ? 78 : 92;
+        const btnY = Math.max(cursorY + 14, rightY + rightH - 44 - btnH);
+        const btnX = rightX + 24, btnW = rightW - 48;
+        lastHitboxes = { start: { x: btnX, y: btnY, w: btnW, h: btnH }, rows: hitRows };
+        const canStart = lobby.state.canStart;
+        const isStartFocused = selIndex === settingsSpec.length;
+        ctx.fillStyle = canStart ? '#1f9b55' : '#2a2f3b';
+        roundRectPath(ctx, btnX, btnY, btnW, btnH, 18);
+        ctx.fill();
+        if (isStartFocused) {
+          ctx.strokeStyle = accent;
+          ctx.lineWidth = 3;
+          roundRectPath(ctx, btnX - 2, btnY - 2, btnW + 4, btnH + 4, 20);
+          ctx.stroke();
+        }
+        ctx.fillStyle = canStart ? '#ffffff' : dim;
+        ctx.font = 'bold 26px sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(startCtaText(), btnX + btnW / 2, btnY + btnH / 2);
+
+        ctx.fillStyle = dim;
+        ctx.font = 'bold 13px sans-serif';
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'alphabetic';
+        ctx.fillText('CLICK START  ·  OR ARROWS + ENTER / SPACE', rightX + 24, rightY + rightH - 18);
+        ctx.restore();
+      }
+
+      const lobby = {
+        state: null,
+        open() {
+          if (destroyed || isOpen) return;
+          isOpen = true;
+          selIndex = settingsSpec.length;
+          syncPadAssignments();
+          rebuildSeats();
+          setStateSnapshot();
+          fireChange();
+        },
+        close() {
+          if (destroyed || !isOpen) return;
+          isOpen = false;
+          canvas.style.cursor = '';
+          setStateSnapshot();
+          fireChange();
+        },
+        start() {
+          if (destroyed) return;
+          const humans = humanSeats().map((s) => ({
+            index: s.index, kind: 'human', slot: s.slot, name: s.name,
+            color: s.color, avatar: s.avatar, ready: s.ready, remote: s.remote,
+          }));
+          const roster = humans.slice();
+          if (fillBots && roster.length < maxPlayers) {
+            const needed = maxPlayers - roster.length;
+            const openIndices = [];
+            for (let i = 0; i < maxPlayers; i++) if (seats[i].kind !== 'human') openIndices.push(i);
+            for (let i = 0; i < needed && i < openIndices.length; i++) {
+              const idx = openIndices[i];
+              roster.push({
+                index: idx, kind: 'bot', slot: -1,
+                name: botNames[i % botNames.length],
+                color: LOBBY_SEAT_COLORS[idx % LOBBY_SEAT_COLORS.length],
+                avatar: null, ready: true, remote: false,
+              });
+            }
+          }
+          roster.sort((a, b) => a.index - b.index);
+          isOpen = false;
+          canvas.style.cursor = '';
+          setStateSnapshot();
+          fireChange();
+          if (onStart) {
+            try { onStart(roster, Object.assign({}, settings)); } catch (e) { console.error(e); }
+          }
+        },
+        setSetting(key, value) {
+          const spec = settingsSpec.find((s) => s.key === key);
+          if (!spec) return;
+          const v = String(value);
+          if (spec.options.indexOf(v) < 0 || settings[key] === v) return;
+          settings[key] = v;
+          spec.value = v;
+          setStateSnapshot();
+          fireChange();
+        },
+        cycleSetting(key, dir) {
+          const spec = settingsSpec.find((s) => s.key === key);
+          if (!spec) return;
+          const cur = Math.max(0, spec.options.indexOf(settings[key]));
+          const step = (dir | 0) < 0 ? -1 : 1;
+          const n = spec.options.length;
+          this.setSetting(key, spec.options[(((cur + step) % n) + n) % n]);
+        },
+        handleInput(action) {
+          if (destroyed) return;
+          const maxIdx = settingsSpec.length;
+          if (action === 'up') {
+            if (selIndex > 0) { selIndex--; window.CouchKit.playFoley('uiTick'); }
+          } else if (action === 'down') {
+            if (selIndex < maxIdx) { selIndex++; window.CouchKit.playFoley('uiTick'); }
+          } else if (action === 'left' || action === 'right') {
+            if (selIndex < settingsSpec.length) {
+              this.cycleSetting(settingsSpec[selIndex].key, action === 'left' ? -1 : 1);
+              window.CouchKit.playFoley('uiTick');
+            }
+          } else if (action === 'select') {
+            if (selIndex === settingsSpec.length && lobby.state && lobby.state.canStart) {
+              window.CouchKit.playFoley('confirm');
+              this.start();
+            } else if (selIndex < settingsSpec.length) {
+              this.cycleSetting(settingsSpec[selIndex].key, 1);
+              window.CouchKit.playFoley('uiTick');
+            }
+          } else if (action === 'back') {
+            this.close();
+          }
+        },
+        update(pads) {
+          if (destroyed) return;
+          const before = seatSignature();
+          syncPadAssignments(pads);
+          rebuildSeats();
+          const after = seatSignature();
+          setStateSnapshot();
+          if (isOpen && before !== after) fireChange();
+        },
+        draw(ctx, theme) {
+          if (!lobby.state) setStateSnapshot();
+          drawLobby(ctx, theme);
+        },
+        destroy() {
+          destroyed = true;
+          canvas.style.cursor = '';
+          canvas.removeEventListener('pointermove', onLobbyPointerMove);
+          canvas.removeEventListener('pointerdown', onLobbyPointerDown);
+        },
+      };
+
+      syncPadAssignments();
+      rebuildSeats();
+      setStateSnapshot();
+      return lobby;
+    },
+  };
+
+  function showLoadError(msg) {
+    const card = document.getElementById('errorCard');
+    const body = document.getElementById('errorBody');
+    if (body && msg) body.textContent = msg;
+    if (card) card.classList.add('show');
+  }
+
+  function bootGameScript() {
+    const s = document.createElement('script');
+    s.src = './' + game + '/game.js';
+    s.onerror = () => showLoadError('Failed to load ./' + game + '/game.js. Run node docs/scripts/sync-web-demos.mjs or open via VitePress.');
+    document.body.appendChild(s);
+  }
+  Promise.race([selfieReady, new Promise((r) => setTimeout(r, 120))]).then(bootGameScript);
+})();
+</script>
+</body>
+</html>

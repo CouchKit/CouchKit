@@ -1,0 +1,586 @@
+#if os(macOS)
+import Foundation
+import XCTest
+@testable import CouchKit
+
+final class CouchKitHarnessCLITests: XCTestCase {
+    private struct ProcessResult {
+        let status: Int32
+        let stdout: String
+        let stderr: String
+    }
+
+    private struct CheckTSReport: Decodable {
+        let file: String
+        let ok: Bool
+        let error: String?
+    }
+
+    private struct ProbeReport: Decodable {
+        let name: String
+        let warmupFrames: Int
+        let measuredFrames: Int
+        let avgMs: Double
+        let avgTickMs: Double
+        let avgPresentMs: Double
+        let maxMs: Double
+        let budgetAvgMs: Double?
+        let budgetMaxMs: Double?
+        let passed: Bool
+        let frameHash: String
+        let snapshotPath: String?
+        let error: String?
+    }
+
+    private struct HarnessReport: Decodable {
+        let bundle: String
+        let shim: String
+        let passed: Bool
+        let exceptions: [String]
+        let probes: [ProbeReport]
+    }
+
+    private var tempDirs: [URL] = []
+
+    override func tearDownWithError() throws {
+        for dir in tempDirs {
+            try? FileManager.default.removeItem(at: dir)
+        }
+        tempDirs.removeAll()
+    }
+
+    private func makeTempDir(_ label: String = #function) throws -> URL {
+        let sanitized = label.replacingOccurrences(of: "[^A-Za-z0-9_-]", with: "_", options: .regularExpression)
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ck-harness-tests-\(sanitized)-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        tempDirs.append(dir)
+        return dir
+    }
+
+    private func productsDirectory() -> URL {
+        #if os(macOS)
+        for bundle in Bundle.allBundles where bundle.bundlePath.hasSuffix(".xctest") {
+            return bundle.bundleURL.deletingLastPathComponent()
+        }
+        #endif
+        return Bundle(for: Self.self).bundleURL.deletingLastPathComponent()
+    }
+
+    private func harnessBinaryURL() throws -> URL {
+        let url = productsDirectory().appendingPathComponent("couchkit-harness")
+        XCTAssertTrue(
+            FileManager.default.isExecutableFile(atPath: url.path),
+            "Expected built couchkit-harness binary at \(url.path)"
+        )
+        return url
+    }
+
+    private func repoRootURL() -> URL {
+        URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+    }
+
+    private func runProcess(
+        executableURL: URL,
+        arguments: [String],
+        environment: [String: String]? = nil,
+        currentDirectoryURL: URL? = nil
+    ) throws -> ProcessResult {
+        let proc = Process()
+        proc.executableURL = executableURL
+        proc.arguments = arguments
+        if let env = environment {
+            proc.environment = env
+        }
+        if let cwd = currentDirectoryURL {
+            proc.currentDirectoryURL = cwd
+        }
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
+        try proc.run()
+
+        // Drain stdout and stderr concurrently to avoid pipe buffer deadlocks.
+        var outData = Data()
+        var errData = Data()
+        let group = DispatchGroup()
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+            group.leave()
+        }
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+            group.leave()
+        }
+        proc.waitUntilExit()
+        group.wait()
+
+        return ProcessResult(
+            status: proc.terminationStatus,
+            stdout: String(decoding: outData, as: UTF8.self),
+            stderr: String(decoding: errData, as: UTF8.self)
+        )
+    }
+
+    private func runHarness(_ arguments: [String]) throws -> ProcessResult {
+        try runProcess(executableURL: harnessBinaryURL(), arguments: arguments)
+    }
+
+    private func minimalDrawingTS(busyWaitMs: Double = 0, extraBody: String = "") -> String {
+        """
+        interface FrameState {
+          tick: number;
+        }
+        const canvas = document.getElementById('game')!;
+        const ctx = canvas.getContext('2d')!;
+        const state: FrameState = { tick: 0 };
+        \(extraBody)
+        function loop(): void {
+          state.tick += 1;
+          \(busyWaitMs > 0 ? "const until = performance.now() + \(busyWaitMs); while (performance.now() < until) {}" : "")
+          ctx.fillStyle = '#1d4ed8';
+          ctx.fillRect(40, 40, 240, 140);
+          requestAnimationFrame(loop);
+        }
+        requestAnimationFrame(loop);
+        """
+    }
+
+    func testHelpAndUnknownFlagAndMissingBundleExitCodes() throws {
+        let help = try runHarness(["--help"])
+        XCTAssertEqual(help.status, 0)
+        XCTAssertTrue(help.stderr.contains("couchkit-harness --bundle"))
+        XCTAssertTrue(help.stderr.contains("--print-types"))
+
+        let shortHelp = try runHarness(["-h"])
+        XCTAssertEqual(shortHelp.status, 0)
+
+        let unknown = try runHarness(["--definitely-unknown-flag"])
+        XCTAssertEqual(unknown.status, 2)
+        XCTAssertTrue(unknown.stderr.contains("unknown option"))
+
+        let missing = try runHarness(["--bundle", "/nonexistent/couchkit-missing-game.ts"])
+        XCTAssertEqual(missing.status, 2)
+        XCTAssertTrue(missing.stderr.contains("bundle not found"))
+    }
+
+    func testPrintTypesTVPhoneAndInvalidTarget() throws {
+        let expectedTV = try XCTUnwrap(CouchKitResources.loadBundledTypes())
+        let expectedPhone = try XCTUnwrap(CouchKitResources.loadBundledPhoneTypes())
+
+        let defaultTypes = try runHarness(["--print-types"])
+        XCTAssertEqual(defaultTypes.status, 0)
+        XCTAssertEqual(defaultTypes.stdout, expectedTV)
+
+        let tvTypes = try runHarness(["--print-types", "tv"])
+        XCTAssertEqual(tvTypes.status, 0)
+        XCTAssertEqual(tvTypes.stdout, expectedTV)
+
+        let phoneTypes = try runHarness(["--print-types", "phone"])
+        XCTAssertEqual(phoneTypes.status, 0)
+        XCTAssertEqual(phoneTypes.stdout, expectedPhone)
+
+        let invalid = try runHarness(["--print-types", "gamepad-bogus"])
+        XCTAssertEqual(invalid.status, 2)
+        XCTAssertTrue(invalid.stderr.contains("unknown --print-types target"))
+    }
+
+    func testCheckTSValidInvalidAndMissingWithJSON() throws {
+        let dir = try makeTempDir()
+        let validURL = dir.appendingPathComponent("valid.ts")
+        let invalidURL = dir.appendingPathComponent("invalid.ts")
+        try "const score: number = 42;\nfunction double(n: number): number { return n * 2; }\n".write(
+            to: validURL, atomically: true, encoding: .utf8
+        )
+        try "enum Color { Red = 1, Blue = 2 }\nconst c: Color = Color.Red;\n".write(
+            to: invalidURL, atomically: true, encoding: .utf8
+        )
+
+        let okPlain = try runHarness(["--check-ts", validURL.path])
+        XCTAssertEqual(okPlain.status, 0)
+        XCTAssertTrue(okPlain.stdout.contains("check-ts"))
+
+        let okJSON = try runHarness(["--check-ts", validURL.path, "--json"])
+        XCTAssertEqual(okJSON.status, 0)
+        let okReport = try JSONDecoder().decode(CheckTSReport.self, from: Data(okJSON.stdout.utf8))
+        XCTAssertTrue(okReport.ok)
+        XCTAssertNil(okReport.error)
+
+        let failPlain = try runHarness(["--check-ts", invalidURL.path])
+        XCTAssertEqual(failPlain.status, 1)
+        XCTAssertFalse(failPlain.stderr.isEmpty)
+
+        let failJSON = try runHarness(["--check-ts", invalidURL.path, "--json"])
+        XCTAssertEqual(failJSON.status, 1)
+        let failReport = try JSONDecoder().decode(CheckTSReport.self, from: Data(failJSON.stdout.utf8))
+        XCTAssertFalse(failReport.ok)
+        XCTAssertNotNil(failReport.error)
+
+        let missingJSON = try runHarness(["--check-ts", dir.appendingPathComponent("missing.ts").path, "--json"])
+        XCTAssertEqual(missingJSON.status, 2)
+        let missingReport = try JSONDecoder().decode(CheckTSReport.self, from: Data(missingJSON.stdout.utf8))
+        XCTAssertFalse(missingReport.ok)
+        XCTAssertTrue(missingReport.error?.contains("file not found") == true)
+    }
+
+    func testStripTSStdoutOutFileAndErrorExitCode() throws {
+        let dir = try makeTempDir()
+        let validURL = dir.appendingPathComponent("valid.ts")
+        let invalidURL = dir.appendingPathComponent("invalid.ts")
+        let outURL = dir.appendingPathComponent("nested/stripped.js")
+        try "type Pair = { a: number; b: number };\nconst p: Pair = { a: 1, b: 2 };\n".write(
+            to: validURL, atomically: true, encoding: .utf8
+        )
+        try "namespace Foo { export const x = 1; }\n".write(
+            to: invalidURL, atomically: true, encoding: .utf8
+        )
+
+        let toStdout = try runHarness(["--strip-ts", validURL.path])
+        XCTAssertEqual(toStdout.status, 0)
+        XCTAssertTrue(toStdout.stdout.contains("const p"))
+        XCTAssertFalse(toStdout.stdout.contains("type Pair"))
+
+        let toFile = try runHarness(["--strip-ts", validURL.path, "--out", outURL.path])
+        XCTAssertEqual(toFile.status, 0)
+        let written = try String(contentsOf: outURL, encoding: .utf8)
+        XCTAssertEqual(written, toStdout.stdout)
+
+        let failed = try runHarness(["--strip-ts", invalidURL.path])
+        XCTAssertEqual(failed.status, 1)
+    }
+
+    func testJSONSchemaIncludesAvgTickAndPresentMsAndSnapshot() throws {
+        let dir = try makeTempDir()
+        let gameURL = dir.appendingPathComponent("game.ts")
+        let outDir = dir.appendingPathComponent("snaps")
+        try minimalDrawingTS().write(to: gameURL, atomically: true, encoding: .utf8)
+
+        let res = try runHarness([
+            "--bundle", gameURL.path,
+            "--out-dir", outDir.path,
+            "--frames", "2",
+            "--measure", "5",
+            "--budget-avg", "500",
+            "--budget-max", "500",
+            "--json",
+        ])
+        XCTAssertEqual(res.status, 0, "stderr: \(res.stderr)")
+
+        let rawJSON = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(res.stdout.utf8)) as? [String: Any]
+        )
+        let rawProbes = try XCTUnwrap(rawJSON["probes"] as? [[String: Any]])
+        XCTAssertEqual(rawProbes.count, 1)
+        XCTAssertNotNil(rawProbes[0]["avgTickMs"], "JSON probe must include avgTickMs")
+        XCTAssertNotNil(rawProbes[0]["avgPresentMs"], "JSON probe must include avgPresentMs")
+
+        let report = try JSONDecoder().decode(HarnessReport.self, from: Data(res.stdout.utf8))
+        XCTAssertTrue(report.passed)
+        XCTAssertTrue(report.exceptions.isEmpty)
+        XCTAssertEqual(report.probes.count, 1)
+        let probe = report.probes[0]
+        XCTAssertEqual(probe.name, "default")
+        XCTAssertEqual(probe.warmupFrames, 2)
+        XCTAssertEqual(probe.measuredFrames, 5)
+        XCTAssertGreaterThanOrEqual(probe.avgMs, 0)
+        XCTAssertGreaterThanOrEqual(probe.avgTickMs, 0)
+        XCTAssertGreaterThanOrEqual(probe.avgPresentMs, 0)
+        XCTAssertGreaterThanOrEqual(probe.maxMs, 0)
+        XCTAssertEqual(probe.frameHash.count, 16)
+        let snapPath = try XCTUnwrap(probe.snapshotPath)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: snapPath))
+        let pngData = try Data(contentsOf: URL(fileURLWithPath: snapPath))
+        XCTAssertTrue(pngData.starts(with: [0x89, 0x50, 0x4E, 0x47]), "Snapshot should be a valid PNG")
+    }
+
+    func testBudgetAndRuntimeAndBlankExitCodes() throws {
+        let dir = try makeTempDir()
+
+        // Budget avg failure -> exit 11
+        let slowURL = dir.appendingPathComponent("slow.ts")
+        try minimalDrawingTS(busyWaitMs: 0, extraBody: """
+            function spin(): void {
+              let x = 0;
+              for (let i = 0; i < 40000; i++) x += Math.sin(i);
+              (globalThis as any).__sink = x;
+            }
+            """)
+            .replacingOccurrences(of: "state.tick += 1;", with: "state.tick += 1; spin();")
+            .write(to: slowURL, atomically: true, encoding: .utf8)
+
+        let avgFail = try runHarness([
+            "--bundle", slowURL.path,
+            "--frames", "1",
+            "--measure", "3",
+            "--budget-avg", "0.0001",
+            "--json",
+        ])
+        XCTAssertEqual(avgFail.status, 11, "Expected exit 11 on avg budget failure, got \(avgFail.status): \(avgFail.stdout)")
+        let avgReport = try JSONDecoder().decode(HarnessReport.self, from: Data(avgFail.stdout.utf8))
+        XCTAssertFalse(avgReport.passed)
+        XCTAssertTrue(avgReport.probes.first?.error?.contains("Avg frame time") == true)
+
+        // Budget max failure (no avg budget) -> exit 12
+        let maxFail = try runHarness([
+            "--bundle", slowURL.path,
+            "--frames", "1",
+            "--measure", "3",
+            "--budget-max", "0.0001",
+            "--json",
+        ])
+        XCTAssertEqual(maxFail.status, 12, "Expected exit 12 on max budget failure, got \(maxFail.status): \(maxFail.stdout)")
+        let maxReport = try JSONDecoder().decode(HarnessReport.self, from: Data(maxFail.stdout.utf8))
+        XCTAssertFalse(maxReport.passed)
+        XCTAssertTrue(maxReport.probes.first?.error?.contains("Max frame time") == true)
+
+        // Blank frame failure -> exit 10
+        let blankURL = dir.appendingPathComponent("blank.ts")
+        try "requestAnimationFrame(function loop() { requestAnimationFrame(loop); });\n".write(
+            to: blankURL, atomically: true, encoding: .utf8
+        )
+        let blankFail = try runHarness(["--bundle", blankURL.path, "--frames", "1", "--measure", "2", "--json"])
+        XCTAssertEqual(blankFail.status, 10)
+
+        // Non-erasable TS syntax failure on --bundle -> exit 1
+        let badTSURL = dir.appendingPathComponent("bad.ts")
+        try "enum Bad { A }\n".write(to: badTSURL, atomically: true, encoding: .utf8)
+        let badTS = try runHarness(["--bundle", badTSURL.path, "--json"])
+        XCTAssertEqual(badTS.status, 1)
+        let badTSReport = try JSONDecoder().decode(HarnessReport.self, from: Data(badTS.stdout.utf8))
+        XCTAssertFalse(badTSReport.passed)
+        XCTAssertFalse(badTSReport.exceptions.isEmpty)
+    }
+
+    func testMusicUnloadAndGuardedOccupantBridgeStubs() throws {
+        let dir = try makeTempDir()
+        let gameURL = dir.appendingPathComponent("bridge.ts")
+        let probesURL = dir.appendingPathComponent("probes.json")
+
+        let gameSrc = minimalDrawingTS(extraBody: """
+            const g: any = globalThis;
+            const bridgeChecks = {
+              musicPlayDefined: typeof g.__CK_AUDIO_MUSIC_PLAY === 'function',
+              musicStopDefined: typeof g.__CK_AUDIO_MUSIC_STOP === 'function',
+              oldMusicPlayAbsent: typeof g.__CK_AUDIO_PLAY_MUSIC === 'undefined',
+              oldMusicStopAbsent: typeof g.__CK_AUDIO_STOP_MUSIC === 'undefined',
+              audioUnloadDefined: typeof g.__CK_AUDIO_UNLOAD === 'function',
+              audioUnloadAllDefined: typeof g.__CK_AUDIO_UNLOAD_ALL === 'function',
+              voiceToneDefined: typeof g.__CK_AUDIO_VOICE_TONE === 'function',
+              voiceNoiseDefined: typeof g.__CK_AUDIO_VOICE_NOISE === 'function',
+              audioTimeDefined: typeof g.__CK_AUDIO_TIME === 'function',
+              audioEpochDefined: typeof g.__CK_AUDIO_EPOCH === 'function',
+              cancelVoicesDefined: typeof g.__CK_AUDIO_CANCEL_VOICES === 'function',
+              audioTimeValue: CouchKit.audioTime(),
+              audioEpochValue: CouchKit.audioEpoch(),
+              padSendToDefined: typeof g.__CK_PAD_SEND_TO === 'function',
+              padOccupantDefined: typeof g.__CK_PAD_OCCUPANT === 'function',
+            };
+            CouchKit.playMusic('jazz', 0.4);
+            CouchKit.stopMusic();
+            CouchKit.playTone(440, 120, 0, 0.2, 0, { at: 0, attack: 6, release: 35, decay: 2, bus: 'music' });
+            CouchKit.playNoise(80, 0.1, 1200, { at: 0, attack: 10, bus: 'sfx' });
+            CouchKit.cancelVoices('music');
+            CouchKit.cancelVoices();
+            g.__CK_AUDIO_UNLOAD(['click', 'deal']);
+            g.__CK_AUDIO_UNLOAD_ALL();
+
+            const occ0 = CouchKit.padOccupant(0);
+            const occ1Before = CouchKit.padOccupant(1);
+            const occNeg = CouchKit.padOccupant(-1);
+            const send0Good = CouchKit.sendToPad(0, { hand: ['AS'] }, { occupant: occ0 });
+            const send0Wrong = CouchKit.sendToPad(0, { hand: ['AS'] }, { occupant: occ0 + 99 });
+            const send0Zero = CouchKit.sendToPad(0, { hand: ['AS'] }, { occupant: 0 });
+            const send1Disconnected = CouchKit.sendToPad(1, { hand: ['KH'] }, { occupant: 1 });
+
+            CouchKitHarness.setPadButton(1, 0, 1);
+            const occ1After = CouchKit.padOccupant(1);
+            const send1Good = CouchKit.sendToPad(1, { hand: ['KH'] }, { occupant: occ1After });
+            const send1Stale = CouchKit.sendToPad(1, { hand: ['KH'] }, { occupant: occ0 });
+
+            g.__bridgeReport = {
+              ...bridgeChecks,
+              occ0,
+              occ1Before,
+              occNeg,
+              send0Good,
+              send0Wrong,
+              send0Zero,
+              send1Disconnected,
+              occ1After,
+              send1Good,
+              send1Stale,
+            };
+            """)
+        try gameSrc.write(to: gameURL, atomically: true, encoding: .utf8)
+
+        let probesJSON = """
+        [
+          {
+            "name": "bridge-stubs",
+            "warmup": 1,
+            "measure": 2,
+            "assert": "const r = globalThis.__bridgeReport; r.musicPlayDefined && r.musicStopDefined && r.oldMusicPlayAbsent && r.oldMusicStopAbsent && r.audioUnloadDefined && r.audioUnloadAllDefined && r.voiceToneDefined && r.voiceNoiseDefined && r.audioTimeDefined && r.audioEpochDefined && r.cancelVoicesDefined && r.audioTimeValue === -1 && r.audioEpochValue === 0 && r.padSendToDefined && r.padOccupantDefined && r.occ0 > 0 && r.occ1Before === 0 && r.occNeg === 0 && r.send0Good === true && r.send0Wrong === false && r.send0Zero === false && r.send1Disconnected === false && r.occ1After > 0 && r.occ1After !== r.occ0 && r.send1Good === true && r.send1Stale === false"
+          }
+        ]
+        """
+        try probesJSON.write(to: probesURL, atomically: true, encoding: .utf8)
+
+        let res = try runHarness([
+            "--bundle", gameURL.path,
+            "--probes", probesURL.path,
+            "--json",
+        ])
+        XCTAssertEqual(res.status, 0, "stderr: \(res.stderr)\nstdout: \(res.stdout)")
+        let report = try JSONDecoder().decode(HarnessReport.self, from: Data(res.stdout.utf8))
+        XCTAssertTrue(report.passed, "Probe errors: \(report.probes.compactMap(\.error))")
+        XCTAssertTrue(report.exceptions.isEmpty)
+    }
+
+    func testScriptModeExercisesGuardedSendToPadAndBudget() throws {
+        let dir = try makeTempDir()
+        let gameURL = dir.appendingPathComponent("game.ts")
+        let scriptURL = dir.appendingPathComponent("probe.ts")
+        try minimalDrawingTS().write(to: gameURL, atomically: true, encoding: .utf8)
+
+        let probeScript = """
+        CouchKitHarness.step(2);
+        CouchKitHarness.setPadButton(2, 0, 1);
+        const occ: number = CouchKit.padOccupant(2);
+        if (occ <= 0) throw new Error('expected positive occupant for connected seat 2');
+        if (!CouchKit.sendToPad(2, { secret: 'AS' }, { occupant: occ })) {
+          throw new Error('guarded sendToPad should succeed for active occupant');
+        }
+        if (CouchKit.sendToPad(2, { secret: 'AS' }, { occupant: occ + 1 })) {
+          throw new Error('guarded sendToPad must reject mismatched occupant');
+        }
+        const ok: boolean = CouchKitHarness.budget('script-probe', 3, 500, 500);
+        if (!ok) throw new Error('budget probe unexpectedly failed');
+        """
+        try probeScript.write(to: scriptURL, atomically: true, encoding: .utf8)
+
+        let res = try runHarness([
+            "--bundle", gameURL.path,
+            "--script", scriptURL.path,
+            "--json",
+        ])
+        XCTAssertEqual(res.status, 0, "stderr: \(res.stderr)\nstdout: \(res.stdout)")
+        let report = try JSONDecoder().decode(HarnessReport.self, from: Data(res.stdout.utf8))
+        XCTAssertTrue(report.passed)
+        XCTAssertTrue(report.exceptions.isEmpty)
+        XCTAssertEqual(report.probes.map(\.name), ["script-probe"])
+    }
+
+    func testSiriFlagAndPadMetaAndAxisParityInHarness() throws {
+        let dir = try makeTempDir()
+        let gameURL = dir.appendingPathComponent("siri-game.ts")
+        let scriptURL = dir.appendingPathComponent("siri-probe.ts")
+        try minimalDrawingTS().write(to: gameURL, atomically: true, encoding: .utf8)
+
+        let probeScript = """
+        const p0 = navigator.getGamepads()[0];
+        if (!p0 || !p0.connected) throw new Error('expected connected slot 0');
+        if (!p0.isMicroGamepad || p0.style !== 'siri' || p0.index !== 0 || p0.remote !== false) {
+          throw new Error('expected --siri slot 0 metadata, got ' + JSON.stringify({
+            id: p0.id, index: p0.index, remote: p0.remote, isMicroGamepad: p0.isMicroGamepad, style: p0.style
+          }));
+        }
+
+        // Verify continuous touchpad axes alongside discrete buttons.
+        CouchKitHarness.setPadAxis(0, 0, -0.65);
+        CouchKitHarness.setPadAxis(0, 1, 0.35);
+        CouchKitHarness.setPadButton(0, 15, 1);
+        const moved = navigator.getGamepads()[0]!;
+        if (Math.abs(moved.axes[0] - (-0.65)) > 1e-6 || Math.abs(moved.axes[1] - 0.35) > 1e-6 || !moved.buttons[15].pressed) {
+          throw new Error('expected continuous axes and discrete button pulse on Siri Remote');
+        }
+
+        // Verify CouchKit.createLobby default Siri Remote support vs ignoreMicroGamepads opt-out.
+        const defaultLobby = CouchKit.createLobby({ title: 'Default', maxPlayers: 4 });
+        defaultLobby.open();
+        defaultLobby.update();
+        if (defaultLobby.state.humanCount !== 1 || !defaultLobby.state.canStart) {
+          throw new Error('default lobby must accept Siri Remote');
+        }
+        const mfiLobby = CouchKit.createLobby({ title: 'MFi Only', maxPlayers: 4, ignoreMicroGamepads: true });
+        mfiLobby.open();
+        mfiLobby.update();
+        if (mfiLobby.state.humanCount !== 0 || mfiLobby.state.canStart) {
+          throw new Error('ignoreMicroGamepads lobby must exclude Siri Remote');
+        }
+
+        // Verify dynamic setPadMeta switches slot 1 to a DualSense and unblocks MFi lobby.
+        CouchKitHarness.setPadMeta(1, { connected: true, index: 4, id: 'DualSense', remote: false, isMicroGamepad: false, style: 'ps' });
+        mfiLobby.update();
+        if (mfiLobby.state.humanCount !== 1 || mfiLobby.state.seats[0].slot !== 4) {
+          throw new Error('MFi lobby must accept DualSense after setPadMeta');
+        }
+        const ok = CouchKitHarness.budget('siri-parity', 3, 500, 500);
+        if (!ok) throw new Error('budget failed');
+        """
+        try probeScript.write(to: scriptURL, atomically: true, encoding: .utf8)
+
+        let res = try runHarness([
+            "--bundle", gameURL.path,
+            "--script", scriptURL.path,
+            "--siri",
+            "--json",
+        ])
+        XCTAssertEqual(res.status, 0, "stderr: \(res.stderr)\nstdout: \(res.stdout)")
+        let report = try JSONDecoder().decode(HarnessReport.self, from: Data(res.stdout.utf8))
+        XCTAssertTrue(report.passed, "Probe errors: \(report.probes.compactMap(\.error))")
+        XCTAssertTrue(report.exceptions.isEmpty)
+        XCTAssertEqual(report.probes.map(\.name), ["siri-parity"])
+    }
+
+    func testBundleGameScriptRemovesStaleJSOnTSFallback() throws {
+        let dir = try makeTempDir()
+        let scriptsDir = dir.appendingPathComponent("scripts", isDirectory: true)
+        let fakeBinDir = dir.appendingPathComponent("bin", isDirectory: true)
+        let outDir = dir.appendingPathComponent("out", isDirectory: true)
+        try FileManager.default.createDirectory(at: scriptsDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: fakeBinDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+
+        // Copy bundle-game-script.sh into an isolated root with no built couchkit-harness.
+        let srcScript = repoRootURL().appendingPathComponent("scripts/bundle-game-script.sh")
+        let dstScript = scriptsDir.appendingPathComponent("bundle-game-script.sh")
+        try FileManager.default.copyItem(at: srcScript, to: dstScript)
+
+        // Shadow `node` with a stub exiting 42 (Node < 22.6 without stripTypeScriptTypes)
+        // so bundle-game-script.sh deterministically exercises its raw .ts fallback branch.
+        let fakeNode = fakeBinDir.appendingPathComponent("node")
+        try "#!/bin/sh\nexit 42\n".write(to: fakeNode, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeNode.path)
+
+        let srcTS = dir.appendingPathComponent("game.ts")
+        let expectedTS = "const version: number = 2;\n"
+        try expectedTS.write(to: srcTS, atomically: true, encoding: .utf8)
+
+        let staleJS = outDir.appendingPathComponent("game.js")
+        try "const version = 1; // stale incremental artifact\n".write(
+            to: staleJS, atomically: true, encoding: .utf8
+        )
+        XCTAssertTrue(FileManager.default.fileExists(atPath: staleJS.path))
+
+        let res = try runProcess(
+            executableURL: URL(fileURLWithPath: "/bin/bash"),
+            arguments: [dstScript.path, srcTS.path, staleJS.path],
+            environment: ["PATH": "\(fakeBinDir.path):/usr/bin:/bin"]
+        )
+        XCTAssertEqual(res.status, 0, "stderr: \(res.stderr)")
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: staleJS.path),
+            "Stale game.js must be removed when falling back to raw .ts"
+        )
+        let copiedTS = outDir.appendingPathComponent("game.ts")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: copiedTS.path))
+        XCTAssertEqual(try String(contentsOf: copiedTS, encoding: .utf8), expectedTS)
+    }
+}
+#endif

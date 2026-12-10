@@ -1,0 +1,761 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 60;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		BB0000010000000000000001 /* WordsAppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000020000000000000001 /* WordsAppDelegate.swift */; };
+		BB0000010000000000000002 /* CouchKit in Frameworks */ = {isa = PBXBuildFile; productRef = BB0000090000000000000002 /* CouchKit */; };
+		BB0000010000000000000003 /* Assets-Words.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = BB0000020000000000000004 /* Assets-Words.xcassets */; };
+		CC0000010000000000000001 /* PokerAppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = CC0000020000000000000001 /* PokerAppDelegate.swift */; };
+		CC0000010000000000000002 /* CouchKit in Frameworks */ = {isa = PBXBuildFile; productRef = CC0000090000000000000002 /* CouchKit */; };
+		CC0000010000000000000003 /* Assets-Poker.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = CC0000020000000000000004 /* Assets-Poker.xcassets */; };
+		A10000010000000000000001 /* ShowcaseAppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000020000000000000001 /* ShowcaseAppDelegate.swift */; };
+		D10000010000000000000001 /* TsumikiAppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = D10000020000000000000001 /* TsumikiAppDelegate.swift */; };
+		A10000010000000000000002 /* CouchKit in Frameworks */ = {isa = PBXBuildFile; productRef = A10000090000000000000002 /* CouchKit */; };
+		D10000010000000000000002 /* CouchKit in Frameworks */ = {isa = PBXBuildFile; productRef = D10000090000000000000002 /* CouchKit */; };
+		A10000010000000000000003 /* Assets-Showcase.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A10000020000000000000004 /* Assets-Showcase.xcassets */; };
+		D10000010000000000000003 /* Assets-Tsumiki.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = D10000020000000000000004 /* Assets-Tsumiki.xcassets */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		BB0000020000000000000001 /* WordsAppDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WordsAppDelegate.swift; sourceTree = "<group>"; };
+		BB0000020000000000000002 /* Info-Words.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = "Info-Words.plist"; sourceTree = "<group>"; };
+		BB0000020000000000000003 /* CouchWords.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = CouchWords.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		BB0000020000000000000004 /* Assets-Words.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = "Assets-Words.xcassets"; sourceTree = "<group>"; };
+		CC0000020000000000000001 /* PokerAppDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PokerAppDelegate.swift; sourceTree = "<group>"; };
+		CC0000020000000000000002 /* Info-Poker.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = "Info-Poker.plist"; sourceTree = "<group>"; };
+		CC0000020000000000000003 /* CardNight.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = CardNight.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		CC0000020000000000000004 /* Assets-Poker.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = "Assets-Poker.xcassets"; sourceTree = "<group>"; };
+		A10000020000000000000001 /* ShowcaseAppDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShowcaseAppDelegate.swift; sourceTree = "<group>"; };
+		D10000020000000000000001 /* TsumikiAppDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TsumikiAppDelegate.swift; sourceTree = "<group>"; };
+		A10000020000000000000002 /* Info-Showcase.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = "Info-Showcase.plist"; sourceTree = "<group>"; };
+		D10000020000000000000002 /* Info-Tsumiki.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = "Info-Tsumiki.plist"; sourceTree = "<group>"; };
+		A10000020000000000000003 /* CouchShowcase.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = CouchShowcase.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		D10000020000000000000003 /* Tsumiki.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Tsumiki.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		A10000020000000000000004 /* Assets-Showcase.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = "Assets-Showcase.xcassets"; sourceTree = "<group>"; };
+		D10000020000000000000004 /* Assets-Tsumiki.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = "Assets-Tsumiki.xcassets"; sourceTree = "<group>"; };
+		AA0000020000000000000005 /* Shared.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Shared.xcconfig; sourceTree = "<group>"; };
+		AA0000020000000000000006 /* Local.xcconfig.example */ = {isa = PBXFileReference; lastKnownFileType = text; path = Local.xcconfig.example; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		BB0000030000000000000001 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				BB0000010000000000000002 /* CouchKit in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		CC0000030000000000000001 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				CC0000010000000000000002 /* CouchKit in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A10000030000000000000001 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A10000010000000000000002 /* CouchKit in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		D10000030000000000000001 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				D10000010000000000000002 /* CouchKit in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		AA0000040000000000000001 = {
+			isa = PBXGroup;
+			children = (
+				AA0000040000000000000004 /* Config */,
+				AA0000040000000000000002 /* Sources */,
+				BB0000020000000000000002 /* Info-Words.plist */,
+				CC0000020000000000000002 /* Info-Poker.plist */,
+				A10000020000000000000002 /* Info-Showcase.plist */,
+				D10000020000000000000002 /* Info-Tsumiki.plist */,
+				BB0000020000000000000004 /* Assets-Words.xcassets */,
+				CC0000020000000000000004 /* Assets-Poker.xcassets */,
+				A10000020000000000000004 /* Assets-Showcase.xcassets */,
+				D10000020000000000000004 /* Assets-Tsumiki.xcassets */,
+				AA0000040000000000000003 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		AA0000040000000000000004 /* Config */ = {
+			isa = PBXGroup;
+			children = (
+				AA0000020000000000000005 /* Shared.xcconfig */,
+				AA0000020000000000000006 /* Local.xcconfig.example */,
+			);
+			path = Config;
+			sourceTree = "<group>";
+		};
+		AA0000040000000000000002 /* Sources */ = {
+			isa = PBXGroup;
+			children = (
+				BB0000020000000000000001 /* WordsAppDelegate.swift */,
+				CC0000020000000000000001 /* PokerAppDelegate.swift */,
+				A10000020000000000000001 /* ShowcaseAppDelegate.swift */,
+				D10000020000000000000001 /* TsumikiAppDelegate.swift */,
+			);
+			path = Sources;
+			sourceTree = "<group>";
+		};
+		AA0000040000000000000003 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				BB0000020000000000000003 /* CouchWords.app */,
+				CC0000020000000000000003 /* CardNight.app */,
+				A10000020000000000000003 /* CouchShowcase.app */,
+				D10000020000000000000003 /* Tsumiki.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		BB0000050000000000000001 /* CouchWords */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = BB0000080000000000000002 /* Build configuration list for PBXNativeTarget "CouchWords" */;
+			buildPhases = (
+				BB0000060000000000000001 /* Sources */,
+				BB0000030000000000000001 /* Frameworks */,
+				BB0000060000000000000002 /* Resources */,
+				BB0000060000000000000003 /* Bundle CouchWords */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = CouchWords;
+			packageProductDependencies = (
+				BB0000090000000000000002 /* CouchKit */,
+			);
+			productName = CouchWords;
+			productReference = BB0000020000000000000003 /* CouchWords.app */;
+			productType = "com.apple.product-type.application";
+		};
+		CC0000050000000000000001 /* CardNight */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = CC0000080000000000000002 /* Build configuration list for PBXNativeTarget "CardNight" */;
+			buildPhases = (
+				CC0000060000000000000001 /* Sources */,
+				CC0000030000000000000001 /* Frameworks */,
+				CC0000060000000000000002 /* Resources */,
+				CC0000060000000000000003 /* Bundle CardNight */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = CardNight;
+			packageProductDependencies = (
+				CC0000090000000000000002 /* CouchKit */,
+			);
+			productName = CardNight;
+			productReference = CC0000020000000000000003 /* CardNight.app */;
+			productType = "com.apple.product-type.application";
+		};
+		A10000050000000000000001 /* CouchShowcase */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A10000080000000000000002 /* Build configuration list for PBXNativeTarget "CouchShowcase" */;
+			buildPhases = (
+				A10000060000000000000001 /* Sources */,
+				A10000030000000000000001 /* Frameworks */,
+				A10000060000000000000002 /* Resources */,
+				A10000060000000000000003 /* Bundle CouchShowcase */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = CouchShowcase;
+			packageProductDependencies = (
+				A10000090000000000000002 /* CouchKit */,
+			);
+			productName = CouchShowcase;
+			productReference = A10000020000000000000003 /* CouchShowcase.app */;
+			productType = "com.apple.product-type.application";
+		};
+		D10000050000000000000001 /* Tsumiki */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = D10000080000000000000002 /* Build configuration list for PBXNativeTarget "Tsumiki" */;
+			buildPhases = (
+				D10000060000000000000001 /* Sources */,
+				D10000030000000000000001 /* Frameworks */,
+				D10000060000000000000002 /* Resources */,
+				D10000060000000000000003 /* Bundle Tsumiki */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = Tsumiki;
+			packageProductDependencies = (
+				D10000090000000000000002 /* CouchKit */,
+			);
+			productName = Tsumiki;
+			productReference = D10000020000000000000003 /* Tsumiki.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		AA0000070000000000000001 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 1500;
+				LastUpgradeCheck = 2720;
+			};
+			buildConfigurationList = AA0000080000000000000001 /* Build configuration list for PBXProject "AppleTVPlaytest" */;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+			);
+			mainGroup = AA0000040000000000000001;
+			packageReferences = (
+				AA0000090000000000000001 /* XCLocalSwiftPackageReference ".." */,
+			);
+			productRefGroup = AA0000040000000000000003 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				BB0000050000000000000001 /* CouchWords */,
+				CC0000050000000000000001 /* CardNight */,
+				A10000050000000000000001 /* CouchShowcase */,
+				D10000050000000000000001 /* Tsumiki */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		BB0000060000000000000002 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				BB0000010000000000000003 /* Assets-Words.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		CC0000060000000000000002 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				CC0000010000000000000003 /* Assets-Poker.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A10000060000000000000002 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A10000010000000000000003 /* Assets-Showcase.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		D10000060000000000000002 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				D10000010000000000000003 /* Assets-Tsumiki.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXShellScriptBuildPhase section */
+		BB0000060000000000000003 /* Bundle CouchWords */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+			);
+			name = "Bundle CouchWords";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "set -e\nDST=\"${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}\"\nmkdir -p \"$DST\"\n\"${SRCROOT}/../scripts/bundle-game-script.sh\" \"${SRCROOT}/../Examples/CouchWords/game.ts\" \"$DST/couchwords.js\"\ncp -f \"${SRCROOT}/../Examples/CouchWords/words.txt\" \"$DST/words.txt\"\n";
+		};
+		CC0000060000000000000003 /* Bundle CardNight */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+			);
+			name = "Bundle CardNight";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "set -e\nDST=\"${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}\"\nmkdir -p \"$DST\"\n\"${SRCROOT}/../scripts/bundle-game-script.sh\" \"${SRCROOT}/../Examples/CouchPoker/game.ts\" \"$DST/couchpoker.js\"\n";
+		};
+		A10000060000000000000003 /* Bundle CouchShowcase */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+			);
+			name = "Bundle CouchShowcase";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "set -e\nDST=\"${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}\"\nmkdir -p \"$DST\"\n\"${SRCROOT}/../scripts/bundle-game-script.sh\" \"${SRCROOT}/../Examples/CouchShowcase/game.ts\" \"$DST/couchshowcase.js\"\n";
+		};
+		D10000060000000000000003 /* Bundle Tsumiki */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+			);
+			name = "Bundle Tsumiki";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "set -e\nDST=\"${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}\"\nmkdir -p \"$DST\"\n\"${SRCROOT}/../scripts/bundle-game-script.sh\" \"${SRCROOT}/../Examples/Tsumiki/game.js\" \"$DST/tsumiki.js\"\n";
+		};
+/* End PBXShellScriptBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		BB0000060000000000000001 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				BB0000010000000000000001 /* WordsAppDelegate.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		CC0000060000000000000001 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				CC0000010000000000000001 /* PokerAppDelegate.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A10000060000000000000001 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A10000010000000000000001 /* ShowcaseAppDelegate.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		D10000060000000000000001 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				D10000010000000000000001 /* TsumikiAppDelegate.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		AA00000A0000000000000001 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = AA0000020000000000000005 /* Shared.xcconfig */;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				ONLY_ACTIVE_ARCH = YES;
+				SDKROOT = appletvos;
+				STRING_CATALOG_GENERATE_SYMBOLS = YES;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+				TVOS_DEPLOYMENT_TARGET = 15.0;
+			};
+			name = Debug;
+		};
+		AA00000A0000000000000002 /* Release */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = AA0000020000000000000005 /* Shared.xcconfig */;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				SDKROOT = appletvos;
+				STRING_CATALOG_GENERATE_SYMBOLS = YES;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 5.0;
+				TVOS_DEPLOYMENT_TARGET = 15.0;
+				VALIDATE_PRODUCT = YES;
+			};
+			name = Release;
+		};
+		BB00000A0000000000000003 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = "App Icon & Top Shelf Image";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = "Info-Words.plist";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(BUNDLE_ID_PREFIX).couch-words";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "appletvos appletvsimulator";
+				SUPPORTS_MACCATALYST = NO;
+				TARGETED_DEVICE_FAMILY = 3;
+				TVOS_DEPLOYMENT_TARGET = "$(RECOMMENDED_TVOS_DEPLOYMENT_TARGET)";
+			};
+			name = Debug;
+		};
+		BB00000A0000000000000004 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = "App Icon & Top Shelf Image";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = "Info-Words.plist";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(BUNDLE_ID_PREFIX).couch-words";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "appletvos appletvsimulator";
+				SUPPORTS_MACCATALYST = NO;
+				TARGETED_DEVICE_FAMILY = 3;
+				TVOS_DEPLOYMENT_TARGET = "$(RECOMMENDED_TVOS_DEPLOYMENT_TARGET)";
+			};
+			name = Release;
+		};
+		CC00000A0000000000000003 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = "App Icon & Top Shelf Image";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = "Info-Poker.plist";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(BUNDLE_ID_PREFIX).card-night";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "appletvos appletvsimulator";
+				SUPPORTS_MACCATALYST = NO;
+				TARGETED_DEVICE_FAMILY = 3;
+				TVOS_DEPLOYMENT_TARGET = "$(RECOMMENDED_TVOS_DEPLOYMENT_TARGET)";
+			};
+			name = Debug;
+		};
+		CC00000A0000000000000004 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = "App Icon & Top Shelf Image";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = "Info-Poker.plist";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(BUNDLE_ID_PREFIX).card-night";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "appletvos appletvsimulator";
+				SUPPORTS_MACCATALYST = NO;
+				TARGETED_DEVICE_FAMILY = 3;
+				TVOS_DEPLOYMENT_TARGET = "$(RECOMMENDED_TVOS_DEPLOYMENT_TARGET)";
+			};
+			name = Release;
+		};
+		A100000A0000000000000003 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = "App Icon & Top Shelf Image";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = "Info-Showcase.plist";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(BUNDLE_ID_PREFIX).couch-showcase";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "appletvos appletvsimulator";
+				SUPPORTS_MACCATALYST = NO;
+				TARGETED_DEVICE_FAMILY = 3;
+				TVOS_DEPLOYMENT_TARGET = "$(RECOMMENDED_TVOS_DEPLOYMENT_TARGET)";
+			};
+			name = Debug;
+		};
+		D100000A0000000000000003 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = "App Icon & Top Shelf Image";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = "Info-Tsumiki.plist";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(BUNDLE_ID_PREFIX).tsumiki";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "appletvos appletvsimulator";
+				SUPPORTS_MACCATALYST = NO;
+				TARGETED_DEVICE_FAMILY = 3;
+				TVOS_DEPLOYMENT_TARGET = "$(RECOMMENDED_TVOS_DEPLOYMENT_TARGET)";
+			};
+			name = Debug;
+		};
+		A100000A0000000000000004 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = "App Icon & Top Shelf Image";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = "Info-Showcase.plist";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(BUNDLE_ID_PREFIX).couch-showcase";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "appletvos appletvsimulator";
+				SUPPORTS_MACCATALYST = NO;
+				TARGETED_DEVICE_FAMILY = 3;
+				TVOS_DEPLOYMENT_TARGET = "$(RECOMMENDED_TVOS_DEPLOYMENT_TARGET)";
+			};
+			name = Release;
+		};
+		D100000A0000000000000004 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = "App Icon & Top Shelf Image";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = "Info-Tsumiki.plist";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(BUNDLE_ID_PREFIX).tsumiki";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "appletvos appletvsimulator";
+				SUPPORTS_MACCATALYST = NO;
+				TARGETED_DEVICE_FAMILY = 3;
+				TVOS_DEPLOYMENT_TARGET = "$(RECOMMENDED_TVOS_DEPLOYMENT_TARGET)";
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		AA0000080000000000000001 /* Build configuration list for PBXProject "AppleTVPlaytest" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				AA00000A0000000000000001 /* Debug */,
+				AA00000A0000000000000002 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		BB0000080000000000000002 /* Build configuration list for PBXNativeTarget "CouchWords" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				BB00000A0000000000000003 /* Debug */,
+				BB00000A0000000000000004 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		CC0000080000000000000002 /* Build configuration list for PBXNativeTarget "CardNight" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				CC00000A0000000000000003 /* Debug */,
+				CC00000A0000000000000004 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		A10000080000000000000002 /* Build configuration list for PBXNativeTarget "CouchShowcase" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				A100000A0000000000000003 /* Debug */,
+				A100000A0000000000000004 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		D10000080000000000000002 /* Build configuration list for PBXNativeTarget "Tsumiki" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				D100000A0000000000000003 /* Debug */,
+				D100000A0000000000000004 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+
+/* Begin XCLocalSwiftPackageReference section */
+		AA0000090000000000000001 /* XCLocalSwiftPackageReference ".." */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = ..;
+		};
+/* End XCLocalSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		BB0000090000000000000002 /* CouchKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = AA0000090000000000000001 /* XCLocalSwiftPackageReference ".." */;
+			productName = CouchKit;
+		};
+		CC0000090000000000000002 /* CouchKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = AA0000090000000000000001 /* XCLocalSwiftPackageReference ".." */;
+			productName = CouchKit;
+		};
+		A10000090000000000000002 /* CouchKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = AA0000090000000000000001 /* XCLocalSwiftPackageReference ".." */;
+			productName = CouchKit;
+		};
+		D10000090000000000000002 /* CouchKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = AA0000090000000000000001 /* XCLocalSwiftPackageReference ".." */;
+			productName = CouchKit;
+		};
+/* End XCSwiftPackageProductDependency section */
+	};
+	rootObject = AA0000070000000000000001 /* Project object */;
+}

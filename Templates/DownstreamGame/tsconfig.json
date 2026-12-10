@@ -1,0 +1,16 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": ["ES2022", "DOM"],
+    "strict": true,
+    "noEmit": true,
+    "erasableSyntaxOnly": true,
+    "allowJs": true,
+    "checkJs": true
+  },
+  "include": [
+    "game.ts",
+    "game.js",
+    "Packages/CouchKit/Sources/CouchKit/Resources/couchkit.d.ts"
+  ]
+}

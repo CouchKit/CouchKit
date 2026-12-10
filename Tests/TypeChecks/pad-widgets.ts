@@ -1,0 +1,56 @@
+/// <reference path="../../Sources/CouchKit/Resources/couchkit.d.ts" />
+
+// Static type-check fixture verifying CouchPad widget declarations match runtime contracts.
+const _padLayoutCheck = {
+  orientation: 'landscape',
+  left: {
+    type: 'joystick',
+    axis: 'left',
+    deadzone: 0.2,
+    shoulder: {
+      id: 'dash',
+      label: 'DASH',
+      sublabel: 'L1',
+      color: 'gold',
+      action: 'dash',
+      payload: { boost: true },
+      haptic: false,
+      disabled: false,
+      holdMs: 200,
+    },
+  },
+  center: {
+    type: 'buzzer',
+    label: 'BUZZ',
+    sublabel: 'HOLD TO LOCK',
+    color: 'red',
+    action: 'buzz',
+    payload: { team: 'red' },
+    haptic: false,
+    disabled: false,
+    holdMs: 300,
+    lockoutMs: 1500,
+  },
+  right: {
+    type: 'joystick',
+    axis: 'right',
+    shoulder: { label: 'R1', bit: 5 },
+  },
+} satisfies CouchPadLayoutSpec;
+
+const _buzzerDefaultsCheck: CouchPadBuzzerWidget = {
+  type: 'buzzer',
+  haptic: 'heavy',
+};
+
+const _buttonHapticVariants: CouchPadButtonItem[] = [
+  { label: 'MUTE', action: 'a', haptic: false },
+  { label: 'KIND', action: 'b', haptic: 'medium' },
+  { label: 'MS', bit: 0, haptic: 20 },
+];
+
+void _padLayoutCheck;
+void _buzzerDefaultsCheck;
+void _buttonHapticVariants;
+
+export {};

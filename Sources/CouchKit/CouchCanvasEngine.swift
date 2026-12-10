@@ -1,0 +1,516 @@
+import Foundation
+import CoreGraphics
+import CoreText
+import ImageIO
+#if os(macOS)
+import AppKit
+#else
+import UIKit
+#endif
+
+enum CanvasPatternRepetition: Int {
+    case repeatBoth = 0
+    case repeatX = 1
+    case repeatY = 2
+    case noRepeat = 3
+}
+
+final class CanvasPattern {
+    let image: CGImage
+    let repetition: CanvasPatternRepetition
+    // Pattern-local transform (DOMMatrix 2D) applied on top of the pattern's own user-space flip. Identity by
+    // default; `setTransform(matrix)` on the JS side updates it without touching the context CTM.
+    var transform: CGAffineTransform
+
+    init(image: CGImage, repetition: CanvasPatternRepetition, transform: CGAffineTransform = .identity) {
+        self.image = image
+        self.repetition = repetition
+        self.transform = transform
+    }
+}
+
+public final class CouchCanvasEngine {
+    var canvases: [CouchBitmapCanvas?] = [nil, nil]
+    var freeIds: [Int] = []
+    var nextId: Int = 2
+    public let mainCanvasId: Int = 1
+    let prefersIOSurface: Bool
+    var offscreenLiveCount: Int = 0
+    var offscreenPeakCount: Int = 0
+    var offscreenByteTotal: Int = 0
+    // createPattern snapshots, released by the shim's FinalizationRegistry when the CanvasPattern is collected.
+    var patterns: [Int: CanvasPattern] = [:]
+    var nextPatternId: Int = 1
+
+    public init(prefersIOSurface: Bool = true) {
+        self.prefersIOSurface = prefersIOSurface
+    }
+
+    public func metrics() -> CanvasMetrics {
+        let main = canvas(for: mainCanvasId)
+        return CanvasMetrics(
+            offscreenCount: offscreenLiveCount,
+            peakOffscreenCount: offscreenPeakCount,
+            mainCanvasBytes: main?.allocatedBytes ?? 0,
+            offscreenBytes: offscreenByteTotal,
+            usesIOSurface: main?.usesIOSurface ?? false
+        )
+    }
+
+    // Runs a mutation of the canvas at `id` and folds its allocation delta into the O(1) offscreen counters.
+    // An offscreen canvas counts as live while it owns a pixel buffer.
+    func trackingOffscreen(_ id: Int, _ mutate: () -> Void) {
+        guard id != mainCanvasId else {
+            mutate()
+            return
+        }
+        let before = canvas(for: id)?.allocatedBytes ?? 0
+        mutate()
+        let after = canvas(for: id)?.allocatedBytes ?? 0
+        offscreenByteTotal += after - before
+        if before == 0 && after > 0 {
+            offscreenLiveCount += 1
+            offscreenPeakCount = max(offscreenPeakCount, offscreenLiveCount)
+        } else if before > 0 && after == 0 {
+            offscreenLiveCount -= 1
+        }
+    }
+
+    func makeCanvas(id: Int) -> CouchBitmapCanvas {
+        let isMain = id == mainCanvasId
+        return CouchBitmapCanvas(id: id, doubleBuffered: isMain, prefersIOSurface: isMain && prefersIOSurface)
+    }
+
+    // (family, size, bold, italic) key -> resolved CTFont, so measureText and glyph-run building stay O(1) across
+    // Cache CTFont instances by (family, size, weight, italic, tabularNums) so fillText/measureText don't
+    // rebuild descriptors every call. Capped at 128 entries to keep multi-weight games at ~100% hit rate.
+    private final class LockedCache<Key: Hashable, Value>: @unchecked Sendable {
+        private let lock = NSLock()
+        private let limit: Int
+        private var storage: [Key: Value] = [:]
+
+        init(limit: Int) {
+            self.limit = limit
+        }
+
+        func get(_ key: Key) -> Value? {
+            lock.lock()
+            defer { lock.unlock() }
+            return storage[key]
+        }
+
+        func set(_ value: Value, forKey key: Key) {
+            lock.lock()
+            if storage.count >= limit { storage.removeAll(keepingCapacity: true) }
+            storage[key] = value
+            lock.unlock()
+        }
+
+        func removeAll() {
+            lock.lock()
+            storage.removeAll(keepingCapacity: true)
+            lock.unlock()
+        }
+    }
+
+    private struct FontKey: Hashable {
+        let family: String
+        let size: Double
+        let weight: Int
+        let italic: Bool
+        let tabularNums: Bool
+    }
+    private static let fontCache = LockedCache<FontKey, CTFont>(limit: 128)
+
+    /// Registers a bundled or filesystem `.ttf` / `.otf` font for the current process and returns its family name.
+    @discardableResult
+    public static func registerFont(at path: String) -> String? {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let fm = FileManager.default
+        let candidates: [URL] = [
+            URL(fileURLWithPath: trimmed),
+            Bundle.main.bundleURL.appendingPathComponent(trimmed),
+            Bundle.main.resourceURL?.appendingPathComponent(trimmed),
+            URL(fileURLWithPath: fm.currentDirectoryPath).appendingPathComponent(trimmed),
+        ].compactMap { $0 }
+        guard let url = candidates.first(where: { fm.fileExists(atPath: $0.path) }) else { return nil }
+        CTFontManagerRegisterFontsForURL(url as CFURL, .process, nil)
+        guard let descs = CTFontManagerCreateFontDescriptorsFromURL(url as CFURL) as? [CTFontDescriptor],
+              let first = descs.first,
+              let family = CTFontDescriptorCopyAttribute(first, kCTFontFamilyNameAttribute) as? String else {
+            return nil
+        }
+        fontCache.removeAll()
+        textLineCache.removeAll()
+        return family
+    }
+
+    private static func ctWeightValue(for cssWeight: Int) -> CGFloat {
+        switch cssWeight {
+        case ...150: return -0.80 // ultraLight
+        case 151...250: return -0.60 // thin
+        case 251...350: return -0.40 // light
+        case 351...450: return 0.00 // regular
+        case 451...550: return 0.23 // medium
+        case 551...650: return 0.30 // semibold
+        case 651...750: return 0.40 // bold
+        case 751...850: return 0.56 // heavy
+        default: return 0.62 // black
+        }
+    }
+
+    private static func makeSystemFont(design: String, size: CGFloat, weight: Int) -> CTFont {
+        #if os(macOS)
+        let nsWeight: NSFont.Weight
+        switch weight {
+        case ...150: nsWeight = .ultraLight
+        case 151...250: nsWeight = .thin
+        case 251...350: nsWeight = .light
+        case 351...450: nsWeight = .regular
+        case 451...550: nsWeight = .medium
+        case 551...650: nsWeight = .semibold
+        case 651...750: nsWeight = .bold
+        case 751...850: nsWeight = .heavy
+        default: nsWeight = .black
+        }
+        let sysDesign: NSFontDescriptor.SystemDesign
+        switch design {
+        case "rounded": sysDesign = .rounded
+        case "serif": sysDesign = .serif
+        case "mono": sysDesign = .monospaced
+        default: sysDesign = .default
+        }
+        let base = NSFont.systemFont(ofSize: size, weight: nsWeight)
+        if let desc = base.fontDescriptor.withDesign(sysDesign), let designed = NSFont(descriptor: desc, size: size) {
+            return designed as CTFont
+        }
+        return base as CTFont
+        #else
+        let uiWeight: UIFont.Weight
+        switch weight {
+        case ...150: uiWeight = .ultraLight
+        case 151...250: uiWeight = .thin
+        case 251...350: uiWeight = .light
+        case 351...450: uiWeight = .regular
+        case 451...550: uiWeight = .medium
+        case 551...650: uiWeight = .semibold
+        case 651...750: uiWeight = .bold
+        case 751...850: uiWeight = .heavy
+        default: uiWeight = .black
+        }
+        let sysDesign: UIFontDescriptor.SystemDesign
+        switch design {
+        case "rounded": sysDesign = .rounded
+        case "serif": sysDesign = .serif
+        case "mono": sysDesign = .monospaced
+        default: sysDesign = .default
+        }
+        let base = UIFont.systemFont(ofSize: size, weight: uiWeight)
+        if let desc = base.fontDescriptor.withDesign(sysDesign) {
+            return UIFont(descriptor: desc, size: size) as CTFont
+        }
+        return base as CTFont
+        #endif
+    }
+
+    private static func resolveBaseFont(familyList: String, size: CGFloat, weight: Int) -> CTFont {
+        let candidates = familyList
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\"'"))) }
+            .filter { !$0.isEmpty }
+        let list = candidates.isEmpty ? ["sans-serif"] : candidates
+
+        for candidate in list {
+            let lower = candidate.lowercased()
+            if lower == "ui-rounded" || lower == "sf pro rounded" || lower == "rounded" {
+                return makeSystemFont(design: "rounded", size: size, weight: weight)
+            }
+            if lower == "ui-serif" || lower == "serif" || lower == "new york" {
+                return makeSystemFont(design: "serif", size: size, weight: weight)
+            }
+            if lower == "ui-monospace" || lower == "monospace" || lower == "sf mono" {
+                return makeSystemFont(design: "mono", size: size, weight: weight)
+            }
+            if lower == "system-ui" || lower == "-apple-system" || lower == "sans-serif" || lower == "sf pro" || lower == "sf pro display" || lower == "sf pro text" {
+                return makeSystemFont(design: "default", size: size, weight: weight)
+            }
+            // Try resolving named family with requested weight traits.
+            var traits: [CFString: Any] = [kCTFontWeightTrait: ctWeightValue(for: weight)]
+            if weight >= 600 {
+                traits[kCTFontSymbolicTrait] = CTFontSymbolicTraits.traitBold.rawValue
+            }
+            let attrs: [CFString: Any] = [
+                kCTFontFamilyNameAttribute: candidate,
+                kCTFontTraitsAttribute: traits,
+            ]
+            let desc = CTFontDescriptorCreateWithAttributes(attrs as CFDictionary)
+            let matched = CTFontCreateWithFontDescriptor(desc, size, nil)
+            let matchedFamily = (CTFontCopyFamilyName(matched) as String).lowercased()
+            let matchedName = (CTFontCopyPostScriptName(matched) as String).lowercased()
+            if matchedFamily == lower || matchedName == lower || matchedFamily.contains(lower) || matchedName.contains(lower.replacingOccurrences(of: " ", with: "")) {
+                return matched
+            }
+        }
+        return makeSystemFont(design: "default", size: size, weight: weight)
+    }
+
+    private static func makeFont(family: String, size: Double, weight: Int, italic: Bool, tabularNums: Bool) -> CTFont {
+        let clampedWeight = max(100, min(900, weight))
+        let key = FontKey(family: family, size: size, weight: clampedWeight, italic: italic, tabularNums: tabularNums)
+        if let cached = fontCache.get(key) {
+            return cached
+        }
+
+        let sz = CGFloat(max(1.0, size))
+        var font = resolveBaseFont(familyList: family, size: sz, weight: clampedWeight)
+        if italic {
+            var traits = CTFontGetSymbolicTraits(font)
+            traits.insert(.traitItalic)
+            if let italicised = CTFontCreateCopyWithSymbolicTraits(font, sz, nil, traits, .traitItalic) {
+                font = italicised
+            } else {
+                var slant = CGAffineTransform(a: 1, b: 0, c: CGFloat(tan(0.2)), d: 1, tx: 0, ty: 0)
+                font = CTFontCreateCopyWithAttributes(font, sz, &slant, nil)
+            }
+        }
+        if tabularNums {
+            let desc = CTFontCopyFontDescriptor(font)
+            let tabDesc = CTFontDescriptorCreateCopyWithFeature(
+                desc,
+                NSNumber(value: kNumberSpacingType),
+                NSNumber(value: kMonospacedNumbersSelector)
+            )
+            font = CTFontCreateWithFontDescriptor(tabDesc, sz, nil)
+        }
+
+        fontCache.set(font, forKey: key)
+        return font
+    }
+
+    // Shaped lines keyed by everything that affects them, so a HUD redrawing the same strings each frame skips
+    // CoreText shaping. Cleared wholesale when full; steady-state HUDs reuse a few dozen entries.
+    private struct TextLineKey: Hashable {
+        let text: String
+        let font: FontKey
+        let rgba: UInt32
+        let letterSpacing: Double
+    }
+    private static let textLineCache = LockedCache<TextLineKey, CTLine>(limit: 512)
+
+    static func makeTextLine(_ text: String, state: CouchBitmapCanvas.GState, isStroke: Bool) -> CTLine {
+        let ri = isStroke ? state.strokeR : state.fillR, gi = isStroke ? state.strokeG : state.fillG
+        let bi = isStroke ? state.strokeB : state.fillB, ai = isStroke ? state.strokeA : state.fillA
+        let key = TextLineKey(
+            text: text,
+            font: FontKey(family: state.fontFamily, size: state.fontSize, weight: state.fontWeight,
+                          italic: state.fontItalic, tabularNums: state.tabularNums),
+            rgba: UInt32(ri & 0xFF) | UInt32(gi & 0xFF) << 8 | UInt32(bi & 0xFF) << 16 | UInt32(ai & 0xFF) << 24,
+            letterSpacing: state.letterSpacing)
+        if let cached = textLineCache.get(key) { return cached }
+        let line = shapeTextLine(text, state: state, isStroke: isStroke)
+        textLineCache.set(line, forKey: key)
+        return line
+    }
+
+    private static func shapeTextLine(_ text: String, state: CouchBitmapCanvas.GState, isStroke: Bool) -> CTLine {
+        let font = makeFont(family: state.fontFamily, size: state.fontSize, weight: state.fontWeight, italic: state.fontItalic, tabularNums: state.tabularNums)
+        let r = CGFloat(isStroke ? state.strokeR : state.fillR) / 255.0
+        let g = CGFloat(isStroke ? state.strokeG : state.fillG) / 255.0
+        let b = CGFloat(isStroke ? state.strokeB : state.fillB) / 255.0
+        let a = CGFloat(isStroke ? state.strokeA : state.fillA) / 255.0
+        let color = CGColor(colorSpace: CouchBitmapCanvas.colorSpace, components: [r, g, b, a])!
+        var attrs: [CFString: Any] = [
+            kCTFontAttributeName: font,
+            kCTForegroundColorAttributeName: color,
+        ]
+        // kCTKernAttributeName is tracking-like: the glue between each pair of glyphs. It's the only knob CoreText
+        // offers for extra inter-glyph space and it's what measureText and CTLineDraw both honor, so rendered
+        // width and `TextMetrics.width` stay in lockstep across every text path.
+        if state.letterSpacing != 0 {
+            attrs[kCTKernAttributeName] = state.letterSpacing
+        }
+        let attrStr = CFAttributedStringCreate(kCFAllocatorDefault, text as CFString, attrs as CFDictionary)!
+        return CTLineCreateWithAttributedString(attrStr)
+    }
+
+    // stops: [offset, r, g, b, a]* (0-255 color components). Stops are stably sorted by offset; a single stop
+    // paints solid and no stops paint transparent black, matching Canvas2D.
+    static func makeGradient(stops: [Double]) -> CGGradient {
+        var entries: [(offset: Double, rgba: [CGFloat], order: Int)] = []
+        let count = stops.count / 5
+        entries.reserveCapacity(max(2, count))
+        for i in 0..<count {
+            let base = i * 5
+            let rgba = (1...4).map { CGFloat(max(0, min(255, stops[base + $0]))) / 255.0 }
+            entries.append((max(0, min(1, stops[base])), rgba, i))
+        }
+        entries.sort { $0.offset != $1.offset ? $0.offset < $1.offset : $0.order < $1.order }
+        if entries.isEmpty {
+            entries = [(0, [0, 0, 0, 0], 0), (1, [0, 0, 0, 0], 1)]
+        } else if entries.count == 1 {
+            entries = [(0, entries[0].rgba, 0), (1, entries[0].rgba, 1)]
+        }
+        let comps = entries.flatMap { $0.rgba }
+        let locs = entries.map { CGFloat($0.offset) }
+        return CGGradient(colorSpace: CouchBitmapCanvas.colorSpace, colorComponents: comps, locations: locs, count: entries.count)!
+    }
+
+    @inline(__always)
+    func canvas(for id: Int) -> CouchBitmapCanvas? {
+        guard id >= 0 && id < canvases.count else { return nil }
+        return canvases[id]
+    }
+
+    func setCanvas(_ cv: CouchBitmapCanvas?, for id: Int) {
+        guard id >= 0 else { return }
+        if cv == nil {
+            if id < canvases.count { canvases[id] = nil }
+            return
+        }
+        if id >= canvases.count {
+            canvases.append(contentsOf: repeatElement(nil, count: id - canvases.count + 1))
+        }
+        canvases[id] = cv
+    }
+
+    public func mainImage() -> CGImage? {
+        return canvas(for: mainCanvasId)?.snapshotImage()
+    }
+
+    public func presentMainImage() -> CGImage? {
+        return canvas(for: mainCanvasId)?.presentImage()
+    }
+
+    /// Overlay presentation for a render surface that composites the main canvas itself (see
+    /// `CouchRenderSurface.compositesOverlay`). Calls `body` once with the main canvas's pixels and returns
+    /// whether it consumed them (false: present the canvas as a layer this frame); nil, without calling it,
+    /// when there is no main canvas yet.
+    @discardableResult
+    public func withMainOverlayFrame(preferSurface: Bool = false, _ body: (CouchOverlayFrame) -> Bool) -> Bool? {
+        guard let cv = canvas(for: mainCanvasId), cv.width > 0, cv.height > 0 else { return nil }
+        return cv.withOverlayFrame(preferSurface: preferSurface, body)
+    }
+
+    // Returns an IOSurface (zero-copy CALayer.contents) when the main canvas is IOSurface-backed, else a CGImage;
+    // nil when nothing changed since the previous presentation.
+    public func presentMainDrawable() -> Any? {
+        return canvas(for: mainCanvasId)?.presentDrawable()
+    }
+
+    static func drawImageSlow(dst: CouchBitmapCanvas, src: CouchBitmapCanvas, baseImg: CGImage,
+                              sx: Double, sy: Double, sw: Double, sh: Double,
+                              dx: Double, dy: Double, dw: Double, dh: Double) {
+        guard let c = dst.ctx else { return }
+        var cSx = sx, cSy = sy, cSw = sw, cSh = sh
+        var cDx = dx, cDy = dy, cDw = dw, cDh = dh
+        // Pre-clip scaled drawImage source rect against visible destination canvas bounds to avoid off-screen
+        // resampling. Skipped with shadows, whose offset can bring clipped-away source pixels into view.
+        if dst.state.simpleCtm && !dst.state.shadowActive && dst.state.sx > 0 && dst.state.sy > 0 && cDw > 0 && cDh > 0 {
+            let minX = dst.state.hasClipRect ? Double(max(0, dst.state.clipX0)) : 0.0
+            let minY = dst.state.hasClipRect ? Double(max(0, dst.state.clipY0)) : 0.0
+            let maxX = dst.state.hasClipRect ? Double(min(dst.width, dst.state.clipX1)) : Double(dst.width)
+            let maxY = dst.state.hasClipRect ? Double(min(dst.height, dst.state.clipY1)) : Double(dst.height)
+            let devX0 = dst.state.tx + cDx * dst.state.sx
+            let devY0 = dst.state.ty + cDy * dst.state.sy
+            let devX1 = dst.state.tx + (cDx + cDw) * dst.state.sx
+            let devY1 = dst.state.ty + (cDy + cDh) * dst.state.sy
+            let visX0 = max(devX0, minX), visY0 = max(devY0, minY)
+            let visX1 = min(devX1, maxX), visY1 = min(devY1, maxY)
+            if visX0 >= visX1 || visY0 >= visY1 {
+                // Fully clipped; unbounded composites still clear the clip region.
+                if !dst.state.composite.isUnbounded { return }
+            } else if visX0 > devX0 || visY0 > devY0 || visX1 < devX1 || visY1 < devY1 {
+                let u0 = (visX0 - devX0) / (devX1 - devX0)
+                let u1 = (visX1 - devX0) / (devX1 - devX0)
+                let v0 = (visY0 - devY0) / (devY1 - devY0)
+                let v1 = (visY1 - devY0) / (devY1 - devY0)
+                cSx = sx + u0 * sw
+                cSy = sy + v0 * sh
+                cSw = (u1 - u0) * sw
+                cSh = (v1 - v0) * sh
+                cDx = (visX0 - dst.state.tx) / dst.state.sx
+                cDy = (visY0 - dst.state.ty) / dst.state.sy
+                cDw = (visX1 - visX0) / dst.state.sx
+                cDh = (visY1 - visY0) / dst.state.sy
+                guard cSw > 0, cSh > 0, cDw > 0, cDh > 0 else { return }
+            }
+        }
+        dst.ensureBackSynced()
+        let img: CGImage
+        if cSx == 0 && cSy == 0 && cSw == Double(src.width) && cSh == Double(src.height) {
+            img = baseImg
+        } else {
+            guard let cropped = baseImg.cropping(to: CGRect(x: cSx, y: cSy, width: cSw, height: cSh)) else { return }
+            img = cropped
+        }
+        var drawn = CGRect.null
+        c.saveGState()
+        dst.withComposite(c, layerForShadow: false) { c in
+            // Our CGContext is Y-flipped (top-left origin), so flip locally for upright CGImage draw.
+            c.translateBy(x: CGFloat(cDx), y: CGFloat(cDy + cDh))
+            c.scaleBy(x: 1, y: -1)
+            let quad = CGRect(x: 0, y: 0, width: cDw, height: cDh)
+            c.draw(img, in: quad)
+            // Where CoreGraphics put it, through its own transform (which can differ from state.ctm once a
+            // huge translate cancels out in float). A canvas context's device space is its top-down pixel grid.
+            drawn = c.convertToDeviceSpace(quad)
+        }
+        c.restoreGState()
+        if drawImageMarksExtent, !drawn.isNull {
+            // markDirty widens the rect for antialiasing and the shadow, and treats unbounded composites as
+            // damage everywhere.
+            dst.markDirty(device: drawn.insetBy(dx: -1, dy: -1))
+        } else {
+            dst.markDirty()
+        }
+    }
+
+    // COUCHKIT_DRAWIMAGE_EXTENT=0 marks a slow-path drawImage as damage everywhere (the previous behavior), which
+    // makes every swap-chain buffer copy the whole canvas; for A/B measurement.
+    static let drawImageMarksExtent = ProcessInfo.processInfo.environment["COUCHKIT_DRAWIMAGE_EXTENT"] != "0"
+
+    // Decodes a data: URL (or bare base64) into a new offscreen CouchBitmapCanvas, capped at 512 px on its longest
+    // side so JS-side Image/Audio decode never explodes the pool. Returns [id, width, height] or an empty array.
+    func loadImageFromDataURL(_ dataUrl: String) -> [Int] {
+        guard !dataUrl.isEmpty else { return [] }
+        let rawB64: String
+        if let range = dataUrl.range(of: ";base64,") {
+            rawB64 = String(dataUrl[range.upperBound...])
+        } else {
+            rawB64 = dataUrl
+        }
+        guard let imgData = Data(base64Encoded: rawB64, options: .ignoreUnknownCharacters),
+              let src = CGImageSourceCreateWithData(imgData as CFData, nil),
+              let cgImg = CGImageSourceCreateImageAtIndex(src, 0, nil) else { return [] }
+        let srcW = cgImg.width
+        let srcH = cgImg.height
+        guard srcW > 0, srcH > 0 else { return [] }
+        let maxDim = 512
+        let scale = min(1.0, Double(maxDim) / Double(max(srcW, srcH)))
+        let dstW = max(1, Int((Double(srcW) * scale).rounded()))
+        let dstH = max(1, Int((Double(srcH) * scale).rounded()))
+
+        let id: Int
+        if let reused = freeIds.popLast() {
+            id = reused
+        } else {
+            id = nextId
+            nextId += 1
+        }
+        let cv = CouchBitmapCanvas(id: id, doubleBuffered: false)
+        cv.resize(w: dstW, h: dstH)
+        guard let c = cv.ctx else { return [] }
+        c.saveGState()
+        c.interpolationQuality = .high
+        c.translateBy(x: 0, y: CGFloat(dstH))
+        c.scaleBy(x: 1, y: -1)
+        c.draw(cgImg, in: CGRect(x: 0, y: 0, width: dstW, height: dstH))
+        c.restoreGState()
+        cv.markDirty()
+        trackingOffscreen(id) {
+            setCanvas(cv, for: id)
+        }
+        return [id, dstW, dstH]
+    }
+}

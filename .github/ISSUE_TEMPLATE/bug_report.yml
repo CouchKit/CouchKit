@@ -1,0 +1,54 @@
+name: Bug Report
+description: Report a bug in CouchKit, couchkit-preview, couchkit-harness, or CouchKit3D
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! For security vulnerabilities, please use [GitHub Security Advisories](https://github.com/CouchKit/CouchKit/security/advisories/new) instead of a public issue.
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: A clear, concise description of the bug.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Minimal game.ts/game.js snippet or command that reproduces the issue.
+      placeholder: |
+        1. Run `swift run couchkit-preview ...`
+        2. ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: What you expected to happen instead.
+    validations:
+      required: true
+  - type: dropdown
+    id: surface
+    attributes:
+      label: Where did this occur?
+      options:
+        - Apple TV (tvOS hardware)
+        - Apple TV Simulator
+        - couchkit-preview (macOS)
+        - couchkit-harness (headless CLI)
+        - Phone controller (CouchPhone / Safari / Chrome)
+        - CouchKit3D (experimental)
+        - Documentation / site
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: macOS, Xcode, Swift, tvOS, or phone browser version (and Debug vs Release build if on Apple TV).
+      placeholder: "macOS 15.x, Xcode 16.x, tvOS 18.x (Release)"
+    validations:
+      required: true

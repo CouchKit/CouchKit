@@ -1,0 +1,129 @@
+# <img src="docs/public/logo.svg" width="36" height="36" align="absmiddle" alt="" /> CouchKit
+
+Build multiplayer Apple TV games in TypeScript or JavaScript with zero third-party dependencies in the core runtime. Write one game for the big screen — friends scan an on-screen QR code and play from their phone browser over local Wi-Fi with no app install.
+
+**[Play 5 demos in your browser →](https://couchkit.github.io/showcase/)** · **[Documentation](https://couchkit.github.io/)** · **[Quickstart](docs/guide/quickstart.md)**
+
+<a href="https://couchkit.github.io/showcase/">
+  <img src="docs/public/images/card-night.webp" alt="Card Night running on CouchKit's native Apple TV renderer with QR phone join" width="1280" />
+</a>
+
+## Try it on your Mac
+
+Requires **macOS 13+ with Xcode 15+** — no Apple TV needed to preview with real phones on your Wi-Fi:
+
+```bash
+git clone https://github.com/CouchKit/CouchKit.git && cd CouchKit
+swift run couchkit-preview Examples/CouchPoker/game.ts --watch
+```
+
+Scan the on-screen QR code from any phone on the same Wi-Fi (or play with keyboard arrows + `Space`). You can also gate frame budgets headlessly and typecheck all examples:
+
+```bash
+# Headless native frame-budget & snapshot check
+swift run -c release couchkit-harness --bundle Examples/CouchPoker/game.ts \
+  --out-dir /tmp/snapshots --budget-avg 12 --budget-max 45
+
+# Typecheck (strict + erasableSyntaxOnly) & lint all TypeScript examples
+npm ci && npm run check
+```
+
+## Playable Examples
+
+Every example is a single zero-build `game.ts` or `game.js` file that runs unmodified in `couchkit-preview`, `couchkit-harness`, and on Apple TV.
+
+| Example | Highlights | Links |
+|---|---|---|
+| **Card Night** (`CouchPoker`) | Texas Hold'em, Blackjack, and Gin Rummy; private hold-to-peek phone cards, `createLobby`, avatars, jazz loop | [Play in browser](https://couchkit.github.io/showcase/card-night) · [`game.ts`](Examples/CouchPoker/game.ts) |
+| **Tsumiki** | Modern and classic 1–2P block-stacker; Focus Mode, reactive pentatonic music, adaptive 4/8-way phone pads | [Play in browser](https://couchkit.github.io/showcase/tsumiki) · [`game.js`](Examples/Tsumiki/game.js) |
+| **CouchWords** | Classic 15×15 and scrolling Infinite crossword boards; private drag-and-drop phone racks, built-in dictionary | [Play in browser](https://couchkit.github.io/showcase/couch-words) · [`game.ts`](Examples/CouchWords/game.ts) |
+| **CouchSudoku** | 1–4 player co-op Sudoku with simultaneous phone cursors, pencil notes, and smart hints | [Play in browser](https://couchkit.github.io/showcase/couch-sudoku) · [`game.ts`](Examples/CouchSudoku/game.ts) |
+| **CouchShowcase** | 4-page interactive feature tour & real Apple TV hardware stress lab (Canvas2D, live pad switcher, foley, BunnyMark) | [Play in browser](https://couchkit.github.io/showcase/couch-showcase) · [`game.ts`](Examples/CouchShowcase/game.ts) |
+| **CouchDotsTS** | Compact zero-build erasable TypeScript starter with lobby, joystick + action pad, profiles, and per-seat haptics | [`game.ts`](Examples/CouchDotsTS/game.ts) |
+| **Browser player** | Single-screen browser runner powering the live showcase demos (`?game=CouchPoker`) | [`web-play.html`](Examples/web-play.html) |
+
+## Products & Packages
+
+tvOS has no `WKWebView`, so CouchKit provides a native CoreGraphics Canvas2D + JavaScriptCore runtime, procedural `AVAudioEngine` foley, MFi / DualSense / Xbox / Siri Remote input with CoreHaptics, and a built-in LAN HTTP + WebSocket controller server (`:7742`, 4 seats by default, up to 16).
+
+| Product | Platform | Role |
+|---|---|---|
+| `CouchKit` | tvOS 15+, macOS 13+ | Core zero-dependency runtime: `CouchGameViewController`, `CouchCanvasEngine`, `CouchAudioEngine`, `CouchPadServer`, `CouchInputManager`, `CouchTypeScriptStripper`, bundled shims & `.d.ts` |
+| `couchkit-preview` | macOS 13+ | Live-reload desktop window (`--watch`) with real LAN phone controllers |
+| `couchkit-harness` | macOS 13+ | Headless PNG snapshots, `--check-ts` / `--strip-ts` / `--print-types`, and CI frame-budget gate (`--json`) |
+| `CouchKit3D` *(experimental)* | tvOS 15+ (`Packages/CouchKit3D/`) | Experimental opt-in WebGL 1/2 companion package composited beneath the 2D HUD (separate `Package.swift`; core `CouchKit` stays zero-dependency) |
+
+## Install (Swift Package Manager)
+
+Add `CouchKit` in your `Package.swift`:
+
+```swift
+dependencies: [
+    .package(url: "https://github.com/CouchKit/CouchKit.git", from: "0.2.0"),
+],
+targets: [
+    .target(
+        name: "MyTVGame",
+        dependencies: [
+            .product(name: "CouchKit", package: "CouchKit"),
+        ]
+    ),
+]
+```
+
+Or in Xcode: **File → Add Package Dependencies…** and enter `https://github.com/CouchKit/CouchKit.git` (minimum version `0.2.0`, or track `branch: "main"` for unreleased commits).
+
+> **Experimental 3D (`CouchKit3D`):** `Packages/CouchKit3D` is an experimental opt-in package that depends on core `CouchKit` via `path: "../.."`. To use it, clone this repository and add `Packages/CouchKit3D` as a local Swift package — see [`Packages/CouchKit3D/README.md`](Packages/CouchKit3D/README.md).
+
+## Host in an Apple TV app
+
+```swift
+import UIKit
+import CouchKit
+
+var pad = CouchPadConfig.default
+pad.pageTitle = "My Game"
+let cfg = CouchCanvasConfig(scriptResource: "game", padConfig: pad)   // game.ts or game.js in the app bundle
+window.rootViewController = CouchGameViewController(config: cfg, audioBridge: CouchAudioEngine())
+```
+
+Always deploy to Apple TV with `-configuration Release` — Debug (`-Onone`) builds cannot hold 60 fps on the CPU Canvas2D rasterizer. You can test wirelessly on your own Apple TV with a free Personal Apple Account (see [Apple TV Setup](docs/guide/apple-tv-setup.md)).
+
+## Documentation
+
+Browse the full VitePress site at **[couchkit.github.io](https://couchkit.github.io/)** or read the source in [`docs/`](docs/index.md):
+
+| Guide / Reference | Covers |
+|---|---|
+| [Quickstart](docs/guide/quickstart.md) | No-build `game.ts` / `game.js` → hot-reload preview → phone pads → budget gate → Release tvOS deploy |
+| [Building with AI Agents](docs/guide/ai-agents.md) | `llms.txt` / `llms-full.txt`, [`AGENTS.md`](AGENTS.md), [`skills/`](skills/), `./scripts/new-game.sh`, `couchkit-harness --json` |
+| [Live Reload & Dev Loop](docs/guide/live-reload.md) | `couchkit-preview --watch`: what survives a reload, crash-safe rollback, phone playtesting |
+| [Apple TV Setup & Troubleshooting](docs/guide/apple-tv-setup.md) | Wireless Xcode pairing, signing/provisioning, CLI installs, Wi-Fi & firewall fixes |
+| [Gamepads & Phone Controllers](docs/guide/controllers.md) | Bluetooth gamepads, Siri Remote, `CouchKit.setPadLayout`, `setPadHTML`, phases, `createLobby`, profiles |
+| [Audio & Foley](docs/guide/audio-and-foley.md) | `CouchAudioEngine`, foley presets, ducking, built-in jazz loop, route recovery |
+| [Rendering & Performance](docs/guide/rendering-and-perf.md) | `CouchCanvasEngine`, Canvas2D subset, typography, sprite caching, `IOSurface`, `CouchKit.perf()` |
+| [Saves, Profiles & Game Center](docs/guide/saves-and-game-center.md) | `localStorage` + iCloud sync, phone profiles, leaderboards & achievements |
+| [3D with CouchKit3D](docs/guide/3d.md) | Experimental opt-in WebGL 1/2 surface, HUD compositing, memory & pose helpers |
+| [Security, Fit & App Store](docs/guide/security-and-fit.md) | LAN trust model, hard ceilings, genre fit, App Store submission checklist |
+| [JavaScript API](docs/reference/js-api.md) | Every `CouchKit.*` and `CouchPhone.*` member |
+| [Wire Protocol](docs/reference/wire-protocol.md) | HTTP and WebSocket messages, seats, token reclaim |
+| [CLI & CI](docs/reference/cli-and-ci.md) | `couchkit-preview`, `couchkit-harness`, `Templates/DownstreamGame/` |
+| [Architecture](docs/architecture.md) | Swift ↔ JSC ↔ phone flow, repo map, and examples |
+
+To run the documentation site locally:
+
+```bash
+cd docs
+npm run dev     # local docs server with search
+npm run build   # static site → docs/.vitepress/dist
+```
+
+## Community & Security
+
+- **Security:** See [SECURITY.md](SECURITY.md) for the LAN trust model, payload limits, occupant isolation, and private vulnerability reporting.
+- **Contributing:** See [CONTRIBUTING.md](CONTRIBUTING.md).
+- **Changelog:** See [CHANGELOG.md](CHANGELOG.md).
+
+## License
+
+MIT — see [LICENSE](LICENSE).

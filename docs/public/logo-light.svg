@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="8 22 80 54" fill="none">
+  <defs>
+    <linearGradient id="ck-light-top" x1="10" y1="24" x2="86" y2="66" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0ea58a"/>
+      <stop offset="100%" stop-color="#0284c7"/>
+    </linearGradient>
+    <linearGradient id="ck-light-bot" x1="20" y1="53" x2="76" y2="74" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0a7c68"/>
+      <stop offset="100%" stop-color="#0369a1"/>
+    </linearGradient>
+    <mask id="ck-cut-light">
+      <rect x="0" y="0" width="96" height="96" fill="#fff"/>
+      <rect x="8.4" y="39.4" width="20.2" height="33.2" rx="10.1" fill="#000"/>
+      <rect x="67.4" y="39.4" width="20.2" height="33.2" rx="10.1" fill="#000"/>
+      <rect x="30.5" y="37" width="15" height="5" rx="1.5" fill="#000"/>
+      <rect x="35.5" y="32" width="5" height="15" rx="1.5" fill="#000"/>
+      <circle cx="57" cy="43" r="3.6" fill="#000"/>
+      <circle cx="65.5" cy="36" r="3.6" fill="#000"/>
+    </mask>
+  </defs>
+  <g mask="url(#ck-cut-light)">
+    <rect x="20" y="24" width="56" height="35" rx="11" fill="url(#ck-light-top)"/>
+    <rect x="23" y="53" width="50" height="16" rx="5" fill="url(#ck-light-bot)"/>
+    <rect x="25" y="68" width="5" height="6" rx="1.5" fill="url(#ck-light-bot)"/>
+    <rect x="66" y="68" width="5" height="6" rx="1.5" fill="url(#ck-light-bot)"/>
+  </g>
+  <rect x="10" y="41" width="17" height="30" rx="8.5" fill="url(#ck-light-top)"/>
+  <rect x="69" y="41" width="17" height="30" rx="8.5" fill="url(#ck-light-top)"/>
+</svg>

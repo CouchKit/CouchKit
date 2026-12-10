@@ -1,0 +1,201 @@
+import Foundation
+
+/// Pure seat-priority router shared by tvOS `CouchInputManager` and cross-platform tests.
+///
+/// Priority matches the tvOS contract:
+/// 1. Extended gamepads (Xbox / DualSense / MFi) take the first slots with stable `maxPadSlots + stableSlot` indices.
+/// 2. Connected phones follow in ascending server-slot order, keeping their 0-based server slot as `Gamepad.index`.
+/// 3. Siri Remote(s) fill remaining free slots in `extendedCount..<maxPadSlots` and step aside when phones claim them.
+struct CouchTVPadSeatLayout: Equatable, Sendable {
+    enum Source: Equatable, Sendable {
+        case extended(ordinal: Int, stableSlot: Int)
+        case phone(slot: Int)
+        case micro(ordinal: Int)
+    }
+
+    struct Assignment: Equatable, Sendable {
+        /// Packed output position in `0..<maxPadSlots`.
+        let outSlot: Int
+        /// Value exposed as `Gamepad.index`.
+        let gamepadIndex: Int
+        let source: Source
+
+        init(outSlot: Int, gamepadIndex: Int, source: Source) {
+            self.outSlot = outSlot
+            self.gamepadIndex = gamepadIndex
+            self.source = source
+        }
+    }
+
+    let assignments: [Assignment]
+    let seatedMicroOrdinals: Set<Int>
+
+    init(
+        maxPadSlots: Int,
+        extendedStableSlots: [Int],
+        remoteSlots: Set<Int>,
+        microCount: Int
+    ) {
+        let cap = max(1, maxPadSlots)
+        var out: [Assignment] = []
+        out.reserveCapacity(cap)
+        var seatedMicro: Set<Int> = []
+
+        let extendedCount = min(extendedStableSlots.count, cap)
+        for i in 0..<extendedCount {
+            let stableSlot = extendedStableSlots[i]
+            out.append(Assignment(
+                outSlot: out.count,
+                gamepadIndex: cap + stableSlot,
+                source: .extended(ordinal: i, stableSlot: stableSlot)
+            ))
+        }
+
+        if !remoteSlots.isEmpty {
+            for slot in 0..<cap where remoteSlots.contains(slot) {
+                guard out.count < cap else { break }
+                out.append(Assignment(
+                    outSlot: out.count,
+                    gamepadIndex: slot,
+                    source: .phone(slot: slot)
+                ))
+            }
+        }
+
+        if out.count < cap && microCount > 0 {
+            var micIdx = 0
+            for slot in extendedCount..<cap where !remoteSlots.contains(slot) {
+                guard micIdx < microCount && out.count < cap else { break }
+                out.append(Assignment(
+                    outSlot: out.count,
+                    gamepadIndex: slot,
+                    source: .micro(ordinal: micIdx)
+                ))
+                seatedMicro.insert(micIdx)
+                micIdx += 1
+            }
+        }
+
+        self.assignments = out
+        self.seatedMicroOrdinals = seatedMicro
+    }
+}
+
+/// Platform-neutral representation of tvOS `UIPress.PressType` handled by `CouchGameViewController`.
+enum CouchTVPressKind: Equatable, Sendable {
+    case upArrow
+    case downArrow
+    case leftArrow
+    case rightArrow
+    case select
+    case playPause
+    case menu
+    case other
+}
+
+/// Snapshot of active extended-gamepad controls used to prevent UIKit press double-fires on the Siri Remote.
+struct CouchTVExtendedPressState: Equatable, Sendable {
+    var dpadPressed: Bool
+    var leftThumbstickActive: Bool
+    var buttonAPressed: Bool
+    var buttonBPressed: Bool
+    var buttonXPressed: Bool
+    var buttonMenuPressed: Bool
+
+    init(
+        dpadPressed: Bool = false,
+        leftThumbstickActive: Bool = false,
+        buttonAPressed: Bool = false,
+        buttonBPressed: Bool = false,
+        buttonXPressed: Bool = false,
+        buttonMenuPressed: Bool = false
+    ) {
+        self.dpadPressed = dpadPressed
+        self.leftThumbstickActive = leftThumbstickActive
+        self.buttonAPressed = buttonAPressed
+        self.buttonBPressed = buttonBPressed
+        self.buttonXPressed = buttonXPressed
+        self.buttonMenuPressed = buttonMenuPressed
+    }
+}
+
+enum CouchTVPressAction: Equatable, Sendable {
+    case microNav(MicroNavDirection)
+    case microSelect
+    case microPlayPause
+    case microMenu
+    case swallow
+    case forwardToSuper
+}
+
+/// Pure tvOS `UIPress` routing and Menu/Back swallow state machine for `CouchGameViewController`.
+///
+/// Guarantees:
+/// - Clickpad ring arrows, Select, Play/Pause, and in-game Menu latch onto the primary Siri Remote
+///   while suppressing double-fires when an extended gamepad is driving the same UIKit press.
+/// - Extended gamepad B/Circle never exits the app even when `controllerUserInteractionEnabled == true`.
+/// - An in-game Menu press (`controllerUserInteractionEnabled == false`) swallows both press and release,
+///   so calling `CouchKit.setMenuExitsApp(true)` while Menu is still held never bounces straight to tvOS Home.
+struct CouchTVMenuPressFilter: Equatable, Sendable {
+    private(set) var swallowingMenuPress = false
+
+    init() {}
+
+    mutating func handleBegan(
+        _ press: CouchTVPressKind,
+        controllerUserInteractionEnabled: Bool,
+        extended: CouchTVExtendedPressState
+    ) -> CouchTVPressAction {
+        switch press {
+        case .upArrow:
+            return shouldIgnoreMicroNav(controllerUserInteractionEnabled: controllerUserInteractionEnabled, extended: extended)
+                ? .swallow : .microNav(.up)
+        case .downArrow:
+            return shouldIgnoreMicroNav(controllerUserInteractionEnabled: controllerUserInteractionEnabled, extended: extended)
+                ? .swallow : .microNav(.down)
+        case .leftArrow:
+            return shouldIgnoreMicroNav(controllerUserInteractionEnabled: controllerUserInteractionEnabled, extended: extended)
+                ? .swallow : .microNav(.left)
+        case .rightArrow:
+            return shouldIgnoreMicroNav(controllerUserInteractionEnabled: controllerUserInteractionEnabled, extended: extended)
+                ? .swallow : .microNav(.right)
+        case .select:
+            return extended.buttonAPressed ? .swallow : .microSelect
+        case .playPause:
+            return extended.buttonXPressed ? .swallow : .microPlayPause
+        case .menu:
+            if extended.buttonBPressed {
+                swallowingMenuPress = true
+                return .swallow
+            }
+            if !controllerUserInteractionEnabled {
+                swallowingMenuPress = true
+                return extended.buttonMenuPressed ? .swallow : .microMenu
+            }
+            swallowingMenuPress = false
+            return .forwardToSuper
+        case .other:
+            return .forwardToSuper
+        }
+    }
+
+    /// Returns `true` when the matching `.menu` end/cancel event must be swallowed rather than forwarded to `super`.
+    mutating func shouldSwallowMenuEndOrCancel() -> Bool {
+        guard swallowingMenuPress else { return false }
+        swallowingMenuPress = false
+        return true
+    }
+
+    mutating func resetForBackground() {
+        swallowingMenuPress = false
+    }
+
+    private func shouldIgnoreMicroNav(
+        controllerUserInteractionEnabled: Bool,
+        extended: CouchTVExtendedPressState
+    ) -> Bool {
+        if extended.dpadPressed { return true }
+        if controllerUserInteractionEnabled && extended.leftThumbstickActive { return true }
+        return false
+    }
+}

@@ -1,0 +1,100 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    name: Swift, tvOS, 3D & Harness
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Setup Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Install TypeScript & ESLint tooling
+        run: npm ci
+
+      - name: Typecheck & lint TypeScript examples
+        run: npm run check
+
+      - name: Check runtime JS shims & JS examples
+        run: |
+          node --check Sources/CouchKit/Resources/couchkit-shim.js
+          node --check Sources/CouchKit/Resources/couchkit-phone.js
+          node --check Examples/Tsumiki/game.js
+
+      - name: Run core Swift tests
+        run: swift test --quiet
+
+      - name: Build CouchKit for tvOS
+        run: xcodebuild build -scheme CouchKit -destination 'generic/platform=tvOS' -quiet
+
+      - name: Run CouchKit3D tests
+        run: swift test --package-path Packages/CouchKit3D -q
+
+      - name: Build release CLIs
+        run: swift build -c release --product couchkit-preview --product couchkit-harness
+
+      - name: Static erasable-TS check on all examples
+        run: |
+          for f in Examples/Couch*/game.ts; do
+            .build/release/couchkit-harness --check-ts "$f"
+          done
+
+      - name: Scaffold smoke test (all templates)
+        run: ./scripts/test-scaffold.sh --harness .build/release/couchkit-harness
+
+      - name: Headless harness runtime & frame-budget gate
+        # Generous hosted-runner headroom (25/80 ms) compared to the local 12/45 ms budget.
+        run: |
+          .build/release/couchkit-harness \
+            --bundle Examples/CouchPoker/game.ts \
+            --out-dir "${RUNNER_TEMP:-/tmp}/ck-snaps-poker" \
+            --budget-avg 25 \
+            --budget-max 80 \
+            --json
+          .build/release/couchkit-harness \
+            --bundle Examples/Tsumiki/game.js \
+            --out-dir "${RUNNER_TEMP:-/tmp}/ck-snaps-tsumiki" \
+            --budget-avg 25 \
+            --budget-max 80 \
+            --json
+
+  docs:
+    name: Docs Build (VitePress)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: docs
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Setup Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: docs/package-lock.json
+
+      - name: Install docs dependencies
+        run: npm ci
+
+      - name: Build VitePress site (subpath and root bases)
+        run: DOCS_BASE=/CouchKit/ npm run build && npm run build

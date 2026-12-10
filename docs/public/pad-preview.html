@@ -1,0 +1,375 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no" />
+<title>CouchKit Pad Preview</title>
+<style>
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #0b0d12;
+  }
+  #app {
+    position: fixed;
+    inset: 0;
+  }
+  #ck-inspect-overlay {
+    position: fixed;
+    inset: 0;
+    z-index: 9999;
+    display: none;
+    cursor: crosshair;
+  }
+  #ck-inspect-overlay.on {
+    display: block;
+  }
+  #ck-inspect-box {
+    position: fixed;
+    pointer-events: none;
+    border: 2px solid #7cf0c8;
+    background: rgba(124, 240, 200, 0.14);
+    border-radius: 10px;
+    display: none;
+    z-index: 10000;
+  }
+  .ck-latched {
+    outline: 2.5px solid #7cf0c8 !important;
+    outline-offset: -2.5px;
+    box-shadow: 0 0 0 3px rgba(124, 240, 200, 0.28) !important;
+  }
+</style>
+<script>
+(function () {
+  var parentOrigin = window.location.origin && window.location.origin !== 'null'
+    ? window.location.origin
+    : '*';
+
+  function makeMemoryStorage() {
+    var store = Object.create(null);
+    return {
+      getItem: function (k) {
+        var key = String(k);
+        return Object.prototype.hasOwnProperty.call(store, key) ? store[key] : null;
+      },
+      setItem: function (k, v) {
+        store[String(k)] = String(v);
+      },
+      removeItem: function (k) {
+        delete store[String(k)];
+      },
+      clear: function () {
+        store = Object.create(null);
+      },
+      key: function (i) {
+        var keys = Object.keys(store);
+        return i >= 0 && i < keys.length ? keys[i] : null;
+      },
+      get length() {
+        return Object.keys(store).length;
+      }
+    };
+  }
+
+  var memLocal = makeMemoryStorage();
+  var memSession = makeMemoryStorage();
+  window.__ckResetPreviewStorage = function () {
+    memLocal.clear();
+    memSession.clear();
+  };
+
+  try {
+    Object.defineProperty(window, 'localStorage', { value: memLocal, configurable: true });
+  } catch (e) {}
+  try {
+    Object.defineProperty(window, 'sessionStorage', { value: memSession, configurable: true });
+  } catch (e) {}
+
+  try {
+    Object.defineProperty(navigator, 'vibrate', {
+      value: function (pattern) {
+        try {
+          window.parent.postMessage({ type: 'ck-haptic', pattern: pattern }, parentOrigin);
+        } catch (e) {}
+        return true;
+      },
+      configurable: true
+    });
+  } catch (e) {}
+})();
+</script>
+<script src="./couchkit-phone.js"></script>
+</head>
+<body>
+<div id="app"></div>
+<div id="ck-inspect-overlay"></div>
+<div id="ck-inspect-box"></div>
+<script>
+(function () {
+  var parentOrigin = window.location.origin && window.location.origin !== 'null'
+    ? window.location.origin
+    : '*';
+
+  var handle = null;
+  var currentSeat = 1;
+  var inspectOn = false;
+  var app = document.getElementById('app');
+  var overlay = document.getElementById('ck-inspect-overlay');
+  var box = document.getElementById('ck-inspect-box');
+
+  // Shift-click latch registry: Map<HTMLElement, { pointerId: number, suppressRelease: boolean }>
+  var latched = new Map();
+  var releasingSynthetic = new WeakSet();
+
+  function post(msg) {
+    try {
+      window.parent.postMessage(msg, parentOrigin);
+    } catch (e) {}
+  }
+
+  function postLatchCount() {
+    post({ type: 'ck-latches', count: latched.size });
+  }
+
+  function unlatchButton(btn) {
+    var entry = latched.get(btn);
+    if (!entry) return;
+    latched.delete(btn);
+    btn.classList.remove('ck-latched');
+    releasingSynthetic.add(btn);
+    try {
+      btn.dispatchEvent(new PointerEvent('pointerup', {
+        pointerId: entry.pointerId,
+        bubbles: true,
+        cancelable: true
+      }));
+    } catch (e) {}
+    releasingSynthetic.delete(btn);
+    postLatchCount();
+  }
+
+  function pruneLatches() {
+    if (latched.size === 0) return;
+    var changed = false;
+    latched.forEach(function (_entry, btn) {
+      if (!btn.isConnected || btn.classList.contains('cpu-disabled')) {
+        latched.delete(btn);
+        btn.classList.remove('ck-latched');
+        changed = true;
+      }
+    });
+    if (changed) postLatchCount();
+  }
+
+  function releaseAllLatches() {
+    if (latched.size === 0) return;
+    var btns = Array.from(latched.keys());
+    for (var i = 0; i < btns.length; i++) {
+      if (btns[i].isConnected) unlatchButton(btns[i]);
+      else latched.delete(btns[i]);
+    }
+    postLatchCount();
+  }
+
+  function findButton(target) {
+    var el = target;
+    while (el && el !== app) {
+      if (el.classList && el.classList.contains('cpu-btn')) return el;
+      el = el.parentNode;
+    }
+    return null;
+  }
+
+  // Capture-phase Shift-click latch so authors can hold a button/trigger while dragging a stick with one mouse.
+  app.addEventListener('pointerdown', function (e) {
+    if (inspectOn) return;
+    var btn = findButton(e.target);
+    if (!btn || btn.classList.contains('cpu-disabled')) return;
+
+    if (latched.has(btn)) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      unlatchButton(btn);
+      return;
+    }
+
+    if (e.shiftKey) {
+      latched.set(btn, { pointerId: e.pointerId, suppressRelease: true });
+      btn.classList.add('ck-latched');
+      postLatchCount();
+    }
+  }, true);
+
+  function suppressLatchedRelease(e) {
+    if (latched.size === 0) return;
+    var btn = findButton(e.target);
+    if (!btn) return;
+    var entry = latched.get(btn);
+    if (!entry || releasingSynthetic.has(btn)) return;
+    if (e.pointerId === undefined || entry.pointerId === e.pointerId) {
+      e.stopImmediatePropagation();
+    }
+  }
+
+  app.addEventListener('pointerup', suppressLatchedRelease, true);
+  app.addEventListener('pointercancel', suppressLatchedRelease, true);
+  app.addEventListener('lostpointercapture', suppressLatchedRelease, true);
+
+  function makeConn(seat) {
+    return {
+      token: 'designer-preview',
+      send: function (obj) {
+        if (!obj || typeof obj !== 'object') return false;
+        var m = Object.assign({}, obj);
+        if (!m.t) m.t = 'm';
+        if (m.t === 'm' && m.tok === undefined) m.tok = 'designer-preview';
+        post({ type: 'ck-wire', frame: m });
+        return true;
+      },
+      sendProfile: function () { return true; },
+      close: function () {},
+      state: function () {
+        return {
+          status: 'seated',
+          seat: seat,
+          connected: true,
+          token: 'designer-preview',
+          attempt: 0
+        };
+      }
+    };
+  }
+
+  function mountSpec(spec, seat, phase, resetStorage) {
+    releaseAllLatches();
+    if (resetStorage && typeof window.__ckResetPreviewStorage === 'function') {
+      window.__ckResetPreviewStorage();
+    }
+    currentSeat = seat || 1;
+    if (handle) {
+      try { handle.destroy(); } catch (e) {}
+      handle = null;
+    }
+    app.innerHTML = '';
+    if (!window.CouchPhone || typeof window.CouchPhone.mount !== 'function') {
+      post({ type: 'ck-error', message: 'CouchPhone runtime failed to load.' });
+      return;
+    }
+    var cfg = Object.assign({}, spec, {
+      conn: makeConn(currentSeat),
+      onPhase: function (name) {
+        pruneLatches();
+        post({
+          type: 'ck-meta',
+          orientation: handle ? handle.orientation() : null,
+          phase: name,
+          fromTv: true
+        });
+      }
+    });
+    if (phase && cfg.phases && Object.prototype.hasOwnProperty.call(cfg.phases, phase)) {
+      cfg.initialPhase = phase;
+    } else {
+      delete cfg.initialPhase;
+      var hasBaseLayout = cfg.widgets != null || cfg.left != null || cfg.center != null ||
+        cfg.right != null || cfg.landscape != null || cfg.portrait != null;
+      if (!hasBaseLayout) cfg.widgets = [];
+    }
+    handle = window.CouchPhone.mount(app, cfg);
+    post({
+      type: 'ck-meta',
+      orientation: handle ? handle.orientation() : null,
+      phase: handle ? handle.phase() : null,
+      fromTv: false
+    });
+  }
+
+  function hitWidget(x, y) {
+    overlay.style.pointerEvents = 'none';
+    var el = document.elementFromPoint(x, y);
+    overlay.style.pointerEvents = 'auto';
+    var subBtn = null;
+    while (el && el !== app) {
+      if (!subBtn && el.classList && el.classList.contains('cpu-btn')) {
+        subBtn = el;
+      }
+      if (el.hasAttribute && el.hasAttribute('data-cpu-id')) {
+        var subIndex = null;
+        if (subBtn && subBtn !== el) {
+          var parentGrid = subBtn.parentNode;
+          if (parentGrid && (
+            parentGrid.classList.contains('cpu-btns') ||
+            parentGrid.classList.contains('cpu-actions') ||
+            parentGrid.classList.contains('cpu-choices')
+          )) {
+            var siblings = Array.prototype.filter.call(parentGrid.children, function (c) {
+              return c.classList && c.classList.contains('cpu-btn');
+            });
+            var idx = siblings.indexOf(subBtn);
+            if (idx >= 0) subIndex = idx;
+          }
+        }
+        return { el: subIndex !== null ? subBtn : el, id: el.getAttribute('data-cpu-id'), subIndex: subIndex };
+      }
+      el = el.parentNode;
+    }
+    return null;
+  }
+
+  overlay.addEventListener('pointermove', function (e) {
+    var hit = hitWidget(e.clientX, e.clientY);
+    if (!hit) {
+      box.style.display = 'none';
+      return;
+    }
+    var r = hit.el.getBoundingClientRect();
+    box.style.display = 'block';
+    box.style.left = r.left + 'px';
+    box.style.top = r.top + 'px';
+    box.style.width = r.width + 'px';
+    box.style.height = r.height + 'px';
+  });
+
+  overlay.addEventListener('pointerleave', function () {
+    box.style.display = 'none';
+  });
+
+  overlay.addEventListener('pointerdown', function (e) {
+    e.preventDefault();
+    var hit = hitWidget(e.clientX, e.clientY);
+    if (hit && hit.id) {
+      post({ type: 'ck-select', id: hit.id, subIndex: hit.subIndex });
+    }
+  });
+
+  window.addEventListener('message', function (ev) {
+    if (ev.source !== window.parent) return;
+    if (parentOrigin !== '*' && ev.origin !== parentOrigin) return;
+    var d = ev.data;
+    if (!d || typeof d !== 'object') return;
+    if (d.type === 'ck-mount') {
+      mountSpec(d.spec, d.seat, d.phase, !!d.resetStorage);
+    } else if (d.type === 'ck-tv' && handle) {
+      if (d.payload && typeof d.payload === 'object' && d.payload.couchLayout != null) {
+        releaseAllLatches();
+      }
+      handle.handleMessage(d.payload);
+      pruneLatches();
+    } else if (d.type === 'ck-release-latches') {
+      releaseAllLatches();
+    } else if (d.type === 'ck-inspect') {
+      inspectOn = !!d.on;
+      overlay.classList.toggle('on', inspectOn);
+      if (!inspectOn) box.style.display = 'none';
+    }
+  });
+
+  window.addEventListener('resize', pruneLatches);
+  post({ type: 'ck-ready' });
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,14 @@
+{
+  "name": "couchkit-docs",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "sync": "node scripts/sync-web-demos.mjs && node scripts/generate-llms.mjs",
+    "dev": "node scripts/sync-web-demos.mjs && node scripts/generate-llms.mjs && vitepress dev .",
+    "build": "node scripts/sync-web-demos.mjs && node scripts/generate-llms.mjs && vitepress build .",
+    "preview": "vitepress preview ."
+  },
+  "devDependencies": {
+    "vitepress": "^1.6.3"
+  }
+}

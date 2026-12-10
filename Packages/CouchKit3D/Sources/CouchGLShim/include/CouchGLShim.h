@@ -1,0 +1,219 @@
+#ifndef COUCH_GL_SHIM_H
+#define COUCH_GL_SHIM_H
+
+#include <JavaScriptCore/JavaScriptCore.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct CouchGLStats {
+    uint64_t calls;
+    uint64_t drawCalls;
+    uint64_t typedArrayBorrows;
+    uint64_t typedArrayBytes;
+} CouchGLStats;
+
+/// A borrowed view of a JS binary value's bytes. `bytes` points at the first byte of the *view*
+/// (typed-array / DataView `byteOffset` already applied) and stays valid only until JS runs again.
+typedef struct CouchGLBytes {
+    const void *bytes;
+    size_t byteLength;
+    JSTypedArrayType type;
+    bool isDataView;
+} CouchGLBytes;
+
+/// Borrows the bytes behind an ArrayBuffer, any typed-array view, or a DataView without copying.
+/// Returns false (and zeroes `out`) for anything else, including detached or out-of-range views.
+bool couch_gl_borrow_bytes(JSContextRef ctx, JSValueRef value, CouchGLBytes *out, JSValueRef *exception);
+
+/// True when this build links CanvasNative (tvOS / iOS / visionOS / Mac Catalyst).
+bool couch_gl_is_available(void);
+
+/// Installs a WebGL-shaped object as `globalName` on the global object and returns it (NULL when
+/// CanvasNative is unavailable). `webglState` is the `WebGLState *` held by
+/// `NSCCanvas.nativeContext` after `initContext("webgl" | "webgl2")`; `version` is 1 or 2.
+/// The returned object is a `WebGL2RenderingContext` (or `WebGLRenderingContext`) instance;
+/// wrapper classes (`WebGLBuffer`, `WebGLProgram`, ...) and the context constructors carrying all
+/// numeric constants are also published as globals when not already defined.
+JSObjectRef couch_gl_install(JSGlobalContextRef ctx, void *webglState, int version, const char *globalName);
+
+/// Skeletal pose kernels, bit-identical to the equivalent JS loops (see CouchPoseKernels.c).
+/// Defines `poseCompose`, `posePalette`, `poseEvalClip`, `poseBlend`, and `poseRenormRot` on `target`.
+/// Float arrays may be Float32Array or Float64Array; indices are Int32Array; optional masks are Uint8Array.
+void couch_pose_install(JSGlobalContextRef ctx, JSObjectRef target);
+
+/// Number of numeric constants installed on every context (WebGL1 + WebGL2 core).
+size_t couch_gl_constant_count(void);
+
+/// Names of every method the shim exposes for the given version, NULL-terminated.
+const char *const *couch_gl_method_names(int version);
+
+/// GL command batch. JS appends `[op, args...]` records to a Float64Array (vector payloads go to a
+/// Float32Array) shared with native code, so per-argument JSC C API calls (each a full JSLock acquire
+/// under `callJSCallbackFunction`) are skipped entirely for queued calls. Every native GL entry point
+/// drains the queue before it runs, so ordering holds however a method is reached. Handles travel as
+/// their registry id (`__id`). Op numbers are shared with `CouchGLBatch.script` in CouchKit3D.
+typedef enum CouchGLBatchOpCode {
+    COUCH_GL_OP_DRAW_ELEMENTS = 1,        // mode, count, type, offset
+    COUCH_GL_OP_DRAW_ARRAYS,              // mode, first, count
+    COUCH_GL_OP_DRAW_ELEMENTS_INSTANCED,  // mode, count, type, offset, instances
+    COUCH_GL_OP_DRAW_ARRAYS_INSTANCED,    // mode, first, count, instances
+    COUCH_GL_OP_UNIFORM1F,                // loc, x
+    COUCH_GL_OP_UNIFORM2F,                // loc, x, y
+    COUCH_GL_OP_UNIFORM3F,                // loc, x, y, z
+    COUCH_GL_OP_UNIFORM4F,                // loc, x, y, z, w
+    COUCH_GL_OP_UNIFORM1I,
+    COUCH_GL_OP_UNIFORM2I,
+    COUCH_GL_OP_UNIFORM3I,
+    COUCH_GL_OP_UNIFORM4I,
+    COUCH_GL_OP_UNIFORM_FV,               // loc, width (1-4), payloadOffset, payloadCount
+    COUCH_GL_OP_UNIFORM_MATRIX,           // loc, width (4, 9, 16), transpose, payloadOffset, payloadCount
+    COUCH_GL_OP_USE_PROGRAM,              // program
+    COUCH_GL_OP_BIND_VERTEX_ARRAY,        // vao
+    COUCH_GL_OP_BIND_TEXTURE,             // target, texture
+    COUCH_GL_OP_ACTIVE_TEXTURE,           // unit
+    COUCH_GL_OP_BIND_BUFFER,              // target, buffer
+    COUCH_GL_OP_BIND_FRAMEBUFFER,         // target, framebuffer
+    COUCH_GL_OP_ENABLE,                   // cap
+    COUCH_GL_OP_DISABLE,                  // cap
+    COUCH_GL_OP_BLEND_FUNC,               // src, dst
+    COUCH_GL_OP_BLEND_FUNC_SEPARATE,      // srcRGB, dstRGB, srcA, dstA
+    COUCH_GL_OP_DEPTH_MASK,               // flag (0 / 1)
+    COUCH_GL_OP_DEPTH_FUNC,               // func
+    COUCH_GL_OP_CULL_FACE,                // mode
+    COUCH_GL_OP_FRONT_FACE,               // mode
+    COUCH_GL_OP_VIEWPORT,                 // x, y, w, h
+    COUCH_GL_OP_SCISSOR,                  // x, y, w, h
+    COUCH_GL_OP_CLEAR,                    // mask
+    COUCH_GL_OP_CLEAR_COLOR,              // r, g, b, a
+    COUCH_GL_OP_POLYGON_OFFSET,           // factor, units
+    COUCH_GL_OP_COLOR_MASK,               // r, g, b, a (0 / 1)
+    COUCH_GL_OP_COUNT
+} CouchGLBatchOpCode;
+
+typedef struct CouchGLBatchOp {
+    int op;
+    int argc;
+    const double *args;
+    /// Vector payload for UNIFORM_FV / UNIFORM_MATRIX (already bounds-checked), else NULL.
+    const float *values;
+    size_t valueCount;
+} CouchGLBatchOp;
+
+typedef void (*CouchGLBatchSink)(const CouchGLBatchOp *op, void *user);
+
+/// Number of argument slots following `op`, or -1 for an unknown op.
+int couch_gl_batch_op_argc(int op);
+
+/// Decodes `count` doubles of records, calling `sink` once per op in order. Stops at the first unknown
+/// op, truncated record or out-of-range payload. Returns the number of ops delivered.
+size_t couch_gl_batch_decode(const double *queue, size_t count, const float *payload, size_t payloadCount,
+                             CouchGLBatchSink sink, void *user);
+
+/// Handle registry. Every WebGL wrapper object (buffer, texture, uniform location, ...) owns one slot,
+/// tagged with its kind and the context (`owner`, a per-context serial) that created it. Its id encodes
+/// slot and generation, so a deleted or collected handle never resolves to a reused slot, and a lookup
+/// resolves only for the right kind and owner (a texture passed to bindBuffer, or another context's
+/// buffer, resolves to nothing).
+typedef enum CouchGLHandleKind {
+    COUCH_GL_HANDLE_SHADER = 1,
+    COUCH_GL_HANDLE_PROGRAM,
+    COUCH_GL_HANDLE_BUFFER,
+    COUCH_GL_HANDLE_TEXTURE,
+    COUCH_GL_HANDLE_FRAMEBUFFER,
+    COUCH_GL_HANDLE_RENDERBUFFER,
+    COUCH_GL_HANDLE_VERTEX_ARRAY,
+    COUCH_GL_HANDLE_UNIFORM_LOCATION,
+} CouchGLHandleKind;
+
+/// Registers a live handle and returns its id (> 0, an exact integer below 2^53), or 0 when full.
+double couch_gl_handle_new(int kind, uint32_t owner, int64_t name);
+/// True (and `*name` set) only for a live handle of `kind` created by `owner`.
+bool couch_gl_handle_lookup(double id, int kind, uint32_t owner, int64_t *name);
+/// Marks a handle deleted (glDelete*); its id stops resolving but the slot stays owned by its wrapper.
+void couch_gl_handle_invalidate(double id);
+/// The wrapper was collected. A dead handle's slot is freed at once; a live one keeps resolving (its
+/// owner's queued records may name it) until that owner calls `couch_gl_handle_reap`.
+void couch_gl_handle_release(double id);
+/// Frees `owner`'s collected slots. Call only when `owner`'s queue holds no unreplayed records.
+void couch_gl_handle_reap(uint32_t owner);
+/// The owning context is gone: frees its collected slots and kills its live handles (their wrappers free
+/// the slots when collected).
+void couch_gl_handle_retire(uint32_t owner);
+
+/// Shared command queue. Native code owns the memory and hands JS no-copy typed arrays over it, so the
+/// pointers never move and JS cannot detach them out from under the replay:
+/// `records` Float64Array, `payload` Float32Array, and `header` Int32Array
+/// [recordCount, payloadCount, nativeDepth]. JS appends records and keeps the counts current; native
+/// entry points drain before running and bump `nativeDepth` while they run, so a hot op reached from
+/// inside a native call (a `valueOf` during argument conversion) calls through instead of queueing.
+enum { COUCH_GL_QUEUE_RECORDS = 0, COUCH_GL_QUEUE_PAYLOAD = 1, COUCH_GL_QUEUE_DEPTH = 2, COUCH_GL_QUEUE_HEADER_LENGTH = 4 };
+
+typedef struct CouchGLQueue {
+    void *storage;
+    double *queue;
+    size_t queueCapacity;
+    float *payload;
+    size_t payloadCapacity;
+    int32_t *header;
+} CouchGLQueue;
+
+/// Allocates the queue and creates the three typed arrays over it in `out` (records, payload, header).
+/// The memory is shared by the owner and the arrays and freed when the owner has called
+/// `couch_gl_queue_destroy` and all three arrays have been collected.
+bool couch_gl_queue_create(CouchGLQueue *queue, JSContextRef ctx, size_t queueCapacity, size_t payloadCapacity,
+                           JSValueRef out[3], JSValueRef *exception);
+void couch_gl_queue_destroy(CouchGLQueue *queue);
+/// True when JS has queued records that have not been replayed.
+static inline bool couch_gl_queue_pending(const CouchGLQueue *queue) {
+    return queue && queue->header && queue->header[COUCH_GL_QUEUE_RECORDS] > 0;
+}
+/// Replays and clears the pending records. Returns the number of ops delivered.
+size_t couch_gl_queue_drain(CouchGLQueue *queue, CouchGLBatchSink sink, void *user);
+
+/// Replays anything `gl` (an object returned by `couch_gl_install`) has queued; the host calls this
+/// before presenting the frame.
+void couch_gl_flush(JSObjectRef gl);
+
+/// 2D overlay compositing: draws a premultiplied RGBA8 canvas (top-left origin) over the WebGL default
+/// framebuffer, aspect-fit, after the frame's GL commands and before present. All GL state it touches is
+/// restored. WebGL2 contexts only.
+typedef struct CouchGLRect { int32_t x, y, width, height; } CouchGLRect;
+typedef struct CouchGLOverlay {
+    const uint8_t *bytes;
+    int32_t width, height;
+    size_t rowBytes;
+    const CouchGLRect *rects;  // regions where texture `target` differs from the canvas (ignored when reallocating)
+    size_t rectCount;
+    bool reallocate;           // texture `target` takes every pixel (first use, size change, reset)
+    bool draw;                 // false when the canvas is fully transparent
+    int32_t target;            // which of the COUCH_GL_OVERLAY_TEXTURES ring textures to update and draw
+    int64_t damagePixels, damageTilePixels;  // diagnostics for COUCHKIT_HUD_GL_STATS
+    const void *surface;       // IOSurfaceRef to sample in place (no upload; rects/reallocate/target ignored)
+} CouchGLOverlay;
+#define COUCH_GL_OVERLAY_TEXTURES 4
+/// Builds the compositor's GL objects. Call once after `couch_gl_install`, before any game GL. False when
+/// unsupported (WebGL1, shader failure, or no CanvasNative).
+bool couch_gl_overlay_prepare(JSObjectRef gl);
+/// Replays pending batched commands, uploads the changed regions and draws. False when not prepared.
+bool couch_gl_overlay_composite(JSObjectRef gl, const CouchGLOverlay *overlay);
+/// True while overlay frames may carry an IOSurface (EAGL texImageIOSurface works for the canvas format).
+bool couch_gl_overlay_surface_usable(JSObjectRef gl);
+/// Releases IOSurfaces whose GPU reads have completed. Call on frames that skip the composite.
+void couch_gl_overlay_poll(JSObjectRef gl);
+/// Waits for outstanding GPU reads and frees the compositor's surface textures. Call before the GL wrapper
+/// is replaced or the surface goes away.
+void couch_gl_overlay_shutdown(JSObjectRef gl);
+
+CouchGLStats couch_gl_stats(void);
+void couch_gl_reset_stats(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

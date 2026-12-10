@@ -1,0 +1,10 @@
+version: 1
+builder:
+  configs:
+    - platform: tvos
+      scheme: CouchKit
+      documentation_targets: [CouchKit]
+    - platform: macos-xcodebuild
+      scheme: CouchKit
+    - platform: macos-spm
+      target: CouchKit

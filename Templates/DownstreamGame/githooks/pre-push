@@ -1,0 +1,53 @@
+#!/usr/bin/env sh
+set -eu
+
+# Copy to .githooks/pre-push in your CouchKit game repo and run:
+#   git config core.hooksPath .githooks && chmod +x .githooks/pre-push
+
+COUCHKIT_DIR="${COUCHKIT_DIR:-Packages/CouchKit}"
+GAME_BUNDLE="${GAME_BUNDLE:-game.js}"
+PROBES_FILE="${PROBES_FILE:-}"
+SNAPSHOT_DIR="${SNAPSHOT_DIR:-/tmp/tvos-snapshots}"
+BUDGET_AVG="${BUDGET_AVG:-12}"
+BUDGET_MAX="${BUDGET_MAX:-45}"
+
+echo "== pre-push gate: syntax + native CouchCanvasEngine frame-budget check"
+command -v swift >/dev/null 2>&1 || { echo "pre-push: swift not found in PATH" >&2; exit 1; }
+
+HARNESS_BIN="$COUCHKIT_DIR/.build/release/couchkit-harness"
+run_harness() {
+  if [ -x "$HARNESS_BIN" ]; then
+    "$HARNESS_BIN" "$@"
+  else
+    swift run -c release --package-path "$COUCHKIT_DIR" couchkit-harness "$@"
+  fi
+}
+
+case "$GAME_BUNDLE" in
+  *.ts|*.mts|*.cts)
+    run_harness --check-ts "$GAME_BUNDLE"
+    ;;
+  *)
+    command -v node >/dev/null 2>&1 || { echo "pre-push: node not found in PATH" >&2; exit 1; }
+    node --check "$GAME_BUNDLE"
+    ;;
+esac
+
+if [ -n "$PROBES_FILE" ]; then
+  if [ ! -f "$PROBES_FILE" ]; then
+    echo "pre-push: PROBES_FILE not found: $PROBES_FILE" >&2
+    exit 1
+  fi
+  run_harness \
+    --bundle "$GAME_BUNDLE" \
+    --probes "$PROBES_FILE" \
+    --out-dir "$SNAPSHOT_DIR" \
+    --budget-avg "$BUDGET_AVG" \
+    --budget-max "$BUDGET_MAX"
+else
+  run_harness \
+    --bundle "$GAME_BUNDLE" \
+    --out-dir "$SNAPSHOT_DIR" \
+    --budget-avg "$BUDGET_AVG" \
+    --budget-max "$BUDGET_MAX"
+fi

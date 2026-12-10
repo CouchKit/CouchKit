@@ -1,0 +1,526 @@
+:root {
+  /* Light mode: high-contrast emerald-mint -> ocean cyan (>= 5.3:1 on white) */
+  --vp-c-brand-1: #087a5b;
+  --vp-c-brand-2: #06664c;
+  --vp-c-brand-3: #087a5b;
+  --vp-c-brand-soft: rgba(16, 185, 129, 0.14);
+  --vp-code-color: #06664c;
+
+  /* Shared CouchKit home & component design tokens */
+  --ck-section-gap: 96px;
+  --ck-grid-gap: 20px;
+  --ck-radius-card: 14px;
+  --ck-radius-inner: 10px;
+  --ck-radius-chip: 6px;
+  --ck-pad-card: 20px;
+  --ck-card-border: var(--vp-c-divider);
+
+  --vp-button-brand-border: transparent;
+  --vp-button-brand-text: #ffffff;
+  --vp-button-brand-bg: #087a5b;
+  --vp-button-brand-hover-border: transparent;
+  --vp-button-brand-hover-text: #ffffff;
+  --vp-button-brand-hover-bg: #06664c;
+  --vp-button-brand-active-border: transparent;
+  --vp-button-brand-active-text: #ffffff;
+  --vp-button-brand-active-bg: #05523d;
+
+  --vp-home-hero-name-color: transparent;
+  --vp-home-hero-name-background: linear-gradient(100deg, #0c8a68 10%, #0284c7 90%);
+  --vp-home-hero-image-background-image: radial-gradient(circle at 55% 48%, rgba(16, 185, 129, 0.18), rgba(2, 132, 199, 0.1) 52%, transparent 74%);
+  --vp-home-hero-image-filter: blur(44px);
+}
+
+@media (max-width: 680px) {
+  :root {
+    --ck-section-gap: 52px;
+    --ck-pad-card: 16px;
+  }
+}
+
+.dark {
+  /* Dark mode: CouchKit signature Seafoam Mint (#7cf0c8) -> Sky Cyan (#5cb8ff) on Midnight Slate */
+  --vp-c-bg: #090e1a;
+  --vp-c-bg-alt: #0d1424;
+  --vp-c-bg-elv: #111a2e;
+  --vp-c-bg-soft: #101829;
+  --ck-card-border: #24314d;
+
+  --vp-c-brand-1: #7cf0c8;
+  --vp-c-brand-2: #5ce1b8;
+  --vp-c-brand-3: #5cb8ff;
+  --vp-c-brand-soft: rgba(124, 240, 200, 0.14);
+  --vp-code-color: #7cf0c8;
+
+  --vp-button-brand-border: transparent;
+  --vp-button-brand-text: #05131f;
+  --vp-button-brand-bg: #7cf0c8;
+  --vp-button-brand-hover-border: transparent;
+  --vp-button-brand-hover-text: #04101a;
+  --vp-button-brand-hover-bg: #97f5d5;
+  --vp-button-brand-active-border: transparent;
+  --vp-button-brand-active-text: #04101a;
+  --vp-button-brand-active-bg: #5edbb1;
+
+  --vp-home-hero-name-color: transparent;
+  --vp-home-hero-name-background: linear-gradient(100deg, #7cf0c8 15%, #5cb8ff 88%);
+  --vp-home-hero-image-background-image: radial-gradient(circle at 55% 48%, rgba(124, 240, 200, 0.22), rgba(92, 184, 255, 0.12) 52%, transparent 75%);
+  --vp-home-hero-image-filter: blur(52px);
+}
+
+/* Home-only cool-neutral inline code in dark mode so mint stays reserved for links, CTAs, and active states */
+.dark .VPHome {
+  --vp-code-color: #c9d6ea;
+  --vp-c-default-soft: rgba(124, 160, 220, 0.13);
+}
+
+/* Home-only section heading hierarchy: 32px/700, no top border rule, consistent section rhythm */
+.VPHome .vp-doc h2 {
+  margin: var(--ck-section-gap) 0 10px;
+  padding-top: 0;
+  border-top: none;
+  font-size: 32px;
+  line-height: 1.2;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+
+@media (max-width: 680px) {
+  .VPHome .vp-doc h2 {
+    font-size: 26px;
+  }
+}
+
+/* Frameless theme-aware Couch Pad navbar mark */
+.VPNavBarTitle .logo {
+  height: 22px;
+  width: auto;
+  margin-right: 9px;
+  transition: transform 0.18s ease;
+}
+
+.VPNavBarTitle .title:hover .logo {
+  transform: translateY(-1px);
+}
+
+.VPButton.brand {
+  font-weight: 700;
+}
+
+.dark .VPButton.brand {
+  background: linear-gradient(135deg, #7cf0c8, #5cb8ff);
+  color: #05131f;
+}
+
+.dark .VPButton.brand:hover {
+  background: linear-gradient(135deg, #95f5d4, #76c4ff);
+  color: #04101a;
+}
+
+.dark .VPHome .VPButton.alt {
+  background: #172237;
+  border-color: #283857;
+  color: #e6ecf5;
+}
+
+.dark .VPHome .VPButton.alt:hover {
+  background: #1e2c46;
+  border-color: #3a4f78;
+}
+
+/* Give the custom two-screen TV + Phone hero stage room to breathe at every breakpoint */
+html .VPHero.has-image .container {
+  align-items: center;
+  gap: 32px;
+}
+
+html .VPHero.has-image .container .main {
+  order: 1;
+  width: 100%;
+  max-width: 500px !important;
+}
+
+@media (min-width: 1152px) {
+  html .VPHero.has-image .container .name,
+  html .VPHero.has-image .container .text {
+    font-size: 44px !important;
+    line-height: 50px !important;
+    letter-spacing: -0.025em;
+  }
+}
+
+html .VPHero.has-image .container .tagline {
+  max-width: 490px;
+  font-size: 20px;
+  line-height: 30px;
+}
+
+html .VPHero.has-image .container .image {
+  order: 2;
+  flex-grow: 1;
+  margin: 0 !important;
+  width: 100%;
+}
+
+html .VPHero.has-image .container .image-container {
+  width: 100% !important;
+  max-width: 632px;
+  height: auto !important;
+  transform: none !important;
+}
+
+@media (min-width: 960px) {
+  html .VPHero.has-image .container .image {
+    width: auto;
+    min-width: 0;
+  }
+}
+
+/* Rebalance hero columns on 960-1151px tablets/small laptops so the stage stays >= 460px wide */
+@media (min-width: 960px) and (max-width: 1151px) {
+  html .VPHero.has-image .container {
+    gap: 22px;
+  }
+  html .VPHero.has-image .container .main {
+    width: 44% !important;
+    max-width: 44% !important;
+    flex-shrink: 0;
+  }
+  html .VPHero.has-image .container .name,
+  html .VPHero.has-image .container .text {
+    font-size: 38px !important;
+    line-height: 44px !important;
+  }
+  html .VPHero.has-image .container .tagline {
+    font-size: 18px !important;
+    line-height: 27px !important;
+  }
+  html .VPHero.has-image .container .image {
+    width: 56% !important;
+    flex: 1 1 56%;
+  }
+}
+
+.ck-hero-meta-block {
+  margin-top: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ck-hero-links {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 13.5px;
+  line-height: 1.4;
+}
+
+.ck-hero-links a {
+  color: var(--vp-c-brand-1);
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.ck-hero-links a:hover {
+  text-decoration: underline;
+}
+
+.ck-hero-sep {
+  color: var(--vp-c-text-3);
+}
+
+.ck-hero-meta {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--vp-c-text-2);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ck-hero-meta-line {
+  display: block;
+  text-wrap: balance;
+}
+
+.ck-hero-meta a {
+  color: var(--vp-c-brand-1);
+  font-weight: 500;
+  white-space: nowrap;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  text-decoration-color: color-mix(in srgb, currentColor 45%, transparent);
+}
+
+.ck-hero-meta a:hover {
+  text-decoration-color: currentColor;
+}
+
+@media (max-width: 959px) {
+  html .VPHero.has-image .container .main {
+    max-width: 620px !important;
+    margin: 0 auto;
+  }
+  html .VPHero.has-image .container .tagline {
+    margin-left: auto;
+    margin-right: auto;
+  }
+  html .VPHero.has-image .container .image {
+    margin: 12px auto 0 !important;
+  }
+  html .VPHero.has-image .container .image-container {
+    margin: 0 auto;
+    max-width: 540px;
+  }
+  .ck-hero-meta-block {
+    align-items: center;
+  }
+  .ck-hero-meta {
+    text-align: center;
+  }
+}
+
+/* Mobile first-fold fit (<=640px): compact hero copy so the interactive TV + Phone stage enters the first viewport */
+@media (max-width: 640px) {
+  html .VPHero.has-image {
+    padding-top: calc(var(--vp-nav-height) + 12px) !important;
+    padding-bottom: 20px !important;
+  }
+  html .VPHero.has-image .container .name,
+  html .VPHero.has-image .container .text {
+    font-size: 26px !important;
+    line-height: 31px !important;
+  }
+  html .VPHero.has-image .container .tagline {
+    padding-top: 8px !important;
+    font-size: 16px !important;
+    line-height: 24px !important;
+  }
+  html .VPHero.has-image .container .actions {
+    padding-top: 14px !important;
+  }
+  .ck-hero-links {
+    display: none;
+  }
+  .ck-hero-meta-block {
+    margin-top: 8px;
+    gap: 6px;
+  }
+  .ck-hero-meta {
+    margin: 0;
+    font-size: 12px;
+    line-height: 1.4;
+    max-width: 340px;
+  }
+  html .VPHero.has-image .container .image {
+    margin-top: 10px !important;
+  }
+}
+
+.vp-doc p > img,
+.vp-doc .ck-showcase-hero {
+  display: block;
+  width: 100%;
+  height: auto;
+  border-radius: 12px;
+  border: 1px solid var(--vp-c-divider);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.22);
+}
+
+.vp-doc .ck-showcase-hero {
+  aspect-ratio: 16 / 9;
+  margin: 12px 0 18px;
+}
+
+/* Let right-aside "On this page" links wrap cleanly instead of truncating mid-word */
+.VPDoc .VPDocAsideOutline .outline-link {
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+  line-height: 1.35;
+  padding: 5px 0;
+}
+
+/* Mobile reference & guide tables: wrap first-column code identifiers so tables fit phone screens */
+@media (max-width: 640px) {
+  .vp-doc td:first-child code,
+  .vp-doc th code {
+    overflow-wrap: anywhere;
+  }
+  .vp-doc th,
+  .vp-doc td {
+    padding: 8px 10px;
+  }
+}
+
+/* GFM task-list checkboxes (e.g. App Store submission checklist) */
+.vp-doc ul.contains-task-list,
+.vp-doc ol.contains-task-list {
+  padding-left: 1.5rem;
+}
+
+.vp-doc li.task-list-item {
+  list-style: none;
+}
+
+.vp-doc li.task-list-item input.task-list-item-checkbox {
+  appearance: none;
+  -webkit-appearance: none;
+  display: inline-block;
+  width: 1rem;
+  height: 1rem;
+  margin: 0 0.5rem 0 -1.5rem;
+  vertical-align: -0.18em;
+  border-radius: 4px;
+  border: 1.5px solid #6b7280;
+  background-color: var(--vp-c-bg-soft);
+  opacity: 1;
+  cursor: default;
+}
+
+.vp-doc li.task-list-item input.task-list-item-checkbox:checked {
+  border-color: var(--vp-c-brand-1);
+  background: var(--vp-c-brand-1)
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none'%3E%3Cpath d='M2.25 6.35L4.85 8.95L9.75 3.3' stroke='%23ffffff' stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E")
+    center / 11px 11px no-repeat;
+}
+
+.dark .vp-doc li.task-list-item input.task-list-item-checkbox {
+  border-color: #7b8ba8;
+}
+
+.dark .vp-doc li.task-list-item input.task-list-item-checkbox:checked {
+  border-color: var(--vp-c-brand-1);
+  background: var(--vp-c-brand-1)
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none'%3E%3Cpath d='M2.25 6.35L4.85 8.95L9.75 3.3' stroke='%2305131f' stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E")
+    center / 11px 11px no-repeat;
+}
+
+@media (forced-colors: active) {
+  .vp-doc li.task-list-item input.task-list-item-checkbox {
+    appearance: auto;
+    -webkit-appearance: auto;
+  }
+}
+
+/* Shared doc-after footer line on documentation & showcase pages */
+.ck-doc-footer {
+  margin-top: 32px;
+  padding-top: 16px;
+  border-top: 1px solid var(--vp-c-divider);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+  font-size: 13px;
+  color: var(--vp-c-text-2);
+}
+
+.ck-doc-footer a {
+  color: var(--vp-c-brand-1);
+  text-decoration: none;
+  font-weight: 600;
+}
+
+.ck-doc-footer a:hover {
+  text-decoration: underline;
+}
+
+.ck-not-found {
+  max-width: 560px;
+  margin: 72px auto 96px;
+  padding: 32px 24px;
+  text-align: center;
+}
+.ck-nf-logo {
+  display: block;
+  width: 56px;
+  height: 56px;
+  margin: 0 auto 16px;
+  border-radius: 13px;
+}
+.ck-nf-code {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 800;
+  letter-spacing: 0.1em;
+  color: var(--vp-c-brand-1);
+}
+.ck-nf-title {
+  margin: 8px 0 12px;
+  font-size: 28px;
+  font-weight: 700;
+  line-height: 1.25;
+  color: var(--vp-c-text-1);
+}
+.ck-nf-lead {
+  margin: 0 0 24px;
+  font-size: 15px;
+  line-height: 1.6;
+  color: var(--vp-c-text-2);
+}
+.ck-nf-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 10px;
+}
+.ck-nf-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 40px;
+  padding: 8px 18px;
+  border-radius: 999px;
+  border: 1px solid var(--vp-c-divider);
+  background: var(--vp-c-bg-soft);
+  color: var(--vp-c-text-1);
+  font-size: 14px;
+  font-weight: 600;
+  text-decoration: none;
+}
+.ck-nf-btn:hover {
+  border-color: var(--vp-c-brand-1);
+}
+.ck-nf-btn.primary {
+  border-color: transparent;
+  background: var(--vp-button-brand-bg);
+  color: var(--vp-button-brand-text);
+  font-weight: 700;
+}
+/* Desktop: show "Play a demo"; mobile/touch: swap to touch-friendly "Try phone controls" */
+.VPHome .VPHero .actions .action:nth-child(3) {
+  display: none;
+}
+
+@media (hover: none) and (pointer: coarse), (max-width: 640px) {
+  .VPHome .VPHero .actions .action:nth-child(2) {
+    display: none;
+  }
+  .VPHome .VPHero .actions .action:nth-child(3) {
+    display: block;
+  }
+}
+
+.dark .ck-nf-btn.primary {
+  background: linear-gradient(135deg, #7cf0c8, #5cb8ff);
+  color: #05131f;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+  .VPNavBarTitle .title:hover .logo {
+    transform: none !important;
+  }
+}

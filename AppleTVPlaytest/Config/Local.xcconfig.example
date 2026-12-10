@@ -1,0 +1,4 @@
+// Copy this file to Local.xcconfig (git-ignored) and set DEVELOPMENT_TEAM to your Apple team id.
+// If Xcode says a bundle identifier is unavailable, uncomment BUNDLE_ID_PREFIX and use a prefix you own.
+DEVELOPMENT_TEAM = YOURTEAMID
+// BUNDLE_ID_PREFIX = com.example.yourname

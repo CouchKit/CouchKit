@@ -1,13 +1,15 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { withBase } from 'vitepress'
 import PhonePreviewFrame from './PhonePreviewFrame.vue'
 import ZoneTree from './ZoneTree.vue'
 import WidgetInspector from './WidgetInspector.vue'
 import TelemetryDock, { type DockTab, type TelemetryState } from './TelemetryDock.vue'
+import { PAD_PRESETS, type PadPreset } from './presets'
 import {
   DEVICE_PRESETS,
   SEAT_COLORS,
+  SHARE_HASH_PREFIX,
   buildQuickTvPatches,
   cleanSpec,
   cloneSpec,
@@ -16,6 +18,8 @@ import {
   createBlankSpec,
   createDefaultSpec,
   createDefaultWidget,
+  decodeSpecFromHash,
+  encodeSpecToHash,
   getActiveWidgets,
   getEffectiveOrientationMode,
   getMappedBits,
@@ -68,6 +72,9 @@ const hasActiveTvPatch = ref(false)
 const tvResetNotice = ref(false)
 const lastTvSent = ref<string | null>(null)
 const undoSnapshot = ref<DesignerSpec | null>(null)
+const showPresets = ref(false)
+const copiedLink = ref(false)
+let linkSyncTimer: ReturnType<typeof setTimeout> | null = null
 
 const telemetry = reactive<TelemetryState>({
   mx: 0,
@@ -463,6 +470,73 @@ function undoLastReset() {
   bumpSpec()
 }
 
+function adoptSpec(nextSpec: DesignerSpec, opts: { keepUndo: boolean }) {
+  undoSnapshot.value = opts.keepUndo ? cloneSpec(spec.value) : null
+  spec.value = nextSpec
+  const phases = getPhaseNames(spec.value)
+  if (phases.length > 0 && spec.value.initialPhase && phases.includes(spec.value.initialPhase)) {
+    activePhase.value = spec.value.initialPhase
+  } else {
+    activePhase.value = null
+  }
+  orientScope.value = 'shared'
+  deviceOrientation.value = spec.value.orientation === 'portrait' ? 'portrait' : 'landscape'
+  ensureValidSelection()
+  hasActiveTvPatch.value = false
+  tvResetNotice.value = false
+  bumpSpec(true)
+}
+
+function loadPreset(preset: PadPreset) {
+  showPresets.value = false
+  adoptSpec(preset.make(), { keepUndo: true })
+}
+
+function syncHashToUrl() {
+  if (typeof window === 'undefined') return
+  try {
+    const hash = `#${encodeSpecToHash(spec.value)}`
+    if (window.location.hash === hash) return
+    window.history.replaceState(window.history.state, '', hash)
+  } catch {
+    // Hash sync is best-effort and must never break the designer.
+  }
+}
+
+function restoreFromHash() {
+  if (typeof window === 'undefined') return
+  const hash = window.location.hash
+  if (!hash.startsWith(`#${SHARE_HASH_PREFIX}`)) return
+  const result = decodeSpecFromHash(hash)
+  if (!result.spec) return
+  adoptSpec(result.spec, { keepUndo: false })
+}
+
+async function copyShareLink() {
+  syncHashToUrl()
+  try {
+    await navigator.clipboard.writeText(window.location.href)
+    copiedLink.value = true
+    setTimeout(() => {
+      copiedLink.value = false
+    }, 1500)
+  } catch {
+    // Clipboard unavailable; the share link stays in the address bar for manual copy.
+  }
+}
+
+function onGlobalKeydown(ev: KeyboardEvent) {
+  if (ev.key === 'Escape' && showPresets.value) showPresets.value = false
+}
+
+watch(specVersion, () => {
+  if (linkSyncTimer) clearTimeout(linkSyncTimer)
+  linkSyncTimer = setTimeout(() => {
+    linkSyncTimer = null
+    syncHashToUrl()
+  }, 350)
+})
+
 async function copyMainSnippet() {
   try {
     await navigator.clipboard.writeText(jsSnippet.value)
@@ -484,11 +558,15 @@ function updateViewportMode() {
 onMounted(() => {
   updateViewportMode()
   window.addEventListener('resize', updateViewportMode)
+  window.addEventListener('keydown', onGlobalKeydown)
+  restoreFromHash()
 })
 
 onBeforeUnmount(() => {
   window.removeEventListener('resize', updateViewportMode)
+  window.removeEventListener('keydown', onGlobalKeydown)
   if (hapticTimer) clearTimeout(hapticTimer)
+  if (linkSyncTimer) clearTimeout(linkSyncTimer)
 })
 </script>
 
@@ -574,9 +652,44 @@ onBeforeUnmount(() => {
       <div class="pd-bar-spacer" />
 
       <div class="pd-bar-group pd-bar-actions-group">
+        <div class="pd-preset-wrap">
+          <button
+            type="button"
+            class="pd-btn"
+            :class="{ 'pd-btn-active': showPresets }"
+            aria-haspopup="true"
+            :aria-expanded="showPresets"
+            title="Start from a ready-to-customize recipe"
+            @click="showPresets = !showPresets"
+          >
+            Presets <span aria-hidden="true">▾</span>
+          </button>
+          <div v-if="showPresets" class="pd-preset-menu" role="menu" aria-label="Starter presets">
+            <button
+              v-for="p in PAD_PRESETS"
+              :key="p.id"
+              type="button"
+              class="pd-preset-item"
+              role="menuitem"
+              @click="loadPreset(p)"
+            >
+              <span class="pd-preset-name">{{ p.label }}</span>
+              <span class="pd-preset-blurb">{{ p.blurb }}</span>
+            </button>
+          </div>
+        </div>
         <button v-if="undoSnapshot" type="button" class="pd-btn" @click="undoLastReset">Undo</button>
         <button type="button" class="pd-btn" @click="startBlank">Blank</button>
         <button type="button" class="pd-btn" @click="resetToDefault">Reset</button>
+        <button
+          type="button"
+          class="pd-btn"
+          :class="{ 'pd-btn-active': copiedLink }"
+          title="Copy a link that restores this exact layout"
+          @click="copyShareLink"
+        >
+          {{ copiedLink ? 'Link copied!' : 'Copy link' }}
+        </button>
         <button type="button" class="pd-btn pd-btn-primary" @click="copyMainSnippet">
           {{ copiedMain ? 'Copied!' : 'Copy setPadLayout()' }}
         </button>
@@ -703,6 +816,8 @@ onBeforeUnmount(() => {
         @fork-orient="onToggleOrientOverride($event, true)"
       />
     </div>
+
+    <div v-if="showPresets" class="pd-menu-backdrop" @click="showPresets = false"></div>
   </div>
 </template>
 
@@ -1000,6 +1115,65 @@ onBeforeUnmount(() => {
 .pd-workbench .pd-btn-danger:hover:not(:disabled) {
   border-color: var(--pd-danger);
   background: var(--pd-danger-soft);
+}
+
+/* ---- Preset Dropdown & Share Link ---- */
+.pd-preset-wrap {
+  position: relative;
+  display: inline-flex;
+}
+
+.pd-menu-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  background: transparent;
+}
+
+.pd-preset-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  z-index: 50;
+  min-width: 268px;
+  max-width: 330px;
+  padding: 6px;
+  border-radius: 10px;
+  border: 1px solid var(--pd-border);
+  background: var(--pd-bg-elv);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.2);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.pd-preset-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  text-align: left;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--pd-text-1);
+  cursor: pointer;
+}
+
+.pd-preset-item:hover,
+.pd-preset-item:focus-visible {
+  background: var(--pd-brand-soft);
+}
+
+.pd-preset-name {
+  font-size: 12.5px;
+  font-weight: 700;
+}
+
+.pd-preset-blurb {
+  font-size: 11.5px;
+  line-height: 1.35;
+  color: var(--pd-text-3);
 }
 
 /* ---- Main 3-Column Studio Grid ---- */

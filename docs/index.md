@@ -863,6 +863,8 @@ const onPedalKeyUp = (label, bit) => {
   </div>
 </div>
 
+<p class="ck-reload-more">Prefer to design a pad visually? <a :href="withBase('/pad-designer')">Open the Phone Gamepad Designer <span aria-hidden="true">→</span></a></p>
+
 <p class="ck-pad-try">Try a phone preset below:</p>
 
 <div class="ck-pad-tabs" role="tablist" aria-label="Phone controller presets">

@@ -170,6 +170,7 @@ export default defineConfig({
     nav: [
       { text: 'Guide', link: '/guide/', activeMatch: '^/guide/' },
       { text: 'Showcase', link: '/showcase/', activeMatch: '^/showcase/' },
+      { text: 'Designer', link: '/pad-designer', activeMatch: '^/pad-designer' },
       { text: 'Reference', link: '/reference/js-api', activeMatch: '^/(reference/|architecture)' },
     ],
 

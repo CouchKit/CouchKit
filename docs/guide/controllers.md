@@ -69,6 +69,10 @@ When several widgets drive the same stick, the one deflected furthest wins. Butt
 
 Each recipe is a complete spec. Call `setPadLayout` once at startup, before players scan the QR code.
 
+::: tip Assemble it visually first
+The [Phone Gamepad Designer](/pad-designer) builds these layouts with a live phone preview. Pick a starter preset or a blank canvas, tweak it, then copy the `setPadLayout()` call or share the layout as a link.
+:::
+
 ### Floating stick + buttons
 
 A dynamic stick appears wherever the thumb lands. The face buttons sit in a 2×2 grid.

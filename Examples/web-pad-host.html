@@ -1,0 +1,469 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no" />
+<title>CouchKit Companion Phone Host</title>
+<style>
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #0b0d12;
+  }
+  #app {
+    position: fixed;
+    inset: 0;
+    outline: none;
+  }
+</style>
+<script>
+(function () {
+  'use strict';
+
+  var parentOrigin = window.location.origin && window.location.origin !== 'null'
+    ? window.location.origin
+    : '*';
+  var nonce = '';
+  try {
+    nonce = new URLSearchParams(window.location.search).get('nonce') || '';
+  } catch (e) {}
+
+  function makeMemoryStorage(kind) {
+    var store = Object.create(null);
+    return {
+      _hydrate: function (map) {
+        if (!map || typeof map !== 'object') return;
+        var ks = Object.keys(map);
+        for (var i = 0; i < ks.length; i++) store[ks[i]] = String(map[ks[i]]);
+      },
+      getItem: function (k) {
+        var key = String(k);
+        return Object.prototype.hasOwnProperty.call(store, key) ? store[key] : null;
+      },
+      setItem: function (k, v) {
+        var key = String(k), val = String(v);
+        store[key] = val;
+        postPort({ type: 'ck-storage-set', area: kind, key: key, value: val });
+      },
+      removeItem: function (k) {
+        var key = String(k);
+        delete store[key];
+        postPort({ type: 'ck-storage-remove', area: kind, key: key });
+      },
+      clear: function () {
+        store = Object.create(null);
+        postPort({ type: 'ck-storage-clear', area: kind });
+      },
+      key: function (i) {
+        var keys = Object.keys(store);
+        return i >= 0 && i < keys.length ? keys[i] : null;
+      },
+      get length() {
+        return Object.keys(store).length;
+      }
+    };
+  }
+
+  var port = null;
+  var pendingPortMsgs = [];
+  var sockets = Object.create(null);
+  var pendingOpens = [];
+  var nextWsId = 1;
+
+  function postPort(msg) {
+    if (port) {
+      try { port.postMessage(msg); } catch (e) {}
+    } else {
+      pendingPortMsgs.push(msg);
+    }
+  }
+
+  var memLocal = makeMemoryStorage('local');
+  var memSession = makeMemoryStorage('session');
+  try { Object.defineProperty(window, 'localStorage', { value: memLocal, configurable: true }); } catch (e) {}
+  try { Object.defineProperty(window, 'sessionStorage', { value: memSession, configurable: true }); } catch (e) {}
+
+  // Isolate companion phone tabs from other tabs running couchkit-phone.js (e.g. Pad Designer).
+  try {
+    window.BroadcastChannel = function NoopBroadcastChannel() {
+      this.onmessage = null;
+      this.postMessage = function () {};
+      this.close = function () {};
+      this.addEventListener = function () {};
+      this.removeEventListener = function () {};
+    };
+  } catch (e) {}
+
+  try {
+    Object.defineProperty(navigator, 'vibrate', {
+      value: function (pattern) {
+        postPort({ type: 'ck-haptic', pattern: pattern });
+        return true;
+      },
+      configurable: true
+    });
+  } catch (e) {}
+
+  var NativeWebSocket = window.WebSocket;
+  var WS_PATH_RE = /\/ws(?:[?#]|$)/i;
+
+  function ShimmedWebSocket(url, protocols) {
+    var rawUrl = String(url || '');
+    if (!WS_PATH_RE.test(rawUrl)) {
+      return protocols !== undefined ? new NativeWebSocket(url, protocols) : new NativeWebSocket(url);
+    }
+    var self = this;
+    var id = 'ws-' + (nextWsId++);
+    this._id = id;
+    this.url = rawUrl;
+    this.protocol = '';
+    this.extensions = '';
+    this.bufferedAmount = 0;
+    this.binaryType = 'blob';
+    this.readyState = 0;
+    this.onopen = null;
+    this.onmessage = null;
+    this.onclose = null;
+    this.onerror = null;
+    this._listeners = { open: [], message: [], close: [], error: [] };
+
+    sockets[id] = this;
+    function fireOpen() {
+      if (self.readyState !== 0) return;
+      self.readyState = 1;
+      postPort({ type: 'ck-ws-open', id: id });
+      self._emit('open', new Event('open'));
+    }
+    if (port) {
+      setTimeout(fireOpen, 0);
+    } else {
+      pendingOpens.push(fireOpen);
+    }
+  }
+  ShimmedWebSocket.CONNECTING = 0;
+  ShimmedWebSocket.OPEN = 1;
+  ShimmedWebSocket.CLOSING = 2;
+  ShimmedWebSocket.CLOSED = 3;
+  ShimmedWebSocket.prototype.CONNECTING = 0;
+  ShimmedWebSocket.prototype.OPEN = 1;
+  ShimmedWebSocket.prototype.CLOSING = 2;
+  ShimmedWebSocket.prototype.CLOSED = 3;
+  ShimmedWebSocket.prototype.addEventListener = function (type, fn) {
+    if (typeof fn !== 'function' || !this._listeners[type]) return;
+    if (this._listeners[type].indexOf(fn) < 0) this._listeners[type].push(fn);
+  };
+  ShimmedWebSocket.prototype.removeEventListener = function (type, fn) {
+    var arr = this._listeners[type];
+    if (!arr) return;
+    var idx = arr.indexOf(fn);
+    if (idx >= 0) arr.splice(idx, 1);
+  };
+  ShimmedWebSocket.prototype.dispatchEvent = function (ev) {
+    if (!ev || !ev.type) return true;
+    this._emit(ev.type, ev);
+    return true;
+  };
+  ShimmedWebSocket.prototype._emit = function (type, ev) {
+    var prop = this['on' + type];
+    if (typeof prop === 'function') {
+      try { prop.call(this, ev); } catch (e) { console.error(e); }
+    }
+    var arr = (this._listeners[type] || []).slice();
+    for (var i = 0; i < arr.length; i++) {
+      try { arr[i].call(this, ev); } catch (e) { console.error(e); }
+    }
+  };
+  ShimmedWebSocket.prototype.send = function (data) {
+    if (this.readyState !== 1) return;
+    postPort({ type: 'ck-ws-send', id: this._id, data: String(data) });
+  };
+  ShimmedWebSocket.prototype.close = function (code, reason) {
+    if (this.readyState >= 2) return;
+    this.readyState = 3;
+    delete sockets[this._id];
+    postPort({ type: 'ck-ws-close', id: this._id });
+    var ev;
+    try {
+      ev = new CloseEvent('close', { code: code || 1000, reason: reason || '', wasClean: true });
+    } catch (e) {
+      ev = new Event('close');
+    }
+    this._emit('close', ev);
+  };
+
+  window.WebSocket = ShimmedWebSocket;
+
+  window.__ckPadBridge = {
+    post: postPort,
+    attachPort: function (newPort, onMount) {
+      port = newPort;
+      port.onmessage = function (ev) {
+        var d = ev.data;
+        if (!d || typeof d !== 'object') return;
+        if (d.type === 'ck-ws-message') {
+          var sock = sockets[d.id];
+          if (sock && sock.readyState === 1) {
+            sock._emit('message', new MessageEvent('message', { data: d.data }));
+          }
+        } else if (d.type === 'ck-ws-closed') {
+          var sock2 = sockets[d.id];
+          if (sock2 && sock2.readyState < 3) {
+            sock2.readyState = 3;
+            delete sockets[d.id];
+            sock2._emit('close', new Event('close'));
+          }
+        } else if (d.type === 'ck-mount') {
+          if (d.storage && typeof d.storage === 'object') {
+            memLocal._hydrate(d.storage.local);
+            memSession._hydrate(d.storage.session);
+          }
+          if (typeof onMount === 'function') onMount(d.spec);
+        } else if (d.type === 'ck-focus-phone') {
+          focusEdge(!!d.fromEnd);
+        }
+      };
+      if (typeof port.start === 'function') port.start();
+      var queued = pendingPortMsgs.splice(0, pendingPortMsgs.length);
+      for (var i = 0; i < queued.length; i++) {
+        try { port.postMessage(queued[i]); } catch (e) {}
+      }
+      var opens = pendingOpens.splice(0, pendingOpens.length);
+      for (var j = 0; j < opens.length; j++) {
+        try { opens[j](); } catch (e) {}
+      }
+    },
+    nonce: nonce,
+    parentOrigin: parentOrigin
+  };
+
+  function getFocusable() {
+    var sel = 'button:not([disabled]), [href], input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+    var all = Array.prototype.slice.call(document.querySelectorAll(sel));
+    return all.filter(function (el) {
+      var st = window.getComputedStyle(el);
+      if (st.display === 'none' || st.visibility === 'hidden') return false;
+      var r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
+    });
+  }
+
+  function focusEdge(fromEnd) {
+    var list = getFocusable();
+    if (list.length > 0) {
+      var target = fromEnd ? list[list.length - 1] : list[0];
+      try { target.focus(); } catch (e) {}
+      return;
+    }
+    var appEl = document.getElementById('app');
+    if (appEl) {
+      appEl.tabIndex = -1;
+      try { appEl.focus(); } catch (e) {}
+    }
+  }
+
+  function isEditableEl(el) {
+    if (!el || !el.tagName) return false;
+    var tag = el.tagName.toUpperCase();
+    return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || !!el.isContentEditable;
+  }
+
+  function isFocusedActionControl(el) {
+    if (!el || !el.tagName) return false;
+    var tag = el.tagName.toUpperCase();
+    return tag === 'BUTTON' || tag === 'A';
+  }
+
+  function isGameKey(e) {
+    if (e.metaKey || e.ctrlKey || e.altKey) return false;
+    if (e.key === 'Enter' || e.key === ' ' || e.key === 'Backspace') return true;
+    if (e.key && e.key.indexOf('Arrow') === 0) return true;
+    return typeof e.key === 'string' && e.key.length === 1;
+  }
+
+  var INTERACTIVE_ROLES = {
+    slider: 1, spinbutton: 1, listbox: 1, radiogroup: 1, menu: 1, menubar: 1, grid: 1, tablist: 1
+  };
+
+  function isKeyHandlingWidget(el) {
+    if (!el || typeof el.getAttribute !== 'function') return false;
+    var role = String(el.getAttribute('role') || '').toLowerCase();
+    return !!INTERACTIVE_ROLES[role];
+  }
+
+  function forwardGameKey(eventType, e) {
+    if (!isGameKey(e)) return;
+    var active = document.activeElement;
+    if (isEditableEl(active) || isKeyHandlingWidget(active)) return;
+    if (isFocusedActionControl(active) && (e.key === 'Enter' || e.key === ' ')) return;
+    if (eventType === 'keydown') e.preventDefault();
+    postPort({
+      type: 'ck-key',
+      eventType: eventType,
+      key: e.key,
+      code: e.code,
+      shiftKey: !!e.shiftKey
+    });
+  }
+
+  window.addEventListener('keydown', function (e) {
+    if (e.key === 'Escape' && e.shiftKey) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      postPort({ type: 'ck-close-modal' });
+      return;
+    }
+    if (e.key === 'Tab') {
+      var list = getFocusable();
+      if (list.length === 0) {
+        e.preventDefault();
+        postPort({ type: 'ck-phone-tab', shiftKey: !!e.shiftKey });
+        return;
+      }
+      var active = document.activeElement;
+      if (!e.shiftKey && (active === list[list.length - 1] || list.indexOf(active) < 0)) {
+        if (active === list[list.length - 1]) {
+          e.preventDefault();
+          postPort({ type: 'ck-phone-tab', shiftKey: false });
+        }
+      } else if (e.shiftKey && (active === list[0] || list.indexOf(active) < 0)) {
+        e.preventDefault();
+        postPort({ type: 'ck-phone-tab', shiftKey: true });
+      }
+      return;
+    }
+    forwardGameKey('keydown', e);
+  }, true);
+
+  window.addEventListener('keyup', function (e) {
+    forwardGameKey('keyup', e);
+  }, true);
+
+  var lastInteract = 0;
+  function noteInteraction() {
+    var now = Date.now();
+    if (now - lastInteract < 250) return;
+    lastInteract = now;
+    postPort({ type: 'ck-phone-interaction' });
+  }
+  window.addEventListener('pointerdown', noteInteraction, true);
+  window.addEventListener('keydown', noteInteraction, true);
+})();
+</script>
+<script src="../couchkit-phone.js"></script>
+</head>
+<body>
+<div id="app" tabindex="-1"></div>
+<script>
+(function () {
+  'use strict';
+
+  var bridge = window.__ckPadBridge;
+  var app = document.getElementById('app');
+  var handle = null;
+  var currentSpec = null;
+
+  function normOrient(v) {
+    return v === 'landscape' || v === 'portrait' ? v : 'auto';
+  }
+
+  function resolveOrientationMode(spec, phaseName) {
+    if (!spec || typeof spec !== 'object') return 'auto';
+    if (phaseName && spec.phases && Object.prototype.hasOwnProperty.call(spec.phases, phaseName)) {
+      var ph = spec.phases[phaseName];
+      if (ph && typeof ph === 'object' && ph.orientation) return normOrient(ph.orientation);
+    }
+    return normOrient(spec.orientation);
+  }
+
+  function postMeta(phaseName, api) {
+    bridge.post({
+      type: 'ck-meta',
+      phase: phaseName != null ? String(phaseName) : null,
+      orientationMode: resolveOrientationMode(currentSpec, phaseName),
+      orientation: api && typeof api.orientation === 'function' ? api.orientation() : null
+    });
+  }
+
+  function normalizeWidgetNode(node) {
+    if (!node || typeof node !== 'object') return node;
+    if (Array.isArray(node)) return node.map(normalizeWidgetNode);
+    if (node.type === 'lobby' && node.id == null) {
+      return Object.assign({}, node, { id: 'lobby' });
+    }
+    return node;
+  }
+
+  function normalizeSpecLayer(layer) {
+    if (!layer || typeof layer !== 'object') return layer;
+    var out = Object.assign({}, layer);
+    var keys = ['widgets', 'left', 'center', 'right'];
+    for (var i = 0; i < keys.length; i++) {
+      if (out[keys[i]] != null) out[keys[i]] = normalizeWidgetNode(out[keys[i]]);
+    }
+    if (out.portrait && typeof out.portrait === 'object') out.portrait = normalizeSpecLayer(out.portrait);
+    if (out.landscape && typeof out.landscape === 'object') out.landscape = normalizeSpecLayer(out.landscape);
+    return out;
+  }
+
+  function normalizeSpec(spec) {
+    var out = normalizeSpecLayer(spec && typeof spec === 'object' ? spec : {});
+    if (out.phases && typeof out.phases === 'object') {
+      var nextPhases = {};
+      var pKeys = Object.keys(out.phases);
+      for (var i = 0; i < pKeys.length; i++) {
+        nextPhases[pKeys[i]] = normalizeSpecLayer(out.phases[pKeys[i]]);
+      }
+      out.phases = nextPhases;
+    }
+    return out;
+  }
+
+  function mountSpec(spec) {
+    if (handle) {
+      try { handle.destroy(); } catch (e) {}
+      handle = null;
+    }
+    app.innerHTML = '';
+    currentSpec = normalizeSpec(spec);
+    if (!window.CouchPhone || typeof window.CouchPhone.mount !== 'function') {
+      bridge.post({ type: 'ck-error', message: 'CouchPhone runtime failed to load.' });
+      return;
+    }
+    var cfg = Object.assign({}, currentSpec, {
+      onPhase: function (name, api) {
+        postMeta(name, api);
+      },
+      connect: Object.assign({}, currentSpec.connect || {}, {
+        onSeat: function (seat) {
+          bridge.post({ type: 'ck-seat', seat: seat, status: 'seated' });
+        },
+        onState: function (st) {
+          bridge.post({ type: 'ck-state', status: st });
+        },
+        onHaptic: function (ms) {
+          bridge.post({ type: 'ck-haptic', pattern: ms });
+        }
+      })
+    });
+    handle = window.CouchPhone.mount(app, cfg);
+    postMeta(handle ? handle.phase() : null, handle);
+  }
+
+  window.addEventListener('message', function (ev) {
+    if (ev.source !== window.parent) return;
+    if (bridge.parentOrigin !== '*' && ev.origin !== bridge.parentOrigin) return;
+    var d = ev.data;
+    if (!d || typeof d !== 'object' || d.type !== 'ck-pad-port') return;
+    if (bridge.nonce && d.nonce !== bridge.nonce) return;
+    if (!ev.ports || !ev.ports[0]) return;
+    bridge.attachPort(ev.ports[0], mountSpec);
+  });
+
+  window.parent.postMessage({ type: 'ck-pad-ready', nonce: bridge.nonce }, bridge.parentOrigin);
+})();
+</script>
+</body>
+</html>

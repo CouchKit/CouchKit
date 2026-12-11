@@ -38,6 +38,12 @@ if (!existsSync(playerHtml)) {
 }
 cpSync(playerHtml, resolve(outDir, 'index.html'))
 
+const padHostHtml = resolve(examplesDir, 'web-pad-host.html')
+if (!existsSync(padHostHtml)) {
+  throw new Error(`Missing companion pad host at ${padHostHtml}`)
+}
+cpSync(padHostHtml, resolve(outDir, 'pad-host.html'))
+
 for (const game of GAMES) {
   const destGameDir = resolve(outDir, game.id)
   mkdirSync(destGameDir, { recursive: true })

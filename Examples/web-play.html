@@ -243,6 +243,17 @@
   let audioRequest = null;       // 'resume' | 'suspend' | null: the latest request issued
   let audioRequestSeq = 0;
   let audioRequestPending = false; // the latest request has not settled yet
+  let lastReportedAudioUnlocked = null;
+  function isAudioUnlocked() { return !!(audioCtx && audioCtx.state === 'running'); }
+  function notifyAudioState(force) {
+    if (!window.parent || window.parent === window) return;
+    const unlocked = isAudioUnlocked();
+    if (!force && lastReportedAudioUnlocked === unlocked) return;
+    lastReportedAudioUnlocked = unlocked;
+    try {
+      window.parent.postMessage({ type: 'couchkit-audio-state', unlocked, muted }, window.location.origin);
+    } catch (_) {}
+  }
   function audioDesired() { return audioGestured && !document.hidden; }
   function issueAudioRequest(kind) {
     const id = ++audioRequestSeq;
@@ -274,6 +285,7 @@
     const becameReady = ready && !audioReady;
     if (becameReady) audioEpoch++;
     audioReady = ready;
+    notifyAudioState(false);
     if (becameReady) {
       startWantedMusic();
       flushPendingFoley();
@@ -339,6 +351,7 @@
       try {
         window.parent.postMessage({ type: 'couchkit-mute-changed', muted }, window.location.origin);
       } catch (_) {}
+      notifyAudioState(true);
     }
   }
   function toggleMute() {
@@ -347,11 +360,18 @@
   }
   muteBtn.addEventListener('click', toggleMute);
 
+  // Parent companion bridge hooks (initialized below once VirtualPadServer is created)
+  let onParentCompanionMessage = null;
+
   window.addEventListener('message', (e) => {
     if (e.origin !== window.location.origin || e.source !== window.parent) return;
     if (!e.data || typeof e.data !== 'object') return;
     if (e.data.type === 'couchkit-set-muted') {
       setMutedState(!!e.data.muted);
+    } else if (e.data.type === 'couchkit-unlock-audio') {
+      unlockAudio();
+      notifyAudioState(true);
+      setTimeout(() => notifyAudioState(true), 60);
     } else if (e.data.type === 'couchkit-focus-canvas') {
       canvas.focus();
     } else if (e.data.type === 'couchkit-key' && (e.data.eventType === 'keydown' || e.data.eventType === 'keyup')) {
@@ -365,6 +385,8 @@
         cancelable: true,
       });
       window.dispatchEvent(ev);
+    } else if (onParentCompanionMessage) {
+      onParentCompanionMessage(e.data);
     }
   });
 
@@ -815,30 +837,539 @@
     };
   }
 
+  // ---- Browser Virtual Pad Server (mirrors CouchPadServer wire protocol) ----
+  const VIRTUAL_MAX_SEATS = 4;
+  const HAPTIC_MS = {
+    light: 10,
+    tap: 10,
+    select: 8,
+    medium: 18,
+    heavy: 35,
+    success: 22,
+    warning: 25,
+    error: 40,
+  };
+  const VALID_TOKEN_RE = /^[0-9a-zA-Z_-]{8,64}$/;
+
+  function clipPadText(v, max) {
+    return typeof v === 'string' ? v.trim().slice(0, max) : '';
+  }
+  function clampAxis(v) {
+    const n = Number(v);
+    if (!Number.isFinite(n)) return 0;
+    return Math.max(-1, Math.min(1, n));
+  }
+  function dispatchPadEvent(name, fields) {
+    const ev = new Event(name);
+    if (fields && typeof fields === 'object') {
+      const keys = Object.keys(fields);
+      for (let i = 0; i < keys.length; i++) ev[keys[i]] = fields[keys[i]];
+    }
+    window.dispatchEvent(ev);
+  }
+
+  function createVirtualPadServer(maxSeats) {
+    const seatCap = Math.max(1, Math.min(16, maxSeats | 0));
+    const seats = [];
+    for (let i = 0; i < seatCap; i++) {
+      seats.push({
+        slot: i,
+        active: false,
+        occupant: 0,
+        lastOccupant: 0,
+        token: '',
+        reservedAt: 0,
+        name: 'Phone',
+        axes: [0, 0, 0, 0],
+        buttons: 0,
+        timestamp: 0,
+        conn: null,
+      });
+    }
+    let nextOccupant = 1;
+    const conns = new Set();
+
+    function emitSeatConnect(slot, occupant, previousOccupant) {
+      const replaced = previousOccupant > 0 && previousOccupant !== occupant;
+      if (replaced) {
+        dispatchPadEvent('padreplaced', { slot, occupant, previousOccupant });
+      }
+      dispatchPadEvent('padconnect', { slot, occupant, previousOccupant, replaced });
+    }
+
+    function detachConn(conn, clearReservation) {
+      conns.delete(conn);
+      const slot = conn.slot;
+      conn.slot = -1;
+      if (slot < 0 || slot >= seatCap) return;
+      const seat = seats[slot];
+      if (seat.conn !== conn) return;
+      const occ = seat.occupant;
+      seat.active = false;
+      seat.conn = null;
+      seat.axes = [0, 0, 0, 0];
+      seat.buttons = 0;
+      seat.timestamp = performance.now();
+      const reserved = !clearReservation && !!seat.token;
+      if (clearReservation || !seat.token) {
+        seat.token = '';
+        seat.reservedAt = 0;
+      } else {
+        seat.reservedAt = performance.now();
+      }
+      dispatchPadEvent('paddisconnect', { slot, occupant: occ, reserved });
+    }
+
+    function pickSeat(tok) {
+      if (tok) {
+        for (let i = 0; i < seatCap; i++) {
+          if (seats[i].token === tok) return { seat: seats[i], resumed: true };
+        }
+      }
+      for (let i = 0; i < seatCap; i++) {
+        if (!seats[i].active && !seats[i].token) return { seat: seats[i], resumed: false };
+      }
+      // Fall back to longest-idle inactive reservation if all seats are reserved.
+      let oldest = null;
+      for (let i = 0; i < seatCap; i++) {
+        if (!seats[i].active && (!oldest || seats[i].reservedAt < oldest.reservedAt)) oldest = seats[i];
+      }
+      if (oldest) return { seat: oldest, resumed: false };
+      return null;
+    }
+
+    function handleHi(conn, frame) {
+      const name = clipPadText(frame.n, 18) || 'Phone';
+      const rawTok = typeof frame.tok === 'string' ? frame.tok.trim() : '';
+      const tok = VALID_TOKEN_RE.test(rawTok) ? rawTok : '';
+
+      // Repeat hi on already-seated connection
+      if (conn.slot >= 0) {
+        const cur = seats[conn.slot];
+        if (!tok || tok === cur.token || !cur.token) {
+          cur.name = name;
+          if (tok && !cur.token) {
+            const heldElsewhere = seats.some((s) => s !== cur && s.token === tok);
+            if (!heldElsewhere) cur.token = tok;
+          }
+          cur.timestamp = performance.now();
+          conn.transport.sendFrame({ t: 'ok', slot: cur.slot + 1 });
+          return;
+        }
+        detachConn(conn, false);
+      }
+
+      const pick = pickSeat(tok);
+      if (!pick) {
+        conn.transport.sendFrame({ t: 'full' });
+        conn.transport.close();
+        return;
+      }
+      const seat = pick.seat;
+      if (seat.conn && seat.conn !== conn) {
+        const prevConn = seat.conn;
+        prevConn.slot = -1;
+        seat.conn = null;
+        conns.delete(prevConn);
+        try { prevConn.transport.close(); } catch (_) {}
+      }
+
+      const previousOccupant = seat.lastOccupant | 0;
+      let occupant;
+      if (pick.resumed && seat.occupant > 0) {
+        occupant = seat.occupant;
+      } else {
+        occupant = nextOccupant++;
+        seat.occupant = occupant;
+        seat.lastOccupant = occupant;
+      }
+      seat.active = true;
+      seat.conn = conn;
+      seat.token = tok;
+      seat.reservedAt = 0;
+      seat.name = name;
+      seat.axes = [0, 0, 0, 0];
+      seat.buttons = 0;
+      seat.timestamp = performance.now();
+      conn.slot = seat.slot;
+
+      conn.transport.sendFrame({ t: 'ok', slot: seat.slot + 1 });
+      emitSeatConnect(seat.slot, occupant, pick.resumed ? occupant : previousOccupant);
+    }
+
+    function handleFrame(conn, rawText) {
+      if (typeof rawText !== 'string' || !rawText) return;
+      let frame = null;
+      try { frame = JSON.parse(rawText); } catch (_) { return; }
+      if (!frame || typeof frame !== 'object' || typeof frame.t !== 'string') return;
+      if (frame.t === 'ping') {
+        conn.transport.sendFrame({ t: 'pong' });
+        return;
+      }
+      if (frame.t === 'hi') {
+        handleHi(conn, frame);
+        return;
+      }
+      if (frame.t === 'bye') {
+        detachConn(conn, false);
+        try { conn.transport.close(); } catch (_) {}
+        return;
+      }
+      if (conn.slot < 0) return;
+      const seat = seats[conn.slot];
+      if (!seat || seat.conn !== conn) return;
+      if (frame.t === 's') {
+        seat.axes = [
+          clampAxis(frame.mx),
+          clampAxis(frame.my),
+          clampAxis(frame.rx),
+          clampAxis(frame.ry),
+        ];
+        seat.buttons = (frame.b | 0) & 0x1ffff;
+        seat.name = clipPadText(frame.n, 18) || 'Phone';
+        seat.timestamp = performance.now();
+        return;
+      }
+      if (frame.t === 'm') {
+        seat.timestamp = performance.now();
+        dispatchPadEvent('padmessage', { slot: seat.slot, occupant: seat.occupant, raw: rawText });
+      }
+    }
+
+    return {
+      maxSeats: seatCap,
+      attachTransport(transport) {
+        const conn = { transport, slot: -1 };
+        conns.add(conn);
+        transport.onFrame((raw) => handleFrame(conn, raw));
+        return {
+          close(opts) {
+            detachConn(conn, !!(opts && opts.clearReservation));
+          },
+        };
+      },
+      clearAllReservations() {
+        for (let i = 0; i < seatCap; i++) {
+          if (!seats[i].active) {
+            seats[i].token = '';
+            seats[i].reservedAt = 0;
+          }
+        }
+      },
+      occupant(slot) {
+        const s = slot | 0;
+        if (s < 0 || s >= seatCap) return 0;
+        return seats[s].active ? seats[s].occupant : 0;
+      },
+      hasActivePhone() {
+        for (let i = 0; i < seatCap; i++) if (seats[i].active) return true;
+        return false;
+      },
+      sendTo(slot, payloadObj, expectedOccupant) {
+        if (expectedOccupant !== undefined) {
+          if (slot < 0 || slot >= seatCap || typeof expectedOccupant !== 'number' || !(expectedOccupant > 0)) {
+            return false;
+          }
+          const seat = seats[slot];
+          if (!seat.active || !seat.conn || seat.occupant !== expectedOccupant) return false;
+          seat.conn.transport.sendFrame({ t: 'm', d: payloadObj });
+          return true;
+        }
+        if (slot === -1) {
+          for (let i = 0; i < seatCap; i++) {
+            if (seats[i].active && seats[i].conn) {
+              seats[i].conn.transport.sendFrame({ t: 'm', d: payloadObj });
+            }
+          }
+          return true;
+        }
+        if (slot < 0 || slot >= seatCap) return false;
+        if (seats[slot].active && seats[slot].conn) {
+          seats[slot].conn.transport.sendFrame({ t: 'm', d: payloadObj });
+        }
+        return true;
+      },
+      haptic(kindOrMs, slot) {
+        let ms = 15;
+        if (typeof kindOrMs === 'number' && Number.isFinite(kindOrMs)) {
+          ms = Math.max(1, Math.min(120, Math.round(kindOrMs)));
+        } else if (typeof kindOrMs === 'string') {
+          ms = HAPTIC_MS[kindOrMs.trim().toLowerCase()] || 15;
+        }
+        const target = slot === undefined || slot === null ? -1 : (slot | 0);
+        if (target < 0) {
+          for (let i = 0; i < seatCap; i++) {
+            if (seats[i].active && seats[i].conn) {
+              seats[i].conn.transport.sendFrame({ t: 'h', ms });
+            }
+          }
+        } else if (target < seatCap && seats[target].active && seats[target].conn) {
+          seats[target].conn.transport.sendFrame({ t: 'h', ms });
+        }
+      },
+      getGamepads() {
+        const out = [];
+        for (let i = 0; i < seatCap; i++) {
+          const seat = seats[i];
+          if (!seat.active) continue;
+          const btns = new Array(17);
+          const mask = seat.buttons | 0;
+          for (let b = 0; b < 17; b++) btns[b] = makeButton(((mask >>> b) & 1) === 1);
+          out.push({
+            index: seat.slot,
+            id: 'Phone (' + (seat.name || 'Phone') + ')',
+            connected: true,
+            mapping: 'standard',
+            remote: true,
+            isMicroGamepad: false,
+            style: 'phone',
+            timestamp: seat.timestamp || performance.now(),
+            axes: seat.axes.slice(),
+            buttons: btns,
+          });
+        }
+        return out;
+      },
+    };
+  }
+
+  const virtualPadServer = createVirtualPadServer(VIRTUAL_MAX_SEATS);
+  let companionActive = false;
+  let activePadConfig = null;
+  const companionTransports = new Map(); // connId -> { feed(raw), handle, close(opts) }
+
+  function postPadConfigToParent() {
+    if (!activePadConfig || !window.parent || window.parent === window) return;
+    try {
+      window.parent.postMessage(
+        Object.assign({ type: 'couchkit-pad-config' }, activePadConfig),
+        window.location.origin
+      );
+    } catch (_) {}
+  }
+
+  function createParentBridgeTransport(connId) {
+    let frameCb = null;
+    let closed = false;
+    const transport = {
+      sendFrame(obj) {
+        if (closed || !window.parent || window.parent === window) return;
+        try {
+          window.parent.postMessage(
+            { type: 'couchkit-pad-out', connId, data: JSON.stringify(obj) },
+            window.location.origin
+          );
+        } catch (_) {}
+      },
+      onFrame(cb) {
+        frameCb = cb;
+      },
+      close() {
+        if (closed) return;
+        closed = true;
+        companionTransports.delete(connId);
+        if (window.parent && window.parent !== window) {
+          try {
+            window.parent.postMessage({ type: 'couchkit-pad-closed', connId }, window.location.origin);
+          } catch (_) {}
+        }
+      },
+    };
+    const handle = virtualPadServer.attachTransport(transport);
+    const entry = {
+      feed(raw) {
+        if (!closed && frameCb) frameCb(raw);
+      },
+      close(opts) {
+        if (closed) return;
+        closed = true;
+        companionTransports.delete(connId);
+        handle.close(opts);
+      },
+    };
+    companionTransports.set(connId, entry);
+    return entry;
+  }
+
+  function detachAllCompanionTransports(clearReservation) {
+    const entries = Array.from(companionTransports.values());
+    for (let i = 0; i < entries.length; i++) {
+      entries[i].close({ clearReservation: !!clearReservation });
+    }
+    if (clearReservation) virtualPadServer.clearAllReservations();
+  }
+
+  onParentCompanionMessage = (msg) => {
+    if (msg.type === 'couchkit-companion-attach') {
+      companionActive = true;
+      postPadConfigToParent();
+      notifyAudioState(true);
+    } else if (msg.type === 'couchkit-companion-detach') {
+      companionActive = false;
+      detachAllCompanionTransports(true);
+    } else if (msg.type === 'couchkit-request-pad-config') {
+      postPadConfigToParent();
+    } else if (msg.type === 'couchkit-pad-open' && typeof msg.connId === 'string') {
+      companionActive = true;
+      const existing = companionTransports.get(msg.connId);
+      if (existing) existing.close({ clearReservation: false });
+      createParentBridgeTransport(msg.connId);
+    } else if (msg.type === 'couchkit-pad-frame' && typeof msg.connId === 'string' && typeof msg.raw === 'string') {
+      let entry = companionTransports.get(msg.connId);
+      if (!entry) entry = createParentBridgeTransport(msg.connId);
+      entry.feed(msg.raw);
+      if (!muted && !isAudioUnlocked()) notifyAudioState(true);
+    } else if (msg.type === 'couchkit-pad-close' && typeof msg.connId === 'string') {
+      const entry = companionTransports.get(msg.connId);
+      if (entry) entry.close({ clearReservation: !!msg.clearReservation });
+      if (msg.clearReservation) virtualPadServer.clearAllReservations();
+    } else if (msg.type === 'couchkit-pad-detach') {
+      if (typeof msg.connId === 'string') {
+        const entry = companionTransports.get(msg.connId);
+        if (entry) entry.close({ clearReservation: true });
+        virtualPadServer.clearAllReservations();
+      } else {
+        detachAllCompanionTransports(true);
+      }
+    } else if (msg.type === 'couchkit-phone-interaction') {
+      if (!muted && !isAudioUnlocked()) notifyAudioState(true);
+    }
+  };
+
+  function remapPhysicalPad(gp, newIndex) {
+    const axes = gp.axes ? Array.prototype.slice.call(gp.axes) : [];
+    const buttons = gp.buttons ? Array.prototype.slice.call(gp.buttons) : [];
+    return {
+      index: newIndex,
+      id: gp.id || 'Gamepad',
+      connected: !!gp.connected,
+      mapping: gp.mapping || 'standard',
+      remote: false,
+      isMicroGamepad: false,
+      style: /playstation|dualsense|dualshock|054c/i.test(gp.id || '')
+        ? 'ps'
+        : /nintendo|pro controller|joy-con|057e/i.test(gp.id || '')
+        ? 'nintendo'
+        : 'xbox',
+      timestamp: gp.timestamp || performance.now(),
+      axes,
+      buttons,
+    };
+  }
+
   try {
     Object.defineProperty(navigator, 'getGamepads', {
       configurable: true,
       writable: true,
       value: function getGamepads() {
-        const nativePads = [];
+        const virtualPads = virtualPadServer.getGamepads();
+        const useVirtualOffset = companionActive || virtualPads.length > 0;
+        const physicalPads = [];
         try {
           const raw = origGetGamepads() || [];
+          let physSlot = 0;
           for (let i = 0; i < raw.length; i++) {
-            if (raw[i] && raw[i].connected) nativePads.push(raw[i]);
+            if (raw[i] && raw[i].connected) {
+              physicalPads.push(
+                useVirtualOffset
+                  ? remapPhysicalPad(raw[i], VIRTUAL_MAX_SEATS + physSlot)
+                  : raw[i]
+              );
+              physSlot++;
+            }
           }
         } catch (_) {}
-        // Physical controllers always come first; for lobby games, only synthesize a
-        // keyboard seat when no physical controller is connected (except CouchShowcase,
-        // which visualizes 'Mac Keyboard' on its Connected Pads page).
-        if (nativePads.length > 0 && game !== 'CouchShowcase') return nativePads;
-        return [...nativePads, buildVirtualKeyboardPad()];
+        const combined = virtualPads.concat(physicalPads);
+        // Virtual phones sit at 0..maxSeats-1 and physical pads at maxSeats+n so indices never collide.
+        // Suppress synthetic 'Mac Keyboard' whenever any phone or physical pad is connected (except CouchShowcase).
+        if (combined.length > 0 && game !== 'CouchShowcase') return combined;
+        return combined.concat([buildVirtualKeyboardPad()]);
       },
     });
   } catch (_) {}
 
-  // ---- Helpers for QR, Pad Badges, and createLobby ----
+  // ---- Helpers for Pad Profiles, Occupants, Active Pad Mode, QR, and createLobby ----
   const padProfileListeners = [];
-  const padMessageListeners = [];
+  const padProfiles = Object.create(null);
+  const padEventOccupants = Object.create(null);
+  const padProfileOccupants = Object.create(null);
+  let activePadMode = 'default';
+  const padModeListeners = [];
+
+  function setActivePadMode(mode) {
+    if (activePadMode === mode) return;
+    activePadMode = mode;
+    const list = padModeListeners.slice();
+    for (let i = 0; i < list.length; i++) {
+      try { list[i](mode); } catch (_) {}
+    }
+  }
+
+  function eventOrLiveOccupant(slot) {
+    const s = slot | 0;
+    if (Object.prototype.hasOwnProperty.call(padEventOccupants, s)) {
+      return padEventOccupants[s] | 0;
+    }
+    return window.CouchKit.padOccupant(s);
+  }
+
+  function padSendTarget(slot) {
+    const n = typeof slot === 'string' && slot.trim() !== '' ? Number(slot) : slot;
+    if (typeof n !== 'number' || !Number.isFinite(n)) return null;
+    return n < 0 ? -1 : Math.trunc(n);
+  }
+
+  function handleProfilePayload(slot, parsed, occupant) {
+    if (!parsed || parsed.type !== 'couchkit:profile') return false;
+    const s = slot | 0;
+    const occ = occupant | 0;
+    const prevOcc = padProfileOccupants[s] | 0;
+    if (prevOcc > 0 && occ > 0 && occ < prevOcc) return false;
+    const sameOcc = !prevOcc || !occ || prevOcc === occ;
+    const prev = (sameOcc && padProfiles[s]) ? padProfiles[s] : {};
+    const name = typeof parsed.name === 'string' ? parsed.name.trim().slice(0, 18) : (prev.name || '');
+    const emoji = typeof parsed.emoji === 'string' ? parsed.emoji.trim().slice(0, 8) : (prev.emoji || '');
+    const color = typeof parsed.color === 'string' ? parsed.color.trim().slice(0, 24) : (prev.color || '');
+    const photo = typeof parsed.photo === 'string' ? parsed.photo : (parsed.photo === null ? '' : (prev.photo || ''));
+    const avatarImage = photo ? window.CouchKit.loadImage(photo) : null;
+    const profile = { slot: s, name, emoji, color, photo, avatarImage };
+    padProfiles[s] = profile;
+    if (occ > 0) padProfileOccupants[s] = occ;
+    else if (!sameOcc) delete padProfileOccupants[s];
+    const list = padProfileListeners.slice();
+    for (let i = 0; i < list.length; i++) {
+      try { list[i](s, profile); } catch (_) {}
+    }
+    return true;
+  }
+
+  window.addEventListener('padconnect', (ev) => {
+    const s = ev.slot | 0;
+    const occ = ev.occupant | 0;
+    if (occ > 0) padEventOccupants[s] = occ;
+  });
+
+  window.addEventListener('paddisconnect', (ev) => {
+    const s = ev.slot | 0;
+    const occ = ev.occupant | 0;
+    if (!occ || padEventOccupants[s] === occ) padEventOccupants[s] = 0;
+  });
+
+  window.addEventListener('padmessage', (ev) => {
+    let parsed = null;
+    try { parsed = JSON.parse(ev.raw); } catch (_) {}
+    if (parsed && parsed.type === 'couchkit:profile') {
+      handleProfilePayload(ev.slot | 0, parsed, ev.occupant | 0);
+    }
+  });
+
+  window.addEventListener('padreplaced', (ev) => {
+    const s = ev.slot | 0;
+    const occ = ev.occupant | 0;
+    delete padProfiles[s];
+    delete padProfileOccupants[s];
+    if (occ > 0) padEventOccupants[s] = occ;
+  });
 
   function drawSchematicQR(ctx, text, x, y, size, darkColor, lightColor) {
     if (!ctx || !text) return false;
@@ -958,13 +1489,61 @@
   window.CouchKit = {
     canvas,
     padUrl() { return ''; },
-    haptic() {},
+    haptic(kindOrMs, slot) {
+      let targetSlot = -1;
+      if (slot !== undefined && slot !== null) {
+        const n = Number(slot);
+        if (!Number.isFinite(n)) return;
+        targetSlot = n < 0 ? -1 : (n | 0);
+      }
+      virtualPadServer.haptic(kindOrMs, targetSlot);
+    },
     setMenuExitsApp() {},
-    setPadHTML() {},
-    setPadLayout() {},
-    sendToPad() {},
-    onPadMessage(cb) { if (typeof cb === 'function') padMessageListeners.push(cb); },
-    getPadProfile() { return null; },
+    setPadHTML(html) {
+      activePadConfig = { kind: 'html', html: String(html || '') };
+      setActivePadMode('html');
+      postPadConfigToParent();
+    },
+    setPadLayout(spec) {
+      let parsed = spec;
+      if (typeof spec === 'string') {
+        try { parsed = JSON.parse(spec); } catch (_) { parsed = {}; }
+      }
+      if (!parsed || typeof parsed !== 'object') parsed = {};
+      activePadConfig = { kind: 'layout', spec: parsed };
+      setActivePadMode('layout');
+      postPadConfigToParent();
+    },
+    sendToPad(slot, payload, opts) {
+      const target = padSendTarget(slot);
+      if (target === null) return false;
+      let payloadObj = payload;
+      if (typeof payload === 'string') {
+        try { payloadObj = JSON.parse(payload); } catch (_) { payloadObj = payload; }
+      }
+      if (opts && typeof opts === 'object' && 'occupant' in opts) {
+        const occupant = opts.occupant;
+        if (target < 0 || typeof occupant !== 'number' || !(occupant > 0)) return false;
+        return virtualPadServer.sendTo(target, payloadObj, occupant);
+      }
+      return virtualPadServer.sendTo(target, payloadObj);
+    },
+    padOccupant(slot) {
+      const target = padSendTarget(slot);
+      if (target === null || target < 0) return 0;
+      return virtualPadServer.occupant(target) | 0;
+    },
+    onPadMessage(cb) {
+      if (typeof cb !== 'function') return;
+      window.addEventListener('padmessage', (ev) => {
+        let parsed = null;
+        try { parsed = JSON.parse(ev.raw); } catch (_) {}
+        cb(ev.slot | 0, parsed, ev.raw, ev.occupant | 0);
+      });
+    },
+    getPadProfile(slot) {
+      return padProfiles[slot | 0] || null;
+    },
     onPadProfile(cb) { if (typeof cb === 'function') padProfileListeners.push(cb); },
     hostProfile() {
       if (!demoSelfies.ada) return null;
@@ -1182,9 +1761,28 @@
               value: s.value != null && s.options.indexOf(s.value) >= 0 ? String(s.value) : String(s.options[0]),
             }))
         : [];
+      const playPhase = typeof opts.playPhase === 'string' ? opts.playPhase : null;
+      const manageMenuExit = opts.manageMenuExit !== false;
       const ignoreMicroGamepads = !!opts.ignoreMicroGamepads;
+      const autoReadyOpt = typeof opts.autoReadyPhones === 'boolean' ? opts.autoReadyPhones : null;
       const onChange = typeof opts.onChange === 'function' ? opts.onChange : null;
       const onStart = typeof opts.onStart === 'function' ? opts.onStart : null;
+
+      function remoteAutoReady() {
+        return autoReadyOpt !== null ? autoReadyOpt : activePadMode === 'html';
+      }
+
+      function makePadInfo(isRemote, occ, prof, fallbackName, fallbackAvatar) {
+        return {
+          name: (prof && prof.name) || fallbackName || '',
+          color: (prof && prof.color) || '',
+          avatar: (prof && prof.avatarImage) || fallbackAvatar || null,
+          ready: isRemote ? remoteAutoReady() : true,
+          readyExplicit: false,
+          remote: isRemote,
+          occupant: occ,
+        };
+      }
 
       const settings = Object.create(null);
       settingsSpec.forEach((s) => { settings[s.key] = s.value; });
@@ -1194,12 +1792,27 @@
         seats.push({
           index: i, kind: 'open', slot: -1, name: '',
           color: LOBBY_SEAT_COLORS[i % LOBBY_SEAT_COLORS.length],
-          avatar: null, ready: false, remote: false,
+          avatar: null, ready: false, remote: false, occupant: 0,
         });
       }
 
       const infoByPad = Object.create(null);
       const padSlotOf = new Array(maxPlayers).fill(-1);
+      const padRemoteOf = new Array(maxPlayers).fill(false);
+
+      function padKey(slot, remote) {
+        return (remote ? 'r:' : 'h:') + (slot | 0);
+      }
+
+      function findSeat(slot, remote) {
+        const s = slot | 0;
+        const r = !!remote;
+        for (let j = 0; j < maxPlayers; j++) {
+          if (padSlotOf[j] === s && padRemoteOf[j] === r) return j;
+        }
+        return -1;
+      }
+
       let isOpen = false;
       let selIndex = settingsSpec.length;
       let lastHitboxes = { start: null, rows: [] };
@@ -1250,8 +1863,15 @@
       canvas.addEventListener('pointerdown', onLobbyPointerDown);
       let destroyed = false;
 
+      function clipStr(s, n) {
+        return typeof s === 'string' ? s.trim().slice(0, n) : '';
+      }
       function humanSeats() {
         return seats.filter((s) => s.kind === 'human');
+      }
+      function hostSeat() {
+        for (let i = 0; i < seats.length; i++) if (seats[i].kind === 'human') return seats[i];
+        return null;
       }
       function canStartNow() {
         const humans = humanSeats();
@@ -1269,7 +1889,7 @@
           subtitle,
           seats: seats.map((s) => ({
             index: s.index, kind: s.kind, slot: s.slot, name: s.name,
-            color: s.color, avatar: s.avatar, ready: s.ready, remote: s.remote,
+            color: s.color, avatar: s.avatar, ready: s.ready, remote: s.remote, occupant: s.occupant,
           })),
           settings: Object.assign({}, settings),
           canStart: canStartNow(),
@@ -1282,6 +1902,48 @@
         if (!onChange) return;
         try { onChange(lobby.state); } catch (e) { console.error(e); }
       }
+      function snapshotForPhone(padIdx, wireSeats) {
+        const host = hostSeat();
+        const isHost = !!(host && host.remote && host.slot === padIdx);
+        const mySeat = findSeat(padIdx, true);
+        const state = lobby.state;
+        return {
+          title, subtitle,
+          seats: wireSeats,
+          settings: state.settings,
+          canStart: state.canStart,
+          humanCount: state.humanCount,
+          readyCount: state.readyCount,
+          isHost,
+          mySeat,
+        };
+      }
+      function broadcast() {
+        // Custom setPadHTML pads do not run couchkit-phone.js and treat every { t:'m', d } frame
+        // as game-specific state, so only broadcast declarative couchPatch.lobby frames in layout mode.
+        if (activePadMode === 'html') return;
+        const wireSeats = lobby.state.seats.map((s) => ({
+          index: s.index, kind: s.kind, slot: s.slot, name: s.name,
+          color: s.color, avatar: s.avatar, ready: s.ready, remote: s.remote,
+        }));
+        for (let i = 0; i < maxPlayers; i++) {
+          const padIdx = padSlotOf[i];
+          if (padIdx < 0 || !seats[i].remote) continue;
+          window.CouchKit.sendToPad(padIdx, { couchPatch: { lobby: snapshotForPhone(padIdx, wireSeats) } });
+        }
+      }
+      function ensureSeatForSlot(slot) {
+        const existing = findSeat(slot, true);
+        if (existing >= 0) return existing;
+        for (let j = 0; j < maxPlayers; j++) {
+          if (padSlotOf[j] < 0) {
+            padSlotOf[j] = slot;
+            padRemoteOf[j] = true;
+            return j;
+          }
+        }
+        return -1;
+      }
       function syncPadAssignments(pads) {
         const list = pads || (navigator.getGamepads ? navigator.getGamepads() : []);
         const connected = [];
@@ -1293,23 +1955,51 @@
         }
         for (let i = 0; i < maxPlayers; i++) {
           if (padSlotOf[i] < 0) continue;
-          if (!connected.some((c) => c.index === padSlotOf[i])) padSlotOf[i] = -1;
+          let still = false;
+          for (let j = 0; j < connected.length; j++) {
+            if ((connected[j].index | 0) === padSlotOf[i] && !!connected[j].remote === padRemoteOf[i]) {
+              still = true;
+              break;
+            }
+          }
+          if (!still) {
+            padSlotOf[i] = -1;
+            padRemoteOf[i] = false;
+          }
         }
-        connected.sort((a, b) => (a.index | 0) - (b.index | 0));
+        connected.sort((a, b) => (a.index | 0) - (b.index | 0) || (a.remote ? 0 : 1) - (b.remote ? 0 : 1));
         for (let i = 0; i < connected.length; i++) {
           const p = connected[i];
-          if (padSlotOf.indexOf(p.index) >= 0) continue;
+          const idx = p.index | 0;
+          const isRemote = !!p.remote;
+          if (findSeat(idx, isRemote) >= 0) continue;
           const free = padSlotOf.indexOf(-1);
           if (free < 0) continue;
-          padSlotOf[free] = p.index;
-          if (!infoByPad[p.index]) {
-            infoByPad[p.index] = {
-              name: p.id === 'Mac Keyboard' ? 'Ada (Keyboard)' : '',
-              color: '',
-              avatar: p.id === 'Mac Keyboard' ? demoSelfies.ada : null,
-              ready: !p.remote,
-              remote: !!p.remote,
-            };
+          padSlotOf[free] = idx;
+          padRemoteOf[free] = isRemote;
+          const key = padKey(idx, isRemote);
+          if (!infoByPad[key]) {
+            const occ = isRemote ? eventOrLiveOccupant(idx) : 0;
+            const prof = isRemote ? window.CouchKit.getPadProfile(idx) : null;
+            const profOcc = isRemote ? (padProfileOccupants[idx] | 0) : 0;
+            const profOk = isRemote && prof && (!profOcc || profOcc === occ);
+            const fallbackName = !isRemote && p.id === 'Mac Keyboard' ? 'Ada (Keyboard)' : '';
+            const fallbackAvatar = !isRemote && p.id === 'Mac Keyboard' ? demoSelfies.ada : null;
+            infoByPad[key] = makePadInfo(isRemote, occ, profOk ? prof : null, fallbackName, fallbackAvatar);
+          } else if (isRemote) {
+            const info = infoByPad[key];
+            if (!info.occupant) {
+              const occ = eventOrLiveOccupant(idx);
+              if (occ > 0) info.occupant = occ;
+            }
+            const prof = window.CouchKit.getPadProfile(idx);
+            const profOcc = padProfileOccupants[idx] | 0;
+            const profOk = prof && (!profOcc || profOcc === info.occupant);
+            if (profOk) {
+              if (!info.name && prof.name) info.name = prof.name;
+              if (!info.color && prof.color) info.color = prof.color;
+              if (!info.avatar && prof.avatarImage) info.avatar = prof.avatarImage;
+            }
           }
         }
       }
@@ -1320,20 +2010,165 @@
           if (padIdx < 0) {
             seat.kind = 'open'; seat.slot = -1; seat.name = '';
             seat.color = LOBBY_SEAT_COLORS[i % LOBBY_SEAT_COLORS.length];
-            seat.avatar = null; seat.ready = false; seat.remote = false;
+            seat.avatar = null; seat.ready = false; seat.remote = false; seat.occupant = 0;
           } else {
-            const info = infoByPad[padIdx] || {};
+            const isRemote = padRemoteOf[i];
+            const info = infoByPad[padKey(padIdx, isRemote)] || {};
             seat.kind = 'human'; seat.slot = padIdx;
             seat.name = info.name || ('Player ' + (i + 1));
             seat.color = info.color || LOBBY_SEAT_COLORS[i % LOBBY_SEAT_COLORS.length];
             seat.avatar = info.avatar || null;
-            seat.ready = !!info.ready; seat.remote = !!info.remote;
+            seat.ready = !!info.ready; seat.remote = isRemote;
+            seat.occupant = isRemote ? (info.occupant | 0) : 0;
           }
         }
       }
       function seatSignature() {
-        return seats.map((s) => s.kind + '|' + s.slot + '|' + s.name + '|' + (s.ready ? 1 : 0)).join(';');
+        return seats.map((s) => s.kind + '|' + s.slot + '|' + (s.remote ? 1 : 0) + '|' + s.name + '|' + s.color + '|' + (s.ready ? 1 : 0) + '|' + s.occupant).join(';');
       }
+
+      // ---- Pad message / profile / connect / replace / mode listeners ----
+      function padMessageHandler(ev) {
+        if (destroyed || !isOpen) return;
+        let data = null;
+        try { data = JSON.parse(ev.raw); } catch (_) { return; }
+        if (!data || typeof data !== 'object' || data.couchLobby == null) return;
+        const slot = ev.slot | 0;
+        const evOcc = ev.occupant | 0;
+        const kind = typeof data.couchLobby === 'string' ? data.couchLobby : (data.couchLobby && data.couchLobby.action);
+        if (!kind) return;
+        const key = padKey(slot, true);
+        const existing = infoByPad[key];
+        if (existing && existing.occupant > 0 && evOcc > 0 && evOcc !== existing.occupant) {
+          if (evOcc < existing.occupant) return;
+          infoByPad[key] = makePadInfo(true, evOcc, null);
+        }
+        if (kind === 'start') {
+          const host = hostSeat();
+          if (host && host.remote && host.slot === slot && (!evOcc || !host.occupant || host.occupant === evOcc)) lobby.start();
+          return;
+        }
+        ensureSeatForSlot(slot);
+        const info = infoByPad[key] || (infoByPad[key] = makePadInfo(true, evOcc, null));
+        info.remote = true;
+        if (!info.occupant && evOcc > 0) info.occupant = evOcc;
+        if (kind === 'ready') {
+          if (typeof data.name === 'string') info.name = clipStr(data.name, 18);
+          if (typeof data.color === 'string') info.color = clipStr(data.color, 24);
+          info.ready = !!data.ready;
+          info.readyExplicit = true;
+        } else if (kind === 'name') {
+          if (typeof data.name === 'string') info.name = clipStr(data.name, 18);
+        } else if (kind === 'color') {
+          if (typeof data.color === 'string') info.color = clipStr(data.color, 24);
+        } else {
+          return;
+        }
+        rebuildSeats();
+        setStateSnapshot();
+        fireChange();
+        broadcast();
+      }
+
+      function padProfileHandler(slot, profile) {
+        if (destroyed) return;
+        const padIdx = slot | 0;
+        const profOcc = padProfileOccupants[padIdx] | 0;
+        const key = padKey(padIdx, true);
+        const existing = infoByPad[key];
+        if (existing && existing.occupant > 0 && profOcc > 0 && profOcc !== existing.occupant) {
+          if (profOcc < existing.occupant) return;
+          infoByPad[key] = makePadInfo(true, profOcc, null);
+        }
+        const info = infoByPad[key] || (infoByPad[key] = makePadInfo(true, profOcc, null));
+        if (!info.occupant && profOcc > 0) info.occupant = profOcc;
+        if (!info.name && profile && profile.name) info.name = String(profile.name);
+        if (!info.color && profile && profile.color) info.color = String(profile.color);
+        if (profile && profile.avatarImage) info.avatar = profile.avatarImage;
+        if (findSeat(padIdx, true) < 0) return;
+        rebuildSeats();
+        setStateSnapshot();
+        if (!isOpen) return;
+        fireChange();
+        broadcast();
+      }
+
+      function padConnectHandler(ev) {
+        if (destroyed) return;
+        const padIdx = ev.slot | 0;
+        const occ = ev.occupant | 0;
+        if (!(occ > 0)) return;
+        const prof = window.CouchKit.getPadProfile(padIdx);
+        const profOcc = padProfileOccupants[padIdx] | 0;
+        const profOk = prof && (!profOcc || profOcc === occ);
+        const key = padKey(padIdx, true);
+        const existing = infoByPad[key];
+        if (!existing) {
+          infoByPad[key] = makePadInfo(true, occ, profOk ? prof : null);
+        } else if (existing.occupant > 0 && existing.occupant !== occ) {
+          if (occ < existing.occupant) return;
+          infoByPad[key] = makePadInfo(true, occ, profOk ? prof : null);
+        } else {
+          existing.remote = true;
+          existing.occupant = occ;
+          if (profOk) {
+            if (!existing.name && prof.name) existing.name = prof.name;
+            if (!existing.color && prof.color) existing.color = prof.color;
+            if (!existing.avatar && prof.avatarImage) existing.avatar = prof.avatarImage;
+          }
+        }
+        if (findSeat(padIdx, true) < 0) return;
+        rebuildSeats();
+        setStateSnapshot();
+        if (!isOpen) return;
+        fireChange();
+        broadcast();
+      }
+
+      function padReplacedHandler(ev) {
+        if (destroyed) return;
+        const padIdx = ev.slot | 0;
+        const occ = ev.occupant | 0;
+        const key = padKey(padIdx, true);
+        const existing = infoByPad[key];
+        if (existing && existing.occupant > 0 && occ > 0 && occ < existing.occupant) return;
+        infoByPad[key] = makePadInfo(true, occ > 0 ? occ : 0, null);
+        if (findSeat(padIdx, true) < 0) return;
+        rebuildSeats();
+        setStateSnapshot();
+        if (!isOpen) return;
+        fireChange();
+        broadcast();
+      }
+
+      function padModeHandler() {
+        if (destroyed || autoReadyOpt !== null) return;
+        const nextReady = remoteAutoReady();
+        let changed = false;
+        const keys = Object.keys(infoByPad);
+        for (let i = 0; i < keys.length; i++) {
+          const info = infoByPad[keys[i]];
+          if (info && info.remote && !info.readyExplicit && info.ready !== nextReady) {
+            info.ready = nextReady;
+            changed = true;
+          }
+        }
+        if (!changed) return;
+        const before = seatSignature();
+        rebuildSeats();
+        const after = seatSignature();
+        setStateSnapshot();
+        if (!isOpen || before === after) return;
+        fireChange();
+        broadcast();
+      }
+
+      window.addEventListener('padmessage', padMessageHandler);
+      window.addEventListener('padconnect', padConnectHandler);
+      window.addEventListener('padreplaced', padReplacedHandler);
+      window.CouchKit.onPadProfile(padProfileHandler);
+      padModeListeners.push(padModeHandler);
+
       function themed(theme, key, dflt) {
         return theme && typeof theme[key] === 'string' && theme[key] ? theme[key] : dflt;
       }
@@ -1384,33 +2219,58 @@
         ctx.stroke();
 
         const qrSize = 180, qrX = leftX + 25, qrY = leftY + 25;
-        ctx.fillStyle = 'rgba(255,255,255,0.05)';
+        const hasRemote = virtualPadServer.hasActivePhone();
+        ctx.fillStyle = companionActive && hasRemote ? 'rgba(124,240,200,0.09)' : 'rgba(255,255,255,0.05)';
         roundRectPath(ctx, qrX - 4, qrY - 4, qrSize + 8, qrSize + 8, 14);
         ctx.fill();
-        ctx.strokeStyle = 'rgba(255,255,255,0.12)';
+        ctx.strokeStyle = companionActive && hasRemote ? 'rgba(124,240,200,0.38)' : 'rgba(255,255,255,0.12)';
         ctx.stroke();
         ctx.fillStyle = accent;
         ctx.font = '800 15px system-ui, sans-serif';
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
-        ctx.fillText('BROWSER DEMO', qrX + qrSize / 2, qrY + qrSize / 2 - 14);
-        ctx.fillStyle = dim;
-        ctx.font = '600 13px system-ui, sans-serif';
-        ctx.fillText('PAD SERVER OFF', qrX + qrSize / 2, qrY + qrSize / 2 + 12);
+        if (companionActive) {
+          ctx.fillText('COMPANION', qrX + qrSize / 2, qrY + qrSize / 2 - 14);
+          ctx.fillStyle = hasRemote ? '#7cf0c8' : dim;
+          ctx.font = '700 13px system-ui, sans-serif';
+          ctx.fillText(hasRemote ? 'PHONE CONNECTED' : 'PHONE STANDBY', qrX + qrSize / 2, qrY + qrSize / 2 + 12);
+        } else {
+          ctx.fillText('BROWSER DEMO', qrX + qrSize / 2, qrY + qrSize / 2 - 14);
+          ctx.fillStyle = dim;
+          ctx.font = '600 13px system-ui, sans-serif';
+          ctx.fillText('PAD SERVER OFF', qrX + qrSize / 2, qrY + qrSize / 2 + 12);
+        }
 
         ctx.fillStyle = text;
         ctx.font = 'bold 20px sans-serif';
         ctx.textAlign = 'left';
         ctx.textBaseline = 'top';
-        ctx.fillText('SINGLE-SCREEN EDITION', qrX + qrSize + 30, qrY + 18);
-        ctx.fillStyle = accent;
-        ctx.font = 'bold 21px sans-serif';
-        ctx.fillText('KEYBOARD & PAD READY', qrX + qrSize + 30, qrY + 50);
-        ctx.fillStyle = dim;
-        ctx.font = '15.5px sans-serif';
-        ctx.fillText('Press Enter or Space to play solo.', qrX + qrSize + 30, qrY + 90);
-        ctx.fillText('Run couchkit-preview on Mac for', qrX + qrSize + 30, qrY + 116);
-        ctx.fillText('live Wi-Fi phone QR controllers.', qrX + qrSize + 30, qrY + 138);
+        if (companionActive) {
+          ctx.fillText('COMPANION PHONE READY', qrX + qrSize + 30, qrY + 18);
+          ctx.fillStyle = accent;
+          ctx.font = 'bold 20px sans-serif';
+          ctx.fillText(hasRemote ? 'SEAT 1 CONNECTED' : 'PHONE READY', qrX + qrSize + 30, qrY + 50);
+          ctx.fillStyle = dim;
+          ctx.font = '15.5px sans-serif';
+          if (activePadMode === 'layout') {
+            ctx.fillText('Tap READY and START on the phone,', qrX + qrSize + 30, qrY + 90);
+            ctx.fillText('or toggle Phone Off for solo keys.', qrX + qrSize + 30, qrY + 114);
+          } else {
+            ctx.fillText('Click START or press Enter to play', qrX + qrSize + 30, qrY + 90);
+            ctx.fillText('with the companion phone.', qrX + qrSize + 30, qrY + 114);
+          }
+          ctx.fillText('Run couchkit-preview on Mac for real phones.', qrX + qrSize + 30, qrY + 140);
+        } else {
+          ctx.fillText('SINGLE-SCREEN EDITION', qrX + qrSize + 30, qrY + 18);
+          ctx.fillStyle = accent;
+          ctx.font = 'bold 21px sans-serif';
+          ctx.fillText('KEYBOARD & PAD READY', qrX + qrSize + 30, qrY + 50);
+          ctx.fillStyle = dim;
+          ctx.font = '15.5px sans-serif';
+          ctx.fillText('Press Enter or Space to play solo.', qrX + qrSize + 30, qrY + 90);
+          ctx.fillText('Run couchkit-preview on Mac for', qrX + qrSize + 30, qrY + 116);
+          ctx.fillText('live Wi-Fi phone QR controllers.', qrX + qrSize + 30, qrY + 138);
+        }
 
         const rosterY = leftY + 248;
         ctx.fillStyle = dim;
@@ -1459,10 +2319,10 @@
           const nameSz = rowH < 38 ? 15 : 18;
           ctx.font = (seat.kind === 'open' ? 'italic ' + (nameSz - 1) + 'px' : nameSz + 'px') + ' sans-serif';
           ctx.fillText(nameText, leftX + 144, y + rowH / 2);
-          const tag = seat.kind === 'bot' ? 'BOT' : seat.kind === 'open' ? 'OPEN' : 'LOCAL';
+          const tag = seat.kind === 'bot' ? 'BOT' : seat.kind === 'open' ? 'OPEN' : seat.remote ? 'PHONE' : 'LOCAL';
           ctx.font = 'bold 11px sans-serif';
           ctx.textAlign = 'right';
-          ctx.fillStyle = dim;
+          ctx.fillStyle = seat.remote ? accent : dim;
           ctx.fillText(tag, leftX + leftW - 108, y + rowH / 2);
           if (seat.ready && seat.kind === 'human') {
             ctx.fillStyle = '#1f9b55';
@@ -1557,15 +2417,18 @@
           if (destroyed || isOpen) return;
           isOpen = true;
           selIndex = settingsSpec.length;
+          if (manageMenuExit) window.CouchKit.setMenuExitsApp(true);
           syncPadAssignments();
           rebuildSeats();
           setStateSnapshot();
           fireChange();
+          broadcast();
         },
         close() {
           if (destroyed || !isOpen) return;
           isOpen = false;
           canvas.style.cursor = '';
+          if (manageMenuExit) window.CouchKit.setMenuExitsApp(false);
           setStateSnapshot();
           fireChange();
         },
@@ -1573,7 +2436,7 @@
           if (destroyed) return;
           const humans = humanSeats().map((s) => ({
             index: s.index, kind: 'human', slot: s.slot, name: s.name,
-            color: s.color, avatar: s.avatar, ready: s.ready, remote: s.remote,
+            color: s.color, avatar: s.avatar, ready: s.ready, remote: s.remote, occupant: s.occupant,
           }));
           const roster = humans.slice();
           if (fillBots && roster.length < maxPlayers) {
@@ -1586,13 +2449,15 @@
                 index: idx, kind: 'bot', slot: -1,
                 name: botNames[i % botNames.length],
                 color: LOBBY_SEAT_COLORS[idx % LOBBY_SEAT_COLORS.length],
-                avatar: null, ready: true, remote: false,
+                avatar: null, ready: true, remote: false, occupant: 0,
               });
             }
           }
           roster.sort((a, b) => a.index - b.index);
           isOpen = false;
           canvas.style.cursor = '';
+          if (manageMenuExit) window.CouchKit.setMenuExitsApp(false);
+          if (playPhase) window.CouchKit.sendToPad(-1, { couchLayout: playPhase });
           setStateSnapshot();
           fireChange();
           if (onStart) {
@@ -1608,6 +2473,7 @@
           spec.value = v;
           setStateSnapshot();
           fireChange();
+          broadcast();
         },
         cycleSetting(key, dir) {
           const spec = settingsSpec.find((s) => s.key === key);
@@ -1643,22 +2509,42 @@
         },
         update(pads) {
           if (destroyed) return;
+          if (!isOpen) {
+            syncPadAssignments(pads);
+            rebuildSeats();
+            setStateSnapshot();
+            return;
+          }
           const before = seatSignature();
           syncPadAssignments(pads);
           rebuildSeats();
           const after = seatSignature();
-          setStateSnapshot();
-          if (isOpen && before !== after) fireChange();
+          if (before !== after) {
+            setStateSnapshot();
+            fireChange();
+            broadcast();
+          } else {
+            setStateSnapshot();
+          }
         },
         draw(ctx, theme) {
           if (!lobby.state) setStateSnapshot();
           drawLobby(ctx, theme);
         },
         destroy() {
+          if (destroyed) return;
+          const wasOpen = isOpen;
+          isOpen = false;
           destroyed = true;
           canvas.style.cursor = '';
+          if (wasOpen && manageMenuExit) window.CouchKit.setMenuExitsApp(false);
           canvas.removeEventListener('pointermove', onLobbyPointerMove);
           canvas.removeEventListener('pointerdown', onLobbyPointerDown);
+          window.removeEventListener('padmessage', padMessageHandler);
+          window.removeEventListener('padconnect', padConnectHandler);
+          window.removeEventListener('padreplaced', padReplacedHandler);
+          const modeIdx = padModeListeners.indexOf(padModeHandler);
+          if (modeIdx >= 0) padModeListeners.splice(modeIdx, 1);
         },
       };
 
@@ -1677,6 +2563,11 @@
   }
 
   function bootGameScript() {
+    if (isEmbed && window.parent && window.parent !== window) {
+      try {
+        window.parent.postMessage({ type: 'couchkit-tv-ready', game }, window.location.origin);
+      } catch (_) {}
+    }
     const s = document.createElement('script');
     s.src = './' + game + '/game.js';
     s.onerror = () => showLoadError('Failed to load ./' + game + '/game.js. Run node docs/scripts/sync-web-demos.mjs or open via VitePress.');

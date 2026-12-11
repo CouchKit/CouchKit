@@ -240,6 +240,7 @@
   // ---------- Focus mode ----------
   const FOCUS_KEY = 'tsumiki.focus';
   const MUSIC_KEY = 'tsumiki.music';
+  const HINTS_KEY = 'tsumiki.hints';
   const HUD = { FULL: 'Full', FOCUS: 'Focus' };
   const HUD_OPTIONS = [HUD.FULL, HUD.FOCUS];
 
@@ -868,10 +869,10 @@
     const col = CELL_COLOR[ci];
     const i = Math.max(1, s * 0.08);
     rr(g, i, i, s - 2 * i, s - 2 * i, s * 0.16);
-    g.fillStyle = rgba(col, 0.10);
+    g.fillStyle = rgba(col, 0.16);
     g.fill();
-    g.strokeStyle = rgba(col, 0.55);
-    g.lineWidth = Math.max(1.4, s * 0.055);
+    g.strokeStyle = rgba(col, 0.8);
+    g.lineWidth = Math.max(2, s * 0.07);
     g.stroke();
   }
   // Classic pixel cell on an 8x8 grid: a 7x7 flat tile in the level's brand pair, a lit top row, a shaded
@@ -976,6 +977,7 @@
     if (e.repeat || keyHeld[e.code]) return;
     keyHeld[e.code] = true;
     keyEdges.push(e.code);
+    inputKind = 'key';
   });
   window.addEventListener('keyup', function (e) {
     if (!e || !e.code) return;
@@ -1123,6 +1125,63 @@
   }
 
   function loadFocus() { focusMode = store.get(FOCUS_KEY) === '1'; }
+
+  // First-round hints: the left margin names each action for the controller in the player's hands and retires
+  // a row once that action has been performed. Pause shows every row again.
+  const HINT_ACTIONS = ['move', 'rot', 'hold', 'drop'];
+  const HINT_TEXT = {
+    pad: { move: ['Move', 'D-pad or left stick'], rot: ['Rotate', 'A  or  B'], hold: ['Hold', 'Y or a bumper'], drop: ['Drop', 'D-pad up'] },
+    siri: { move: ['Move', 'Swipe left or right'], rot: ['Rotate', 'Click'], hold: ['Hold', 'Swipe up'], drop: ['Drop', 'Swipe down'] },
+    phone: { move: ['Move', 'Phone D-pad'], rot: ['Rotate', 'Rotate buttons'], hold: ['Hold', 'HOLD button'], drop: ['Drop', 'DROP button'] },
+    key: { move: ['Move', 'Left and right arrows'], rot: ['Rotate', 'Up arrow or X'], hold: ['Hold', 'C or Shift'], drop: ['Drop', 'Space'] },
+  };
+  let inputKind = 'pad';
+  const hintDone = {};
+  function loadHints() {
+    try {
+      const o = JSON.parse(store.get(HINTS_KEY) || '{}');
+      for (const k in HINT_TEXT) { const d = o && o[k]; hintDone[k] = {}; for (const a of HINT_ACTIONS) if (d && d[a]) hintDone[k][a] = -1e9; }
+    } catch (e) { for (const k in HINT_TEXT) hintDone[k] = {}; }
+  }
+  function noteHints(p) {
+    if (p.idx !== 0 || p.cpu || !match || match.versus || p.classic) return;
+    const c = p.ctl, d = hintDone[inputKind] || (hintDone[inputKind] = {});
+    let changed = false;
+    function mark(a) { if (d[a] === undefined) { d[a] = clock; changed = true; } }
+    if (c.left || c.right || c.tapL || c.tapR) mark('move');
+    if (c.cw || c.ccw) mark('rot');
+    if (c.hold) mark('hold');
+    if (c.hard) mark('drop');
+    if (!changed) return;
+    const o = {};
+    for (const k in hintDone) { o[k] = {}; for (const a of HINT_ACTIONS) if (hintDone[k][a] !== undefined) o[k][a] = 1; }
+    store.set(HINTS_KEY, JSON.stringify(o));
+  }
+  function renderHints() {
+    if (!match || match.versus || match.classic || (phase !== 'play' && phase !== 'countdown' && phase !== 'paused')) return;
+    const p = players[0];
+    if (!p || p.L.focus) return;
+    const d = hintDone[inputKind] || {}, txt = HINT_TEXT[inputKind], all = phase === 'paused';
+    let y = 176, shown = 0;
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'alphabetic';
+    for (const a of HINT_ACTIONS) {
+      const at = d[a];
+      const fade = all || at === undefined ? 1 : 1 - clamp((clock - at - 500) / 700, 0, 1);
+      if (fade <= 0.01) continue;
+      if (!shown) { ctx.globalAlpha = 1; ctx.font = FACE.label(18); ctx.fillStyle = INK_DIM; ctx.fillText('Controls', 48, y - 34); }
+      ctx.globalAlpha = fade;
+      ctx.font = FACE.display(26);
+      ctx.fillStyle = at !== undefined ? MINT : INK;
+      ctx.fillText((at !== undefined && !all ? '\u2713 ' : '') + txt[a][0], 48, y);
+      ctx.font = FACE.body(18);
+      ctx.fillStyle = INK_DIM;
+      ctx.fillText(txt[a][1], 48, y + 24);
+      y += 64;
+      shown++;
+    }
+    ctx.globalAlpha = 1;
+  }
   function loadBests() {
     for (const m in BEST_KEYS) {
       const v = parseInt(store.get(BEST_KEYS[m]) || '0', 10);
@@ -2202,6 +2261,7 @@
     if (!p.active) return;
     if (p.cpu) cpuThink(p, dt);
     const c = p.ctl;
+    noteHints(p);
     if (c.hold) doHold(p);
     if (!p.active) return;
     if (c.cw) tryRotate(p, 1);
@@ -2391,6 +2451,7 @@
         if (down(k) && !prev[k]) {
           anyButtonEdge = true;
           if (!phone) lastInputSiri = micro;
+          inputKind = phone ? 'phone' : micro ? 'siri' : 'pad';
         }
         prev[k] = down(k);
       }
@@ -3555,6 +3616,7 @@
         freezeKey = '';
       }
     }
+    renderHints();
     if (phase === 'paused') renderPauseMenu();
     else if (phase === 'over') renderOverMenu();
   }
@@ -4157,6 +4219,7 @@
   }
   loadBests();
   loadFocus();
+  loadHints();
   loadMusic();
   loadAvOffset();
   ctx.fontVariantNumeric = 'tabular-nums';

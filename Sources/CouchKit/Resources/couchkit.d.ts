@@ -515,6 +515,12 @@ interface CouchLobbyOptions {
   manageMenuExit?: boolean;
   /** When `true`, micro-gamepads (e.g. an idle Apple TV Siri Remote) are ignored when claiming player seats. Useful for twin-stick games. Default `false`. */
   ignoreMicroGamepads?: boolean;
+  /**
+   * When `true`, joining phones start marked ready without waiting for a `couchLobby: 'ready'` message.
+   * When omitted, phones auto-ready while `setPadHTML` is active and wait for `couchLobby: 'ready'` in `setPadLayout` / default pad modes.
+   * Set `autoReadyPhones: true` if your phone page or layout has no `'lobby'` widget.
+   */
+  autoReadyPhones?: boolean;
   /** Called with a fresh `state` after every change. */
   onChange?: (state: CouchLobbyState) => void;
   /** Called by `start()` with the final roster (humans then bots) and the current settings map. */

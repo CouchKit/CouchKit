@@ -511,6 +511,7 @@ lobby.handleInput('select');
 | `playPhase` | — on `start()`, broadcasts `{ couchLayout: playPhase }` to switch phones to this layout |
 | `manageMenuExit` | `true` — `open()` sets `setMenuExitsApp(true)`, and `start()`, `close()`, or `destroy()` restores `false` |
 | `ignoreMicroGamepads` | `false` — when `true`, Siri Remote / micro gamepads never claim a seat (useful when an idle remote would otherwise take P1 in a twin-stick game) |
+| `autoReadyPhones` | `true` while `setPadHTML` is active, `false` otherwise — when `true`, connected phones start ready without waiting for `{ couchLobby: 'ready' }`. Set `true` if your phone page or layout has no `'lobby'` widget |
 | `onChange(state)` | — fires on every change |
 | `onStart(roster, settings)` | — `roster` is humans + filled bots, sorted by seat |
 

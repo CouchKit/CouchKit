@@ -496,6 +496,243 @@ final class CouchLobbyTests: XCTestCase {
         XCTAssertEqual(menuExits, [true, false], "destroy while open must restore setMenuExitsApp(false)")
     }
 
+    func testSetPadHTMLAutoReadiesPhoneAcrossConnectReconnectAndOccupantResets() {
+        js("""
+        CouchKit.setPadHTML('<!doctype html><html><body>Custom Pad</body></html>');
+        var started = null;
+        var L = CouchKit.createLobby({
+          title: 'Card Night',
+          maxPlayers: 4,
+          minPlayers: 1,
+          onStart: function(roster) { started = roster; }
+        });
+        L.open();
+        var siri = { connected: true, index: 0, id: 'Siri Remote', remote: false, isMicroGamepad: true, style: 'siri', axes: [0,0,0,0], buttons: [] };
+        var siriShifted = { connected: true, index: 1, id: 'Siri Remote', remote: false, isMicroGamepad: true, style: 'siri', axes: [0,0,0,0], buttons: [] };
+        var phone0 = { connected: true, index: 0, id: 'Phone', remote: true, isMicroGamepad: false, style: 'phone', axes: [0,0,0,0], buttons: [] };
+        L.update([siri]);
+        """)
+        XCTAssertTrue(js("L.state.canStart").toBool())
+
+        // Phone joins slot 0 (occupant 1) — must auto-ready in setPadHTML mode so START stays enabled.
+        js("""
+        __CK_DISPATCH('padconnect', { type: 'padconnect', slot: 0, occupant: 1, previousOccupant: 0, replaced: false });
+        L.update([phone0, siriShifted]);
+        """)
+        XCTAssertEqual(js("L.state.humanCount").toInt32(), 2)
+        XCTAssertEqual(js("L.state.readyCount").toInt32(), 2)
+        XCTAssertTrue(js("L.state.seats[0].remote").toBool())
+        XCTAssertTrue(js("L.state.seats[0].ready").toBool())
+        XCTAssertEqual(js("L.state.seats[0].occupant").toInt32(), 1)
+        XCTAssertTrue(js("L.state.canStart").toBool(), "setPadHTML phone must not lock out START")
+
+        // Profile push updates name/color without clearing ready.
+        js("""
+        __CK_DISPATCH('padmessage', { type: 'padmessage', slot: 0, occupant: 1, raw: JSON.stringify({ type: 'couchkit:profile', name: 'Ann', color: '#5ce1ff' }) });
+        """)
+        XCTAssertEqual(js("L.state.seats[0].name").toString(), "Ann")
+        XCTAssertTrue(js("L.state.seats[0].ready").toBool())
+        XCTAssertTrue(js("L.state.canStart").toBool())
+
+        // Disconnect and same-occupant reconnect preserves profile and ready state.
+        js("""
+        __CK_DISPATCH('paddisconnect', { type: 'paddisconnect', slot: 0, occupant: 1, reserved: true });
+        L.update([siri]);
+        """)
+        XCTAssertEqual(js("L.state.humanCount").toInt32(), 1)
+        XCTAssertTrue(js("L.state.canStart").toBool())
+
+        js("""
+        __CK_DISPATCH('padconnect', { type: 'padconnect', slot: 0, occupant: 1, previousOccupant: 1, replaced: false });
+        L.update([phone0, siriShifted]);
+        """)
+        XCTAssertEqual(js("L.state.seats[0].name").toString(), "Ann")
+        XCTAssertTrue(js("L.state.seats[0].ready").toBool())
+        XCTAssertTrue(js("L.state.canStart").toBool())
+
+        // Replacement phone (padreplaced + padconnect, occupant 2) clears old profile but stays ready.
+        js("""
+        __CK_DISPATCH('padreplaced', { type: 'padreplaced', slot: 0, occupant: 2, previousOccupant: 1 });
+        __CK_DISPATCH('padconnect', { type: 'padconnect', slot: 0, occupant: 2, previousOccupant: 1, replaced: true });
+        L.update([phone0, siriShifted]);
+        """)
+        XCTAssertEqual(js("L.state.seats[0].name").toString(), "Player 1", "replacement phone must not inherit previous player name")
+        XCTAssertEqual(js("L.state.seats[0].occupant").toInt32(), 2)
+        XCTAssertTrue(js("L.state.seats[0].ready").toBool())
+        XCTAssertTrue(js("L.state.canStart").toBool())
+
+        // Direct new-occupant padconnect without padreplaced (occupant 3) stays ready.
+        js("""
+        __CK_DISPATCH('paddisconnect', { type: 'paddisconnect', slot: 0, occupant: 2, reserved: false });
+        L.update([siri]);
+        __CK_DISPATCH('padconnect', { type: 'padconnect', slot: 0, occupant: 3, previousOccupant: 0, replaced: false });
+        L.update([phone0, siriShifted]);
+        """)
+        XCTAssertEqual(js("L.state.seats[0].occupant").toInt32(), 3)
+        XCTAssertTrue(js("L.state.seats[0].ready").toBool())
+        XCTAssertTrue(js("L.state.canStart").toBool())
+
+        // Occupant advance via padmessage (occupant 4) stays ready.
+        js("""
+        __CK_DISPATCH('padmessage', { type: 'padmessage', slot: 0, occupant: 4, raw: JSON.stringify({ couchLobby: 'name', name: 'Kai' }) });
+        """)
+        XCTAssertEqual(js("L.state.seats[0].occupant").toInt32(), 4)
+        XCTAssertEqual(js("L.state.seats[0].name").toString(), "Kai")
+        XCTAssertTrue(js("L.state.seats[0].ready").toBool())
+        XCTAssertTrue(js("L.state.canStart").toBool())
+
+        // Occupant advance via profile push (occupant 5) stays ready.
+        js("""
+        __CK_DISPATCH('padmessage', { type: 'padmessage', slot: 0, occupant: 5, raw: JSON.stringify({ type: 'couchkit:profile', name: 'Bo', color: '#f5d365' }) });
+        """)
+        XCTAssertEqual(js("L.state.seats[0].occupant").toInt32(), 5)
+        XCTAssertEqual(js("L.state.seats[0].name").toString(), "Bo")
+        XCTAssertTrue(js("L.state.seats[0].ready").toBool())
+        XCTAssertTrue(js("L.state.canStart").toBool())
+
+        // TV Select starts the match immediately.
+        js("L.handleInput('select');")
+        XCTAssertEqual(js("started.length").toInt32(), 4)
+        XCTAssertEqual(js("started[0].kind").toString(), "human")
+        XCTAssertEqual(js("started[0].occupant").toInt32(), 5)
+        XCTAssertEqual(js("started[1].kind").toString(), "human")
+    }
+
+    func testSetPadHTMLAfterLobbyOpenAutoReadiesAlreadyConnectedPhone() {
+        js("""
+        var changes = [];
+        var L = CouchKit.createLobby({
+          title: 'CouchWords',
+          maxPlayers: 4,
+          minPlayers: 1,
+          onChange: function(st) { changes.push(st.canStart); }
+        });
+        L.open();
+        L.update([{ connected: true, index: 0, id: 'Phone 0', remote: true }]);
+        """)
+        XCTAssertFalse(js("L.state.seats[0].ready").toBool(), "before setPadHTML, default mode still waits for ready")
+        XCTAssertFalse(js("L.state.canStart").toBool())
+
+        // Mirrors CouchWords boot order: openLobby() runs before CouchKit.setPadHTML(...).
+        js("CouchKit.setPadHTML('<!doctype html><html></html>');")
+        XCTAssertTrue(js("L.state.seats[0].ready").toBool())
+        XCTAssertTrue(js("L.state.canStart").toBool())
+        XCTAssertEqual(js("changes[changes.length - 1]").toBool(), true)
+
+        // Subsequent phone joins also start ready.
+        js("""
+        L.update([
+          { connected: true, index: 0, id: 'Phone 0', remote: true },
+          { connected: true, index: 1, id: 'Phone 1', remote: true }
+        ]);
+        """)
+        XCTAssertEqual(js("L.state.humanCount").toInt32(), 2)
+        XCTAssertEqual(js("L.state.readyCount").toInt32(), 2)
+        XCTAssertTrue(js("L.state.canStart").toBool())
+    }
+
+    func testSetPadLayoutLobbyStillWaitsForExplicitReadyMessage() {
+        js("""
+        CouchKit.setPadLayout({
+          title: 'Sudoku',
+          initialPhase: 'lobby',
+          phases: { lobby: { widgets: [{ type: 'lobby', id: 'lobby' }] } }
+        });
+        var started = 0;
+        var L = CouchKit.createLobby({
+          title: 'Sudoku',
+          maxPlayers: 4,
+          minPlayers: 1,
+          onStart: function() { started++; }
+        });
+        L.open();
+        __CK_DISPATCH('padconnect', { type: 'padconnect', slot: 0, occupant: 1, previousOccupant: 0, replaced: false });
+        L.update([{ connected: true, index: 0, id: 'Phone', remote: true }]);
+        L.handleInput('select');
+        """)
+        XCTAssertEqual(js("started").toInt32(), 0, "setPadLayout phone must not allow START before couchLobby:ready")
+        XCTAssertFalse(js("L.state.seats[0].ready").toBool())
+        XCTAssertFalse(js("L.state.canStart").toBool())
+
+        js("""
+        __CK_DISPATCH('padmessage', { type: 'padmessage', slot: 0, occupant: 1, raw: JSON.stringify({ couchLobby: 'ready', name: 'Ann', ready: true }) });
+        """)
+        XCTAssertTrue(js("L.state.seats[0].ready").toBool())
+        XCTAssertTrue(js("L.state.canStart").toBool())
+
+        // Replacement phone resets back to unready in setPadLayout mode.
+        js("""
+        __CK_DISPATCH('padreplaced', { type: 'padreplaced', slot: 0, occupant: 2, previousOccupant: 1 });
+        __CK_DISPATCH('padconnect', { type: 'padconnect', slot: 0, occupant: 2, previousOccupant: 1, replaced: true });
+        L.update([{ connected: true, index: 0, id: 'Phone', remote: true }]);
+        """)
+        XCTAssertFalse(js("L.state.seats[0].ready").toBool())
+        XCTAssertFalse(js("L.state.canStart").toBool())
+
+        // Switching from setPadHTML back to setPadLayout reverts non-explicit remote seats to unready.
+        js("""
+        CouchKit.setPadHTML('<html></html>');
+        """)
+        XCTAssertTrue(js("L.state.seats[0].ready").toBool())
+        XCTAssertTrue(js("L.state.canStart").toBool())
+        js("""
+        CouchKit.setPadLayout({ title: 'Sudoku', phases: { lobby: { widgets: [{ type: 'lobby', id: 'lobby' }] } } });
+        """)
+        XCTAssertFalse(js("L.state.seats[0].ready").toBool())
+        XCTAssertFalse(js("L.state.canStart").toBool())
+    }
+
+    func testAutoReadyPhonesOptionAndExplicitReadyToggle() {
+        js("""
+        CouchKit.setPadHTML('<html></html>');
+        var gated = CouchKit.createLobby({ title: 'Gated HTML', maxPlayers: 2, autoReadyPhones: false });
+        gated.open();
+        __CK_DISPATCH('padconnect', { type: 'padconnect', slot: 0, occupant: 1, previousOccupant: 0, replaced: false });
+        gated.update([{ connected: true, index: 0, id: 'Phone', remote: true }]);
+        """)
+        XCTAssertFalse(js("gated.state.seats[0].ready").toBool(), "autoReadyPhones:false must gate even in setPadHTML mode")
+        XCTAssertFalse(js("gated.state.canStart").toBool())
+
+        // In default setPadHTML auto-ready mode, an explicit couchLobby:ready=false is honored until occupant replacement.
+        js("""
+        var htmlLobby = CouchKit.createLobby({ title: 'Auto HTML', maxPlayers: 2 });
+        htmlLobby.open();
+        htmlLobby.update([{ connected: true, index: 0, id: 'Phone', remote: true }]);
+        __CK_DISPATCH('padmessage', { type: 'padmessage', slot: 0, occupant: 1, raw: JSON.stringify({ couchLobby: 'ready', ready: false }) });
+        CouchKit.setPadHTML('<html><body>updated</body></html>');
+        """)
+        XCTAssertFalse(js("htmlLobby.state.seats[0].ready").toBool(), "explicit ready:false must be preserved")
+        XCTAssertFalse(js("htmlLobby.state.canStart").toBool())
+
+        js("""
+        __CK_DISPATCH('padreplaced', { type: 'padreplaced', slot: 0, occupant: 2, previousOccupant: 1 });
+        __CK_DISPATCH('padconnect', { type: 'padconnect', slot: 0, occupant: 2, previousOccupant: 1, replaced: true });
+        htmlLobby.update([{ connected: true, index: 0, id: 'Phone', remote: true }]);
+        """)
+        XCTAssertTrue(js("htmlLobby.state.seats[0].ready").toBool(), "new occupant in setPadHTML mode should auto-ready")
+        XCTAssertTrue(js("htmlLobby.state.canStart").toBool())
+
+        // autoReadyPhones:true overrides setPadLayout mode.
+        js("""
+        CouchKit.setPadLayout({ title: 'No Lobby Widget', widgets: [{ type: 'button', label: 'A', bit: 0 }] });
+        var autoLayout = CouchKit.createLobby({ title: 'Auto Layout', maxPlayers: 2, autoReadyPhones: true });
+        autoLayout.open();
+        autoLayout.update([{ connected: true, index: 0, id: 'Phone', remote: true }]);
+        """)
+        XCTAssertTrue(js("autoLayout.state.seats[0].ready").toBool(), "autoReadyPhones:true must auto-ready even in setPadLayout mode")
+        XCTAssertTrue(js("autoLayout.state.canStart").toBool())
+
+        // Destroyed lobbies must ignore subsequent pad-mode switches (padModeListeners cleaned up).
+        js("""
+        CouchKit.setPadHTML('<html></html>');
+        htmlLobby.destroy();
+        CouchKit.setPadLayout({ title: 'After Destroy', phases: { lobby: { widgets: [{ type: 'lobby', id: 'lobby' }] } } });
+        gated.destroy();
+        autoLayout.destroy();
+        """)
+        XCTAssertTrue(js("htmlLobby.state.seats[0].ready").toBool(), "destroyed lobby must ignore subsequent setPadLayout switches")
+    }
+
     // MARK: - Phone widget source
 
     func testPhoneLobbyWidgetIsRegistered() throws {

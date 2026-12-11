@@ -1714,6 +1714,21 @@
   const padEventOccupants = Object.create(null);
   const padProfileOccupants = Object.create(null);
 
+  // Active phone controller mode ('default' | 'html' | 'layout'). Custom setPadHTML pages do not
+  // run couchkit-phone.js's declarative 'lobby' widget, so createLobby auto-readies remote phones
+  // in 'html' mode unless opts.autoReadyPhones overrides it.
+  let activePadMode = 'default';
+  const padModeListeners = [];
+
+  function setActivePadMode(mode) {
+    if (activePadMode === mode) return;
+    activePadMode = mode;
+    const list = padModeListeners.slice();
+    for (let i = 0; i < list.length; i++) {
+      try { list[i](mode); } catch (_) {}
+    }
+  }
+
   function eventOrLiveOccupant(slot) {
     const s = slot | 0;
     if (Object.prototype.hasOwnProperty.call(padEventOccupants, s)) {
@@ -1995,11 +2010,13 @@
       if (typeof global.__CK_PAD_SET_HTML === 'function') {
         global.__CK_PAD_SET_HTML(String(html));
       }
+      setActivePadMode('html');
     },
     setPadLayout(spec) {
       if (typeof global.__CK_PAD_SET_LAYOUT === 'function') {
         global.__CK_PAD_SET_LAYOUT(typeof spec === 'string' ? spec : JSON.stringify(spec || {}));
       }
+      setActivePadMode('layout');
     },
     sendToPad(slot, payload, opts) {
       const target = padSendTarget(slot);
@@ -2085,8 +2102,25 @@
       const playPhase = typeof opts.playPhase === 'string' ? opts.playPhase : null;
       const manageMenuExit = opts.manageMenuExit !== false;
       const ignoreMicroGamepads = !!opts.ignoreMicroGamepads;
+      const autoReadyOpt = typeof opts.autoReadyPhones === 'boolean' ? opts.autoReadyPhones : null;
       const onChange = typeof opts.onChange === 'function' ? opts.onChange : null;
       const onStart = typeof opts.onStart === 'function' ? opts.onStart : null;
+
+      function remoteAutoReady() {
+        return autoReadyOpt !== null ? autoReadyOpt : activePadMode === 'html';
+      }
+
+      function makePadInfo(isRemote, occ, prof) {
+        return {
+          name: (prof && prof.name) || '',
+          color: (prof && prof.color) || '',
+          avatar: (prof && prof.avatarImage) || null,
+          ready: isRemote ? remoteAutoReady() : true,
+          readyExplicit: false,
+          remote: isRemote,
+          occupant: occ,
+        };
+      }
 
       const settings = Object.create(null);
       settingsSpec.forEach((s) => { settings[s.key] = s.value; });
@@ -2267,14 +2301,7 @@
             const prof = isRemote ? global.CouchKit.getPadProfile(idx) : null;
             const profOcc = isRemote ? (padProfileOccupants[idx] | 0) : 0;
             const profOk = isRemote && prof && (!profOcc || profOcc === occ);
-            infoByPad[key] = {
-              name: (profOk && prof.name) || '',
-              color: (profOk && prof.color) || '',
-              avatar: (profOk && prof.avatarImage) || null,
-              ready: !isRemote,
-              remote: isRemote,
-              occupant: occ,
-            };
+            infoByPad[key] = makePadInfo(isRemote, occ, profOk ? prof : null);
           } else if (isRemote) {
             const info = infoByPad[key];
             if (!info.occupant) {
@@ -2344,7 +2371,7 @@
         const existing = infoByPad[key];
         if (existing && existing.occupant > 0 && evOcc > 0 && evOcc !== existing.occupant) {
           if (evOcc < existing.occupant) return;
-          infoByPad[key] = { name: '', color: '', avatar: null, ready: false, remote: true, occupant: evOcc };
+          infoByPad[key] = makePadInfo(true, evOcc, null);
         }
         if (kind === 'start') {
           const host = hostSeat();
@@ -2352,13 +2379,14 @@
           return;
         }
         ensureSeatForSlot(slot);
-        const info = infoByPad[key] || (infoByPad[key] = { name: '', color: '', avatar: null, ready: false, remote: true, occupant: evOcc });
+        const info = infoByPad[key] || (infoByPad[key] = makePadInfo(true, evOcc, null));
         info.remote = true;
         if (!info.occupant && evOcc > 0) info.occupant = evOcc;
         if (kind === 'ready') {
           if (typeof data.name === 'string') info.name = clipStr(data.name, 18);
           if (typeof data.color === 'string') info.color = clipStr(data.color, 24);
           info.ready = !!data.ready;
+          info.readyExplicit = true;
         } else if (kind === 'name') {
           if (typeof data.name === 'string') info.name = clipStr(data.name, 18);
         } else if (kind === 'color') {
@@ -2380,9 +2408,9 @@
         const existing = infoByPad[key];
         if (existing && existing.occupant > 0 && profOcc > 0 && profOcc !== existing.occupant) {
           if (profOcc < existing.occupant) return;
-          infoByPad[key] = { name: '', color: '', avatar: null, ready: false, remote: true, occupant: profOcc };
+          infoByPad[key] = makePadInfo(true, profOcc, null);
         }
-        const info = infoByPad[key] || (infoByPad[key] = { name: '', color: '', avatar: null, ready: false, remote: true, occupant: profOcc });
+        const info = infoByPad[key] || (infoByPad[key] = makePadInfo(true, profOcc, null));
         if (!info.occupant && profOcc > 0) info.occupant = profOcc;
         if (!info.name && profile && profile.name) info.name = String(profile.name);
         if (!info.color && profile && profile.color) info.color = String(profile.color);
@@ -2406,24 +2434,10 @@
         const key = padKey(padIdx, true);
         const existing = infoByPad[key];
         if (!existing) {
-          infoByPad[key] = {
-            name: (profOk && prof.name) || '',
-            color: (profOk && prof.color) || '',
-            avatar: (profOk && prof.avatarImage) || null,
-            ready: false,
-            remote: true,
-            occupant: occ,
-          };
+          infoByPad[key] = makePadInfo(true, occ, profOk ? prof : null);
         } else if (existing.occupant > 0 && existing.occupant !== occ) {
           if (occ < existing.occupant) return;
-          infoByPad[key] = {
-            name: (profOk && prof.name) || '',
-            color: (profOk && prof.color) || '',
-            avatar: (profOk && prof.avatarImage) || null,
-            ready: false,
-            remote: true,
-            occupant: occ,
-          };
+          infoByPad[key] = makePadInfo(true, occ, profOk ? prof : null);
         } else {
           existing.remote = true;
           existing.occupant = occ;
@@ -2441,7 +2455,7 @@
         broadcast();
       }
 
-      // A different phone took the seat: start it from a blank, not-ready player.
+      // A different phone took the seat: start it from a blank player.
       function padReplacedHandler(ev) {
         if (destroyed) return;
         const padIdx = ev.slot | 0;
@@ -2449,7 +2463,7 @@
         const key = padKey(padIdx, true);
         const existing = infoByPad[key];
         if (existing && existing.occupant > 0 && occ > 0 && occ < existing.occupant) return;
-        infoByPad[key] = { name: '', color: '', avatar: null, ready: false, remote: true, occupant: occ > 0 ? occ : 0 };
+        infoByPad[key] = makePadInfo(true, occ > 0 ? occ : 0, null);
         if (findSeat(padIdx, true) < 0) return;
         rebuildSeats();
         setStateSnapshot();
@@ -2458,10 +2472,33 @@
         broadcast();
       }
 
+      function padModeHandler() {
+        if (destroyed || autoReadyOpt !== null) return;
+        const nextReady = remoteAutoReady();
+        let changed = false;
+        const keys = Object.keys(infoByPad);
+        for (let i = 0; i < keys.length; i++) {
+          const info = infoByPad[keys[i]];
+          if (info && info.remote && !info.readyExplicit && info.ready !== nextReady) {
+            info.ready = nextReady;
+            changed = true;
+          }
+        }
+        if (!changed) return;
+        const before = seatSignature();
+        rebuildSeats();
+        const after = seatSignature();
+        setStateSnapshot();
+        if (!isOpen || before === after) return;
+        fireChange();
+        broadcast();
+      }
+
       addEventListener('padmessage', padMessageHandler);
       addEventListener('padconnect', padConnectHandler);
       addEventListener('padreplaced', padReplacedHandler);
       global.CouchKit.onPadProfile(padProfileHandler);
+      padModeListeners.push(padModeHandler);
 
       // ---- Drawing ----
       function themed(theme, key, dflt) {
@@ -2829,6 +2866,8 @@
           removeEventListener('padmessage', padMessageHandler);
           removeEventListener('padconnect', padConnectHandler);
           removeEventListener('padreplaced', padReplacedHandler);
+          const modeIdx = padModeListeners.indexOf(padModeHandler);
+          if (modeIdx >= 0) padModeListeners.splice(modeIdx, 1);
           // CouchKit.onPadProfile has no public remove; padProfileHandler now bails via `destroyed`.
         },
       };

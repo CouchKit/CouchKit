@@ -49,8 +49,14 @@ const _buttonHapticVariants: CouchPadButtonItem[] = [
   { label: 'MS', bit: 0, haptic: 20 },
 ];
 
+const _lobbyAutoReadyCheck: CouchLobbyOptions = {
+  title: 'Card Night',
+  autoReadyPhones: true,
+};
+
 void _padLayoutCheck;
 void _buzzerDefaultsCheck;
 void _buttonHapticVariants;
+void _lobbyAutoReadyCheck;
 
 export {};

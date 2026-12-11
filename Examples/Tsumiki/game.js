@@ -1459,6 +1459,8 @@
     awardClear(p, n, spin, full);
   }
 
+  function shownLines(p) { return p.lines + (p.clearFx ? p.clearFx.rows.length : 0); }
+
   function awardSpinZero(p, spin) {
     const pts = (spin === 2 ? TSPIN_SCORE[0] : MINI_SCORE[0]) * p.level;
     p.score += pts;
@@ -1503,9 +1505,9 @@
 
     // One callout at the cleared rows: the clear's name, then the bonuses on a gold line.
     p.callouts.length = 0;
-    const title = spin === 2 ? 'T-spin ' + CALLOUT_COUNT[n] : spin === 1 ? 'Mini T-spin' : CALLOUT_NAME[n];
-    const bonus = [perfect ? 'All clear' : '', b2bBonus ? 'Back to back' : '', p.combo > 0 ? 'Combo ' + (p.combo + 1) : ''].filter(Boolean).join('   ');
-    if (title || bonus) addCallout(p, title || bonus, title ? bonus : '', Math.min.apply(null, rows), n === 4 || spin === 2 ? 46 : 30);
+    const title = spin === 2 ? 'T-spin ' + CALLOUT_COUNT[n] : spin === 1 ? 'Mini T-spin' : CALLOUT_NAME[n] || 'Single';
+    const bonus = ['+' + fmtInt(pts), perfect ? 'All clear' : '', b2bBonus ? 'Back to back' : '', p.combo > 0 ? 'Combo ' + (p.combo + 1) : ''].filter(Boolean).join('   ');
+    addCallout(p, title, bonus, Math.min.apply(null, rows), n === 4 || spin === 2 ? 46 : n === 1 ? 26 : 30);
 
     // Versus garbage: cancel incoming first, then send the rest.
     if (match && match.versus) {
@@ -2570,19 +2572,19 @@
       };
     }
     const m = match.mode;
-    if (m === MODE.RELAX) return { left: [['Lines', String(p.lines)], ['Level', String(p.level)]], right: [['Score', fmtInt(p.shownScore)], ['Time', fmtTime(p.time, false)]] };
+    if (m === MODE.RELAX) return { left: [['Lines', String(shownLines(p))], ['Level', String(p.level)]], right: [['Score', fmtInt(p.shownScore)], ['Time', fmtTime(p.time, false)]] };
     if (m === MODE.SPRINT) {
-      return { left: [['Lines left', String(Math.max(0, SPRINT_LINES - p.lines))], ['Pieces/sec', pps(p), 26]], right: [['Time', fmtTime(p.time, true), 40]] };
+      return { left: [['Lines left', String(Math.max(0, SPRINT_LINES - shownLines(p)))], ['Pieces/sec', pps(p), 26]], right: [['Time', fmtTime(p.time, true), 40]] };
     }
     if (m === MODE.ULTRA) {
       const left = ULTRA_MS - p.time;
       const low = left < 10000 && p.alive && !p.done;
       return {
-        left: p.L.focus ? [['Score', fmtInt(p.shownScore)]] : [['Lines', String(p.lines)], ['Pieces', String(p.stats.pieces)]],
+        left: p.L.focus ? [['Score', fmtInt(p.shownScore)]] : [['Lines', String(shownLines(p))], ['Pieces', String(p.stats.pieces)]],
         right: [['Time left', fmtTime(left, true), 34, low ? mix(INK, CORAL, 0.5 + 0.5 * Math.sin(clock / 90)) : null], ['Score', fmtInt(p.shownScore)]],
       };
     }
-    return { left: [['Lines', p.lines + '/' + MARATHON_LINES], ['Level', String(p.level)]], right: [['Score', fmtInt(p.shownScore)], ['Time', fmtTime(p.time, false)]] };
+    return { left: [['Lines', shownLines(p) + '/' + MARATHON_LINES], ['Level', String(p.level)]], right: [['Score', fmtInt(p.shownScore)], ['Time', fmtTime(p.time, false)]] };
   }
   // Places each entry on a string row: the label rides row r, the value rides r + 2.
   function soloSlots(p, L) {
@@ -3152,10 +3154,10 @@
       ctx.fillStyle = co.color || INK;
       ctx.fillText(co.text, cx, y, maxW);
       if (co.sub) {
-        ctx.font = FACE.label(18);
-        ctx.strokeText(co.sub, cx, y + 26, maxW);
+        ctx.font = FACE.label(22);
+        ctx.strokeText(co.sub, cx, y + 28, maxW);
         ctx.fillStyle = GOLD;
-        ctx.fillText(co.sub, cx, y + 26, maxW);
+        ctx.fillText(co.sub, cx, y + 28, maxW);
       }
     }
     ctx.globalAlpha = 1;
@@ -3224,7 +3226,7 @@
     if (!focusMode) {
       const x = p.idx === 0 ? L.lx : L.rx, al = p.idx === 0 ? 'right' : 'left';
       hudValue(fmtInt(p.shownScore), x, rowY(L, 16), al, 28);
-      hudValue(String(p.lines), x, rowY(L, 20), al, 28);
+      hudValue(String(shownLines(p)), x, rowY(L, 20), al, 28);
     }
     const cx = L.wx + (COLS * c) / 2, by = L.wy + VIS * c;
     ctx.font = FACE.body(18);

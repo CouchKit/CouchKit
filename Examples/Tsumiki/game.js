@@ -1066,6 +1066,15 @@
     }
     return clamp((0.72 * mx + 0.28 * sum / COLS) / 18, 0, 1);
   }
+  // The entry zone is the top rows where a spawning piece appears. Any stack cell there means the next piece may not fit.
+  const WARN_ROWS = 5;
+  function entryBlocked(p) {
+    for (let r = HIDDEN; r < HIDDEN + WARN_ROWS; r++) {
+      const row = p.grid[r];
+      for (let c = 0; c < COLS; c++) if (row[c] !== 0) return true;
+    }
+    return false;
+  }
   function stepLayer(cur, h) {
     let L = cur;
     while (L < 3 && h >= LAYER_UP[L]) L++;
@@ -1081,6 +1090,9 @@
         hs.h += (hs.raw - hs.h) * Math.min(1, dt / 380);
         hs.layer = stepLayer(hs.layer, hs.h);
       }
+      if (p.alive && !p.done) hs.blocked = entryBlocked(p);
+      const wt = hs.blocked ? 1 : 0;
+      hs.warn += (wt - hs.warn) * Math.min(1, dt / (wt ? 90 : 420));
       const tv = p.alive ? LAYER_DANGER[hs.layer] * gentle : 0;
       hs.danger += (tv - hs.danger) * Math.min(1, dt / 260);
     }
@@ -1179,7 +1191,7 @@
       stats: { pieces: 0, quads: 0, tspins: 0, maxCombo: 0, pcs: 0 },
       stackCanvas: makeCanvas(COLS * cell, VIS * cell),
       stackDirty: true,
-      hs: { raw: 0, h: 0, layer: 0, danger: 0 },
+      hs: { raw: 0, h: 0, layer: 0, danger: 0, warn: 0, blocked: false },
       drop: new Array(ROWS).fill(0),
       dropOn: false,
       sway: 0,
@@ -2812,6 +2824,30 @@
 
   // Well furniture that moves: bloom, the coral danger wash, rails that warm with danger, and the "free string"
   // on the left rail (the empty space above the stack, shortening as it climbs).
+  // Coral ceiling: a solid line under the entry rows, the spawn columns tinted, and a plain-language cue.
+  // It rides on cell occupancy rather than smoothed height, so a fast stack cannot outrun it.
+  function renderEntryWarning(p, x, y, w, cell, k) {
+    const pulse = 0.75 + 0.25 * Math.sin(clock / 140);
+    const zh = WARN_ROWS * cell, sx = x + SPAWN_X * cell;
+    ctx.globalAlpha = Math.min(1, k) * 0.2 * pulse;
+    ctx.fillStyle = CORAL;
+    ctx.fillRect(sx, y, 4 * cell, zh);
+    ctx.globalAlpha = Math.min(1, k) * 0.9;
+    ctx.fillRect(x, y + zh - 1, w, 3);
+    ctx.globalAlpha = Math.min(1, k) * pulse;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'alphabetic';
+    ctx.font = p.classic ? FACE.mono(18) : FACE.label(22);
+    ctx.lineJoin = 'round';
+    ctx.lineWidth = 6;
+    ctx.strokeStyle = rgba(NIGHT, 0.9);
+    const msg = p.alive ? 'Keep the top clear' : 'Blocked at the top';
+    ctx.strokeText(msg, x + w / 2, y - 12, w - 8);
+    ctx.fillStyle = CORAL;
+    ctx.fillText(msg, x + w / 2, y - 12, w - 8);
+    ctx.globalAlpha = 1;
+  }
+
   function renderWellLive(p) {
     const L = p.L, cell = L.cell, w = COLS * cell, h = VIS * cell;
     const off = boardOffset(p), x = L.wx + off[0], y = L.wy + off[1];
@@ -2825,6 +2861,7 @@
     ctx.fillStyle = hs.danger > 0.3 ? rgba(mix(INK, CORAL, Math.min(1, hs.danger)), 0.3) : 'rgba(239,228,204,0.14)';
     ctx.fillRect(x - 3, y, 1, h);
     ctx.fillRect(x + w + 2, y, 1, h);
+    if (!p.cpu && hs.warn > 0.02) renderEntryWarning(p, x, y, w, cell, hs.warn);
     if (p.cpu || !p.alive) return;
     let top = ROWS;
     for (let r = HIDDEN; r < ROWS; r++) if (p.grid[r].some(function (v) { return v !== 0; })) { top = r; break; }

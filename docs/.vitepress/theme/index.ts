@@ -6,6 +6,7 @@ import FoleySoundboard from './FoleySoundboard.vue'
 import BrowserPlayLauncher from './BrowserPlayLauncher.vue'
 import BrowserPlayModal from './BrowserPlayModal.vue'
 import ControllerStrip from './ControllerStrip.vue'
+import ShowcaseMedia from './ShowcaseMedia.vue'
 import './custom.css'
 
 const PadDesigner = defineAsyncComponent(() => import('./pad-designer/PadDesigner.vue'))
@@ -80,5 +81,6 @@ export default {
     app.component('BrowserPlayLauncher', BrowserPlayLauncher)
     app.component('ControllerStrip', ControllerStrip)
     app.component('PadDesigner', PadDesigner)
+    app.component('ShowcaseMedia', ShowcaseMedia)
   },
 } satisfies Theme

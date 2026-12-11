@@ -1,12 +1,14 @@
 <script setup>
-import { withBase } from 'vitepress'
+import { getShowcaseDemo } from '../.vitepress/theme/demos-data'
+
+const demo = getShowcaseDemo('CouchPoker')
 </script>
 
 # Card Night
 
 Three living-room card games — **Texas Hold'em**, **Blackjack**, and **Gin Rummy** — running from a single no-build TypeScript file (`Examples/CouchPoker/game.ts`).
 
-<img :src="withBase('/images/card-night.webp')" alt="Card Night rendered natively by CouchCanvasEngine" width="1280" height="720" decoding="async" class="ck-showcase-hero" />
+<ShowcaseMedia :poster="demo.src" :video-mp4="demo.videoMp4" :video-webm="demo.videoWebm" :alt="demo.alt" :poster-alt="demo.posterAlt" hero eager />
 
 <BrowserPlayLauncher game="CouchPoker" title="Card Night" variant="banner" />
 

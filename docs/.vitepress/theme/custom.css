@@ -492,12 +492,12 @@ html .VPHero.has-image .container .image-container {
   color: var(--vp-button-brand-text);
   font-weight: 700;
 }
-/* Desktop: show "Play a demo"; mobile/touch: swap to touch-friendly "Try phone controls" */
+/* Desktop & wide tablets: show "Play a demo"; narrow phones: swap to touch-friendly "Try phone controls" */
 .VPHome .VPHero .actions .action:nth-child(3) {
   display: none;
 }
 
-@media (hover: none) and (pointer: coarse), (max-width: 640px) {
+@media (hover: none) and (pointer: coarse) and (max-width: 959px) {
   .VPHome .VPHero .actions .action:nth-child(2) {
     display: none;
   }

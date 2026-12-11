@@ -5,15 +5,25 @@ import { SHOWCASE_DEMOS } from '../.vitepress/theme/demos-data'
 
 # Showcase
 
-Five single-file TypeScript and JavaScript games built on CouchKit. Play the single-screen edition in a desktop browser, open each case study to see how it maps to `CouchKit.*`, or run the unmodified `game.ts` / `game.js` on your Mac with real phone controllers.
+Five example games built on CouchKit. Launch one in your browser, or run the unmodified game file on your Mac with real phone controllers.
 
 <div class="ck-sc-grid">
   <article v-for="d in SHOWCASE_DEMOS" :key="d.gameId" class="ck-sc-card">
-    <a class="ck-sc-thumb" :href="withBase(d.link)">
-      <img :src="withBase(d.src)" :alt="d.alt" width="1280" height="720" decoding="async" />
-    </a>
+    <div class="ck-sc-thumb">
+      <ShowcaseMedia
+        :poster="d.src"
+        :video-mp4="d.videoMp4"
+        :video-webm="d.videoWebm"
+        :alt="d.alt"
+        :poster-alt="d.posterAlt"
+      />
+      <a class="ck-sc-thumb-link" :href="withBase(d.link)" :aria-label="`Read ${d.title} case study`"></a>
+    </div>
     <div class="ck-sc-body">
-      <h2><a :href="withBase(d.link)">{{ d.title }}</a></h2>
+      <div class="ck-sc-head">
+        <h2><a :href="withBase(d.link)">{{ d.title }}</a></h2>
+        <span class="ck-sc-phone-pill">{{ d.phoneHighlight }}</span>
+      </div>
       <p>{{ d.desc }}</p>
       <div class="ck-sc-actions">
         <BrowserPlayLauncher :game="d.gameId" :title="d.title" :case-study-link="d.link" />
@@ -55,19 +65,20 @@ Swap `Examples/CouchPoker/game.ts` for `Examples/Tsumiki/game.js`, `CouchWords`,
   overflow: hidden;
 }
 .ck-sc-thumb {
+  position: relative;
   display: block;
   aspect-ratio: 16 / 9;
-  background: var(--vp-c-bg);
+  background: #070b14;
   border-bottom: 1px solid var(--vp-c-divider);
 }
-.ck-sc-thumb img {
-  display: block;
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-  border-radius: 0;
-  border: none;
-  box-shadow: none;
+.ck-sc-thumb-link {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+}
+.ck-sc-thumb-link:focus-visible {
+  outline: 2px solid var(--vp-c-brand-1);
+  outline-offset: -2px;
 }
 .ck-sc-body {
   flex: 1;
@@ -75,6 +86,13 @@ Swap `Examples/CouchPoker/game.ts` for `Examples/Tsumiki/game.js`, `CouchWords`,
   flex-direction: column;
   gap: 8px;
   padding: 16px 18px 18px;
+}
+.ck-sc-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
 }
 .ck-sc-body h2 {
   margin: 0 !important;
@@ -90,6 +108,18 @@ Swap `Examples/CouchPoker/game.ts` for `Examples/Tsumiki/game.js`, `CouchWords`,
 }
 .ck-sc-body h2 a:hover {
   color: var(--vp-c-brand-1);
+}
+.ck-sc-phone-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.2;
+  color: var(--vp-c-brand-1);
+  background: var(--vp-c-brand-soft);
+  white-space: nowrap;
 }
 .ck-sc-body p {
   margin: 0;
@@ -110,7 +140,7 @@ Swap `Examples/CouchPoker/game.ts` for `Examples/Tsumiki/game.js`, `CouchWords`,
   font-weight: 600;
   white-space: nowrap;
 }
-@media (hover: none) and (pointer: coarse) {
+@media (hover: none) and (pointer: coarse) and (max-width: 959px) {
   .ck-sc-actions {
     display: block;
   }

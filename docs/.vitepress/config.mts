@@ -30,7 +30,7 @@ const PAGE_DESCRIPTIONS: Record<string, string> = {
   'guide/security-and-fit.md':
     'LAN trust model for CouchPadServer, seat tokens, payload caps, and the tvOS App Store review checklist.',
   'showcase/index.md':
-    'Playable single-screen editions and architectural case studies of five games built with CouchKit.',
+    'TV and phone motion previews, browser demos, and architectural case studies of five games built with CouchKit.',
   'showcase/card-night.md':
     'Texas Hold’em, Blackjack, and Gin Rummy on one Apple TV table with private hold-to-peek phone cards, procedural audio, and lobby seating.',
   'showcase/tsumiki.md':

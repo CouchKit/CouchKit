@@ -1,12 +1,14 @@
 <script setup>
-import { withBase } from 'vitepress'
+import { getShowcaseDemo } from '../.vitepress/theme/demos-data'
+
+const demo = getShowcaseDemo('CouchWords')
 </script>
 
 # CouchWords
 
 A living-room crossword-style word game for **one to four players**, running from a single no-build TypeScript file (`Examples/CouchWords/game.ts`) plus a word list (`words.txt`).
 
-<img :src="withBase('/images/couch-words.webp')" alt="CouchWords rendered natively by CouchCanvasEngine" width="1280" height="720" decoding="async" class="ck-showcase-hero" />
+<ShowcaseMedia :poster="demo.src" :video-mp4="demo.videoMp4" :video-webm="demo.videoWebm" :alt="demo.alt" :poster-alt="demo.posterAlt" hero eager />
 
 <BrowserPlayLauncher game="CouchWords" title="CouchWords" variant="banner" />
 

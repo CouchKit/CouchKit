@@ -1,5 +1,8 @@
 <script setup>
 import { withBase } from 'vitepress'
+import { getShowcaseDemo } from '../.vitepress/theme/demos-data'
+
+const demo = getShowcaseDemo('Tsumiki')
 </script>
 
 # Tsumiki
@@ -8,7 +11,7 @@ import { withBase } from 'vitepress'
 
 A single-file (`Examples/Tsumiki/game.js`) modern and classic block-stacker for **one or two players** built on `CouchCanvasEngine` and `CouchAudioEngine`. It runs at **~0.8 ms/frame** on CPU Canvas2D with reactive pentatonic music.
 
-<img :src="withBase('/images/tsumiki.webp')" alt="Tsumiki Marathon mode rendered natively by CouchCanvasEngine" width="1280" height="720" decoding="async" class="ck-showcase-hero" />
+<ShowcaseMedia :poster="demo.src" :video-mp4="demo.videoMp4" :video-webm="demo.videoWebm" :alt="demo.alt" :poster-alt="demo.posterAlt" hero eager />
 
 <BrowserPlayLauncher game="Tsumiki" title="Tsumiki" variant="banner" />
 

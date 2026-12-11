@@ -26,6 +26,8 @@ const emit = defineEmits<{
 
 const standaloneUrl = computed(() => withBase(`/play/index.html?game=${encodeURIComponent(props.game)}`))
 const resolvedCaseLink = computed(() => (props.caseStudyLink ? withBase(props.caseStudyLink) : ''))
+const quickstartUrl = computed(() => withBase('/guide/quickstart'))
+const padDesignerUrl = computed(() => withBase('/pad-designer'))
 
 function handleLaunch(ev: MouseEvent): void {
   const opener =
@@ -46,11 +48,11 @@ function handleLaunch(ev: MouseEvent): void {
   <div v-if="props.variant === 'banner'" class="ck-play-banner">
     <div class="ck-play-banner-copy ck-desktop-only">
       <span class="ck-play-edition-tag">BROWSER DEMO</span>
-      <span>Try the single-screen edition of <strong>{{ props.title }}</strong> right here with your keyboard or a USB/Bluetooth gamepad.</span>
+      <span>Try <strong>{{ props.title }}</strong> right in your browser.</span>
     </div>
     <div class="ck-play-banner-copy ck-coarse-only">
-      <span class="ck-play-edition-tag">DESKTOP DEMO</span>
-      <span><strong>{{ props.title }}</strong> is playable in the browser on desktop with a keyboard or USB/Bluetooth gamepad.</span>
+      <span class="ck-play-edition-tag">TV + PHONE</span>
+      <span>Run <strong>{{ props.title }}</strong> on Mac or Apple TV and join from any phone on your Wi-Fi.</span>
     </div>
     <div class="ck-play-banner-btns ck-desktop-only">
       <button type="button" class="ck-play-btn primary" @click="handleLaunch">
@@ -58,6 +60,10 @@ function handleLaunch(ev: MouseEvent): void {
         <span>Play in Browser</span>
       </button>
       <a class="ck-play-ext" :href="standaloneUrl" target="_blank" rel="noopener">Open full tab <span aria-hidden="true">↗</span></a>
+    </div>
+    <div class="ck-play-banner-btns ck-coarse-only">
+      <a class="ck-play-btn primary ck-banner-link" :href="quickstartUrl">Quickstart <span aria-hidden="true">→</span></a>
+      <a class="ck-play-ext" :href="padDesignerUrl">Try phone controls <span aria-hidden="true">→</span></a>
     </div>
   </div>
 
@@ -84,9 +90,8 @@ function handleLaunch(ev: MouseEvent): void {
       <span aria-hidden="true">▶</span>
       <span>Play in Browser</span>
     </button>
-    <div class="ck-coarse-only ck-touch-note-wrap">
+    <div class="ck-coarse-only ck-touch-actions">
       <a v-if="resolvedCaseLink" class="ck-touch-case-btn" :href="resolvedCaseLink">Case study <span aria-hidden="true">→</span></a>
-      <span class="ck-touch-note">Playable on desktop with keyboard or gamepad</span>
     </div>
   </div>
 </template>
@@ -112,6 +117,7 @@ function handleLaunch(ev: MouseEvent): void {
   line-height: 1.2;
   cursor: pointer;
   touch-action: manipulation;
+  text-decoration: none !important;
   transition: transform 0.1s ease, background 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease;
   white-space: nowrap;
 }
@@ -169,13 +175,13 @@ function handleLaunch(ev: MouseEvent): void {
   min-height: 36px;
   padding: 0 16px;
   font-size: 14px;
-  color: #ffffff;
+  color: #ffffff !important;
   background: var(--vp-button-brand-bg);
   border: 1px solid transparent;
 }
 
 .dark .ck-play-btn.primary {
-  color: #05131f;
+  color: #05131f !important;
   background: linear-gradient(135deg, #7cf0c8 0%, #5cb8ff 100%);
 }
 
@@ -247,6 +253,10 @@ function handleLaunch(ev: MouseEvent): void {
   gap: 12px;
 }
 
+.ck-play-banner-btns.ck-coarse-only {
+  display: none;
+}
+
 .ck-play-ext {
   font-size: 12.5px;
   font-weight: 650;
@@ -255,43 +265,46 @@ function handleLaunch(ev: MouseEvent): void {
   white-space: nowrap;
 }
 
-@media (hover: none) and (pointer: coarse) {
+@media (hover: none) and (pointer: coarse) and (max-width: 959px) {
   .ck-desktop-only {
     display: none !important;
   }
   .ck-coarse-only {
     display: flex;
   }
-  .ck-play-banner-copy.ck-coarse-only {
+  .ck-play-banner-copy.ck-coarse-only,
+  .ck-play-banner-btns.ck-coarse-only {
     display: flex;
   }
   .ck-play-pill-wrap {
     width: 100%;
   }
-  .ck-touch-note-wrap {
-    flex-direction: column;
-    align-items: stretch;
-    gap: 6px;
+  .ck-touch-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
     width: 100%;
   }
   .ck-touch-case-btn {
+    flex: 1 1 auto;
     display: inline-flex;
     align-items: center;
     justify-content: center;
+    gap: 5px;
     min-height: 44px;
     padding: 8px 14px;
     border-radius: 10px;
-    border: 1px solid var(--vp-c-brand-1);
-    background: var(--vp-c-brand-soft);
-    color: var(--vp-c-text-1) !important;
+    border: 1px solid transparent;
+    background: var(--vp-button-brand-bg);
+    color: var(--vp-button-brand-text) !important;
     font-size: 14px;
     font-weight: 700;
     text-decoration: none !important;
+    white-space: nowrap;
   }
-  .ck-touch-note {
-    font-size: 12px;
-    line-height: 1.35;
-    color: var(--vp-c-text-2);
+  .dark .ck-touch-case-btn {
+    color: #05131f !important;
+    background: linear-gradient(135deg, #7cf0c8 0%, #5cb8ff 100%);
   }
 }
 

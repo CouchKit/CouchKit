@@ -790,20 +790,34 @@ const onPedalKeyUp = (label, bit) => {
 <section class="ck-proof-strip" aria-label="Example games built with CouchKit">
   <div class="ck-proof-head">
     <span class="ck-proof-eyebrow">Playable examples</span>
-    <a class="ck-proof-jump" href="#built-with-couchkit">Screenshots and case studies <span aria-hidden="true">↓</span></a>
+    <a class="ck-proof-jump" href="#built-with-couchkit">Previews and case studies <span aria-hidden="true">↓</span></a>
   </div>
   <div class="ck-proof-grid">
     <div v-for="d in demos" :key="d.gameId" class="ck-proof-card">
-      <div
-        class="ck-proof-thumb ck-proof-desktop-only"
-        aria-hidden="true"
-        @click="launchProofDemo(d, $event)"
-      >
-        <img :src="withBase(d.src)" alt="" width="1280" height="720" loading="lazy" decoding="async" />
+      <div class="ck-proof-thumb">
+        <ShowcaseMedia
+          :poster="d.src"
+          :video-mp4="d.videoMp4"
+          :video-webm="d.videoWebm"
+          :alt="d.alt"
+          :poster-alt="d.posterAlt"
+          :paused="Boolean(active)"
+          compact
+        />
+        <button
+          type="button"
+          class="ck-proof-hit ck-proof-desktop-only"
+          tabindex="-1"
+          aria-hidden="true"
+          @click="launchProofDemo(d, $event)"
+        ></button>
+        <a
+          class="ck-proof-hit ck-proof-coarse-only"
+          :href="withBase(d.link)"
+          tabindex="-1"
+          aria-hidden="true"
+        ></a>
       </div>
-      <a class="ck-proof-thumb ck-proof-coarse-only" :href="withBase(d.link)" tabindex="-1" aria-hidden="true">
-        <img :src="withBase(d.src)" alt="" width="1280" height="720" loading="lazy" decoding="async" />
-      </a>
       <div class="ck-proof-foot">
         <a class="ck-proof-title" :href="withBase(d.link)">{{ d.title }}</a>
         <BrowserPlayLauncher variant="mini" :game="d.gameId" :title="d.title" :case-study-link="d.link" />
@@ -1403,17 +1417,29 @@ CouchKit Phone Pad URL: http://192.0.2.23:7742/pad
 
 ## Built with CouchKit
 
-<p class="ck-sec-lead">Playable examples from the repo. Try one in your browser, enlarge a screenshot, or read how it was built.</p>
+<p class="ck-sec-lead">Playable examples from the repo. Open one in your browser, expand a preview, or read how it works.</p>
 
 <div class="ck-gallery">
   <figure v-for="d in demos" :key="d.title" class="ck-card">
-    <button type="button" class="ck-thumb-btn" @click="openLightbox(d, $event)" :aria-label="`Enlarge ${d.title} screenshot`">
-      <img :src="withBase(d.src)" :alt="d.alt" width="1280" height="720" loading="lazy" decoding="async" />
-      <span class="ck-zoom-pill"><span class="ck-zoom-desktop">Click to enlarge</span><span class="ck-zoom-touch">Details</span></span>
-    </button>
+    <div class="ck-thumb-wrap">
+      <ShowcaseMedia
+        :poster="d.src"
+        :video-mp4="d.videoMp4"
+        :video-webm="d.videoWebm"
+        :alt="d.alt"
+        :poster-alt="d.posterAlt"
+        :paused="Boolean(active)"
+      />
+      <button type="button" class="ck-thumb-btn" @click="openLightbox(d, $event)" :aria-label="`Enlarge ${d.title} preview`">
+        <span class="ck-zoom-pill"><span class="ck-zoom-desktop">Click to enlarge</span><span class="ck-zoom-touch">Expand</span></span>
+      </button>
+    </div>
     <figcaption>
       <div class="ck-card-copy">
-        <div class="ck-card-title">{{ d.title }}</div>
+        <div class="ck-card-head">
+          <div class="ck-card-title">{{ d.title }}</div>
+          <span class="ck-phone-chip">{{ d.phoneHighlight }}</span>
+        </div>
         <p class="ck-card-desc">{{ d.desc }}</p>
       </div>
       <div class="ck-card-actions">
@@ -1424,7 +1450,7 @@ CouchKit Phone Pad URL: http://192.0.2.23:7742/pad
   </figure>
 </div>
 
-<p class="ck-gallery-prov">Captured directly from the native Apple TV renderer.</p>
+<p class="ck-gallery-prov">Captured live from the CouchKit examples with each game's real phone controller UI.</p>
 
 <Teleport to="body">
   <div
@@ -1439,9 +1465,17 @@ CouchKit Phone Pad URL: http://192.0.2.23:7742/pad
   >
     <div class="ck-lightbox-inner">
       <button ref="lightboxCloseBtn" type="button" class="ck-lightbox-close" @click="closeLightbox(true)" aria-label="Close"><span aria-hidden="true">×</span></button>
-      <img :src="withBase(active.src)" :alt="active.alt" width="1280" height="720" decoding="async" />
+      <ShowcaseMedia
+        class="ck-lightbox-media"
+        :poster="active.src"
+        :video-mp4="active.videoMp4"
+        :video-webm="active.videoWebm"
+        :alt="active.alt"
+        :poster-alt="active.posterAlt"
+        eager
+      />
       <div class="ck-lightbox-meta">
-        <div><strong>{{ active.title }}</strong> — {{ active.desc }}</div>
+        <div><strong>{{ active.title }}</strong> <span aria-hidden="true">·</span> {{ active.desc }}</div>
         <div class="ck-lightbox-cmds">
           <BrowserPlayLauncher :game="active.gameId" :title="active.title" :case-study-link="active.link" :restore-el="lightboxOpener" @open="closeLightbox(false)" />
           <a class="ck-lb-case-link" :href="withBase(active.link)" @click="closeLightbox(true)" style="color:#7cf0c8;font-weight:600;">Read case study <span aria-hidden="true">→</span></a>
@@ -1603,33 +1637,31 @@ swift run couchkit-preview Examples/CouchPoker/game.ts --watch
 }
 
 .ck-proof-thumb {
+  position: relative;
   display: block;
   width: 100%;
   aspect-ratio: 16 / 9;
   padding: 0;
   border: none;
   border-bottom: 1px solid var(--ck-card-border);
-  background: var(--vp-c-bg);
-  cursor: pointer;
+  background: #070b14;
   overflow: hidden;
 }
 
-.ck-proof-thumb img {
+.ck-proof-hit {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
   display: block;
   width: 100%;
   height: 100%;
-  object-fit: cover;
+  padding: 0;
   border: none;
-  border-radius: 0;
-  box-shadow: none;
-  transition: transform 0.18s ease;
+  background: transparent;
+  cursor: pointer;
 }
 
-.ck-proof-thumb:hover img {
-  transform: scale(1.02);
-}
-
-.ck-proof-thumb:focus-visible {
+.ck-proof-hit:focus-visible {
   outline: 2px solid var(--vp-c-brand-1);
   outline-offset: -2px;
 }
@@ -1638,7 +1670,7 @@ swift run couchkit-preview Examples/CouchPoker/game.ts --watch
   display: none;
 }
 
-@media (hover: none) and (pointer: coarse) {
+@media (hover: none) and (pointer: coarse) and (max-width: 959px) {
   .ck-proof-desktop-only {
     display: none;
   }
@@ -1890,32 +1922,27 @@ swift run couchkit-preview Examples/CouchPoker/game.ts --watch
   overflow: hidden;
 }
 
-.ck-thumb-btn {
+.ck-thumb-wrap {
   position: relative;
   display: block;
   width: 100%;
   aspect-ratio: 16 / 9;
-  padding: 0;
-  border: none;
   border-bottom: 1px solid var(--ck-card-border);
-  background: var(--vp-c-bg);
-  cursor: zoom-in;
+  background: #070b14;
   overflow: hidden;
 }
 
-.ck-thumb-btn img {
+.ck-thumb-btn {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
   display: block;
   width: 100%;
   height: 100%;
-  object-fit: cover;
+  padding: 0;
   border: none;
-  border-radius: 0;
-  box-shadow: none;
-  transition: transform 0.18s ease;
-}
-
-.ck-thumb-btn:hover img {
-  transform: scale(1.015);
+  background: transparent;
+  cursor: zoom-in;
 }
 
 .ck-thumb-btn:focus-visible {
@@ -1925,11 +1952,11 @@ swift run couchkit-preview Examples/CouchPoker/game.ts --watch
 
 .ck-zoom-pill {
   position: absolute;
-  right: 10px;
-  bottom: 10px;
+  left: 8px;
+  top: 8px;
   padding: 3px 10px;
   border-radius: 999px;
-  font-size: 12px;
+  font-size: 11.5px;
   font-weight: 600;
   color: #fff;
   background: rgba(10, 15, 25, 0.82);
@@ -1967,11 +1994,32 @@ swift run couchkit-preview Examples/CouchPoker/game.ts --watch
   gap: 6px;
 }
 
+.ck-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+}
+
 .ck-card-title {
   font-size: 17px;
   font-weight: 700;
   line-height: 1.3;
   color: var(--vp-c-text-1);
+}
+
+.ck-phone-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.2;
+  color: var(--vp-c-brand-1);
+  background: var(--vp-c-brand-soft);
+  white-space: nowrap;
 }
 
 .vp-doc .ck-card-desc {
@@ -2001,7 +2049,7 @@ swift run couchkit-preview Examples/CouchPoker/game.ts --watch
   color: var(--vp-c-text-2);
 }
 
-@media (hover: none) and (pointer: coarse) {
+@media (hover: none) and (pointer: coarse) and (max-width: 959px) {
   .ck-zoom-desktop {
     display: none;
   }
@@ -2061,11 +2109,9 @@ swift run couchkit-preview Examples/CouchPoker/game.ts --watch
   gap: 12px;
 }
 
-.ck-lightbox-inner img {
-  width: 100%;
-  height: auto;
-  max-height: 74dvh;
-  object-fit: contain;
+.ck-lightbox-inner .ck-lightbox-media {
+  width: min(100%, calc(74dvh * 16 / 9));
+  margin: 0 auto;
   border-radius: 12px;
   border: 1px solid rgba(255, 255, 255, 0.16);
   box-shadow: 0 20px 60px rgba(0, 0, 0, 0.6);
@@ -2075,7 +2121,7 @@ swift run couchkit-preview Examples/CouchPoker/game.ts --watch
   position: absolute;
   top: 10px;
   right: 10px;
-  z-index: 2;
+  z-index: 5;
   width: 38px;
   height: 38px;
   border-radius: 999px;
@@ -2100,8 +2146,8 @@ swift run couchkit-preview Examples/CouchPoker/game.ts --watch
   .ck-lightbox-inner {
     max-height: none;
   }
-  .ck-lightbox-inner img {
-    max-height: 54dvh;
+  .ck-lightbox-inner .ck-lightbox-media {
+    width: min(100%, calc(54dvh * 16 / 9));
   }
 }
 

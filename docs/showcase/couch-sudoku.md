@@ -1,12 +1,14 @@
 <script setup>
-import { withBase } from 'vitepress'
+import { getShowcaseDemo } from '../.vitepress/theme/demos-data'
+
+const demo = getShowcaseDemo('CouchSudoku')
 </script>
 
 # CouchSudoku
 
 A calm **1–4 player co-op Sudoku** on warm editorial paper, running from a single no-build TypeScript file (`Examples/CouchSudoku/game.ts`).
 
-<img :src="withBase('/images/couch-sudoku.webp')" alt="CouchSudoku rendered natively by CouchCanvasEngine" width="1280" height="720" decoding="async" class="ck-showcase-hero" />
+<ShowcaseMedia :poster="demo.src" :video-mp4="demo.videoMp4" :video-webm="demo.videoWebm" :alt="demo.alt" :poster-alt="demo.posterAlt" hero eager />
 
 <BrowserPlayLauncher game="CouchSudoku" title="CouchSudoku" variant="banner" />
 

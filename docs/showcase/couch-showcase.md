@@ -1,12 +1,14 @@
 <script setup>
-import { withBase } from 'vitepress'
+import { getShowcaseDemo } from '../.vitepress/theme/demos-data'
+
+const demo = getShowcaseDemo('CouchShowcase')
 </script>
 
 # CouchShowcase
 
 An interactive four-page demo and real-hardware stress lab for CouchKit (`Examples/CouchShowcase/game.ts`).
 
-<img :src="withBase('/images/couch-showcase.webp')" alt="CouchShowcase rendered natively by CouchCanvasEngine" width="1280" height="720" decoding="async" class="ck-showcase-hero" />
+<ShowcaseMedia :poster="demo.src" :video-mp4="demo.videoMp4" :video-webm="demo.videoWebm" :alt="demo.alt" :poster-alt="demo.posterAlt" hero eager />
 
 <BrowserPlayLauncher game="CouchShowcase" title="CouchShowcase" variant="banner" />
 

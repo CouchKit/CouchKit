@@ -101,6 +101,7 @@ const TUNING = {
     pinActionTime: 12,
     // Safety stop for any shot, counted from release.
     hardTimeLimit: 40,
+    maxCatchUpFrames: 3,
     trailEvery: 4,
     trailMax: 480,
     // Entry is sampled here (before any pin contact) and projected to the head-pin line.
@@ -117,6 +118,7 @@ const TUNING = {
   suite: {
     runs: 20,
     maxRuns: 500,
+    // Sim substeps between time-budget checks while the suite runs inside the frame loop.
     sliceSteps: 120,
     // ≈ 1 board standard deviation at the head pin: a consistent league bowler.
     aimSigma: 0.0008,
@@ -1230,6 +1232,10 @@ function suiteJob(runsOverride?: unknown): SuiteJob {
   return { runsOverride, rows: [], current: null, shotsTotal, done: false };
 }
 
+function suiteShotsDone(job: SuiteJob): number {
+  return job.rows.reduce((n, r) => n + r.runs + 1, 0) + (job.current ? job.current.results.length : 0);
+}
+
 function advanceSuite(job: SuiteJob, hasTime: () => boolean): boolean {
   while (!job.done && hasTime()) {
     if (!job.current) job.current = rowJob(PRESETS[job.rows.length], job.runsOverride);
@@ -1259,6 +1265,8 @@ const VIEW = {
   overview: { x: 40, y: 58, w: 1200, laneFrom: -0.3, laneTo: 19.5, lateralScale: 100 },
   deck: { x: 40, y: 236, w: 480, h: 464, xMin: -0.8, yTop: 19.3, scale: 300 },
   panel: { x: 560, y: 236 },
+  // Wall-clock slice per frame for the on-screen tuning suite.
+  suiteBudgetMs: 6,
   demoLeadIn: 0.5,
   demoHold: 2.2,
   repeatDelay: 0.32,
@@ -1326,7 +1334,8 @@ interface ViewState {
   last: ShotResult | null;
   lastResultLabel: string;
   lastLabel: string;
-  suiteRows: SuiteRow[] | null;
+  /** The tuning suite table, when open; it fills in over several frames. */
+  suite: SuiteJob | null;
 }
 
 const view: ViewState = {
@@ -1342,7 +1351,7 @@ const view: ViewState = {
   last: null,
   lastResultLabel: '',
   lastLabel: PRESETS[0].label,
-  suiteRows: null,
+  suite: null,
 };
 
 function refreshPrediction(): void {
@@ -1377,7 +1386,7 @@ function playPreset(id: string, seed: number = 1): void {
   const index = PRESETS.findIndex((p) => p.id === id);
   if (index < 0) throw new Error('unknown preset ' + id);
   setMode('manual');
-  view.suiteRows = null;
+  view.suite = null;
   loadPreset(index);
   fire(view.params, PRESETS[index].label, seed);
 }
@@ -1405,6 +1414,14 @@ function updateDemo(dt: number): void {
     loadPreset(view.presetIndex + 1);
     rerack();
   }
+}
+
+// performance.now() is the host's frame clock (frozen within a harness frame); Date.now() is real elapsed time.
+function advanceSuiteView(): void {
+  const job = view.suite;
+  if (!job || job.done) return;
+  const deadline = Date.now() + VIEW.suiteBudgetMs;
+  advanceSuite(job, () => Date.now() < deadline);
 }
 
 function frameUpdate(dt: number): void {
@@ -1442,7 +1459,7 @@ function handleAction(action: Action): void {
       adjustParam(1);
       break;
     case 'throw':
-      view.suiteRows = null;
+      view.suite = null;
       fire(view.params, view.lastLabel);
       break;
     case 'preset':
@@ -1453,7 +1470,7 @@ function handleAction(action: Action): void {
       rerack();
       break;
     case 'suite':
-      view.suiteRows = view.suiteRows ? null : suite();
+      view.suite = view.suite ? null : suiteJob();
       break;
   }
 }
@@ -1632,9 +1649,9 @@ function drawDeck(sim: SimState): void {
     ctx.stroke();
   }
   drawTrail(sim, dkX, dkY, false, 3);
-  for (const p of sim.pins) drawPin(p);
+  for (const p of sim.pins) if (!p.inPit) drawPin(p);
   const b = sim.ball;
-  if (b.phase !== 'ready' && b.y > yBottom - 0.2) {
+  if (b.phase !== 'ready' && b.phase !== 'pit' && b.y > yBottom - 0.2) {
     ctx.fillStyle = COLORS.ball;
     ctx.beginPath();
     ctx.arc(dkX(b.x), dkY(b.y), b.radius * D.scale, 0, Math.PI * 2);
@@ -1771,7 +1788,8 @@ function drawResult(x: number, y: number): void {
   lines.forEach((line, i) => ctx.fillText(line, x + 140, y + 70 + i * 20));
 }
 
-function drawSuite(rows: SuiteRow[], x: number, y: number): void {
+function drawSuite(job: SuiteJob, x: number, y: number): void {
+  const rows = job.rows;
   ctx.fillStyle = COLORS.panel;
   ctx.fillRect(x - 12, y - 24, 692, 470);
   ctx.fillStyle = COLORS.accent;
@@ -1798,6 +1816,20 @@ function drawSuite(rows: SuiteRow[], x: number, y: number): void {
     ctx.fillStyle = COLORS.ink;
     cells.forEach((c, i) => ctx.fillText(c, x + cols[i], ry));
   });
+  const doneShots = suiteShotsDone(job);
+  const timeouts = rows.reduce((n, r) => n + r.timeouts, 0);
+  const py = y + 56 + PRESETS.length * 24;
+  ctx.fillStyle = COLORS.dim;
+  ctx.font = font(13);
+  ctx.fillText(
+    (job.done ? 'done · ' : 'running · ') + doneShots + ' / ' + job.shotsTotal + ' shots · ' + timeouts + ' timed out',
+    x,
+    py,
+  );
+  ctx.fillStyle = '#2c3440';
+  ctx.fillRect(x, py + 10, 660, 6);
+  ctx.fillStyle = COLORS.accent;
+  ctx.fillRect(x, py + 10, (660 * doneShots) / Math.max(1, job.shotsTotal), 6);
 }
 
 function draw(): void {
@@ -1815,8 +1847,8 @@ function draw(): void {
   drawOverview(sim);
   drawDeck(sim);
   const P = VIEW.panel;
-  if (view.suiteRows) {
-    drawSuite(view.suiteRows, P.x + 12, P.y + 20);
+  if (view.suite) {
+    drawSuite(view.suite, P.x + 12, P.y + 20);
     return;
   }
   drawParams(P.x + 4, P.y + 16);
@@ -1838,13 +1870,24 @@ function draw(): void {
 // ---------------------------------------------------------------- frame loop
 
 let lastMs = 0;
+let frameAcc = 0;
 
+/** Fixed-step sim at frameHz whatever the display rate, with bounded catch-up after a hitch. */
 function tick(nowMs: number): void {
-  const dt = lastMs ? clamp((nowMs - lastMs) / 1000, 0, 0.1) : 1 / TUNING.sim.frameHz;
+  const step = 1 / TUNING.sim.frameHz;
+  const dt = lastMs ? clamp((nowMs - lastMs) / 1000, 0, 0.1) : step;
   lastMs = nowMs;
   pollPads(dt);
-  const frames = clamp(Math.round(dt * TUNING.sim.frameHz), 1, 3);
-  for (let i = 0; i < frames; i++) frameUpdate(1 / TUNING.sim.frameHz);
+  frameAcc += dt;
+  let n = 0;
+  // The tolerance absorbs float drift so a 60 Hz host steps exactly once per frame.
+  while (frameAcc >= step * 0.999 && n < TUNING.sim.maxCatchUpFrames) {
+    frameUpdate(step);
+    frameAcc -= step;
+    n++;
+  }
+  if (n === TUNING.sim.maxCatchUpFrames) frameAcc = 0;
+  advanceSuiteView();
   draw();
   requestAnimationFrame(tick);
 }
@@ -1873,9 +1916,8 @@ const lanesDebug = {
     demo(on: boolean): void {
       setMode(on ? 'demo' : 'manual');
     },
-    showSuite(runs?: number): SuiteRow[] {
-      view.suiteRows = suite(runs);
-      return view.suiteRows;
+    showSuite(runs?: number): void {
+      view.suite = suiteJob(runs);
     },
   },
 };

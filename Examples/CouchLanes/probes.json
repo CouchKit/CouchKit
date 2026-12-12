@@ -101,11 +101,21 @@
     "assert": "(function () { var v = __lanes.view.state, s = globalThis.__demoStart; return v.mode === 'demo' && v.shots >= s.shots + 2 && v.presetIndex !== s.preset && v.last !== null; })()"
   },
   {
-    "name": "suite-table",
-    "eval": "__lanes.view.showSuite()",
-    "warmup": 1,
+    "name": "suite-open-progress",
+    "eval": "__lanes.view.play('pocket'); CouchKitHarness.setPadButton(0, 4, 1)",
+    "warmup": 0,
     "measure": 30,
+    "budgetMax": 45,
+    "snapshot": "suite-progress.png",
+    "assert": "(function () { var j = __lanes.view.state.suite; return j !== null && !j.done && j.rows.length < __lanes.presets.length; })()"
+  },
+  {
+    "name": "suite-table",
+    "eval": "CouchKitHarness.setPadButton(0, 4, 0)",
+    "warmup": 0,
+    "measure": 900,
+    "budgetMax": 45,
     "snapshot": "suite-table.png",
-    "assert": "__lanes.view.state.suiteRows !== null && __lanes.view.state.suiteRows.every(function (r) { return r.timeouts === 0; })"
+    "assert": "(function () { var j = __lanes.view.state.suite; return j !== null && j.done && j.rows.length === __lanes.presets.length && j.rows.every(function (r) { return r.timeouts === 0; }); })()"
   }
 ]

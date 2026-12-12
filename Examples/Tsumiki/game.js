@@ -2538,7 +2538,7 @@
       initialPhase: 'lobby',
       widgets: PLAY_WIDGETS,
       phases: {
-        lobby: { widgets: [{ type: 'lobby', zone: 'center', title: 'TSUMIKI', subtitle: 'Pick a name and color, then READY' }] },
+        lobby: { widgets: [{ type: 'lobby', zone: 'center', id: 'lobby', title: 'TSUMIKI', subtitle: 'Pick a name and color, then READY' }] },
         play: { widgets: PLAY_WIDGETS },
         classic: { widgets: CLASSIC_WIDGETS },
       },

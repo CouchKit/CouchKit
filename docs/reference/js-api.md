@@ -541,7 +541,7 @@ Each seat in `state.seats` and in the `onStart` roster carries `occupant`: the [
 | `{ couchLobby: 'color', color }` | Color changed |
 | `{ couchLobby: 'start' }` | Host start |
 
-**Wire protocol (TV to phone).** The lobby broadcasts a per-slot snapshot through `sendToPad(slot, { couchPatch: { lobby: {...} } })` so each phone sees its own `isHost` / `mySeat`. The widget uses it to light the host-only START button and the status line.
+**Wire protocol (TV to phone).** The lobby broadcasts a per-slot snapshot through `sendToPad(slot, { couchPatch: { lobby: {...} } })` so each phone sees its own `isHost` / `mySeat`. The widget uses it to light the host-only START button and the status line. The broadcast is skipped while `setPadHTML` is active — custom pages render every frame themselves — so a custom pad relays host/Start state from `lobby.state` / `onChange`; switching to a mounted layout re-broadcasts the current snapshot.
 
 ### Telemetry
 

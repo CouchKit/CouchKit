@@ -2233,6 +2233,11 @@
       }
 
       function broadcast() {
+        // Custom setPadHTML pages do not run couchkit-phone.js and pass every { t: 'm', d }
+        // frame into their own renderer, so a couchPatch.lobby frame would throw there.
+        // Only broadcast declarative couchPatch.lobby frames while a mounted layout runs;
+        // custom-page games relay host/Start state from lobby.state / onChange themselves.
+        if (activePadMode === 'html') return;
         // Occupant ids stay on the TV.
         const wireSeats = lobby.state.seats.map((s) => ({
           index: s.index, kind: s.kind, slot: s.slot, name: s.name,
@@ -2473,25 +2478,30 @@
       }
 
       function padModeHandler() {
-        if (destroyed || autoReadyOpt !== null) return;
-        const nextReady = remoteAutoReady();
-        let changed = false;
-        const keys = Object.keys(infoByPad);
-        for (let i = 0; i < keys.length; i++) {
-          const info = infoByPad[keys[i]];
-          if (info && info.remote && !info.readyExplicit && info.ready !== nextReady) {
-            info.ready = nextReady;
-            changed = true;
+        if (destroyed) return;
+        if (autoReadyOpt === null) {
+          const nextReady = remoteAutoReady();
+          let changed = false;
+          const keys = Object.keys(infoByPad);
+          for (let i = 0; i < keys.length; i++) {
+            const info = infoByPad[keys[i]];
+            if (info && info.remote && !info.readyExplicit && info.ready !== nextReady) {
+              info.ready = nextReady;
+              changed = true;
+            }
+          }
+          if (changed) {
+            const before = seatSignature();
+            rebuildSeats();
+            const after = seatSignature();
+            setStateSnapshot();
+            if (isOpen && before !== after) fireChange();
           }
         }
-        if (!changed) return;
-        const before = seatSignature();
-        rebuildSeats();
-        const after = seatSignature();
-        setStateSnapshot();
-        if (!isOpen || before === after) return;
-        fireChange();
-        broadcast();
+        // A phone mounting a widget layout on this switch needs the current snapshot even when
+        // the seat signature is unchanged (e.g. explicit ready flags fixed across a
+        // setPadHTML -> setPadLayout switch). broadcast() stays a no-op in 'html' mode.
+        if (isOpen) broadcast();
       }
 
       addEventListener('padmessage', padMessageHandler);

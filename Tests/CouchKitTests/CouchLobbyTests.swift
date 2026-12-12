@@ -733,6 +733,49 @@ final class CouchLobbyTests: XCTestCase {
         XCTAssertTrue(js("htmlLobby.state.seats[0].ready").toBool(), "destroyed lobby must ignore subsequent setPadLayout switches")
     }
 
+    func testBroadcastSkipsCouchPatchLobbyInSetPadHTMLMode() {
+        js("""
+        CouchKit.setPadHTML('<!doctype html><html><body>Custom Pad</body></html>');
+        var L = CouchKit.createLobby({ title: 'Card Night', maxPlayers: 2, minPlayers: 1 });
+        L.open();
+        __CK_DISPATCH('padconnect', { type: 'padconnect', slot: 0, occupant: 1, previousOccupant: 0, replaced: false });
+        L.update([{ connected: true, index: 0, id: 'Phone', remote: true }]);
+        __CK_DISPATCH('padmessage', { type: 'padmessage', slot: 0, occupant: 1, raw: JSON.stringify({ couchLobby: 'ready', name: 'Ann', ready: true }) });
+        """)
+        // Custom setPadHTML pages pass every { t:'m', d } frame into their own renderer and
+        // throw on couchPatch.lobby, so no couchPatch frame may reach them while html mode is up.
+        let patches = sends.filter { $0.json.contains("couchPatch") }
+        XCTAssertTrue(patches.isEmpty, "setPadHTML mode must not send couchPatch frames, got: \(patches.map { $0.json })")
+        // Auto-ready and the explicit ready message still drive the lobby headlessly.
+        XCTAssertTrue(js("L.state.seats[0].ready").toBool())
+        XCTAssertTrue(js("L.state.canStart").toBool())
+        XCTAssertEqual(js("L.state.seats[0].name").toString(), "Ann")
+    }
+
+    func testSetPadHTMLToWidgetSwitchResendsSnapshotWithSeatsUnchanged() {
+        js("""
+        CouchKit.setPadHTML('<!doctype html><html><body>Custom Pad</body></html>');
+        var L = CouchKit.createLobby({ title: 'Card Night', maxPlayers: 2, minPlayers: 1 });
+        L.open();
+        __CK_DISPATCH('padconnect', { type: 'padconnect', slot: 0, occupant: 1, previousOccupant: 0, replaced: false });
+        L.update([{ connected: true, index: 0, id: 'Phone', remote: true }]);
+        __CK_DISPATCH('padmessage', { type: 'padmessage', slot: 0, occupant: 1, raw: JSON.stringify({ couchLobby: 'ready', name: 'Ann', ready: true }) });
+        """)
+        XCTAssertEqual(sends.count, 0, "html mode suppresses lobby frames before the switch")
+        // Switching to a mounted widget layout re-broadcasts the current snapshot once even
+        // though the seat signature is unchanged (the explicit ready flag stays fixed).
+        js("CouchKit.setPadLayout({ title: 'Card Night', phases: { lobby: { widgets: [{ type: 'lobby', id: 'lobby' }] } } });")
+        XCTAssertEqual(sends.count, 1, "widget switch must resend exactly one snapshot, got: \(sends.map { $0.json })")
+        XCTAssertEqual(sends[0].slot, 0)
+        XCTAssertTrue(sends[0].json.contains("\"couchPatch\":{\"lobby\":"))
+        XCTAssertTrue(sends[0].json.contains("\"isHost\":true"))
+        XCTAssertTrue(sends[0].json.contains("\"canStart\":true"))
+        XCTAssertTrue(sends[0].json.contains("\"mySeat\":0"))
+        XCTAssertTrue(sends[0].json.contains("\"ready\":true"))
+        XCTAssertTrue(js("L.state.seats[0].ready").toBool(), "explicit ready must survive the switch")
+        XCTAssertTrue(js("L.state.canStart").toBool())
+    }
+
     // MARK: - Phone widget source
 
     func testPhoneLobbyWidgetIsRegistered() throws {

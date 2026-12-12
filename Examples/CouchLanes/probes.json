@@ -1,0 +1,76 @@
+[
+  {
+    "name": "determinism",
+    "warmup": 1,
+    "measure": 1,
+    "snapshot": "boot.png",
+    "assert": "(function () { var L = __lanes, p = L.preset('pocket'), a = L.runShot(p, 3), b = L.runShot(L.preset('pocket'), 3); return a.pinsDown.join() === b.pinsDown.join() && JSON.stringify(a) === JSON.stringify(b); })()"
+  },
+  {
+    "name": "pocket-carries",
+    "warmup": 1,
+    "measure": 1,
+    "assert": "__lanes.runShot(__lanes.preset('pocket')).count >= 9"
+  },
+  {
+    "name": "gutter-zero",
+    "warmup": 1,
+    "measure": 1,
+    "assert": "(function () { var r = __lanes.runShot(__lanes.preset('gutter')); return r.count === 0 && r.ball.gutter; })()"
+  },
+  {
+    "name": "heavy-vs-light",
+    "warmup": 1,
+    "measure": 1,
+    "assert": "(function () { var L = __lanes, h = L.suiteRow('heavy15'), l = L.suiteRow('light10'); return h.runs >= 100 && h.meanPins >= l.meanPins && h.meanDeflectionM < l.meanDeflectionM * 0.8; })()"
+  },
+  {
+    "name": "strike-window",
+    "warmup": 1,
+    "measure": 1,
+    "assert": "(function () { var L = __lanes, p = L.suiteRow('pocket'), h = L.suiteRow('headOn'); return p.strikeRate >= 0.5 && p.strikeRate <= 0.9 && h.strikeRate < 0.5 && h.splitRate > 0; })()"
+  },
+  {
+    "name": "lane-skid",
+    "eval": "__lanes.view.play('pocket')",
+    "warmup": 70,
+    "measure": 30,
+    "snapshot": "lane-skid.png"
+  },
+  {
+    "name": "pin-impact",
+    "eval": "__lanes.view.play('pocket')",
+    "warmup": 146,
+    "measure": 8,
+    "snapshot": "pin-impact.png"
+  },
+  {
+    "name": "result-head-on",
+    "eval": "__lanes.view.play('headOn')",
+    "warmup": 240,
+    "measure": 30,
+    "snapshot": "result-head-on.png",
+    "assert": "__lanes.view.state.last !== null && __lanes.view.state.last.leave !== 'X'"
+  },
+  {
+    "name": "wobble",
+    "eval": "__lanes.view.play('wobble')",
+    "warmup": 494,
+    "measure": 4,
+    "snapshot": "wobble.png"
+  },
+  {
+    "name": "demo-auto",
+    "eval": "__lanes.view.demo(true)",
+    "warmup": 30,
+    "measure": 600,
+    "snapshot": "demo-auto.png"
+  },
+  {
+    "name": "suite-table",
+    "eval": "__lanes.view.showSuite()",
+    "warmup": 1,
+    "measure": 30,
+    "snapshot": "suite-table.png"
+  }
+]

@@ -1,0 +1,135 @@
+[
+  {
+    "name": "determinism",
+    "warmup": 1,
+    "measure": 1,
+    "snapshot": "boot.png",
+    "assert": "(function () { var L = __lanes, p = L.preset('pocket'), a = L.runShot(p, 3), b = L.runShot(L.preset('pocket'), 3); return a.pinsDown.join() === b.pinsDown.join() && JSON.stringify(a) === JSON.stringify(b); })()"
+  },
+  {
+    "name": "pocket-carries",
+    "warmup": 1,
+    "measure": 1,
+    "assert": "(function () { var r = __lanes.runShot(__lanes.preset('pocket')); return r.count >= 9 && !r.timedOut; })()"
+  },
+  {
+    "name": "gutter-zero",
+    "warmup": 1,
+    "measure": 1,
+    "assert": "(function () { var r = __lanes.runShot(__lanes.preset('gutter')); return r.count === 0 && r.ball.gutterMiss && !r.ball.gutterAfterContact && r.ball.firstContactY === null && !r.timedOut; })()"
+  },
+  {
+    "name": "slow-shot-settles",
+    "warmup": 1,
+    "measure": 1,
+    "assert": "(function () { var L = __lanes, r = L.runShot({ speed: 3, massKg: 2.72, aim: -0.011, startX: 0, spin: 0 }, 1), w = L.runShot(L.preset('wobble'), 1); return !r.timedOut && r.simTime > 9.2 && r.count === 6 && r.leave === '1-3-9-10' && !w.timedOut; })()"
+  },
+  {
+    "name": "stopped-ball-wakes",
+    "warmup": 1,
+    "measure": 1,
+    "assert": "(function () { var L = __lanes, sim = L.sim.create(1), stopped = false, woke = false; L.sim.launch(sim, { speed: 3, massKg: 2.72, aim: -0.0095, startX: 0, spin: 0 }); while (!sim.done) { L.sim.step(sim, 1 / 240); if (sim.ball.phase === 'stopped') stopped = true; else if (stopped) woke = true; } var rest = L.runShot({ speed: 3, massKg: 2.72, aim: -0.003, startX: 0, spin: 0 }, 1); return stopped && woke && !sim.timedOut && !rest.timedOut && rest.simTime < 15; })()"
+  },
+  {
+    "name": "gutter-after-contact",
+    "warmup": 1,
+    "measure": 1,
+    "assert": "(function () { var L = __lanes, sim = L.sim.create(1); L.sim.launch(sim, L.preset('wobble')); while (!sim.done) L.sim.step(sim, 1 / 240); var r = L.sim.result(sim), tr = sim.track; return tr.exited && tr.exitVY < L.tuning.ball.gutterRollSpeed * 0.5 && r.ball.gutterAfterContact && !r.ball.gutterMiss && r.ball.firstContactY !== null && r.ball.deflectionDeg > 30; })()"
+  },
+  {
+    "name": "phase-telemetry",
+    "warmup": 1,
+    "measure": 1,
+    "assert": "(function () { var L = __lanes, h = L.runShot(L.preset('headOn'), 1).ball, w = L.runShot(L.preset('wobble'), 1).ball, p = L.runShot(L.preset('pocket'), 1).ball; return h.hookStartY === null && h.rollStartY === null && w.hookStartY === null && w.rollStartY < w.firstContactY && p.hookStartY !== null && p.hookStartY > 11 && p.hookStartY < p.breakpointY && p.rollStartY > p.hookStartY && p.rollStartY < p.firstContactY; })()"
+  },
+  {
+    "name": "launch-parsing",
+    "warmup": 1,
+    "measure": 1,
+    "assert": "(function () { var L = __lanes, lim = L.tuning.limits, p = L.parseThrow({ speed: NaN, aim: 1, spin: 1e9, massKg: 'heavy' }), phone = L.runShot({ speed: 8, aim: 0, spin: 2, massKg: 6 }), fast = L.runShot({ speed: 1000, aim: 0, startX: 0, spin: 0, massKg: 6 }), junk = L.runShot({ speed: NaN, aim: NaN, startX: Infinity, spin: -1e12, massKg: NaN }); return p.speed === lim.speed.fallback && p.aim === lim.aim.max && p.spin === lim.spin.max && p.massKg === lim.massKg.fallback && p.startX === lim.startX.fallback && phone.ball.startX === 0 && phone.ball.entryBoard !== null && !phone.timedOut && fast.ball.firstContactY !== null && fast.count > 0 && !fast.timedOut && !junk.timedOut && isFinite(junk.simTime) && L.parseRuns(Infinity, 20) === L.tuning.suite.maxRuns && L.parseRuns(NaN, 20) === 20 && L.parseRuns(-3, 20) === 1 && L.suiteRow('gutter', 0).runs === 1; })()"
+  },
+  {
+    "name": "heavy-vs-light",
+    "warmup": 1,
+    "measure": 1,
+    "assert": "(function () { var L = __lanes, h = L.suiteRow('heavy15'), l = L.suiteRow('light10'), ok = function (r) { return r.runs >= 100 && r.timeouts === 0 && typeof r.meanDeflectionM === 'number' && isFinite(r.meanDeflectionM) && r.meanDeflectionM > 0 && isFinite(r.meanPins); }; return ok(h) && ok(l) && h.meanPins >= l.meanPins && h.meanDeflectionM < l.meanDeflectionM * 0.8; })()"
+  },
+  {
+    "name": "strike-window",
+    "warmup": 1,
+    "measure": 1,
+    "assert": "(function () { var L = __lanes, p = L.suiteRow('pocket'), h = L.suiteRow('headOn'); return p.timeouts === 0 && h.timeouts === 0 && p.strikeRate >= 0.5 && p.strikeRate <= 0.9 && h.strikeRate < 0.5 && h.splitRate > 0; })()"
+  },
+  {
+    "name": "lane-skid",
+    "eval": "__lanes.view.play('pocket')",
+    "warmup": 40,
+    "measure": 20,
+    "snapshot": "lane-skid.png",
+    "assert": "(function () { var b = __lanes.view.state.sim.ball; return b.phase === 'skid' && b.y > 5 && b.y < 11; })()"
+  },
+  {
+    "name": "pin-impact",
+    "eval": "__lanes.view.play('pocket')",
+    "warmup": 146,
+    "measure": 8,
+    "snapshot": "pin-impact.png",
+    "assert": "(function () { var s = __lanes.view.state.sim; return !isNaN(s.track.firstContactY) && !s.done && s.pins.some(function (p) { return p.state === 'fallen' && p.fallAngle < Math.PI / 2; }); })()"
+  },
+  {
+    "name": "result-head-on",
+    "eval": "__lanes.view.play('headOn')",
+    "warmup": 240,
+    "measure": 30,
+    "snapshot": "result-head-on.png",
+    "assert": "(function () { var r = __lanes.view.state.last; return r !== null && !r.timedOut && r.ball.firstContactY !== null && r.count >= 5 && r.count <= 9; })()"
+  },
+  {
+    "name": "wobble",
+    "eval": "__lanes.view.play('wobble')",
+    "warmup": 494,
+    "measure": 4,
+    "snapshot": "wobble.png",
+    "assert": "(function () { var s = __lanes.view.state.sim; return !isNaN(s.track.firstContactY) && s.pins.some(function (p) { return p.state === 'wobbling' && !p.inPit; }); })()"
+  },
+  {
+    "name": "demo-auto",
+    "eval": "__lanes.view.demo(true); globalThis.__demoStart = { shots: __lanes.view.state.shots, preset: __lanes.view.state.presetIndex }",
+    "warmup": 30,
+    "measure": 600,
+    "snapshot": "demo-auto.png",
+    "assert": "(function () { var v = __lanes.view.state, s = globalThis.__demoStart; return v.mode === 'demo' && v.shots >= s.shots + 2 && v.presetIndex !== s.preset && v.last !== null; })()"
+  },
+  {
+    "name": "wake-deflection",
+    "eval": "globalThis.__r = __lanes.runShot({speed:3,massKg:2.72,aim:-0.0095,startX:0,spin:0},1)",
+    "warmup": 0,
+    "measure": 1,
+    "assert": "!__r.timedOut && __r.ball.deflectionDeg > 100"
+  },
+  {
+    "name": "cached-rows-immutable",
+    "eval": "var r=__lanes.suiteRow('pocket',1); try{r.meanPins=1234}catch(e){}; globalThis.__m=__lanes.suite(1)[0].meanPins",
+    "warmup": 0,
+    "measure": 1,
+    "assert": "__m !== 1234"
+  },
+  {
+    "name": "suite-open-progress",
+    "eval": "__lanes.view.play('pocket'); __lanes.view.clearSuiteCache(); __lanes.view.state.suite = null; CouchKitHarness.setPadButton(0, 4, 1)",
+    "warmup": 0,
+    "measure": 30,
+    "budgetMax": 45,
+    "snapshot": "suite-progress.png",
+    "assert": "(function () { var j = __lanes.view.state.suite; var shots = j ? j.rows.length + (j.current ? j.current.results.length : 0) : 0; return j !== null && !j.done && shots > 0 && j.rows.length < __lanes.presets.length; })()"
+  },
+  {
+    "name": "suite-table",
+    "eval": "CouchKitHarness.setPadButton(0, 4, 0); __lanes.view.showSuite()",
+    "warmup": 0,
+    "measure": 900,
+    "budgetMax": 45,
+    "snapshot": "suite-table.png",
+    "assert": "(function () { var j = __lanes.view.state.suite; return j !== null && j.done && j.rows.length === __lanes.presets.length && j.rows.every(function (r) { return r.timeouts === 0; }); })()"
+  }
+]

@@ -1005,10 +1005,14 @@
   }
 
   function newCtl() {
-    return { left: false, right: false, soft: false, cw: false, ccw: false, hold: false, hard: false, tapL: false, tapR: false };
+    return { left: false, right: false, soft: false, cw: false, ccw: false, hold: false, hard: false, tapL: false, tapR: false, kind: '' };
+  }
+  function ctlBits(c) {
+    return (c.left ? 1 : 0) | (c.right ? 2 : 0) | (c.soft ? 4 : 0) | (c.cw ? 8 : 0) | (c.ccw ? 16 : 0) | (c.hold ? 32 : 0) | (c.hard ? 64 : 0) | (c.tapL ? 128 : 0) | (c.tapR ? 256 : 0);
   }
   function resetCtl(c) {
     c.left = c.right = c.soft = c.cw = c.ccw = c.hold = c.hard = c.tapL = c.tapR = false;
+    c.kind = '';
   }
 
   // ---------- State ----------
@@ -1093,8 +1097,7 @@
         hs.layer = stepLayer(hs.layer, hs.h);
       }
       if (p.alive && !p.done) hs.blocked = entryBlocked(p);
-      const wt = hs.blocked ? 1 : 0;
-      hs.warn += (wt - hs.warn) * Math.min(1, dt / (wt ? 90 : 420));
+      hs.warn = hs.blocked ? Math.min(1, hs.warn + dt / 90) : Math.max(0, hs.warn - dt / 420);
       const tv = p.alive ? LAYER_DANGER[hs.layer] * gentle : 0;
       hs.danger += (tv - hs.danger) * Math.min(1, dt / 260);
     }
@@ -1136,6 +1139,28 @@
     key: { move: ['Move', 'Left and right arrows'], rot: ['Rotate', 'Up arrow or X'], hold: ['Hold', 'C or Shift'], drop: ['Drop', 'Space'] },
   };
   let inputKind = 'pad';
+  const VIRTUAL_KEYBOARD_PAD = 'Mac Keyboard';
+  // Seed the hint set from the seat that starts the match: a phone Start arrives as a lobby message, not a button.
+  function kindForSlot(slot) {
+    for (let i = 0; i < lastPads.length; i++) {
+      const gp = lastPads[i];
+      if (!gp || !gp.connected || gp.index !== slot) continue;
+      if (gp.remote) return 'phone';
+      if (gp.id === VIRTUAL_KEYBOARD_PAD) return 'key';
+      return gp.isMicroGamepad || gp.style === 'siri' ? 'siri' : 'pad';
+    }
+    return '';
+  }
+  function seedInputKind(humans) {
+    let first = '';
+    for (const s of humans) {
+      const k = kindForSlot(s.slot);
+      if (!k) continue;
+      if (k === inputKind) return;
+      if (!first || (first === 'siri' && k !== 'siri')) first = k;
+    }
+    if (first) inputKind = first;
+  }
   const hintDone = {};
   function loadHints() {
     try {
@@ -1143,16 +1168,12 @@
       for (const k in HINT_TEXT) { const d = o && o[k]; hintDone[k] = {}; for (const a of HINT_ACTIONS) if (d && d[a]) hintDone[k][a] = -1e9; }
     } catch (e) { for (const k in HINT_TEXT) hintDone[k] = {}; }
   }
-  function noteHints(p) {
+  // Called where an action actually takes effect, with the controller kind that issued it.
+  function noteHint(p, action, kind) {
     if (p.idx !== 0 || p.cpu || !match || match.versus || p.classic) return;
-    const c = p.ctl, d = hintDone[inputKind] || (hintDone[inputKind] = {});
-    let changed = false;
-    function mark(a) { if (d[a] === undefined) { d[a] = clock; changed = true; } }
-    if (c.left || c.right || c.tapL || c.tapR) mark('move');
-    if (c.cw || c.ccw) mark('rot');
-    if (c.hold) mark('hold');
-    if (c.hard) mark('drop');
-    if (!changed) return;
+    const k = kind || inputKind, d = hintDone[k] || (hintDone[k] = {});
+    if (d[action] !== undefined) return;
+    d[action] = clock;
     const o = {};
     for (const k in hintDone) { o[k] = {}; for (const a of HINT_ACTIONS) if (hintDone[k][a] !== undefined) o[k][a] = 1; }
     store.set(HINTS_KEY, JSON.stringify(o));
@@ -1262,6 +1283,8 @@
       ctl: newCtl(),
       irs: 0,
       ihs: false,
+      irsKind: '',
+      ihsKind: '',
       moveSfxAt: -1000,
       result: '',
       classic: !!opts.classic,
@@ -1375,13 +1398,13 @@
   // IRS / IHS: rotate or hold pressed while no piece was in play (line clear, countdown) fires on spawn.
   function bufferInput(p, c) {
     if (p.cpu || p.classic) return;
-    if (c.hold) p.ihs = true;
-    if (c.cw) p.irs = 1;
-    if (c.ccw) p.irs = -1;
+    if (c.hold) { p.ihs = true; p.ihsKind = c.kind; }
+    if (c.cw) { p.irs = 1; p.irsKind = c.kind; }
+    if (c.ccw) { p.irs = -1; p.irsKind = c.kind; }
   }
   function applyBufferedInput(p) {
-    if (p.ihs) { p.ihs = false; doHold(p); }
-    if (p.irs && p.active) { const dir = p.irs; p.irs = 0; tryRotate(p, dir); }
+    if (p.ihs) { p.ihs = false; if (doHold(p)) noteHint(p, 'hold', p.ihsKind); }
+    if (p.irs && p.active) { const dir = p.irs; p.irs = 0; if (tryRotate(p, dir)) noteHint(p, 'rot', p.irsKind); }
   }
 
   function lockReset(p, wasGrounded) {
@@ -1406,6 +1429,7 @@
     p.lastRot = false;
     lockReset(p, wasGrounded);
     if (clock - p.moveSfxAt > 40) { p.moveSfxAt = clock; if (!p.cpu) sfx.move(p); }
+    if (!p.cpu) noteHint(p, 'move', p.ctl.kind);
     return true;
   }
 
@@ -1436,7 +1460,7 @@
   }
 
   function doHold(p) {
-    if (!p.active || p.holdUsed) return;
+    if (!p.active || p.holdUsed) return false;
     const cur = p.active.type;
     const prev = p.hold;
     p.hold = cur;
@@ -1444,6 +1468,7 @@
     spawn(p, prev || null);
     p.holdUsed = true;
     if (!p.cpu) { sfx.hold(); }
+    return true;
   }
 
   function tSpinKind(p) {
@@ -1679,6 +1704,8 @@
     p.active = null;
     p.deadT = 0;
     p.result = 'TOPPED OUT';
+    p.hs.blocked = true;
+    p.hs.warn = 1;
     if (match && !match.versus) stringFx.sagT = 0;
     sfx.topOut();
     haptic('error');
@@ -1912,7 +1939,7 @@
     p.score += pts;
     if (cnt === 4) { p.stats.quads++; n.quadLines += 4; }
     p.callouts.length = 0;
-    if (CLEAR_NAMES[cnt] && cnt > 1) addCallout(p, CLEAR_NAMES[cnt], '', rows[rows.length - 1], cnt === 4 ? 46 : 30);
+    if (CLEAR_NAMES[cnt]) addCallout(p, CLEAR_NAMES[cnt], '+' + pts, rows[rows.length - 1], cnt === 4 ? 46 : cnt === 1 ? 26 : 30);
     if (leveled) {
       addCallout(p, p.level >= CLASSIC_KILLSCREEN ? 'KILLSCREEN' : 'LEVEL ' + p.level, '', 8, 26, p.level >= CLASSIC_KILLSCREEN ? CORAL : null);
       rippleStrings(2.2, classicPal(p.level)[0], 320, 16);
@@ -2110,6 +2137,7 @@
     const classic = mode === MODE.CLASSIC;
     const level = classic ? clamp(parseInt(cfg.level, 10) || 0, 0, CLASSIC_MAX_START) : clamp(parseInt(cfg.level, 10) || 1, 1, MODERN_MAX_START);
     const humans = (roster || []).filter(function (s) { return s && s.kind === 'human'; });
+    seedInputKind(humans);
     const seed = (Math.random() * 0x7fffffff) | 0;
     const nameOf = function (s, i) { return ((s && s.name) || ('PLAYER ' + (i + 1))).toUpperCase().slice(0, 14); };
     const colorOf = function (s, i) { return (s && typeof s.color === 'string' && s.color.charAt(0) === '#') ? s.color : (i === 0 ? '#5ce1ff' : '#ff7396'); };
@@ -2261,13 +2289,12 @@
     if (!p.active) return;
     if (p.cpu) cpuThink(p, dt);
     const c = p.ctl;
-    noteHints(p);
-    if (c.hold) doHold(p);
+    if (c.hold && doHold(p)) noteHint(p, 'hold', c.kind);
     if (!p.active) return;
-    if (c.cw) tryRotate(p, 1);
-    if (c.ccw) tryRotate(p, -1);
+    if (c.cw && tryRotate(p, 1)) noteHint(p, 'rot', c.kind);
+    if (c.ccw && tryRotate(p, -1)) noteHint(p, 'rot', c.kind);
     handleDAS(p, c, dt);
-    if (c.hard) { hardDrop(p); return; }
+    if (c.hard) { noteHint(p, 'drop', c.kind); hardDrop(p); return; }
     applyGravity(p, c.soft, dt);
   }
 
@@ -2361,6 +2388,7 @@
       if (keyHeld.ArrowLeft || keyHeld.KeyA) kb.left = true;
       if (keyHeld.ArrowRight || keyHeld.KeyD) kb.right = true;
       if (keyHeld.ArrowDown || keyHeld.KeyS) kb.soft = true;
+      if (ctlBits(kb)) kb.kind = 'key';
     }
 
     const pads = typeof navigator !== 'undefined' && navigator.getGamepads ? navigator.getGamepads() : [];
@@ -2369,6 +2397,8 @@
     for (let i = 0; i < pads.length; i++) {
       const gp = pads[i];
       if (!gp || !gp.connected) continue;
+      // The macOS preview mirrors its keyboard as a virtual local pad; the key events above already drive play.
+      if (!gp.remote && gp.id === VIRTUAL_KEYBOARD_PAD) continue;
       const id = gp.index;
       const prev = padPrev[id] || (padPrev[id] = new Array(17).fill(false));
       const st = padStateFor(id);
@@ -2377,6 +2407,7 @@
       const edge = function (k) { return down(k) && !prev[k]; };
       const micro = !!gp.isMicroGamepad || gp.style === 'siri';
       const phone = !!gp.remote;
+      const kind = phone ? 'phone' : micro ? 'siri' : 'pad';
       const lobbyNav = !phone || phase !== 'lobby';
 
       if (lobbyNav) {
@@ -2399,6 +2430,7 @@
         const ny = ay < -0.6 ? -1 : ay > 0.6 ? 1 : 0;
         if (lobbyNav && nx !== st.navX && nx !== 0) { if (nx < 0) nav.left = true; else nav.right = true; }
         if (lobbyNav && ny !== st.navY && ny !== 0) { if (ny < 0) nav.up = true; else nav.down = true; }
+        if ((nx !== st.navX && nx !== 0) || (ny !== st.navY && ny !== 0)) inputKind = kind;
         st.navX = nx;
         st.navY = ny;
         const mag = Math.abs(ax);
@@ -2412,7 +2444,7 @@
 
       const p = inMatch ? playerForPad(gp) : null;
       if (p) {
-        const c = p.ctl;
+        const c = p.ctl, bitsBefore = ctlBits(c);
         if (micro) {
           // Siri Remote: swipes pulse the D-pad bits once per step; click = CW, Play/Pause = CCW.
           if (edge(BTN.LEFT)) c.tapL = true;
@@ -2446,12 +2478,13 @@
           if (anyEdge(edge, PAD_CCW)) c.ccw = true;
           if (anyEdge(edge, PAD_HOLD)) c.hold = true;
         }
+        if (ctlBits(c) !== bitsBefore) c.kind = kind;
       }
       for (let k = 0; k < 17; k++) {
         if (down(k) && !prev[k]) {
           anyButtonEdge = true;
           if (!phone) lastInputSiri = micro;
-          inputKind = phone ? 'phone' : micro ? 'siri' : 'pad';
+          inputKind = kind;
         }
         prev[k] = down(k);
       }
@@ -2922,7 +2955,7 @@
     ctx.fillStyle = hs.danger > 0.3 ? rgba(mix(INK, CORAL, Math.min(1, hs.danger)), 0.3) : 'rgba(239,228,204,0.14)';
     ctx.fillRect(x - 3, y, 1, h);
     ctx.fillRect(x + w + 2, y, 1, h);
-    if (!p.cpu && hs.warn > 0.02) renderEntryWarning(p, x, y, w, cell, hs.warn);
+    if (p.L !== TITLE_L && hs.warn > 0.02) renderEntryWarning(p, x, y, w, cell, hs.warn);
     if (p.cpu || !p.alive) return;
     let top = ROWS;
     for (let r = HIDDEN; r < ROWS; r++) if (p.grid[r].some(function (v) { return v !== 0; })) { top = r; break; }
@@ -3458,15 +3491,15 @@
     let label, big, stats;
     if (m === MODE.SPRINT) {
       label = p.done ? SPRINT_LINES + ' lines' : 'Topped out';
-      big = p.done ? fmtTime(p.time, true) : p.lines + ' / ' + SPRINT_LINES;
+      big = p.done ? fmtTime(p.time, true) : shownLines(p) + ' / ' + SPRINT_LINES;
       stats = [p.stats.pieces + ' pieces', pps(p) + ' pieces/sec', 'Score ' + fmtInt(p.score)];
     } else if (m === MODE.ULTRA) {
       label = p.done ? 'Time' : 'Topped out';
       big = fmtInt(p.score);
-      stats = [p.lines + ' lines', pps(p) + ' pieces/sec', p.stats.quads + ' quads'];
+      stats = [shownLines(p) + ' lines', pps(p) + ' pieces/sec', p.stats.quads + ' quads'];
     } else if (m === MODE.RELAX) {
       label = 'Session';
-      big = p.lines + ' lines';
+      big = shownLines(p) + ' lines';
       stats = ['Score ' + fmtInt(p.score), fmtTime(p.time, false), 'Level ' + p.level];
     } else if (p.classic) {
       label = p.level >= CLASSIC_KILLSCREEN ? 'KILLSCREEN' : 'GAME OVER';
@@ -3475,7 +3508,7 @@
     } else {
       label = p.done ? MARATHON_LINES + ' lines' : 'Topped out';
       big = fmtInt(p.score);
-      stats = ['Level ' + p.level, p.lines + ' lines', fmtTime(p.time, false)];
+      stats = ['Level ' + p.level, shownLines(p) + ' lines', fmtTime(p.time, false)];
     }
     g.font = p.classic ? FACE.mono(20) : FACE.label(20);
     g.fillStyle = p.done ? GOLD : INK_DIM;
@@ -3496,6 +3529,7 @@
     g.fillStyle = INK_DIM;
     g.fillText(stats.join('     '), cx, y1 + 196, w);
   }
+  function duoStat(p, key) { return key === 'pieces' ? p.stats.pieces : key === 'lines' ? shownLines(p) : p[key]; }
   function paintOverDuo(g, G) {
     const top = G.top, cx = 640, y1 = G.y1 - top;
     for (const p of players) {
@@ -3524,8 +3558,8 @@
     const rows = [['Score', 'score'], ['Lines', 'lines'], ['Sent', 'sent'], ['Pieces', 'pieces']];
     for (let i = 0; i < rows.length; i++) {
       const ry = y1 + 124 + i * 32;
-      const va = rows[i][1] === 'pieces' ? A.stats.pieces : A[rows[i][1]];
-      const vb = rows[i][1] === 'pieces' ? B.stats.pieces : B[rows[i][1]];
+      const va = duoStat(A, rows[i][1]);
+      const vb = duoStat(B, rows[i][1]);
       g.font = FACE.stat(22);
       g.fillStyle = va >= vb ? INK : INK_DIM;
       g.fillText(fmtInt(va), colX[0], ry);

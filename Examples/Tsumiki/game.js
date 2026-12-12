@@ -240,6 +240,7 @@
   // ---------- Focus mode ----------
   const FOCUS_KEY = 'tsumiki.focus';
   const MUSIC_KEY = 'tsumiki.music';
+  const HINTS_KEY = 'tsumiki.hints';
   const HUD = { FULL: 'Full', FOCUS: 'Focus' };
   const HUD_OPTIONS = [HUD.FULL, HUD.FOCUS];
 
@@ -868,10 +869,10 @@
     const col = CELL_COLOR[ci];
     const i = Math.max(1, s * 0.08);
     rr(g, i, i, s - 2 * i, s - 2 * i, s * 0.16);
-    g.fillStyle = rgba(col, 0.10);
+    g.fillStyle = rgba(col, 0.16);
     g.fill();
-    g.strokeStyle = rgba(col, 0.55);
-    g.lineWidth = Math.max(1.4, s * 0.055);
+    g.strokeStyle = rgba(col, 0.8);
+    g.lineWidth = Math.max(2, s * 0.07);
     g.stroke();
   }
   // Classic pixel cell on an 8x8 grid: a 7x7 flat tile in the level's brand pair, a lit top row, a shaded
@@ -976,6 +977,7 @@
     if (e.repeat || keyHeld[e.code]) return;
     keyHeld[e.code] = true;
     keyEdges.push(e.code);
+    inputKind = 'key';
   });
   window.addEventListener('keyup', function (e) {
     if (!e || !e.code) return;
@@ -1003,10 +1005,23 @@
   }
 
   function newCtl() {
-    return { left: false, right: false, soft: false, cw: false, ccw: false, hold: false, hard: false, tapL: false, tapR: false };
+    return { left: false, right: false, soft: false, cw: false, ccw: false, hold: false, hard: false, tapL: false, tapR: false, moveKind: '', rotKind: '', holdKind: '', dropKind: '' };
+  }
+  function ctlBits(c) {
+    return (c.left ? 1 : 0) | (c.right ? 2 : 0) | (c.soft ? 4 : 0) | (c.cw ? 8 : 0) | (c.ccw ? 16 : 0) | (c.hold ? 32 : 0) | (c.hard ? 64 : 0) | (c.tapL ? 128 : 0) | (c.tapR ? 256 : 0);
   }
   function resetCtl(c) {
     c.left = c.right = c.soft = c.cw = c.ccw = c.hold = c.hard = c.tapL = c.tapR = false;
+    c.moveKind = c.rotKind = c.holdKind = c.dropKind = '';
+  }
+  // Credits each action a source newly set this frame to that source's controller kind (first source wins).
+  const CTL_MOVE = 1 | 2 | 128 | 256, CTL_ROT = 8 | 16, CTL_HOLD = 32, CTL_DROP = 64;
+  function tagCtl(c, before, kind) {
+    const added = ctlBits(c) & ~before;
+    if (added & CTL_MOVE && !c.moveKind) c.moveKind = kind;
+    if (added & CTL_ROT && !c.rotKind) c.rotKind = kind;
+    if (added & CTL_HOLD && !c.holdKind) c.holdKind = kind;
+    if (added & CTL_DROP && !c.dropKind) c.dropKind = kind;
   }
 
   // ---------- State ----------
@@ -1066,6 +1081,15 @@
     }
     return clamp((0.72 * mx + 0.28 * sum / COLS) / 18, 0, 1);
   }
+  // The entry zone is the top rows where a spawning piece appears. Any stack cell there means the next piece may not fit.
+  const WARN_ROWS = 5;
+  function entryBlocked(p) {
+    for (let r = HIDDEN; r < HIDDEN + WARN_ROWS; r++) {
+      const row = p.grid[r];
+      for (let c = 0; c < COLS; c++) if (row[c] !== 0) return true;
+    }
+    return false;
+  }
   function stepLayer(cur, h) {
     let L = cur;
     while (L < 3 && h >= LAYER_UP[L]) L++;
@@ -1081,6 +1105,8 @@
         hs.h += (hs.raw - hs.h) * Math.min(1, dt / 380);
         hs.layer = stepLayer(hs.layer, hs.h);
       }
+      if (p.alive && !p.done) hs.blocked = entryBlocked(p);
+      hs.warn = hs.blocked ? Math.min(1, hs.warn + dt / 90) : Math.max(0, hs.warn - dt / 420);
       const tv = p.alive ? LAYER_DANGER[hs.layer] * gentle : 0;
       hs.danger += (tv - hs.danger) * Math.min(1, dt / 260);
     }
@@ -1111,6 +1137,81 @@
   }
 
   function loadFocus() { focusMode = store.get(FOCUS_KEY) === '1'; }
+
+  // First-round hints: the left margin names each action for the controller in the player's hands and retires
+  // a row once that action has been performed. Pause shows every row again.
+  const HINT_ACTIONS = ['move', 'rot', 'hold', 'drop'];
+  const HINT_TEXT = {
+    pad: { move: ['Move', 'D-pad or left stick'], rot: ['Rotate', 'A  or  B'], hold: ['Hold', 'Y or a bumper'], drop: ['Drop', 'D-pad up'] },
+    siri: { move: ['Move', 'Swipe left or right'], rot: ['Rotate', 'Click'], hold: ['Hold', 'Swipe up'], drop: ['Drop', 'Swipe down'] },
+    phone: { move: ['Move', 'Phone D-pad'], rot: ['Rotate', 'Rotate buttons'], hold: ['Hold', 'HOLD button'], drop: ['Drop', 'DROP button'] },
+    key: { move: ['Move', 'Left and right arrows'], rot: ['Rotate', 'Up arrow or X'], hold: ['Hold', 'C or Shift'], drop: ['Drop', 'Space'] },
+  };
+  let inputKind = 'pad';
+  const VIRTUAL_KEYBOARD_PAD = 'Mac Keyboard';
+  // Seed the hint set from the seat that starts the match: a phone Start arrives as a lobby message, not a button.
+  function kindForSlot(slot) {
+    for (let i = 0; i < lastPads.length; i++) {
+      const gp = lastPads[i];
+      if (!gp || !gp.connected || gp.index !== slot) continue;
+      if (gp.remote) return 'phone';
+      if (gp.id === VIRTUAL_KEYBOARD_PAD) return 'key';
+      return gp.isMicroGamepad || gp.style === 'siri' ? 'siri' : 'pad';
+    }
+    return '';
+  }
+  function seedInputKind(humans) {
+    let first = '';
+    for (const s of humans) {
+      const k = kindForSlot(s.slot);
+      if (!k) continue;
+      if (k === inputKind) return;
+      if (!first || (first === 'siri' && k !== 'siri')) first = k;
+    }
+    if (first) inputKind = first;
+  }
+  const hintDone = {};
+  function loadHints() {
+    try {
+      const o = JSON.parse(store.get(HINTS_KEY) || '{}');
+      for (const k in HINT_TEXT) { const d = o && o[k]; hintDone[k] = {}; for (const a of HINT_ACTIONS) if (d && d[a]) hintDone[k][a] = -1e9; }
+    } catch (e) { for (const k in HINT_TEXT) hintDone[k] = {}; }
+  }
+  // Called where an action actually takes effect, with the controller kind that issued it.
+  function noteHint(p, action, kind) {
+    if (p.idx !== 0 || p.cpu || !match || match.versus || p.classic) return;
+    const k = kind || inputKind, d = hintDone[k] || (hintDone[k] = {});
+    if (d[action] !== undefined) return;
+    d[action] = clock;
+    const o = {};
+    for (const k in hintDone) { o[k] = {}; for (const a of HINT_ACTIONS) if (hintDone[k][a] !== undefined) o[k][a] = 1; }
+    store.set(HINTS_KEY, JSON.stringify(o));
+  }
+  function renderHints() {
+    if (!match || match.versus || match.classic || (phase !== 'play' && phase !== 'countdown' && phase !== 'paused')) return;
+    const p = players[0];
+    if (!p || p.L.focus) return;
+    const d = hintDone[inputKind] || {}, txt = HINT_TEXT[inputKind], all = phase === 'paused';
+    let y = 176, shown = 0;
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'alphabetic';
+    for (const a of HINT_ACTIONS) {
+      const at = d[a];
+      const fade = all || at === undefined ? 1 : 1 - clamp((clock - at - 500) / 700, 0, 1);
+      if (fade <= 0.01) continue;
+      if (!shown) { ctx.globalAlpha = 1; ctx.font = FACE.label(18); ctx.fillStyle = INK_DIM; ctx.fillText('Controls', 48, y - 34); }
+      ctx.globalAlpha = fade;
+      ctx.font = FACE.display(26);
+      ctx.fillStyle = at !== undefined ? MINT : INK;
+      ctx.fillText((at !== undefined && !all ? '\u2713 ' : '') + txt[a][0], 48, y);
+      ctx.font = FACE.body(18);
+      ctx.fillStyle = INK_DIM;
+      ctx.fillText(txt[a][1], 48, y + 24);
+      y += 64;
+      shown++;
+    }
+    ctx.globalAlpha = 1;
+  }
   function loadBests() {
     for (const m in BEST_KEYS) {
       const v = parseInt(store.get(BEST_KEYS[m]) || '0', 10);
@@ -1179,7 +1280,7 @@
       stats: { pieces: 0, quads: 0, tspins: 0, maxCombo: 0, pcs: 0 },
       stackCanvas: makeCanvas(COLS * cell, VIS * cell),
       stackDirty: true,
-      hs: { raw: 0, h: 0, layer: 0, danger: 0 },
+      hs: { raw: 0, h: 0, layer: 0, danger: 0, warn: 0, blocked: false },
       drop: new Array(ROWS).fill(0),
       dropOn: false,
       sway: 0,
@@ -1191,6 +1292,8 @@
       ctl: newCtl(),
       irs: 0,
       ihs: false,
+      irsKind: '',
+      ihsKind: '',
       moveSfxAt: -1000,
       result: '',
       classic: !!opts.classic,
@@ -1304,13 +1407,13 @@
   // IRS / IHS: rotate or hold pressed while no piece was in play (line clear, countdown) fires on spawn.
   function bufferInput(p, c) {
     if (p.cpu || p.classic) return;
-    if (c.hold) p.ihs = true;
-    if (c.cw) p.irs = 1;
-    if (c.ccw) p.irs = -1;
+    if (c.hold) { p.ihs = true; p.ihsKind = c.holdKind; }
+    if (c.cw) { p.irs = 1; p.irsKind = c.rotKind; }
+    if (c.ccw) { p.irs = -1; p.irsKind = c.rotKind; }
   }
   function applyBufferedInput(p) {
-    if (p.ihs) { p.ihs = false; doHold(p); }
-    if (p.irs && p.active) { const dir = p.irs; p.irs = 0; tryRotate(p, dir); }
+    if (p.ihs) { p.ihs = false; if (doHold(p)) noteHint(p, 'hold', p.ihsKind); }
+    if (p.irs && p.active) { const dir = p.irs; p.irs = 0; if (tryRotate(p, dir)) noteHint(p, 'rot', p.irsKind); }
   }
 
   function lockReset(p, wasGrounded) {
@@ -1335,6 +1438,7 @@
     p.lastRot = false;
     lockReset(p, wasGrounded);
     if (clock - p.moveSfxAt > 40) { p.moveSfxAt = clock; if (!p.cpu) sfx.move(p); }
+    if (!p.cpu) noteHint(p, 'move', p.ctl.moveKind);
     return true;
   }
 
@@ -1365,7 +1469,7 @@
   }
 
   function doHold(p) {
-    if (!p.active || p.holdUsed) return;
+    if (!p.active || p.holdUsed) return false;
     const cur = p.active.type;
     const prev = p.hold;
     p.hold = cur;
@@ -1373,6 +1477,7 @@
     spawn(p, prev || null);
     p.holdUsed = true;
     if (!p.cpu) { sfx.hold(); }
+    return true;
   }
 
   function tSpinKind(p) {
@@ -1459,6 +1564,8 @@
     awardClear(p, n, spin, full);
   }
 
+  function shownLines(p) { return p.lines + (p.clearFx ? p.clearFx.rows.length : 0); }
+
   function awardSpinZero(p, spin) {
     const pts = (spin === 2 ? TSPIN_SCORE[0] : MINI_SCORE[0]) * p.level;
     p.score += pts;
@@ -1503,9 +1610,9 @@
 
     // One callout at the cleared rows: the clear's name, then the bonuses on a gold line.
     p.callouts.length = 0;
-    const title = spin === 2 ? 'T-spin ' + CALLOUT_COUNT[n] : spin === 1 ? 'Mini T-spin' : CALLOUT_NAME[n];
-    const bonus = [perfect ? 'All clear' : '', b2bBonus ? 'Back to back' : '', p.combo > 0 ? 'Combo ' + (p.combo + 1) : ''].filter(Boolean).join('   ');
-    if (title || bonus) addCallout(p, title || bonus, title ? bonus : '', Math.min.apply(null, rows), n === 4 || spin === 2 ? 46 : 30);
+    const title = spin === 2 ? 'T-spin ' + CALLOUT_COUNT[n] : spin === 1 ? 'Mini T-spin' : CALLOUT_NAME[n] || 'Single';
+    const bonus = ['+' + fmtInt(pts), perfect ? 'All clear' : '', b2bBonus ? 'Back to back' : '', p.combo > 0 ? 'Combo ' + (p.combo + 1) : ''].filter(Boolean).join('   ');
+    addCallout(p, title, bonus, Math.min.apply(null, rows), n === 4 || spin === 2 ? 46 : n === 1 ? 26 : 30);
 
     // Versus garbage: cancel incoming first, then send the rest.
     if (match && match.versus) {
@@ -1550,7 +1657,7 @@
       const lv = p.startLevel + Math.floor(p.lines / 10);
       if (lv > p.level) {
         p.level = lv;
-        addCallout(p, 'Level ' + lv, '', 6, 26);
+        addCallout(p, 'Level ' + lv, '', levelCalloutRow(rows[rows.length - 1], 6), 26);
         rippleStrings(2.2, GOLD, 320, 16);
         sfx.levelUp(p);
       }
@@ -1606,6 +1713,8 @@
     p.active = null;
     p.deadT = 0;
     p.result = 'TOPPED OUT';
+    p.hs.blocked = true;
+    p.hs.warn = 1;
     if (match && !match.versus) stringFx.sagT = 0;
     sfx.topOut();
     haptic('error');
@@ -1839,9 +1948,10 @@
     p.score += pts;
     if (cnt === 4) { p.stats.quads++; n.quadLines += 4; }
     p.callouts.length = 0;
-    if (CLEAR_NAMES[cnt] && cnt > 1) addCallout(p, CLEAR_NAMES[cnt], '', rows[rows.length - 1], cnt === 4 ? 46 : 30);
+    const clearRow = rows[rows.length - 1];
+    if (CLEAR_NAMES[cnt]) addCallout(p, CLEAR_NAMES[cnt], '+' + pts, clearRow, cnt === 4 ? 46 : cnt === 1 ? 26 : 30);
     if (leveled) {
-      addCallout(p, p.level >= CLASSIC_KILLSCREEN ? 'KILLSCREEN' : 'LEVEL ' + p.level, '', 8, 26, p.level >= CLASSIC_KILLSCREEN ? CORAL : null);
+      addCallout(p, p.level >= CLASSIC_KILLSCREEN ? 'KILLSCREEN' : 'LEVEL ' + p.level, '', levelCalloutRow(clearRow, 8), 26, p.level >= CLASSIC_KILLSCREEN ? CORAL : null);
       rippleStrings(2.2, classicPal(p.level)[0], 320, 16);
       sfx.levelUp(p);
     }
@@ -1932,6 +2042,13 @@
     p.shakeDown = down;
   }
   // `row` anchors the callout to the cleared rows; `size` is the headline size before the rival's 0.75 scale.
+  // A level announcement that lands on a clear callout (heading on its row, points one row below) moves
+  // three rows above it, or below it when the clear sits too near the top.
+  function levelCalloutRow(clearRow, row) {
+    const r = clamp(clearRow, 4, 19);
+    if (row < r - 2 || row > r + 3) return row;
+    return r - 3 >= 4 ? r - 3 : r + 3;
+  }
   function addCallout(p, text, sub, row, size, color) {
     p.callouts.push({ text: text, sub: sub, row: row, size: size, color: color || null, t: 0, dur: 1300 });
     if (p.callouts.length > 3) p.callouts.shift();
@@ -2037,6 +2154,7 @@
     const classic = mode === MODE.CLASSIC;
     const level = classic ? clamp(parseInt(cfg.level, 10) || 0, 0, CLASSIC_MAX_START) : clamp(parseInt(cfg.level, 10) || 1, 1, MODERN_MAX_START);
     const humans = (roster || []).filter(function (s) { return s && s.kind === 'human'; });
+    seedInputKind(humans);
     const seed = (Math.random() * 0x7fffffff) | 0;
     const nameOf = function (s, i) { return ((s && s.name) || ('PLAYER ' + (i + 1))).toUpperCase().slice(0, 14); };
     const colorOf = function (s, i) { return (s && typeof s.color === 'string' && s.color.charAt(0) === '#') ? s.color : (i === 0 ? '#5ce1ff' : '#ff7396'); };
@@ -2188,12 +2306,12 @@
     if (!p.active) return;
     if (p.cpu) cpuThink(p, dt);
     const c = p.ctl;
-    if (c.hold) doHold(p);
+    if (c.hold && doHold(p)) noteHint(p, 'hold', c.holdKind);
     if (!p.active) return;
-    if (c.cw) tryRotate(p, 1);
-    if (c.ccw) tryRotate(p, -1);
+    if (c.cw && tryRotate(p, 1)) noteHint(p, 'rot', c.rotKind);
+    if (c.ccw && tryRotate(p, -1)) noteHint(p, 'rot', c.rotKind);
     handleDAS(p, c, dt);
-    if (c.hard) { hardDrop(p); return; }
+    if (c.hard) { noteHint(p, 'drop', c.dropKind); hardDrop(p); return; }
     applyGravity(p, c.soft, dt);
   }
 
@@ -2287,6 +2405,7 @@
       if (keyHeld.ArrowLeft || keyHeld.KeyA) kb.left = true;
       if (keyHeld.ArrowRight || keyHeld.KeyD) kb.right = true;
       if (keyHeld.ArrowDown || keyHeld.KeyS) kb.soft = true;
+      tagCtl(kb, 0, 'key');
     }
 
     const pads = typeof navigator !== 'undefined' && navigator.getGamepads ? navigator.getGamepads() : [];
@@ -2295,6 +2414,9 @@
     for (let i = 0; i < pads.length; i++) {
       const gp = pads[i];
       if (!gp || !gp.connected) continue;
+      // The macOS preview mirrors its keyboard as a virtual local pad. It still drives menus (Space, Z and X
+      // select or back out there, as on any pad), but the key events above already drive play and attribution.
+      const mirror = !gp.remote && gp.id === VIRTUAL_KEYBOARD_PAD;
       const id = gp.index;
       const prev = padPrev[id] || (padPrev[id] = new Array(17).fill(false));
       const st = padStateFor(id);
@@ -2303,6 +2425,7 @@
       const edge = function (k) { return down(k) && !prev[k]; };
       const micro = !!gp.isMicroGamepad || gp.style === 'siri';
       const phone = !!gp.remote;
+      const kind = phone ? 'phone' : micro ? 'siri' : 'pad';
       const lobbyNav = !phone || phase !== 'lobby';
 
       if (lobbyNav) {
@@ -2327,18 +2450,20 @@
         if (lobbyNav && ny !== st.navY && ny !== 0) { if (ny < 0) nav.up = true; else nav.down = true; }
         st.navX = nx;
         st.navY = ny;
-        const mag = Math.abs(ax);
+        const mag = Math.abs(ax), hWas = st.h, softWas = st.soft;
         if (st.h !== 0 && (mag < STICK.hOff || Math.sign(ax) !== st.h)) st.h = 0;
         if (st.h === 0 && mag > STICK.hOn) st.h = ax < 0 ? -1 : 1;
         st.soft = st.soft ? ay > STICK.softOff : ay > STICK.softOn;
+        // Attribution follows the same engage thresholds as stick movement and soft drop.
+        if (!mirror && ((st.h !== 0 && st.h !== hWas) || (st.soft && !softWas))) inputKind = kind;
       } else {
         st.h = 0;
         st.soft = false;
       }
 
-      const p = inMatch ? playerForPad(gp) : null;
+      const p = inMatch && !mirror ? playerForPad(gp) : null;
       if (p) {
-        const c = p.ctl;
+        const c = p.ctl, bitsBefore = ctlBits(c);
         if (micro) {
           // Siri Remote: swipes pulse the D-pad bits once per step; click = CW, Play/Pause = CCW.
           if (edge(BTN.LEFT)) c.tapL = true;
@@ -2366,17 +2491,19 @@
           const inCone = ay < STICK.hardY && Math.abs(ax) < STICK.hardX;
           if (st.armed && inCone) {
             st.armed = false;
-            if (!slideLocked) c.hard = true;
+            if (!slideLocked) { c.hard = true; inputKind = kind; }
           } else if (!st.armed && ay > STICK.rearmY) st.armed = true;
           if (anyEdge(edge, PAD_CW)) c.cw = true;
           if (anyEdge(edge, PAD_CCW)) c.ccw = true;
           if (anyEdge(edge, PAD_HOLD)) c.hold = true;
         }
+        tagCtl(c, bitsBefore, kind);
       }
       for (let k = 0; k < 17; k++) {
         if (down(k) && !prev[k]) {
           anyButtonEdge = true;
           if (!phone) lastInputSiri = micro;
+          if (!mirror) inputKind = kind;
         }
         prev[k] = down(k);
       }
@@ -2570,19 +2697,19 @@
       };
     }
     const m = match.mode;
-    if (m === MODE.RELAX) return { left: [['Lines', String(p.lines)], ['Level', String(p.level)]], right: [['Score', fmtInt(p.shownScore)], ['Time', fmtTime(p.time, false)]] };
+    if (m === MODE.RELAX) return { left: [['Lines', String(shownLines(p))], ['Level', String(p.level)]], right: [['Score', fmtInt(p.shownScore)], ['Time', fmtTime(p.time, false)]] };
     if (m === MODE.SPRINT) {
-      return { left: [['Lines left', String(Math.max(0, SPRINT_LINES - p.lines))], ['Pieces/sec', pps(p), 26]], right: [['Time', fmtTime(p.time, true), 40]] };
+      return { left: [['Lines left', String(Math.max(0, SPRINT_LINES - shownLines(p)))], ['Pieces/sec', pps(p), 26]], right: [['Time', fmtTime(p.time, true), 40]] };
     }
     if (m === MODE.ULTRA) {
       const left = ULTRA_MS - p.time;
       const low = left < 10000 && p.alive && !p.done;
       return {
-        left: p.L.focus ? [['Score', fmtInt(p.shownScore)]] : [['Lines', String(p.lines)], ['Pieces', String(p.stats.pieces)]],
+        left: p.L.focus ? [['Score', fmtInt(p.shownScore)]] : [['Lines', String(shownLines(p))], ['Pieces', String(p.stats.pieces)]],
         right: [['Time left', fmtTime(left, true), 34, low ? mix(INK, CORAL, 0.5 + 0.5 * Math.sin(clock / 90)) : null], ['Score', fmtInt(p.shownScore)]],
       };
     }
-    return { left: [['Lines', p.lines + '/' + MARATHON_LINES], ['Level', String(p.level)]], right: [['Score', fmtInt(p.shownScore)], ['Time', fmtTime(p.time, false)]] };
+    return { left: [['Lines', shownLines(p) + '/' + MARATHON_LINES], ['Level', String(p.level)]], right: [['Score', fmtInt(p.shownScore)], ['Time', fmtTime(p.time, false)]] };
   }
   // Places each entry on a string row: the label rides row r, the value rides r + 2.
   function soloSlots(p, L) {
@@ -2810,6 +2937,30 @@
 
   // Well furniture that moves: bloom, the coral danger wash, rails that warm with danger, and the "free string"
   // on the left rail (the empty space above the stack, shortening as it climbs).
+  // Coral ceiling: a solid line under the entry rows, the spawn columns tinted, and a plain-language cue.
+  // It rides on cell occupancy rather than smoothed height, so a fast stack cannot outrun it.
+  function renderEntryWarning(p, x, y, w, cell, k) {
+    const pulse = 0.75 + 0.25 * Math.sin(clock / 140);
+    const zh = WARN_ROWS * cell, sx = x + SPAWN_X * cell;
+    ctx.globalAlpha = Math.min(1, k) * 0.2 * pulse;
+    ctx.fillStyle = CORAL;
+    ctx.fillRect(sx, y, 4 * cell, zh);
+    ctx.globalAlpha = Math.min(1, k) * 0.9;
+    ctx.fillRect(x, y + zh - 1, w, 3);
+    ctx.globalAlpha = Math.min(1, k) * pulse;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'alphabetic';
+    ctx.font = p.classic ? FACE.mono(18) : FACE.label(22);
+    ctx.lineJoin = 'round';
+    ctx.lineWidth = 6;
+    ctx.strokeStyle = rgba(NIGHT, 0.9);
+    const msg = p.alive ? 'Keep the top clear' : 'Blocked at the top';
+    ctx.strokeText(msg, x + w / 2, y - 12, w - 8);
+    ctx.fillStyle = CORAL;
+    ctx.fillText(msg, x + w / 2, y - 12, w - 8);
+    ctx.globalAlpha = 1;
+  }
+
   function renderWellLive(p) {
     const L = p.L, cell = L.cell, w = COLS * cell, h = VIS * cell;
     const off = boardOffset(p), x = L.wx + off[0], y = L.wy + off[1];
@@ -2823,6 +2974,7 @@
     ctx.fillStyle = hs.danger > 0.3 ? rgba(mix(INK, CORAL, Math.min(1, hs.danger)), 0.3) : 'rgba(239,228,204,0.14)';
     ctx.fillRect(x - 3, y, 1, h);
     ctx.fillRect(x + w + 2, y, 1, h);
+    if (p.L !== TITLE_L && hs.warn > 0.02) renderEntryWarning(p, x, y, w, cell, hs.warn);
     if (p.cpu || !p.alive) return;
     let top = ROWS;
     for (let r = HIDDEN; r < ROWS; r++) if (p.grid[r].some(function (v) { return v !== 0; })) { top = r; break; }
@@ -3152,10 +3304,10 @@
       ctx.fillStyle = co.color || INK;
       ctx.fillText(co.text, cx, y, maxW);
       if (co.sub) {
-        ctx.font = FACE.label(18);
-        ctx.strokeText(co.sub, cx, y + 26, maxW);
+        ctx.font = FACE.label(22);
+        ctx.strokeText(co.sub, cx, y + 28, maxW);
         ctx.fillStyle = GOLD;
-        ctx.fillText(co.sub, cx, y + 26, maxW);
+        ctx.fillText(co.sub, cx, y + 28, maxW);
       }
     }
     ctx.globalAlpha = 1;
@@ -3224,7 +3376,7 @@
     if (!focusMode) {
       const x = p.idx === 0 ? L.lx : L.rx, al = p.idx === 0 ? 'right' : 'left';
       hudValue(fmtInt(p.shownScore), x, rowY(L, 16), al, 28);
-      hudValue(String(p.lines), x, rowY(L, 20), al, 28);
+      hudValue(String(shownLines(p)), x, rowY(L, 20), al, 28);
     }
     const cx = L.wx + (COLS * c) / 2, by = L.wy + VIS * c;
     ctx.font = FACE.body(18);
@@ -3358,15 +3510,15 @@
     let label, big, stats;
     if (m === MODE.SPRINT) {
       label = p.done ? SPRINT_LINES + ' lines' : 'Topped out';
-      big = p.done ? fmtTime(p.time, true) : p.lines + ' / ' + SPRINT_LINES;
+      big = p.done ? fmtTime(p.time, true) : shownLines(p) + ' / ' + SPRINT_LINES;
       stats = [p.stats.pieces + ' pieces', pps(p) + ' pieces/sec', 'Score ' + fmtInt(p.score)];
     } else if (m === MODE.ULTRA) {
       label = p.done ? 'Time' : 'Topped out';
       big = fmtInt(p.score);
-      stats = [p.lines + ' lines', pps(p) + ' pieces/sec', p.stats.quads + ' quads'];
+      stats = [shownLines(p) + ' lines', pps(p) + ' pieces/sec', p.stats.quads + ' quads'];
     } else if (m === MODE.RELAX) {
       label = 'Session';
-      big = p.lines + ' lines';
+      big = shownLines(p) + ' lines';
       stats = ['Score ' + fmtInt(p.score), fmtTime(p.time, false), 'Level ' + p.level];
     } else if (p.classic) {
       label = p.level >= CLASSIC_KILLSCREEN ? 'KILLSCREEN' : 'GAME OVER';
@@ -3375,7 +3527,7 @@
     } else {
       label = p.done ? MARATHON_LINES + ' lines' : 'Topped out';
       big = fmtInt(p.score);
-      stats = ['Level ' + p.level, p.lines + ' lines', fmtTime(p.time, false)];
+      stats = ['Level ' + p.level, shownLines(p) + ' lines', fmtTime(p.time, false)];
     }
     g.font = p.classic ? FACE.mono(20) : FACE.label(20);
     g.fillStyle = p.done ? GOLD : INK_DIM;
@@ -3396,6 +3548,7 @@
     g.fillStyle = INK_DIM;
     g.fillText(stats.join('     '), cx, y1 + 196, w);
   }
+  function duoStat(p, key) { return key === 'pieces' ? p.stats.pieces : key === 'lines' ? shownLines(p) : p[key]; }
   function paintOverDuo(g, G) {
     const top = G.top, cx = 640, y1 = G.y1 - top;
     for (const p of players) {
@@ -3424,8 +3577,8 @@
     const rows = [['Score', 'score'], ['Lines', 'lines'], ['Sent', 'sent'], ['Pieces', 'pieces']];
     for (let i = 0; i < rows.length; i++) {
       const ry = y1 + 124 + i * 32;
-      const va = rows[i][1] === 'pieces' ? A.stats.pieces : A[rows[i][1]];
-      const vb = rows[i][1] === 'pieces' ? B.stats.pieces : B[rows[i][1]];
+      const va = duoStat(A, rows[i][1]);
+      const vb = duoStat(B, rows[i][1]);
       g.font = FACE.stat(22);
       g.fillStyle = va >= vb ? INK : INK_DIM;
       g.fillText(fmtInt(va), colX[0], ry);
@@ -3516,6 +3669,7 @@
         freezeKey = '';
       }
     }
+    renderHints();
     if (phase === 'paused') renderPauseMenu();
     else if (phase === 'over') renderOverMenu();
   }
@@ -4081,6 +4235,7 @@
         const n = p.classicState;
         return { state: n.state, t: n.t, das: n.das, fall: n.fall, soft: n.soft, frames: n.frames, lastAre: n.lastAre, drought: n.drought, quadLines: n.quadLines };
       },
+      setLines: function (n) { if (players[0]) players[0].lines = n; },
       setLevel: function (lv) {
         const p = players[0];
         if (!p) return;
@@ -4118,6 +4273,7 @@
   }
   loadBests();
   loadFocus();
+  loadHints();
   loadMusic();
   loadAvOffset();
   ctx.fontVariantNumeric = 'tabular-nums';

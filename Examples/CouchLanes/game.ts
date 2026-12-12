@@ -29,8 +29,6 @@ const TUNING = {
     radius: 0.1085,
     // Solid-sphere-like inertia factor (I = k·m·R²). Real cores sit near 0.38–0.42.
     inertiaK: 0.4,
-    minMassKg: 2.72,
-    maxMassKg: 7.26,
     refMassKg: 6.8,
     // Angle between the spin axis and the direction of travel; 0 = pure forward roll.
     axisRotation: 0.8,
@@ -38,7 +36,13 @@ const TUNING = {
     massHookExponent: 0.25,
     rollingResistance: 0.01,
     rollSlipEps: 0.015,
+    // A sliding ball counts as hooking once friction bends its path this hard (m/s² sideways).
+    hookLatAccel: 0.3,
     stopSpeed: 0.08,
+    // A stopped ball only rolls again if a hit leaves it faster than this.
+    wakeSpeed: 0.12,
+    // Cosmetic roll-off speed once the ball is in the channel (its exit is recorded before this).
+    gutterRollSpeed: 1,
   },
   oil: {
     length: 12.19,
@@ -86,19 +90,34 @@ const TUNING = {
     friction: 0.15,
     correction: 0.8,
     slop: 0.0005,
+    // Resting contacts shallower than this don't wake sleeping pins.
+    wakePenetration: 0.002,
     iterations: 2,
   },
   sim: {
     frameHz: 60,
     substeps: 4,
-    maxShotTime: 9,
+    // After first contact the shot ends once everything sleeps, or at this pin-action deadline.
+    pinActionTime: 12,
+    // Safety stop for any shot, counted from release.
+    hardTimeLimit: 40,
     trailEvery: 4,
     trailMax: 480,
     // Entry is sampled here (before any pin contact) and projected to the head-pin line.
     entrySampleY: 17.9,
   },
+  // Launch limits shared by the parser, the aim solver and the UI controls.
+  limits: {
+    speed: { min: 3, max: 11, fallback: 8 },
+    aim: { min: -0.08, max: 0.08, fallback: 0 },
+    startX: { min: -0.5, max: 0.5, fallback: 0 },
+    spin: { min: -8, max: 8, fallback: 0 },
+    massKg: { min: 2.72, max: 7.26, fallback: 6.35 },
+  },
   suite: {
     runs: 20,
+    maxRuns: 500,
+    sliceSteps: 120,
     // ≈ 1 board standard deviation at the head pin: a consistent league bowler.
     aimSigma: 0.0008,
     speedSigma: 0.08,
@@ -124,6 +143,11 @@ interface ThrowInput {
   /** Ball mass, 2.72–7.26 kg (6–16 lb). */
   massKg: number;
 }
+
+/** Untrusted throw data (a phone payload, a probe, the suite); parseThrow turns it into a ThrowInput. */
+type RawThrow = Readonly<Partial<Record<keyof ThrowInput, unknown>>>;
+
+const THROW_KEYS: ReadonlyArray<keyof ThrowInput> = ['speed', 'aim', 'startX', 'spin', 'massKg'];
 
 type BallPhase = 'ready' | 'skid' | 'hook' | 'roll' | 'gutter' | 'pit' | 'stopped';
 
@@ -183,6 +207,7 @@ interface PathTrack {
   entryAngle: number;
   entrySpeed: number;
   entryPhase: BallPhase;
+  firstContactT: number;
   firstContactX: number;
   firstContactY: number;
   preVX: number;
@@ -192,6 +217,8 @@ interface PathTrack {
   exitVX: number;
   exitVY: number;
   exited: boolean;
+  gutterY: number;
+  gutterAfterContact: boolean;
 }
 
 interface SimState {
@@ -204,13 +231,18 @@ interface SimState {
   trail: number[];
   track: PathTrack;
   done: boolean;
+  /** The shot hit the pin-action deadline or the hard limit with something still moving. */
+  timedOut: boolean;
   /** Optional debug log of significant contacts: [t, a, b, impulse] with 0 = ball, -1 = wall. */
   log: number[][] | null;
 }
 
 interface BallSummary {
   startX: number;
-  gutter: boolean;
+  /** Went into the channel before touching a pin. */
+  gutterMiss: boolean;
+  /** Touched pins first, then dropped into the channel. */
+  gutterAfterContact: boolean;
   hookStartY: number | null;
   rollStartY: number | null;
   breakpointBoard: number | null;
@@ -236,6 +268,7 @@ interface ShotResult {
   ball: BallSummary;
   frames: number;
   simTime: number;
+  timedOut: boolean;
 }
 
 // ============================================================================
@@ -289,10 +322,6 @@ function laneMu(x: number, y: number): number {
   return muOil + (oil.muDry - muOil) * rampT;
 }
 
-function isOiled(y: number): boolean {
-  return y < TUNING.oil.length;
-}
-
 function makeBall(): Ball {
   return {
     x: 0, y: 0, vx: 0, vy: 0, w: 0,
@@ -306,8 +335,9 @@ function makeTrack(): PathTrack {
   return {
     hookStartY: NaN, rollStartY: NaN, breakpointX: NaN, breakpointY: NaN, maxOutX: NaN,
     entryX: NaN, entryAngle: NaN, entrySpeed: NaN, entryPhase: 'ready',
-    firstContactX: NaN, firstContactY: NaN, preVX: 0, preVY: 0,
+    firstContactT: NaN, firstContactX: NaN, firstContactY: NaN, preVX: 0, preVY: 0,
     exitX: NaN, exitY: NaN, exitVX: 0, exitVY: 0, exited: false,
+    gutterY: NaN, gutterAfterContact: false,
   };
 }
 
@@ -332,15 +362,27 @@ function rackPins(seed: number): Pin[] {
 }
 
 function createSim(seed: number = 1): SimState {
-  return { seed, t: 0, steps: 0, ball: makeBall(), pins: rackPins(seed), input: null, trail: [], track: makeTrack(), done: false, log: null };
+  return { seed, t: 0, steps: 0, ball: makeBall(), pins: rackPins(seed), input: null, trail: [], track: makeTrack(), done: false, timedOut: false, log: null };
 }
 
-function launchBall(ball: Ball, input: ThrowInput): void {
+/** The single launch boundary: missing or non-finite fields fall back, the rest clamp to TUNING.limits. */
+function parseThrow(raw: RawThrow): ThrowInput {
+  const src: RawThrow = typeof raw === 'object' && raw !== null ? raw : {};
+  const out: ThrowInput = { speed: 0, aim: 0, startX: 0, spin: 0, massKg: 0 };
+  for (const key of THROW_KEYS) {
+    const lim = TUNING.limits[key];
+    const v = src[key];
+    out[key] = typeof v === 'number' && !Number.isNaN(v) ? clamp(v, lim.min, lim.max) : lim.fallback;
+  }
+  return out;
+}
+
+function launchBall(ball: Ball, raw: RawThrow): ThrowInput {
   const b = TUNING.ball;
-  const m = clamp(input.massKg, b.minMassKg, b.maxMassKg);
+  const input = parseThrow(raw);
   const omega = input.spin * 2 * Math.PI;
-  ball.massKg = m;
-  ball.invMass = 1 / m;
+  ball.massKg = input.massKg;
+  ball.invMass = 1 / input.massKg;
   ball.spin = input.spin;
   ball.x = input.startX;
   ball.y = 0;
@@ -350,17 +392,18 @@ function launchBall(ball: Ball, input: ThrowInput): void {
   ball.wx = -Math.abs(omega) * Math.cos(b.axisRotation);
   ball.wy = -omega * Math.sin(b.axisRotation);
   ball.phase = 'skid';
+  return input;
 }
 
-function launch(sim: SimState, input: ThrowInput): void {
-  sim.input = { ...input };
+function launch(sim: SimState, raw: RawThrow): void {
   sim.t = 0;
   sim.steps = 0;
   sim.done = false;
+  sim.timedOut = false;
   sim.trail.length = 0;
   sim.track = makeTrack();
   sim.ball = makeBall();
-  launchBall(sim.ball, input);
+  sim.input = launchBall(sim.ball, raw);
   sim.trail.push(sim.ball.x, sim.ball.y, PHASE_CODE.skid);
 }
 
@@ -369,9 +412,14 @@ function integrateBall(ball: Ball, dt: number): void {
   const B = TUNING.ball;
   const L = TUNING.lane;
   const g = TUNING.gravity;
-  if (ball.phase === 'pit' || ball.phase === 'stopped' || ball.phase === 'ready') return;
+  if (ball.phase === 'pit' || ball.phase === 'ready') return;
+  if (ball.phase === 'stopped') {
+    ball.vx = ball.vy = ball.wx = ball.wy = 0;
+    return;
+  }
   if (ball.phase === 'gutter') {
     ball.vx = 0;
+    ball.vy = Math.max(ball.vy, B.gutterRollSpeed);
     ball.x = Math.sign(ball.x) * (L.halfWidth + L.gutterWidth * 0.5);
     ball.y += ball.vy * dt;
     if (ball.y > L.pitY) ball.phase = 'pit';
@@ -388,11 +436,13 @@ function integrateBall(ball: Ball, dt: number): void {
   if (slip > B.rollSlipEps && slip > slipDrop) {
     const ax = (-a * sx) / slip;
     const ay = (-a * sy) / slip;
+    const sp = Math.hypot(ball.vx, ball.vy);
+    const latAcc = sp > 1e-6 ? Math.abs(ay * ball.vx - ax * ball.vy) / sp : 0;
     ball.vx += ax * dt;
     ball.vy += ay * dt;
     ball.wx += (ay / (k * R)) * dt;
     ball.wy += (-ax / (k * R)) * dt;
-    ball.phase = isOiled(ball.y) ? 'skid' : 'hook';
+    ball.phase = latAcc > B.hookLatAccel ? 'hook' : 'skid';
   } else {
     if (slip > 0) {
       const f = 1 / (1 + 1 / k);
@@ -413,7 +463,6 @@ function integrateBall(ball: Ball, dt: number): void {
   ball.y += ball.vy * dt;
   if (Math.abs(ball.x) > L.halfWidth && ball.y < L.pitY) {
     ball.phase = 'gutter';
-    ball.vy = Math.max(ball.vy, 1);
   } else if (ball.y > L.pitY) {
     ball.phase = 'pit';
   } else if (Math.hypot(ball.vx, ball.vy) < B.stopSpeed) {
@@ -615,6 +664,10 @@ function isPin(b: Body): b is Pin {
   return (b as Pin).num !== undefined;
 }
 
+function isBall(b: Body): b is Ball {
+  return (b as Ball).phase !== undefined;
+}
+
 function pointVelX(b: Body, py: number, u: number): number {
   return b.vx - b.w * (py - b.y) + b.axisX * b.sweep * (1 + u);
 }
@@ -627,6 +680,10 @@ function receiveImpulse(b: Body, jx: number, jy: number, px: number, py: number,
   b.vx += jx * b.invMass;
   b.vy += jy * b.invMass;
   b.w += b.invInertia * ((px - b.x) * jy - (py - b.y) * jx);
+  if (isBall(b) && b.phase === 'stopped') {
+    if (Math.hypot(b.vx, b.vy) > TUNING.ball.wakeSpeed) b.phase = 'roll';
+    else b.vx = b.vy = 0;
+  }
   if (isPin(b)) {
     b.awake = true;
     if (b.state === 'fallen' && b.sweep !== 0) {
@@ -692,8 +749,10 @@ function collide(a: Body, b: Body, restitution: number): number {
   b.x += nx * corr * b.invMass;
   b.y += ny * corr * b.invMass;
   if (vn >= 0) {
-    if (isPin(a)) a.awake = true;
-    if (isPin(b)) b.awake = true;
+    if (pen > C.wakePenetration) {
+      if (isPin(a)) a.awake = true;
+      if (isPin(b)) b.awake = true;
+    }
     return 0;
   }
   const rax = px - a.x, ray = py - a.y;
@@ -756,6 +815,7 @@ function solveContacts(sim: SimState): void {
         const j = collide(ball, p, C.ballPin * p.restScale);
         logContact(sim, ball, p, j);
         if (j > 0 && Number.isNaN(sim.track.firstContactY)) {
+          sim.track.firstContactT = sim.t;
           sim.track.firstContactX = ball.x;
           sim.track.firstContactY = ball.y;
           sim.track.preVX = preVX;
@@ -780,11 +840,18 @@ function recordTrack(sim: SimState, prevVX: number, prevY: number): void {
   const b = sim.ball;
   const tr = sim.track;
   const hookDir = b.spin >= 0 ? -1 : 1;
-  if (b.phase === 'hook' && Number.isNaN(tr.hookStartY)) tr.hookStartY = b.y;
-  if (b.phase === 'roll' && Number.isNaN(tr.rollStartY)) tr.rollStartY = b.y;
-  if (b.spin !== 0 && Number.isNaN(tr.breakpointY) && prevVX * hookDir < 0 && b.vx * hookDir >= 0) {
-    tr.breakpointX = b.x;
-    tr.breakpointY = b.y;
+  const preContact = Number.isNaN(tr.firstContactY);
+  if (preContact) {
+    if (b.phase === 'hook' && Number.isNaN(tr.hookStartY)) tr.hookStartY = b.y;
+    if (b.phase === 'roll' && Number.isNaN(tr.rollStartY)) tr.rollStartY = b.y;
+    if (b.spin !== 0 && Number.isNaN(tr.breakpointY) && prevVX * hookDir < 0 && b.vx * hookDir >= 0) {
+      tr.breakpointX = b.x;
+      tr.breakpointY = b.y;
+    }
+  }
+  if (b.phase === 'gutter' && Number.isNaN(tr.gutterY)) {
+    tr.gutterY = b.y;
+    tr.gutterAfterContact = !preContact;
   }
   if (Number.isNaN(tr.entryX) && b.phase !== 'gutter' && prevY < TUNING.sim.entrySampleY && b.y >= TUNING.sim.entrySampleY) {
     tr.entryX = b.x + (b.vx / Math.max(1e-6, b.vy)) * (TUNING.lane.headPinY - b.y);
@@ -792,7 +859,7 @@ function recordTrack(sim: SimState, prevVX: number, prevY: number): void {
     tr.entrySpeed = Math.hypot(b.vx, b.vy);
     tr.entryPhase = b.phase;
   }
-  if (!tr.exited && !Number.isNaN(tr.firstContactY) && (b.phase === 'pit' || b.phase === 'gutter' || b.phase === 'stopped' || b.y > TUNING.lane.pitY - 0.05)) {
+  if (!tr.exited && !preContact && (b.phase === 'pit' || b.phase === 'gutter' || b.phase === 'stopped' || b.y > TUNING.lane.pitY - 0.05)) {
     tr.exited = true;
     tr.exitX = b.x;
     tr.exitY = b.y;
@@ -822,7 +889,16 @@ function stepSim(sim: SimState, dt: number): void {
   if (sim.steps % TUNING.sim.trailEvery === 0 && b.phase !== 'pit' && sim.trail.length < TUNING.sim.trailMax * 3) {
     sim.trail.push(b.x, b.y, PHASE_CODE[b.phase]);
   }
-  if (settled(sim) || sim.t >= TUNING.sim.maxShotTime) sim.done = true;
+  if (settled(sim)) {
+    sim.done = true;
+    return;
+  }
+  const S = TUNING.sim;
+  const contactT = sim.track.firstContactT;
+  if (sim.t >= S.hardTimeLimit || (!Number.isNaN(contactT) && sim.t - contactT >= S.pinActionTime)) {
+    sim.done = true;
+    sim.timedOut = true;
+  }
 }
 
 /** Advance one display frame (1/frameHz) using fixed substeps. */
@@ -883,7 +959,8 @@ function shotResult(sim: SimState): ShotResult {
     wobbled,
     ball: {
       startX: input ? input.startX : 0,
-      gutter: sim.ball.phase === 'gutter' || (Number.isNaN(tr.firstContactY) && Math.abs(sim.ball.x) > TUNING.lane.halfWidth),
+      gutterMiss: !Number.isNaN(tr.gutterY) && !tr.gutterAfterContact,
+      gutterAfterContact: tr.gutterAfterContact,
       hookStartY: numOrNull(tr.hookStartY, 2),
       rollStartY: numOrNull(tr.rollStartY, 2),
       breakpointBoard: numOrNull(boardOf(tr.breakpointX), 1),
@@ -899,6 +976,7 @@ function shotResult(sim: SimState): ShotResult {
     },
     frames: Math.ceil(sim.t * TUNING.sim.frameHz - 1e-6),
     simTime: Math.round(sim.t * 1000) / 1000,
+    timedOut: sim.timedOut,
   };
 }
 
@@ -914,6 +992,7 @@ const LanesSim = {
     sim.t = 0;
     sim.steps = 0;
     sim.done = false;
+    sim.timedOut = false;
   },
   launch,
   step: stepSim,
@@ -928,7 +1007,7 @@ const LanesSim = {
 // Headless runner, aim solver, presets and tuning suite
 // ============================================================================
 
-function runShot(input: ThrowInput, seed: number = 1): ShotResult {
+function runShot(input: RawThrow, seed: number = 1): ShotResult {
   const sim = LanesSim.create(seed);
   LanesSim.launch(sim, input);
   const n = TUNING.sim.substeps;
@@ -938,7 +1017,7 @@ function runShot(input: ThrowInput, seed: number = 1): ShotResult {
 }
 
 /** Ball-only flight: lateral position where the ball reaches y (gutter → ±1). */
-function ballXAt(input: ThrowInput, y: number): number {
+function ballXAt(input: RawThrow, y: number): number {
   const ball = makeBall();
   launchBall(ball, input);
   const dt = 1 / (TUNING.sim.frameHz * TUNING.sim.substeps);
@@ -952,8 +1031,8 @@ function ballXAt(input: ThrowInput, y: number): number {
 
 /** Bisects the launch angle so the ball's centre crosses the head-pin line at targetX (pins ignored). */
 function solveAim(input: Omit<ThrowInput, 'aim'>, targetX: number): number {
-  let lo = -0.08;
-  let hi = 0.08;
+  let lo: number = TUNING.limits.aim.min;
+  let hi: number = TUNING.limits.aim.max;
   const y = TUNING.lane.headPinY;
   for (let i = 0; i < 40; i++) {
     const mid = (lo + hi) * 0.5;
@@ -996,8 +1075,7 @@ const presetCache = new Map<string, ThrowInput>();
 function presetInput(id: string): ThrowInput {
   const cached = presetCache.get(id);
   if (cached) return { ...cached };
-  const spec = PRESETS.find((p) => p.id === id);
-  if (!spec) throw new Error('unknown preset ' + id);
+  const spec = presetSpec(id);
   const base = { speed: spec.speed, startX: spec.startX, spin: spec.spin, massKg: spec.massKg };
   const aim = spec.targetX !== undefined ? solveAim(base, spec.targetX) : (spec.aim ?? 0);
   const input: ThrowInput = { ...base, aim };
@@ -1024,6 +1102,7 @@ interface SuiteRow {
   meanPins: number;
   splitRate: number;
   gutterRate: number;
+  timeouts: number;
   topLeaves: string;
   wobbledPerShot: number;
   meanEntryBoard: number | null;
@@ -1038,25 +1117,60 @@ function mean(xs: Array<number | null>): number | null {
   return v.length ? Math.round((v.reduce((a, b) => a + b, 0) / v.length) * 1000) / 1000 : null;
 }
 
-function suiteRow(id: string, runsOverride?: number): SuiteRow {
+/** Suite run counts are untrusted too: NaN falls back, everything else floors and clamps to [1, maxRuns]. */
+function parseRuns(v: unknown, fallback: number): number {
+  return typeof v === 'number' && !Number.isNaN(v) ? clamp(Math.floor(v), 1, TUNING.suite.maxRuns) : fallback;
+}
+
+function presetSpec(id: string): PresetSpec {
   const spec = PRESETS.find((p) => p.id === id);
-  const runs = runsOverride ?? spec?.suiteRuns ?? TUNING.suite.runs;
-  const base = presetInput(id);
-  const rand = mulberry32(0xc0ffee ^ id.length * 131 ^ id.charCodeAt(0) * 7);
-  const results: ShotResult[] = [];
-  for (let i = 0; i < runs; i++) results.push(runShot(jitterInput(base, rand), i + 1));
+  if (!spec) throw new Error('unknown preset ' + id);
+  return spec;
+}
+
+/** One preset's jittered runs plus a nominal shot, steppable in slices so the view never stalls. */
+interface RowJob {
+  readonly spec: PresetSpec;
+  readonly runs: number;
+  readonly key: string;
+  base: ThrowInput | null;
+  rand: () => number;
+  results: ShotResult[];
+  shot: SimState | null;
+}
+
+const suiteCache = new Map<string, SuiteRow>();
+
+function rowJob(spec: PresetSpec, runsOverride?: unknown): RowJob {
+  const runs = parseRuns(runsOverride, spec.suiteRuns ?? TUNING.suite.runs);
+  const id = spec.id;
+  return {
+    spec,
+    runs,
+    key: id + ':' + runs,
+    base: null,
+    rand: mulberry32(0xc0ffee ^ id.length * 131 ^ id.charCodeAt(0) * 7),
+    results: [],
+    shot: null,
+  };
+}
+
+function finishRow(job: RowJob): SuiteRow {
+  const runs = job.runs;
+  const results = job.results.slice(0, runs);
+  const nominal = job.results[runs];
   const leaves = new Map<string, number>();
   for (const r of results) leaves.set(r.leave, (leaves.get(r.leave) ?? 0) + 1);
   const top = [...leaves.entries()].sort((a, b) => b[1] - a[1]).slice(0, 3).map(([k, v]) => `${k}×${v}`).join(' ');
-  const nominal = runShot(base, 1);
   return {
-    id,
-    label: spec ? spec.label : id,
+    id: job.spec.id,
+    label: job.spec.label,
     runs,
     strikeRate: results.filter((r) => r.strike).length / runs,
     meanPins: mean(results.map((r) => r.count)) ?? 0,
     splitRate: results.filter((r) => r.split).length / runs,
-    gutterRate: results.filter((r) => r.ball.gutter).length / runs,
+    gutterRate: results.filter((r) => r.ball.gutterMiss).length / runs,
+    timeouts: job.results.filter((r) => r.timedOut).length,
     topLeaves: top,
     wobbledPerShot: mean(results.map((r) => r.wobbled.length)) ?? 0,
     meanEntryBoard: mean(results.map((r) => r.ball.entryBoard)),
@@ -1067,8 +1181,72 @@ function suiteRow(id: string, runsOverride?: number): SuiteRow {
   };
 }
 
-function suite(runsOverride?: number): SuiteRow[] {
-  return PRESETS.map((p) => suiteRow(p.id, runsOverride));
+/** Advances a row while hasTime() allows; returns the finished (and cached) row, or null if out of time. */
+function advanceRow(job: RowJob, hasTime: () => boolean): SuiteRow | null {
+  const cached = suiteCache.get(job.key);
+  if (cached) return cached;
+  const dt = 1 / (TUNING.sim.frameHz * TUNING.sim.substeps);
+  while (hasTime()) {
+    if (!job.base) {
+      job.base = presetInput(job.spec.id);
+      continue;
+    }
+    if (!job.shot) {
+      const i = job.results.length;
+      job.shot = createSim(i < job.runs ? i + 1 : 1);
+      launch(job.shot, i < job.runs ? jitterInput(job.base, job.rand) : job.base);
+    }
+    const shot = job.shot;
+    for (let k = 0; k < TUNING.suite.sliceSteps && !shot.done; k++) stepSim(shot, dt);
+    if (!shot.done) continue;
+    job.results.push(shotResult(shot));
+    job.shot = null;
+    if (job.results.length > job.runs) {
+      const row = finishRow(job);
+      suiteCache.set(job.key, row);
+      return row;
+    }
+  }
+  return null;
+}
+
+const always = (): boolean => true;
+
+function suiteRow(id: string, runsOverride?: unknown): SuiteRow {
+  return advanceRow(rowJob(presetSpec(id), runsOverride), always) as SuiteRow;
+}
+
+/** Every preset's row, computed slice by slice; rows already in the cache are reused. */
+interface SuiteJob {
+  readonly runsOverride: unknown;
+  rows: SuiteRow[];
+  current: RowJob | null;
+  shotsTotal: number;
+  done: boolean;
+}
+
+function suiteJob(runsOverride?: unknown): SuiteJob {
+  const shotsTotal = PRESETS.reduce((n, p) => n + rowJob(p, runsOverride).runs + 1, 0);
+  return { runsOverride, rows: [], current: null, shotsTotal, done: false };
+}
+
+function advanceSuite(job: SuiteJob, hasTime: () => boolean): boolean {
+  while (!job.done && hasTime()) {
+    if (!job.current) job.current = rowJob(PRESETS[job.rows.length], job.runsOverride);
+    const row = advanceRow(job.current, hasTime);
+    if (!row) break;
+    job.rows.push(row);
+    job.current = null;
+    job.done = job.rows.length === PRESETS.length;
+  }
+  return job.done;
+}
+
+/** Synchronous suite for headless use. */
+function suite(runsOverride?: unknown): SuiteRow[] {
+  const job = suiteJob(runsOverride);
+  advanceSuite(job, always);
+  return job.rows;
 }
 
 // ============================================================================
@@ -1126,11 +1304,11 @@ interface ParamRow {
 }
 
 const PARAM_ROWS: ReadonlyArray<ParamRow> = [
-  { key: 'speed', label: 'Speed', step: 0.1, min: 3, max: 11 },
-  { key: 'aim', label: 'Aim', step: 0.0005, min: -0.06, max: 0.06 },
-  { key: 'startX', label: 'Start', step: TUNING.lane.boardWidth, min: -0.5, max: 0.5 },
-  { key: 'spin', label: 'Spin', step: 0.25, min: -8, max: 8 },
-  { key: 'massKg', label: 'Mass', step: LB, min: TUNING.ball.minMassKg, max: TUNING.ball.maxMassKg },
+  { key: 'speed', label: 'Speed', step: 0.1, ...TUNING.limits.speed },
+  { key: 'aim', label: 'Aim', step: 0.0005, ...TUNING.limits.aim },
+  { key: 'startX', label: 'Start', step: TUNING.lane.boardWidth, ...TUNING.limits.startX },
+  { key: 'spin', label: 'Spin', step: 0.25, ...TUNING.limits.spin },
+  { key: 'massKg', label: 'Mass', step: LB, ...TUNING.limits.massKg },
 ];
 
 type ViewMode = 'demo' | 'manual';
@@ -1684,6 +1862,8 @@ const lanesDebug = {
   presets: PRESETS,
   preset: presetInput,
   runShot,
+  parseThrow,
+  parseRuns,
   solveAim,
   suite,
   suiteRow,

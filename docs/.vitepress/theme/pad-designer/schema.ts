@@ -1849,6 +1849,65 @@ export function parseSpecJson(raw: string): ParseSpecResult {
   return { spec: hasError ? null : spec, issues }
 }
 
+// ---- URL Hash Share State ----
+
+export const SHARE_HASH_PREFIX = 'pad='
+
+const BASE64URL_RE = /^[A-Za-z0-9_-]+$/
+
+function bytesToBase64Url(bytes: Uint8Array): string {
+  let binary = ''
+  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i])
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
+}
+
+function base64UrlToBytes(encoded: string): Uint8Array {
+  const normalized = encoded.replace(/-/g, '+').replace(/_/g, '/')
+  const padded = normalized + '='.repeat((4 - (normalized.length % 4)) % 4)
+  const binary = atob(padded)
+  const bytes = new Uint8Array(binary.length)
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i)
+  return bytes
+}
+
+// Encodes the canonical (cleaned) spec into a URL-safe `#pad=...` hash so a layout
+// can be shared as a link. Uses the same cleanSpec serialization as JSON export, so a
+// decoded hash round-trips to a byte-identical export.
+export function encodeSpecToHash(spec: DesignerSpec): string {
+  const json = JSON.stringify(cleanSpec(spec))
+  const bytes = new TextEncoder().encode(json)
+  return SHARE_HASH_PREFIX + bytesToBase64Url(bytes)
+}
+
+// Decodes a `#pad=...` hash (with or without the leading `#`) back into a spec via the
+// same parser used for JSON import. Returns validation issues instead of throwing.
+export function decodeSpecFromHash(rawHash: string): ParseSpecResult {
+  const hash = rawHash.startsWith('#') ? rawHash.slice(1) : rawHash
+  if (!hash.startsWith(SHARE_HASH_PREFIX)) {
+    return {
+      spec: null,
+      issues: [{ severity: 'error', path: 'hash', message: 'Hash is not a CouchKit pad share link.' }],
+    }
+  }
+  const encoded = hash.slice(SHARE_HASH_PREFIX.length)
+  if (encoded === '' || !BASE64URL_RE.test(encoded)) {
+    return {
+      spec: null,
+      issues: [{ severity: 'error', path: 'hash', message: 'Share link is corrupted and could not be decoded.' }],
+    }
+  }
+  let json: string
+  try {
+    json = new TextDecoder().decode(base64UrlToBytes(encoded))
+  } catch {
+    return {
+      spec: null,
+      issues: [{ severity: 'error', path: 'hash', message: 'Share link is corrupted and could not be decoded.' }],
+    }
+  }
+  return parseSpecJson(json)
+}
+
 // ---- Context-Aware Simulate TV Quick Patches ----
 
 export function buildQuickTvPatches(

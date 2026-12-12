@@ -219,6 +219,7 @@ interface PathTrack {
   exitVX: number;
   exitVY: number;
   exited: boolean;
+  exitedByStop: boolean;
   gutterY: number;
   gutterAfterContact: boolean;
 }
@@ -338,7 +339,7 @@ function makeTrack(): PathTrack {
     hookStartY: NaN, rollStartY: NaN, breakpointX: NaN, breakpointY: NaN, maxOutX: NaN,
     entryX: NaN, entryAngle: NaN, entrySpeed: NaN, entryPhase: 'ready',
     firstContactT: NaN, firstContactX: NaN, firstContactY: NaN, preVX: 0, preVY: 0,
-    exitX: NaN, exitY: NaN, exitVX: 0, exitVY: 0, exited: false,
+    exitX: NaN, exitY: NaN, exitVX: 0, exitVY: 0, exited: false, exitedByStop: false,
     gutterY: NaN, gutterAfterContact: false,
   };
 }
@@ -367,7 +368,7 @@ function createSim(seed: number = 1): SimState {
   return { seed, t: 0, steps: 0, ball: makeBall(), pins: rackPins(seed), input: null, trail: [], track: makeTrack(), done: false, timedOut: false, log: null };
 }
 
-/** The single launch boundary: missing or non-finite fields fall back, the rest clamp to TUNING.limits. */
+/** The single launch boundary: missing or NaN fields fall back, the rest (including ±Infinity) clamp to TUNING.limits. */
 function parseThrow(raw: RawThrow): ThrowInput {
   const src: RawThrow = typeof raw === 'object' && raw !== null ? raw : {};
   const out: ThrowInput = { speed: 0, aim: 0, startX: 0, spin: 0, massKg: 0 };
@@ -861,8 +862,10 @@ function recordTrack(sim: SimState, prevVX: number, prevY: number): void {
     tr.entrySpeed = Math.hypot(b.vx, b.vy);
     tr.entryPhase = b.phase;
   }
+  if (tr.exitedByStop && b.phase !== 'stopped') tr.exited = tr.exitedByStop = false;
   if (!tr.exited && !preContact && (b.phase === 'pit' || b.phase === 'gutter' || b.phase === 'stopped' || b.y > TUNING.lane.pitY - 0.05)) {
     tr.exited = true;
+    tr.exitedByStop = b.phase === 'stopped';
     tr.exitX = b.x;
     tr.exitY = b.y;
     tr.exitVX = b.vx;
@@ -1205,7 +1208,8 @@ function advanceRow(job: RowJob, hasTime: () => boolean): SuiteRow | null {
     job.shot = null;
     if (job.results.length > job.runs) {
       const row = finishRow(job);
-      suiteCache.set(job.key, row);
+      Object.freeze(row.nominal);
+      suiteCache.set(job.key, Object.freeze(row));
       return row;
     }
   }
@@ -1886,7 +1890,7 @@ function tick(nowMs: number): void {
     frameAcc -= step;
     n++;
   }
-  if (n === TUNING.sim.maxCatchUpFrames) frameAcc = 0;
+  if (frameAcc >= step) frameAcc %= step;
   advanceSuiteView();
   draw();
   requestAnimationFrame(tick);
@@ -1915,6 +1919,9 @@ const lanesDebug = {
     play: playPreset,
     demo(on: boolean): void {
       setMode(on ? 'demo' : 'manual');
+    },
+    clearSuiteCache(): void {
+      suiteCache.clear();
     },
     showSuite(runs?: number): void {
       view.suite = suiteJob(runs);

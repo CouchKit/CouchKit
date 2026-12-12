@@ -101,17 +101,31 @@
     "assert": "(function () { var v = __lanes.view.state, s = globalThis.__demoStart; return v.mode === 'demo' && v.shots >= s.shots + 2 && v.presetIndex !== s.preset && v.last !== null; })()"
   },
   {
+    "name": "wake-deflection",
+    "eval": "globalThis.__r = __lanes.runShot({speed:3,massKg:2.72,aim:-0.0095,startX:0,spin:0},1)",
+    "warmup": 0,
+    "measure": 1,
+    "assert": "!__r.timedOut && __r.ball.deflectionDeg > 100"
+  },
+  {
+    "name": "cached-rows-immutable",
+    "eval": "var r=__lanes.suiteRow('pocket',1); try{r.meanPins=1234}catch(e){}; globalThis.__m=__lanes.suite(1)[0].meanPins",
+    "warmup": 0,
+    "measure": 1,
+    "assert": "__m !== 1234"
+  },
+  {
     "name": "suite-open-progress",
-    "eval": "__lanes.view.play('pocket'); CouchKitHarness.setPadButton(0, 4, 1)",
+    "eval": "__lanes.view.play('pocket'); __lanes.view.clearSuiteCache(); __lanes.view.state.suite = null; CouchKitHarness.setPadButton(0, 4, 1)",
     "warmup": 0,
     "measure": 30,
     "budgetMax": 45,
     "snapshot": "suite-progress.png",
-    "assert": "(function () { var j = __lanes.view.state.suite; return j !== null && !j.done && j.rows.length < __lanes.presets.length; })()"
+    "assert": "(function () { var j = __lanes.view.state.suite; var shots = j ? j.rows.length + (j.current ? j.current.results.length : 0) : 0; return j !== null && !j.done && shots > 0 && j.rows.length < __lanes.presets.length; })()"
   },
   {
     "name": "suite-table",
-    "eval": "CouchKitHarness.setPadButton(0, 4, 0)",
+    "eval": "CouchKitHarness.setPadButton(0, 4, 0); __lanes.view.showSuite()",
     "warmup": 0,
     "measure": 900,
     "budgetMax": 45,

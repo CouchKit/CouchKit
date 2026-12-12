@@ -675,14 +675,15 @@ export function resolveRuntimeWidgets(
   return over ? over.widgets : target.widgets
 }
 
-// Computes effective runtime `data-cpu-id` per widget matching couchkit-phone.js resolveZones ordering.
+// Computes effective runtime `data-cpu-id` per widget matching couchkit-phone.js createInstance
+// ordering: an unnamed 'lobby' widget resolves to 'lobby' (its couchPatch target), not the zone fallback.
 export function resolveRuntimeIdMap(widgets: readonly DesignerWidget[]): Record<string, string> {
   const map: Record<string, string> = {}
   const counts: Record<PadZone, number> = { left: 0, center: 0, right: 0 }
   for (const w of widgets) {
     const z: PadZone = w.zone === 'left' || w.zone === 'right' ? w.zone : 'center'
     const idx = counts[z]++
-    const effId = w.id && w.id.trim() !== '' ? w.id.trim() : `${w.type}@${z}${idx}`
+    const effId = w.id && w.id.trim() !== '' ? w.id.trim() : (w.type === 'lobby' ? 'lobby' : `${w.type}@${z}${idx}`)
     map[effId] = w._uid
   }
   return map
@@ -693,7 +694,7 @@ export function computeRuntimeId(widgets: readonly DesignerWidget[], targetUid: 
   for (const w of widgets) {
     const z: PadZone = w.zone === 'left' || w.zone === 'right' ? w.zone : 'center'
     const idx = counts[z]++
-    const effId = w.id && w.id.trim() !== '' ? w.id.trim() : `${w.type}@${z}${idx}`
+    const effId = w.id && w.id.trim() !== '' ? w.id.trim() : (w.type === 'lobby' ? 'lobby' : `${w.type}@${z}${idx}`)
     if (w._uid === targetUid) return effId
   }
   return ''

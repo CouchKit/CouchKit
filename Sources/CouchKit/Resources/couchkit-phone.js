@@ -1977,7 +1977,9 @@
         if (global.console) console.warn('CouchPhone.mount: unknown widget type "' + type + '"');
         return null;
       }
-      var id = cfg.id != null ? String(cfg.id) : fallbackId;
+      // The lobby widget's patches always arrive as couchPatch.lobby, so an unnamed lobby
+      // defaults to the 'lobby' target instead of the zone fallback (lobby@center0, ...).
+      var id = cfg.id != null ? String(cfg.id) : (type === 'lobby' ? 'lobby' : fallbackId);
       var inst = widgetTypes[type](cfg, makeCtx(id)) || {};
       inst.id = id;
       inst.type = type;

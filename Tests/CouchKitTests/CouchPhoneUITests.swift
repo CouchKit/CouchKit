@@ -746,6 +746,19 @@ async function test(name, fn) {
     assert.strictEqual(env.sockets.length, 1, 'still one socket after all morphs');
   });
 
+  await test('lobby widget without cfg.id still receives couchPatch.lobby', () => {
+    const env = makeEnv();
+    const ui = env.CouchPhone.mount(env.doc.body, { center: { type: 'lobby', title: 'TSUMIKI' } });
+    const ws = seated(env);
+    const w = widget(ui.el, 'lobby');
+    assert.ok(w, 'unnamed lobby widget mounts under the default "lobby" id');
+    ws.recv({ t: 'm', d: { couchPatch: { lobby: { isHost: true, canStart: true, humanCount: 2, readyCount: 2 } } } });
+    const start = one(w, 'cpu-lobby-start');
+    assert.ok(!start.classList.contains('cpu-none'), 'host START visible via default id');
+    const status = one(w, 'cpu-lobby-status');
+    assert.ok(status.textContent.indexOf('2 players') === 0, 'status patched via default id: ' + status.textContent);
+  });
+
   await test('prompt widget sends trimmed text and clears', () => {
     const env = makeEnv({ width: 390, height: 844 });
     const ui = env.CouchPhone.mount(env.doc.body, { center: { type: 'prompt', id: 'p', label: 'YOUR ANSWER', maxLength: 10 } });

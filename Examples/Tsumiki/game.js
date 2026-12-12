@@ -1005,14 +1005,23 @@
   }
 
   function newCtl() {
-    return { left: false, right: false, soft: false, cw: false, ccw: false, hold: false, hard: false, tapL: false, tapR: false, kind: '' };
+    return { left: false, right: false, soft: false, cw: false, ccw: false, hold: false, hard: false, tapL: false, tapR: false, moveKind: '', rotKind: '', holdKind: '', dropKind: '' };
   }
   function ctlBits(c) {
     return (c.left ? 1 : 0) | (c.right ? 2 : 0) | (c.soft ? 4 : 0) | (c.cw ? 8 : 0) | (c.ccw ? 16 : 0) | (c.hold ? 32 : 0) | (c.hard ? 64 : 0) | (c.tapL ? 128 : 0) | (c.tapR ? 256 : 0);
   }
   function resetCtl(c) {
     c.left = c.right = c.soft = c.cw = c.ccw = c.hold = c.hard = c.tapL = c.tapR = false;
-    c.kind = '';
+    c.moveKind = c.rotKind = c.holdKind = c.dropKind = '';
+  }
+  // Credits each action a source newly set this frame to that source's controller kind (first source wins).
+  const CTL_MOVE = 1 | 2 | 128 | 256, CTL_ROT = 8 | 16, CTL_HOLD = 32, CTL_DROP = 64;
+  function tagCtl(c, before, kind) {
+    const added = ctlBits(c) & ~before;
+    if (added & CTL_MOVE && !c.moveKind) c.moveKind = kind;
+    if (added & CTL_ROT && !c.rotKind) c.rotKind = kind;
+    if (added & CTL_HOLD && !c.holdKind) c.holdKind = kind;
+    if (added & CTL_DROP && !c.dropKind) c.dropKind = kind;
   }
 
   // ---------- State ----------
@@ -1398,9 +1407,9 @@
   // IRS / IHS: rotate or hold pressed while no piece was in play (line clear, countdown) fires on spawn.
   function bufferInput(p, c) {
     if (p.cpu || p.classic) return;
-    if (c.hold) { p.ihs = true; p.ihsKind = c.kind; }
-    if (c.cw) { p.irs = 1; p.irsKind = c.kind; }
-    if (c.ccw) { p.irs = -1; p.irsKind = c.kind; }
+    if (c.hold) { p.ihs = true; p.ihsKind = c.holdKind; }
+    if (c.cw) { p.irs = 1; p.irsKind = c.rotKind; }
+    if (c.ccw) { p.irs = -1; p.irsKind = c.rotKind; }
   }
   function applyBufferedInput(p) {
     if (p.ihs) { p.ihs = false; if (doHold(p)) noteHint(p, 'hold', p.ihsKind); }
@@ -1429,7 +1438,7 @@
     p.lastRot = false;
     lockReset(p, wasGrounded);
     if (clock - p.moveSfxAt > 40) { p.moveSfxAt = clock; if (!p.cpu) sfx.move(p); }
-    if (!p.cpu) noteHint(p, 'move', p.ctl.kind);
+    if (!p.cpu) noteHint(p, 'move', p.ctl.moveKind);
     return true;
   }
 
@@ -1648,7 +1657,7 @@
       const lv = p.startLevel + Math.floor(p.lines / 10);
       if (lv > p.level) {
         p.level = lv;
-        addCallout(p, 'Level ' + lv, '', 6, 26);
+        addCallout(p, 'Level ' + lv, '', levelCalloutRow(rows[rows.length - 1], 6), 26);
         rippleStrings(2.2, GOLD, 320, 16);
         sfx.levelUp(p);
       }
@@ -1939,9 +1948,10 @@
     p.score += pts;
     if (cnt === 4) { p.stats.quads++; n.quadLines += 4; }
     p.callouts.length = 0;
-    if (CLEAR_NAMES[cnt]) addCallout(p, CLEAR_NAMES[cnt], '+' + pts, rows[rows.length - 1], cnt === 4 ? 46 : cnt === 1 ? 26 : 30);
+    const clearRow = rows[rows.length - 1];
+    if (CLEAR_NAMES[cnt]) addCallout(p, CLEAR_NAMES[cnt], '+' + pts, clearRow, cnt === 4 ? 46 : cnt === 1 ? 26 : 30);
     if (leveled) {
-      addCallout(p, p.level >= CLASSIC_KILLSCREEN ? 'KILLSCREEN' : 'LEVEL ' + p.level, '', 8, 26, p.level >= CLASSIC_KILLSCREEN ? CORAL : null);
+      addCallout(p, p.level >= CLASSIC_KILLSCREEN ? 'KILLSCREEN' : 'LEVEL ' + p.level, '', levelCalloutRow(clearRow, 8), 26, p.level >= CLASSIC_KILLSCREEN ? CORAL : null);
       rippleStrings(2.2, classicPal(p.level)[0], 320, 16);
       sfx.levelUp(p);
     }
@@ -2032,6 +2042,13 @@
     p.shakeDown = down;
   }
   // `row` anchors the callout to the cleared rows; `size` is the headline size before the rival's 0.75 scale.
+  // A level announcement that lands on a clear callout (heading on its row, points one row below) moves
+  // three rows above it, or below it when the clear sits too near the top.
+  function levelCalloutRow(clearRow, row) {
+    const r = clamp(clearRow, 4, 19);
+    if (row < r - 2 || row > r + 3) return row;
+    return r - 3 >= 4 ? r - 3 : r + 3;
+  }
   function addCallout(p, text, sub, row, size, color) {
     p.callouts.push({ text: text, sub: sub, row: row, size: size, color: color || null, t: 0, dur: 1300 });
     if (p.callouts.length > 3) p.callouts.shift();
@@ -2289,12 +2306,12 @@
     if (!p.active) return;
     if (p.cpu) cpuThink(p, dt);
     const c = p.ctl;
-    if (c.hold && doHold(p)) noteHint(p, 'hold', c.kind);
+    if (c.hold && doHold(p)) noteHint(p, 'hold', c.holdKind);
     if (!p.active) return;
-    if (c.cw && tryRotate(p, 1)) noteHint(p, 'rot', c.kind);
-    if (c.ccw && tryRotate(p, -1)) noteHint(p, 'rot', c.kind);
+    if (c.cw && tryRotate(p, 1)) noteHint(p, 'rot', c.rotKind);
+    if (c.ccw && tryRotate(p, -1)) noteHint(p, 'rot', c.rotKind);
     handleDAS(p, c, dt);
-    if (c.hard) { noteHint(p, 'drop', c.kind); hardDrop(p); return; }
+    if (c.hard) { noteHint(p, 'drop', c.dropKind); hardDrop(p); return; }
     applyGravity(p, c.soft, dt);
   }
 
@@ -2388,7 +2405,7 @@
       if (keyHeld.ArrowLeft || keyHeld.KeyA) kb.left = true;
       if (keyHeld.ArrowRight || keyHeld.KeyD) kb.right = true;
       if (keyHeld.ArrowDown || keyHeld.KeyS) kb.soft = true;
-      if (ctlBits(kb)) kb.kind = 'key';
+      tagCtl(kb, 0, 'key');
     }
 
     const pads = typeof navigator !== 'undefined' && navigator.getGamepads ? navigator.getGamepads() : [];
@@ -2397,8 +2414,9 @@
     for (let i = 0; i < pads.length; i++) {
       const gp = pads[i];
       if (!gp || !gp.connected) continue;
-      // The macOS preview mirrors its keyboard as a virtual local pad; the key events above already drive play.
-      if (!gp.remote && gp.id === VIRTUAL_KEYBOARD_PAD) continue;
+      // The macOS preview mirrors its keyboard as a virtual local pad. It still drives menus (Space, Z and X
+      // select or back out there, as on any pad), but the key events above already drive play and attribution.
+      const mirror = !gp.remote && gp.id === VIRTUAL_KEYBOARD_PAD;
       const id = gp.index;
       const prev = padPrev[id] || (padPrev[id] = new Array(17).fill(false));
       const st = padStateFor(id);
@@ -2430,19 +2448,20 @@
         const ny = ay < -0.6 ? -1 : ay > 0.6 ? 1 : 0;
         if (lobbyNav && nx !== st.navX && nx !== 0) { if (nx < 0) nav.left = true; else nav.right = true; }
         if (lobbyNav && ny !== st.navY && ny !== 0) { if (ny < 0) nav.up = true; else nav.down = true; }
-        if ((nx !== st.navX && nx !== 0) || (ny !== st.navY && ny !== 0)) inputKind = kind;
         st.navX = nx;
         st.navY = ny;
-        const mag = Math.abs(ax);
+        const mag = Math.abs(ax), hWas = st.h, softWas = st.soft;
         if (st.h !== 0 && (mag < STICK.hOff || Math.sign(ax) !== st.h)) st.h = 0;
         if (st.h === 0 && mag > STICK.hOn) st.h = ax < 0 ? -1 : 1;
         st.soft = st.soft ? ay > STICK.softOff : ay > STICK.softOn;
+        // Attribution follows the same engage thresholds as stick movement and soft drop.
+        if (!mirror && ((st.h !== 0 && st.h !== hWas) || (st.soft && !softWas))) inputKind = kind;
       } else {
         st.h = 0;
         st.soft = false;
       }
 
-      const p = inMatch ? playerForPad(gp) : null;
+      const p = inMatch && !mirror ? playerForPad(gp) : null;
       if (p) {
         const c = p.ctl, bitsBefore = ctlBits(c);
         if (micro) {
@@ -2472,19 +2491,19 @@
           const inCone = ay < STICK.hardY && Math.abs(ax) < STICK.hardX;
           if (st.armed && inCone) {
             st.armed = false;
-            if (!slideLocked) c.hard = true;
+            if (!slideLocked) { c.hard = true; inputKind = kind; }
           } else if (!st.armed && ay > STICK.rearmY) st.armed = true;
           if (anyEdge(edge, PAD_CW)) c.cw = true;
           if (anyEdge(edge, PAD_CCW)) c.ccw = true;
           if (anyEdge(edge, PAD_HOLD)) c.hold = true;
         }
-        if (ctlBits(c) !== bitsBefore) c.kind = kind;
+        tagCtl(c, bitsBefore, kind);
       }
       for (let k = 0; k < 17; k++) {
         if (down(k) && !prev[k]) {
           anyButtonEdge = true;
           if (!phone) lastInputSiri = micro;
-          inputKind = kind;
+          if (!mirror) inputKind = kind;
         }
         prev[k] = down(k);
       }
@@ -4216,6 +4235,7 @@
         const n = p.classicState;
         return { state: n.state, t: n.t, das: n.das, fall: n.fall, soft: n.soft, frames: n.frames, lastAre: n.lastAre, drought: n.drought, quadLines: n.quadLines };
       },
+      setLines: function (n) { if (players[0]) players[0].lines = n; },
       setLevel: function (lv) {
         const p = players[0];
         if (!p) return;

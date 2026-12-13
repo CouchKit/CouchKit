@@ -202,125 +202,354 @@
       'textAlign', 'textBaseline',
     ];
     const IGNORED_PROPS = ['shadowBlur', 'shadowColor', 'shadowOffsetX', 'shadowOffsetY', 'filter'];
-    const DRAW_METHODS = [
-      'fillRect', 'strokeRect', 'clearRect', 'drawImage', 'fillText', 'strokeText',
-      'beginPath', 'moveTo', 'lineTo', 'closePath', 'quadraticCurveTo', 'bezierCurveTo',
-      'arcTo', 'rect', 'roundRect', 'arc', 'ellipse', 'fill', 'stroke',
-      'translate', 'scale', 'rotate', 'transform',
+    const DIRECT_DRAW_METHODS = ['fillRect', 'strokeRect', 'clearRect', 'fillText', 'strokeText'];
+    const PATH_METHODS = [
+      'moveTo', 'lineTo', 'closePath', 'quadraticCurveTo', 'bezierCurveTo',
+      'arcTo', 'rect', 'roundRect', 'arc', 'ellipse',
     ];
-    const ALL_SHADOWED = STYLE_PROPS.concat(IGNORED_PROPS, DRAW_METHODS, [
-      'save', 'restore', 'setTransform', 'resetTransform', 'setLineDash', 'getLineDash',
-      'clip', 'putImageData', 'reset',
-    ]);
+
+    const origProps = Object.create(null);
+    const origMethods = Object.create(null);
+    let scratchCtx = null;
+
+    function getScratchCtx() {
+      if (!scratchCtx && typeof document !== 'undefined' && typeof document.createElement === 'function') {
+        const sc = document.createElement('canvas');
+        sc.width = 1;
+        sc.height = 1;
+        scratchCtx = sc.getContext('2d');
+      }
+      return scratchCtx;
+    }
 
     function pushCmd(rec, fn) {
-      if (rec.cmds.length < MAX_CMDS) rec.cmds.push(fn);
+      if (rec.overflowed) return;
+      if (rec.cmds.length >= MAX_CMDS) {
+        rec.overflowed = true;
+        return;
+      }
+      rec.cmds.push(fn);
+    }
+
+    function mulMat(m, a, b, c, d, e, f) {
+      return [
+        m[0] * a + m[2] * b,
+        m[1] * a + m[3] * b,
+        m[0] * c + m[2] * d,
+        m[1] * c + m[3] * d,
+        m[0] * e + m[2] * f + m[4],
+        m[1] * e + m[3] * f + m[5],
+      ];
+    }
+
+    function toDOMMatrix(m) {
+      if (typeof DOMMatrix === 'function') {
+        return new DOMMatrix(m);
+      }
+      return { a: m[0], b: m[1], c: m[2], d: m[3], e: m[4], f: m[5], m11: m[0], m12: m[1], m21: m[2], m22: m[3], m41: m[4], m42: m[5] };
+    }
+
+    function cloneRadii(radii) {
+      if (radii === undefined) return undefined;
+      if (typeof radii === 'number') return radii;
+      if (radii !== null && typeof radii === 'object' && typeof radii[Symbol.iterator] === 'function') {
+        return Array.from(radii, (r) => (r !== null && typeof r === 'object' ? { x: +r.x, y: +(r.y !== undefined ? r.y : r.x) } : +r));
+      }
+      if (radii !== null && typeof radii === 'object') {
+        return { x: +radii.x, y: +(radii.y !== undefined ? radii.y : radii.x) };
+      }
+      return +radii;
+    }
+
+    function clonePath2D(p) {
+      if (typeof Path2D === 'function' && p instanceof Path2D) {
+        return new Path2D(p);
+      }
+      return null;
+    }
+
+    function readProp(ctx, prop) {
+      const desc = origProps[prop];
+      return desc && desc.get ? desc.get.call(ctx) : ctx[prop];
+    }
+
+    function writeProp(ctx, prop, val) {
+      const desc = origProps[prop];
+      if (desc && desc.set) desc.set.call(ctx, val);
+      else ctx[prop] = val;
+    }
+
+    // Wrap prototype property descriptors and methods ONCE so previously bound functions
+    // (e.g. `const fr = ctx.fillRect.bind(ctx)`) also capture into active recordings.
+    for (let i = 0; i < STYLE_PROPS.length; i++) {
+      const prop = STYLE_PROPS[i];
+      const desc = Object.getOwnPropertyDescriptor(proto, prop);
+      if (!desc || !desc.configurable) continue;
+      origProps[prop] = desc;
+      Object.defineProperty(proto, prop, {
+        configurable: true,
+        enumerable: desc.enumerable,
+        get() {
+          const rec = this.__ckDrawListRec;
+          if (rec) return rec.state[prop];
+          return desc.get.call(this);
+        },
+        set(v) {
+          const rec = this.__ckDrawListRec;
+          if (!rec) { desc.set.call(this, v); return; }
+          if ((prop === 'fillStyle' || prop === 'strokeStyle') && typeof v !== 'string') return;
+          if (prop === 'globalAlpha') {
+            const n = +v;
+            if (!(n >= 0 && n <= 1)) return;
+            rec.state[prop] = n;
+            pushCmd(rec, (c, rt) => { writeProp(c, 'globalAlpha', rt.baseAlpha * n); });
+            return;
+          }
+          rec.state[prop] = v;
+          pushCmd(rec, (c) => { writeProp(c, prop, v); });
+        },
+      });
+    }
+
+    for (let i = 0; i < IGNORED_PROPS.length; i++) {
+      const prop = IGNORED_PROPS[i];
+      const desc = Object.getOwnPropertyDescriptor(proto, prop);
+      if (!desc || !desc.configurable) continue;
+      origProps[prop] = desc;
+      const fallback = prop === 'filter' ? 'none' : prop === 'shadowColor' ? 'rgba(0, 0, 0, 0)' : 0;
+      Object.defineProperty(proto, prop, {
+        configurable: true,
+        enumerable: desc.enumerable,
+        get() {
+          if (this.__ckDrawListRec) return fallback;
+          return desc.get.call(this);
+        },
+        set(v) {
+          if (this.__ckDrawListRec) return;
+          desc.set.call(this, v);
+        },
+      });
+    }
+
+    function wrapMethod(name, handler) {
+      const orig = proto[name];
+      if (typeof orig !== 'function') return;
+      origMethods[name] = orig;
+      proto[name] = function (...args) {
+        const rec = this.__ckDrawListRec;
+        if (!rec) return orig.apply(this, args);
+        return handler.call(this, rec, orig, args);
+      };
+    }
+
+    for (let i = 0; i < DIRECT_DRAW_METHODS.length; i++) {
+      const name = DIRECT_DRAW_METHODS[i];
+      wrapMethod(name, (rec, orig, args) => {
+        const snap = args.slice();
+        pushCmd(rec, (c) => { orig.apply(c, snap); });
+      });
+    }
+
+    wrapMethod('drawImage', (rec, orig, args) => {
+      const snap = args.slice();
+      pushCmd(rec, (c) => {
+        const src = snap[0];
+        if (!src) return;
+        const sw = src.naturalWidth !== undefined ? src.naturalWidth : src.width;
+        const sh = src.naturalHeight !== undefined ? src.naturalHeight : src.height;
+        if (!(sw > 0 && sh > 0)) return;
+        orig.apply(c, snap);
+      });
+    });
+
+    wrapMethod('beginPath', (rec) => {
+      pushCmd(rec, (_c, rt) => {
+        if (typeof Path2D === 'function') rt.path = new Path2D();
+      });
+    });
+
+    for (let i = 0; i < PATH_METHODS.length; i++) {
+      const name = PATH_METHODS[i];
+      wrapMethod(name, (rec, _orig, args) => {
+        const snap = name === 'roundRect' && args.length >= 5
+          ? [args[0], args[1], args[2], args[3], cloneRadii(args[4])]
+          : args.slice();
+        pushCmd(rec, (_c, rt) => {
+          if (rt.path && typeof rt.path[name] === 'function') {
+            rt.path[name].apply(rt.path, snap);
+          }
+        });
+      });
+    }
+
+    wrapMethod('fill', (rec, orig, args) => {
+      const explicit = clonePath2D(args[0]);
+      const rule = explicit ? args[1] : args[0];
+      pushCmd(rec, (c, rt) => {
+        const p = explicit || rt.path;
+        if (p) {
+          if (rule !== undefined) orig.call(c, p, rule);
+          else orig.call(c, p);
+        }
+      });
+    });
+
+    wrapMethod('stroke', (rec, orig, args) => {
+      const explicit = clonePath2D(args[0]);
+      pushCmd(rec, (c, rt) => {
+        const p = explicit || rt.path;
+        if (p) orig.call(c, p);
+      });
+    });
+
+    wrapMethod('save', (rec, orig) => {
+      if (rec.overflowed) return;
+      if (rec.cmds.length >= MAX_CMDS) { rec.overflowed = true; return; }
+      rec.stack.push({
+        state: Object.assign({}, rec.state, { lineDash: rec.state.lineDash.slice() }),
+        matrix: rec.matrix.slice(),
+      });
+      pushCmd(rec, (c, rt) => { orig.call(c); rt.depth++; });
+    });
+
+    wrapMethod('restore', (rec, orig) => {
+      if (rec.overflowed) return;
+      if (rec.cmds.length >= MAX_CMDS) { rec.overflowed = true; return; }
+      if (rec.stack.length > 0) {
+        const prev = rec.stack.pop();
+        rec.state = prev.state;
+        rec.matrix = prev.matrix;
+      }
+      pushCmd(rec, (c, rt) => { if (rt.depth > 0) { orig.call(c); rt.depth--; } });
+    });
+
+    wrapMethod('translate', (rec, orig, args) => {
+      const x = +args[0], y = +args[1];
+      if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+      rec.matrix = mulMat(rec.matrix, 1, 0, 0, 1, x, y);
+      pushCmd(rec, (c) => { orig.call(c, x, y); });
+    });
+
+    wrapMethod('scale', (rec, orig, args) => {
+      const x = +args[0], y = +args[1];
+      if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+      rec.matrix = mulMat(rec.matrix, x, 0, 0, y, 0, 0);
+      pushCmd(rec, (c) => { orig.call(c, x, y); });
+    });
+
+    wrapMethod('rotate', (rec, orig, args) => {
+      const a = +args[0];
+      if (!Number.isFinite(a)) return;
+      const cs = Math.cos(a), sn = Math.sin(a);
+      rec.matrix = mulMat(rec.matrix, cs, sn, -sn, cs, 0, 0);
+      pushCmd(rec, (c) => { orig.call(c, a); });
+    });
+
+    wrapMethod('transform', (rec, orig, args) => {
+      const a = +args[0], b = +args[1], cc = +args[2], d = +args[3], e = +args[4], f = +args[5];
+      if (!Number.isFinite(a) || !Number.isFinite(b) || !Number.isFinite(cc) ||
+          !Number.isFinite(d) || !Number.isFinite(e) || !Number.isFinite(f)) return;
+      rec.matrix = mulMat(rec.matrix, a, b, cc, d, e, f);
+      pushCmd(rec, (c) => { orig.call(c, a, b, cc, d, e, f); });
+    });
+
+    wrapMethod('setTransform', (rec, orig, args) => {
+      let a = 1, b = 0, cc = 0, d = 1, e = 0, f = 0;
+      if (args.length === 1 && args[0] && typeof args[0] === 'object') {
+        const m = args[0];
+        a = m.a !== undefined ? +m.a : (m.m11 !== undefined ? +m.m11 : 1);
+        b = m.b !== undefined ? +m.b : (m.m12 !== undefined ? +m.m12 : 0);
+        cc = m.c !== undefined ? +m.c : (m.m21 !== undefined ? +m.m21 : 0);
+        d = m.d !== undefined ? +m.d : (m.m22 !== undefined ? +m.m22 : 1);
+        e = m.e !== undefined ? +m.e : (m.m41 !== undefined ? +m.m41 : 0);
+        f = m.f !== undefined ? +m.f : (m.m42 !== undefined ? +m.m42 : 0);
+      } else if (args.length >= 6) {
+        a = +args[0]; b = +args[1]; cc = +args[2]; d = +args[3]; e = +args[4]; f = +args[5];
+      }
+      if (!Number.isFinite(a) || !Number.isFinite(b) || !Number.isFinite(cc) ||
+          !Number.isFinite(d) || !Number.isFinite(e) || !Number.isFinite(f)) return;
+      rec.matrix = [a, b, cc, d, e, f];
+      const origTransform = origMethods.transform || proto.transform;
+      pushCmd(rec, (c, rt) => {
+        orig.call(c, rt.baseTransform);
+        origTransform.call(c, a, b, cc, d, e, f);
+      });
+    });
+
+    wrapMethod('resetTransform', (rec) => {
+      rec.matrix = [1, 0, 0, 1, 0, 0];
+      const origSet = origMethods.setTransform || proto.setTransform;
+      pushCmd(rec, (c, rt) => { origSet.call(c, rt.baseTransform); });
+    });
+
+    wrapMethod('getTransform', (rec) => toDOMMatrix(rec.matrix));
+
+    wrapMethod('measureText', (rec, orig, args) => {
+      const sc = getScratchCtx();
+      if (sc) {
+        writeProp(sc, 'font', rec.state.font);
+        if ('letterSpacing' in rec.state && origProps.letterSpacing) writeProp(sc, 'letterSpacing', rec.state.letterSpacing);
+        if ('fontVariantNumeric' in rec.state && origProps.fontVariantNumeric) writeProp(sc, 'fontVariantNumeric', rec.state.fontVariantNumeric);
+        return orig.apply(sc, args);
+      }
+      return orig.apply(this, args);
+    });
+
+    wrapMethod('setLineDash', (rec, orig, args) => {
+      const copy = Array.from(args[0] || [], Number);
+      rec.state.lineDash = copy;
+      pushCmd(rec, (c) => { orig.call(c, copy); });
+    });
+
+    wrapMethod('getLineDash', (rec) => rec.state.lineDash.slice());
+    wrapMethod('clip', () => {});
+    wrapMethod('putImageData', () => {});
+    wrapMethod('reset', () => {});
+    wrapMethod('isPointInPath', () => false);
+    wrapMethod('isPointInStroke', () => false);
+
+    // Abort active draw-list recording whenever the underlying HTMLCanvasElement resizes.
+    if (typeof HTMLCanvasElement !== 'undefined') {
+      const cProto = HTMLCanvasElement.prototype;
+      for (const axis of ['width', 'height']) {
+        const desc = Object.getOwnPropertyDescriptor(cProto, axis);
+        if (!desc || !desc.configurable || !desc.set) continue;
+        Object.defineProperty(cProto, axis, {
+          configurable: true,
+          enumerable: desc.enumerable,
+          get: desc.get,
+          set(v) {
+            if (this.__ck2dCtx && this.__ck2dCtx.__ckDrawListRec) {
+              delete this.__ck2dCtx.__ckDrawListRec;
+            }
+            desc.set.call(this, v);
+          },
+        });
+      }
     }
 
     proto.beginDrawList = function beginDrawList() {
       if (this.__ckDrawListRec) {
         throw new Error('beginDrawList: already recording on this context');
       }
-      const state = { lineDash: typeof this.getLineDash === 'function' ? this.getLineDash() : [] };
+      if (this.canvas) this.canvas.__ck2dCtx = this;
+      const origGetDash = origMethods.getLineDash;
+      const state = { lineDash: typeof origGetDash === 'function' ? origGetDash.call(this) : [] };
       for (let i = 0; i < STYLE_PROPS.length; i++) {
         const k = STYLE_PROPS[i];
-        state[k] = typeof this[k] === 'object' && this[k] !== null ? '#000000' : this[k];
+        const cur = readProp(this, k);
+        state[k] = typeof cur === 'object' && cur !== null ? '#000000' : cur;
       }
-      const rec = { cmds: [], state, stack: [] };
-      this.__ckDrawListRec = rec;
-
-      for (let i = 0; i < STYLE_PROPS.length; i++) {
-        const prop = STYLE_PROPS[i];
-        Object.defineProperty(this, prop, {
-          configurable: true,
-          get() { return rec.state[prop]; },
-          set(v) {
-            if ((prop === 'fillStyle' || prop === 'strokeStyle') && typeof v !== 'string') return;
-            rec.state[prop] = v;
-            pushCmd(rec, (c, rt) => {
-              if (prop === 'globalAlpha') {
-                const n = +v;
-                if (n >= 0 && n <= 1) c.globalAlpha = rt.baseAlpha * n;
-              } else {
-                c[prop] = v;
-              }
-            });
-          },
-        });
-      }
-      for (let i = 0; i < IGNORED_PROPS.length; i++) {
-        const prop = IGNORED_PROPS[i];
-        const fallback = prop === 'filter' ? 'none' : prop === 'shadowColor' ? 'rgba(0, 0, 0, 0)' : 0;
-        Object.defineProperty(this, prop, {
-          configurable: true,
-          get() { return fallback; },
-          set() {},
-        });
-      }
-      for (let i = 0; i < DRAW_METHODS.length; i++) {
-        const name = DRAW_METHODS[i];
-        Object.defineProperty(this, name, {
-          configurable: true,
-          value(...args) { pushCmd(rec, (c) => { proto[name].apply(c, args); }); },
-        });
-      }
-      Object.defineProperty(this, 'save', {
-        configurable: true,
-        value() {
-          rec.stack.push(Object.assign({}, rec.state, { lineDash: rec.state.lineDash.slice() }));
-          pushCmd(rec, (c, rt) => { c.save(); rt.depth++; });
-        },
-      });
-      Object.defineProperty(this, 'restore', {
-        configurable: true,
-        value() {
-          if (rec.stack.length > 0) rec.state = rec.stack.pop();
-          pushCmd(rec, (c, rt) => { if (rt.depth > 0) { c.restore(); rt.depth--; } });
-        },
-      });
-      Object.defineProperty(this, 'setTransform', {
-        configurable: true,
-        value(...args) {
-          pushCmd(rec, (c, rt) => {
-            c.setTransform(rt.baseTransform);
-            if (args.length === 1 && args[0] && typeof args[0] === 'object') {
-              const m = args[0];
-              c.transform(m.a ?? 1, m.b ?? 0, m.c ?? 0, m.d ?? 1, m.e ?? 0, m.f ?? 0);
-            } else if (args.length >= 6) {
-              c.transform(args[0], args[1], args[2], args[3], args[4], args[5]);
-            }
-          });
-        },
-      });
-      Object.defineProperty(this, 'resetTransform', {
-        configurable: true,
-        value() { pushCmd(rec, (c, rt) => { c.setTransform(rt.baseTransform); }); },
-      });
-      Object.defineProperty(this, 'setLineDash', {
-        configurable: true,
-        value(segs) {
-          const copy = Array.from(segs || [], Number);
-          rec.state.lineDash = copy;
-          pushCmd(rec, (c) => { c.setLineDash(copy); });
-        },
-      });
-      Object.defineProperty(this, 'getLineDash', {
-        configurable: true,
-        value() { return rec.state.lineDash.slice(); },
-      });
-      Object.defineProperty(this, 'clip', { configurable: true, value() {} });
-      Object.defineProperty(this, 'putImageData', { configurable: true, value() {} });
-      Object.defineProperty(this, 'reset', { configurable: true, value() {} });
+      const origGetT = origMethods.getTransform;
+      const m = typeof origGetT === 'function' ? origGetT.call(this) : null;
+      const matrix = m ? [m.a, m.b, m.c, m.d, m.e, m.f] : [1, 0, 0, 1, 0, 0];
+      this.__ckDrawListRec = { cmds: [], state, matrix, stack: [], overflowed: false };
     };
 
     proto.endDrawList = function endDrawList() {
       const rec = this.__ckDrawListRec;
       if (!rec) return null;
-      try {
-        for (let i = 0; i < ALL_SHADOWED.length; i++) delete this[ALL_SHADOWED[i]];
-      } finally {
-        delete this.__ckDrawListRec;
-      }
+      delete this.__ckDrawListRec;
       if (rec.cmds.length === 0 || liveLists >= MAX_LISTS) return null;
       liveLists++;
       return new BrowserCouchDrawList(rec.cmds);
@@ -334,22 +563,32 @@
       const ox = dx === undefined ? 0 : +dx;
       const oy = dy === undefined ? 0 : +dy;
       if (!Number.isFinite(ox) || !Number.isFinite(oy)) return;
-      this.save();
-      const rt = { depth: 0, baseAlpha: this.globalAlpha, baseTransform: null };
+      const origSave = origMethods.save || proto.save;
+      const origRestore = origMethods.restore || proto.restore;
+      const origTranslate = origMethods.translate || proto.translate;
+      const origGetTransform = origMethods.getTransform || proto.getTransform;
+      origSave.call(this);
+      const rt = {
+        depth: 0,
+        baseAlpha: readProp(this, 'globalAlpha'),
+        baseTransform: null,
+        path: typeof Path2D === 'function' ? new Path2D() : null,
+      };
       try {
-        this.beginPath();
-        this.shadowBlur = 0;
-        this.shadowColor = 'rgba(0, 0, 0, 0)';
-        this.shadowOffsetX = 0;
-        this.shadowOffsetY = 0;
-        this.filter = 'none';
-        if (ox !== 0 || oy !== 0) this.translate(ox, oy);
-        rt.baseTransform = this.getTransform();
+        if (typeof readProp(this, 'fillStyle') !== 'string') writeProp(this, 'fillStyle', '#000000');
+        if (typeof readProp(this, 'strokeStyle') !== 'string') writeProp(this, 'strokeStyle', '#000000');
+        writeProp(this, 'shadowBlur', 0);
+        writeProp(this, 'shadowColor', 'rgba(0, 0, 0, 0)');
+        writeProp(this, 'shadowOffsetX', 0);
+        writeProp(this, 'shadowOffsetY', 0);
+        writeProp(this, 'filter', 'none');
+        if (ox !== 0 || oy !== 0) origTranslate.call(this, ox, oy);
+        rt.baseTransform = origGetTransform.call(this);
         const cmds = list._cmds;
         for (let i = 0; i < cmds.length; i++) cmds[i](this, rt);
       } finally {
-        while (rt.depth > 0) { this.restore(); rt.depth--; }
-        this.restore();
+        while (rt.depth > 0) { origRestore.call(this); rt.depth--; }
+        origRestore.call(this);
       }
     };
   }

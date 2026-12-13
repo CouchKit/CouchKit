@@ -846,14 +846,9 @@
       this._initState();
     }
 
-    // Resizing a canvas resets its context state (the native side resets its GState in resize()).
+    // Resizing a canvas resets its context state (the native side resets its GState and aborts any
+    // active draw-list recorder inside __CK_C_RESIZE).
     _resetForResize() {
-      if (this._recordingDrawList && typeof global.__CK_C_DRAW_LIST_END === 'function') {
-        const meta = global.__CK_C_DRAW_LIST_END(this._id);
-        if (meta && meta[0] > 0 && typeof global.__CK_C_DRAW_LIST_RELEASE === 'function') {
-          global.__CK_C_DRAW_LIST_RELEASE(meta[0]);
-        }
-      }
       this._recordingDrawList = false;
       this._preRecordSnap = null;
       this._preRecordStack = null;
@@ -1232,6 +1227,11 @@
         throw new Error('beginDrawList: already recording on this context');
       }
       if (typeof global.__CK_C_DRAW_LIST_BEGIN !== 'function') return;
+      if (!this._id && this.canvas && !this.canvas._isMain && typeof global.__CK_C_CREATE === 'function') {
+        const freshId = global.__CK_C_CREATE(0);
+        this.canvas._id = freshId;
+        this._id = freshId;
+      }
       const snap = {};
       this._writeStateTo(snap);
       this._preRecordSnap = snap;
@@ -1345,66 +1345,76 @@
       PQ[q] = PATH_OPS.begin; PQ[q + 1] = this._id;
     }
     moveTo(x, y) {
+      const nx = +x, ny = +y;
       const q = pqReserve(4);
-      PQ[q] = PATH_OPS.moveTo; PQ[q + 1] = this._id; PQ[q + 2] = +x; PQ[q + 3] = +y;
+      PQ[q] = PATH_OPS.moveTo; PQ[q + 1] = this._id; PQ[q + 2] = nx; PQ[q + 3] = ny;
     }
     lineTo(x, y) {
+      const nx = +x, ny = +y;
       const q = pqReserve(4);
-      PQ[q] = PATH_OPS.lineTo; PQ[q + 1] = this._id; PQ[q + 2] = +x; PQ[q + 3] = +y;
+      PQ[q] = PATH_OPS.lineTo; PQ[q + 1] = this._id; PQ[q + 2] = nx; PQ[q + 3] = ny;
     }
     closePath() {
       const q = pqReserve(2);
       PQ[q] = PATH_OPS.close; PQ[q + 1] = this._id;
     }
     quadraticCurveTo(cpx, cpy, x, y) {
+      const ncpx = +cpx, ncpy = +cpy, nx = +x, ny = +y;
       const q = pqReserve(6);
-      PQ[q] = PATH_OPS.quadTo; PQ[q + 1] = this._id; PQ[q + 2] = +cpx; PQ[q + 3] = +cpy; PQ[q + 4] = +x; PQ[q + 5] = +y;
+      PQ[q] = PATH_OPS.quadTo; PQ[q + 1] = this._id; PQ[q + 2] = ncpx; PQ[q + 3] = ncpy; PQ[q + 4] = nx; PQ[q + 5] = ny;
     }
     bezierCurveTo(cp1x, cp1y, cp2x, cp2y, x, y) {
+      const n1x = +cp1x, n1y = +cp1y, n2x = +cp2x, n2y = +cp2y, nx = +x, ny = +y;
       const q = pqReserve(8);
-      PQ[q] = PATH_OPS.bezierTo; PQ[q + 1] = this._id; PQ[q + 2] = +cp1x; PQ[q + 3] = +cp1y;
-      PQ[q + 4] = +cp2x; PQ[q + 5] = +cp2y; PQ[q + 6] = +x; PQ[q + 7] = +y;
+      PQ[q] = PATH_OPS.bezierTo; PQ[q + 1] = this._id; PQ[q + 2] = n1x; PQ[q + 3] = n1y;
+      PQ[q + 4] = n2x; PQ[q + 5] = n2y; PQ[q + 6] = nx; PQ[q + 7] = ny;
     }
     arcTo(x1, y1, x2, y2, r) {
-      if (+r < 0) throw domError('IndexSizeError', 'arcTo: negative radius');
+      const nx1 = +x1, ny1 = +y1, nx2 = +x2, ny2 = +y2, nr = +r;
+      if (nr < 0) throw domError('IndexSizeError', 'arcTo: negative radius');
       const q = pqReserve(7);
-      PQ[q] = PATH_OPS.arcTo; PQ[q + 1] = this._id; PQ[q + 2] = +x1; PQ[q + 3] = +y1;
-      PQ[q + 4] = +x2; PQ[q + 5] = +y2; PQ[q + 6] = +r;
+      PQ[q] = PATH_OPS.arcTo; PQ[q + 1] = this._id; PQ[q + 2] = nx1; PQ[q + 3] = ny1;
+      PQ[q + 4] = nx2; PQ[q + 5] = ny2; PQ[q + 6] = nr;
     }
     rect(x, y, w, h) {
+      const nx = +x, ny = +y, nw = +w, nh = +h;
       const q = pqReserve(6);
-      PQ[q] = PATH_OPS.rect; PQ[q + 1] = this._id; PQ[q + 2] = +x; PQ[q + 3] = +y; PQ[q + 4] = +w; PQ[q + 5] = +h;
+      PQ[q] = PATH_OPS.rect; PQ[q + 1] = this._id; PQ[q + 2] = nx; PQ[q + 3] = ny; PQ[q + 4] = nw; PQ[q + 5] = nh;
     }
     roundRect(x, y, w, h, radii) {
       let list = radii === undefined ? [0] : (typeof radii === 'object' && radii !== null && typeof radii[Symbol.iterator] === 'function') ? Array.from(radii) : [radii];
       if (list.length < 1 || list.length > 4) throw new RangeError('roundRect: radii must have 1 to 4 entries');
       list = list.map((r) => (r !== null && typeof r === 'object' ? +r.x : +r));
-      if (!finite(+x, +y, +w, +h, ...list)) return;
+      const nx = +x, ny = +y, nw = +w, nh = +h;
+      if (!finite(nx, ny, nw, nh, ...list)) return;
       if (list.some((r) => r < 0)) throw new RangeError('roundRect: negative radius');
       if (list.length === 1) {
         const q = pqReserve(7);
-        PQ[q] = PATH_OPS.roundRect; PQ[q + 1] = this._id; PQ[q + 2] = +x; PQ[q + 3] = +y;
-        PQ[q + 4] = +w; PQ[q + 5] = +h; PQ[q + 6] = list[0];
+        PQ[q] = PATH_OPS.roundRect; PQ[q + 1] = this._id; PQ[q + 2] = nx; PQ[q + 3] = ny;
+        PQ[q + 4] = nw; PQ[q + 5] = nh; PQ[q + 6] = list[0];
         return;
       }
       const [a, b, c, d] = list;
       // Expansion: [tl/br, tr/bl], [tl, tr/bl, br], [tl, tr, br, bl].
       const corners = list.length === 2 ? [a, b, a, b] : list.length === 3 ? [a, b, c, b] : [a, b, c, d];
       const q = pqReserve(10);
-      PQ[q] = PATH_OPS.roundRect4; PQ[q + 1] = this._id; PQ[q + 2] = +x; PQ[q + 3] = +y; PQ[q + 4] = +w; PQ[q + 5] = +h;
+      PQ[q] = PATH_OPS.roundRect4; PQ[q + 1] = this._id; PQ[q + 2] = nx; PQ[q + 3] = ny; PQ[q + 4] = nw; PQ[q + 5] = nh;
       PQ[q + 6] = corners[0]; PQ[q + 7] = corners[1]; PQ[q + 8] = corners[2]; PQ[q + 9] = corners[3];
     }
     arc(cx, cy, r, sa, ea, ccw) {
-      if (+r < 0) throw domError('IndexSizeError', 'arc: negative radius');
+      const ncx = +cx || 0, ncy = +cy || 0, nr = +r, nsa = +sa || 0, nea = +ea || 0;
+      if (nr < 0) throw domError('IndexSizeError', 'arc: negative radius');
       const q = pqReserve(8);
-      PQ[q] = PATH_OPS.arc; PQ[q + 1] = this._id; PQ[q + 2] = +cx || 0; PQ[q + 3] = +cy || 0; PQ[q + 4] = +r || 0;
-      PQ[q + 5] = +sa || 0; PQ[q + 6] = +ea || 0; PQ[q + 7] = ccw ? 1 : 0;
+      PQ[q] = PATH_OPS.arc; PQ[q + 1] = this._id; PQ[q + 2] = ncx; PQ[q + 3] = ncy; PQ[q + 4] = nr || 0;
+      PQ[q + 5] = nsa; PQ[q + 6] = nea; PQ[q + 7] = ccw ? 1 : 0;
     }
     ellipse(cx, cy, rx, ry, rot, sa, ea, ccw) {
-      if (+rx < 0 || +ry < 0) throw domError('IndexSizeError', 'ellipse: negative radius');
+      const ncx = +cx, ncy = +cy, nrx = +rx, nry = +ry;
+      const nrot = +rot || 0, nsa = +sa || 0, nea = ea === undefined ? Math.PI * 2 : +ea;
+      if (nrx < 0 || nry < 0) throw domError('IndexSizeError', 'ellipse: negative radius');
       const q = pqReserve(10);
-      PQ[q] = PATH_OPS.ellipse; PQ[q + 1] = this._id; PQ[q + 2] = +cx; PQ[q + 3] = +cy; PQ[q + 4] = +rx; PQ[q + 5] = +ry;
-      PQ[q + 6] = +rot || 0; PQ[q + 7] = +sa || 0; PQ[q + 8] = ea === undefined ? Math.PI * 2 : +ea; PQ[q + 9] = ccw ? 1 : 0;
+      PQ[q] = PATH_OPS.ellipse; PQ[q + 1] = this._id; PQ[q + 2] = ncx; PQ[q + 3] = ncy; PQ[q + 4] = nrx; PQ[q + 5] = nry;
+      PQ[q + 6] = nrot; PQ[q + 7] = nsa; PQ[q + 8] = nea; PQ[q + 9] = ccw ? 1 : 0;
     }
 
     // Runs `draw` against `path` (a Path2D) without disturbing the current path, or directly when no path is given.
@@ -1441,6 +1451,7 @@
       this._withPath(path, () => global.__CK_C_CLIP(this._id, rule));
     }
     isPointInPath(a, b, c, d) {
+      if (this._recordingDrawList) return false;
       const path = a instanceof Path2DShim ? a : null;
       const x = +(path ? b : a), y = +(path ? c : b);
       const rule = (path ? d : c) === 'evenodd' ? 1 : 0;
@@ -1449,6 +1460,7 @@
       return hit;
     }
     isPointInStroke(a, b, c) {
+      if (this._recordingDrawList) return false;
       const path = a instanceof Path2DShim ? a : null;
       const x = +(path ? b : a), y = +(path ? c : b);
       let hit = false;
@@ -1636,25 +1648,40 @@
   // ---- Canvas Element ----
   class CanvasElementShim {
     constructor(isMain) {
-      this._id = global.__CK_C_CREATE(isMain ? 1 : 0);
+      this._isMain = !!isMain;
+      this._id = global.__CK_C_CREATE(this._isMain ? 1 : 0);
       this._width = 0;
       this._height = 0;
       this._ctx = null;
       this.style = {};
     }
+    _syncResize() {
+      if (this._width > 0 && this._height > 0) {
+        if (!this._id && !this._isMain) {
+          this._id = global.__CK_C_CREATE(0);
+          if (this._ctx) this._ctx._id = this._id;
+        }
+        global.__CK_C_RESIZE(this._id, this._width, this._height);
+      } else if (this._width <= 0 && this._height <= 0) {
+        if (this._id) global.__CK_C_RESIZE(this._id, 0, 0);
+        if (!this._isMain) {
+          this._id = 0;
+          if (this._ctx) this._ctx._id = 0;
+        }
+      } else if (this._id) {
+        global.__CK_C_RESIZE(this._id, this._width, this._height);
+      }
+      if (this._ctx) this._ctx._resetForResize();
+    }
     get width() { return this._width; }
     set width(v) {
       this._width = v | 0;
-      if (this._width > 0 && this._height > 0) global.__CK_C_RESIZE(this._id, this._width, this._height);
-      else if (this._width <= 0 && this._height <= 0) global.__CK_C_RESIZE(this._id, 0, 0);
-      if (this._ctx) this._ctx._resetForResize();
+      this._syncResize();
     }
     get height() { return this._height; }
     set height(v) {
       this._height = v | 0;
-      if (this._width > 0 && this._height > 0) global.__CK_C_RESIZE(this._id, this._width, this._height);
-      else if (this._width <= 0 && this._height <= 0) global.__CK_C_RESIZE(this._id, 0, 0);
-      if (this._ctx) this._ctx._resetForResize();
+      this._syncResize();
     }
     getContext(kind) {
       if (kind !== '2d') return null;

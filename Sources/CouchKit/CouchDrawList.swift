@@ -81,6 +81,8 @@ final class CouchDrawList {
 
 final class CouchDrawListRecorder {
     private(set) var commands: [CouchDrawCommand] = []
+    private(set) var overflowed: Bool = false
+    private(set) var invalidated: Bool = false
     // Shadow GState updated during recording so read-only queries (`measureText`, `getTransform`)
     // observe recorded font/transform changes without mutating the live canvas or its GState stack.
     var state: CouchBitmapCanvas.GState
@@ -92,10 +94,26 @@ final class CouchDrawListRecorder {
         self.state = initialState
     }
 
+    func invalidate() {
+        invalidated = true
+        lastWasFont = false
+        commands.removeAll(keepingCapacity: false)
+        stateStack.removeAll(keepingCapacity: false)
+        totalPathWords = 0
+    }
+
     @inline(__always)
     private func append(_ command: CouchDrawCommand, isFont: Bool = false) {
+        guard !invalidated, !overflowed else {
+            lastWasFont = false
+            return
+        }
+        guard commands.count < CouchDrawList.maxCommandsPerList else {
+            overflowed = true
+            lastWasFont = false
+            return
+        }
         lastWasFont = isFont
-        guard commands.count < CouchDrawList.maxCommandsPerList else { return }
         commands.append(command)
     }
 
@@ -140,9 +158,13 @@ final class CouchDrawListRecorder {
     }
 
     func recordPathBatch(_ words: [Double]) {
-        guard !words.isEmpty,
-              commands.count < CouchDrawList.maxCommandsPerList,
+        guard !words.isEmpty, !invalidated, !overflowed else {
+            lastWasFont = false
+            return
+        }
+        guard commands.count < CouchDrawList.maxCommandsPerList,
               totalPathWords + words.count <= CouchDrawList.maxPathWordsPerList else {
+            overflowed = true
             lastWasFont = false
             return
         }
@@ -167,7 +189,12 @@ final class CouchDrawListRecorder {
     }
 
     func recordSave() {
+        guard !invalidated, !overflowed else {
+            lastWasFont = false
+            return
+        }
         guard commands.count < CouchDrawList.maxCommandsPerList else {
+            overflowed = true
             lastWasFont = false
             return
         }
@@ -176,7 +203,12 @@ final class CouchDrawListRecorder {
     }
 
     func recordRestore() {
+        guard !invalidated, !overflowed else {
+            lastWasFont = false
+            return
+        }
         guard commands.count < CouchDrawList.maxCommandsPerList else {
+            overflowed = true
             lastWasFont = false
             return
         }
@@ -312,6 +344,10 @@ final class CouchDrawListRecorder {
 
     func recordTabularNums(_ enabled: Bool) {
         state.tabularNums = enabled
+        guard !invalidated, !overflowed else {
+            lastWasFont = false
+            return
+        }
         // `ctx.font = ...` in the JS shim immediately follows `__CK_C_SET_FONT` with `__CK_C_SET_TABULAR_NUMS`;
         // fold that pair into the single `.font` command so one `ctx.font` assignment takes one command slot.
         if lastWasFont, let lastIdx = commands.indices.last,
@@ -704,6 +740,7 @@ extension CouchCanvasEngine {
     func endDrawList(canvasId: Int) -> CouchDrawList? {
         guard let cv = canvas(for: canvasId), let recorder = cv.recorder else { return nil }
         cv.recorder = nil
+        guard !recorder.invalidated else { return nil }
         let commands = recorder.commands
         guard !commands.isEmpty, drawLists.count < CouchDrawList.maxLiveDrawLists else { return nil }
         let listId = nextDrawListId
@@ -720,6 +757,8 @@ extension CouchCanvasEngine {
     }
 
     /// Invalidates all existing draw lists by bumping the engine generation and releasing stored lists.
+    /// Any active recorders remain attached in a discard-only invalidated state until `endDrawList()`
+    /// so in-flight JS recording blocks never leak onto live canvas pixels or state.
     public func invalidateDrawLists() {
         drawListGeneration &+= 1
         for (_, list) in drawLists {
@@ -727,7 +766,7 @@ extension CouchCanvasEngine {
         }
         drawLists.removeAll()
         for idx in canvases.indices {
-            canvases[idx]?.recorder = nil
+            canvases[idx]?.recorder?.invalidate()
         }
     }
 

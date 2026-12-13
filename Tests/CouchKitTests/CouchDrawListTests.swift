@@ -660,4 +660,332 @@ final class CouchDrawListTests: XCTestCase {
         XCTAssertTrue(dts.contains("endDrawList(): CouchDrawList | null;"))
         XCTAssertTrue(dts.contains("drawList(list: CouchDrawList, dx?: number, dy?: number): void;"))
     }
+
+    // MARK: - Adversarial Regressions (Zero-Axis Resize, Generation Alias, Path Overflow, Mid-Capture Invalidation, Browser Fallback)
+
+    func testZeroAxisResizeSynchronizesNativeStateAndInvalidatesSourceReplay() {
+        makeCanvas("dst", 40, 40)
+        js("""
+        var src = document.createElement('canvas');
+        src.width = 24; src.height = 24;
+        var sctx = src.getContext('2d');
+        sctx.fillStyle = '#ff0000';
+        sctx.fillRect(0, 0, 24, 24);
+
+        dst.beginDrawList();
+        dst.drawImage(src, 4, 4);
+        var srcList = dst.endDrawList();
+
+        // Set transform + fillStyle, start recording, then zero only width.
+        sctx.translate(3, 5);
+        sctx.fillStyle = '#ff0000';
+        sctx.beginDrawList();
+        sctx.fillRect(0, 0, 10, 10);
+        src.width = 0; // single-axis zero must sync native buffer, reset transform/style, and abort recording
+        var afterZero = sctx.endDrawList();
+        var tAfterZero = sctx.getTransform();
+        var styleAfterZero = sctx.fillStyle;
+
+        // Replaying old list must skip zero-width source.
+        dst.clearRect(0, 0, 40, 40);
+        dst.drawList(srcList);
+
+        // Reviving src with new width should still have reset transform & black fillStyle, and old srcList must NOT draw it.
+        src.width = 24;
+        var tAfterRevive = sctx.getTransform();
+        sctx.fillRect(0, 0, 24, 24); // black (reset fillStyle)
+        dst.drawList(srcList);
+        srcList.dispose();
+        """)
+        let checks = js("[afterZero === null ? 1 : 0, tAfterZero.e, tAfterZero.f, styleAfterZero === '#000000' ? 1 : 0, tAfterRevive.e, tAfterRevive.f]").toArray() as? [Int]
+        XCTAssertEqual(checks, [1, 0, 0, 1, 0, 0])
+        assertPixel(8, 8, [0, 0, 0, 0], ctx: "dst", "Zero-width and revived source must not replay stale pixels")
+    }
+
+    func testFreedCanvasRevivalAndReplacementNeverAliasOrAbortOtherRecorders() {
+        makeCanvas("dst", 40, 40)
+        js("""
+        var c1 = document.createElement('canvas');
+        c1.width = 12; c1.height = 12;
+        var g1 = c1.getContext('2d');
+        g1.fillStyle = '#00ff00';
+        g1.fillRect(0, 0, 12, 12);
+
+        dst.beginDrawList();
+        dst.drawImage(c1, 2, 2);
+        var oldList = dst.endDrawList();
+
+        // Free c1 completely and revive it with blue pixels — oldList must skip the revived generation.
+        c1.width = 0; c1.height = 0;
+        c1.width = 12; c1.height = 12;
+        g1.fillStyle = '#0000ff';
+        g1.fillRect(0, 0, 12, 12);
+        dst.clearRect(0, 0, 40, 40);
+        dst.drawList(oldList);
+        oldList.dispose();
+
+        // Free c1 again, allocate c2 (which recycles c1's old native slot), start recording on c2,
+        // then resize c1 — c1 must get a distinct id and MUST NOT abort c2's recorder or paint onto c2!
+        c1.width = 0; c1.height = 0;
+        var c2 = document.createElement('canvas');
+        c2.width = 20; c2.height = 20;
+        var g2 = c2.getContext('2d');
+        g2.beginDrawList();
+        g2.fillStyle = '#22cc88';
+        g2.fillRect(2, 2, 10, 10);
+
+        c1.width = 16; c1.height = 16;
+        g1.fillStyle = '#ff0000';
+        g1.fillRect(0, 0, 16, 16);
+
+        // c2 must still be recording (pixels untouched) and endDrawList must return its recorded list.
+        var c2List = g2.endDrawList();
+        var c2LiveBeforeReplay = Array.from(g2.getImageData(4, 4, 1, 1).data);
+        var c2Count = c2List ? c2List.commandCount : 0;
+        if (c2List) { g2.drawList(c2List); c2List.dispose(); }
+        var c2LiveAfterReplay = Array.from(g2.getImageData(4, 4, 1, 1).data);
+        var distinctIds = c1._id !== c2._id ? 1 : 0;
+        """)
+        assertPixel(6, 6, [0, 0, 0, 0], ctx: "dst", "Revived canvas must not match old drawList generation")
+        XCTAssertEqual(js("distinctIds").toInt32(), 1)
+        XCTAssertEqual(js("c2LiveBeforeReplay").toArray() as? [Int], [0, 0, 0, 0])
+        XCTAssertEqual(js("c2Count").toInt32(), 2)
+        XCTAssertEqual(js("c2LiveAfterReplay").toArray() as? [Int], [0x22, 0xCC, 0x88, 255])
+    }
+
+    func testPathWordBudgetOverflowStopsRecordingAtomicallyWithoutStaleFill() {
+        makeCanvas("g", 40, 40)
+        js("""
+        g.beginDrawList();
+        // Record one red rectangle first.
+        g.fillStyle = '#ff0000';
+        g.beginPath();
+        g.rect(4, 4, 12, 12);
+        g.fill();
+
+        // Exhaust the 65,536 path-word budget (each lineTo is 3 words: [op, x, y]).
+        g.beginPath();
+        g.moveTo(0, 0);
+        for (var i = 0; i < 22000; i++) {
+          g.lineTo(1, 1);
+        }
+        // Now attempt to draw a blue rectangle at (20, 20); because path recording overflowed,
+        // subsequent fillStyle/fill must be ignored rather than repainting the previous red rect blue!
+        g.fillStyle = '#0000ff';
+        g.beginPath();
+        g.rect(20, 20, 12, 12);
+        g.fill();
+        var list = g.endDrawList();
+        g.drawList(list);
+        if (list) list.dispose();
+        """)
+        assertPixel(8, 8, [255, 0, 0, 255], ctx: "g", "Overflowed path budget must not allow subsequent fill to repaint previous red rect blue")
+        assertPixel(24, 24, [0, 0, 0, 0], ctx: "g", "Commands after path budget overflow must be dropped atomically")
+    }
+
+    func testInvalidateDrawListsMidCaptureStaysDiscardOnlyAndReturnsNull() {
+        makeCanvas("g", 40, 40)
+        js("""
+        g.fillStyle = '#112233';
+        g.beginDrawList();
+        g.fillStyle = '#ff0000';
+        g.fillRect(0, 0, 20, 20);
+        """)
+        engine.invalidateDrawLists()
+        let result = js("""
+        (function() {
+          // Subsequent calls after mid-capture invalidation must NOT paint live or mutate outer state.
+          g.fillStyle = '#00ff00';
+          g.fillRect(20, 20, 20, 20);
+          var list = g.endDrawList();
+          var styleAfter = g.fillStyle;
+          // Hit testing during capture must also return false without leaking path commands.
+          g.beginDrawList();
+          var p = new Path2D();
+          p.rect(0, 0, 40, 40);
+          var hitDuring = g.isPointInPath(p, 5, 5) || g.isPointInStroke(p, 0, 0);
+          var emptyAfterHit = g.endDrawList();
+          return [list === null ? 1 : 0, styleAfter === '#112233' ? 1 : 0, hitDuring ? 1 : 0, emptyAfterHit === null ? 1 : 0];
+        })()
+        """).toArray() as? [Int]
+        XCTAssertEqual(result, [1, 1, 0, 1])
+        assertPixel(5, 5, [0, 0, 0, 0], ctx: "g", "Invalidated capture must not paint earlier rect")
+        assertPixel(25, 25, [0, 0, 0, 0], ctx: "g", "Invalidated capture must not paint post-invalidation rect live")
+    }
+
+    func testBrowserFallbackInWebPlayPreservesLivePathBoundMethodsResizeAbortAndSnapshots() throws {
+        // Extract the browser CouchDrawList fallback block from Examples/web-play.html and verify it in Node.
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let htmlPath = repoRoot.appendingPathComponent("Examples/web-play.html")
+        let html = try String(contentsOf: htmlPath, encoding: .utf8)
+        let startMarker = "// ---- Browser CouchDrawList fallback"
+        let endMarker = "// Keyboard modal boundaries in embedded mode"
+        guard let startRange = html.range(of: startMarker),
+              let endRange = html.range(of: endMarker),
+              startRange.lowerBound < endRange.lowerBound else {
+            XCTFail("Could not locate Browser CouchDrawList fallback block in Examples/web-play.html")
+            return
+        }
+        let fallbackJS = String(html[startRange.lowerBound..<endRange.lowerBound])
+        let fallbackJSJSON = try String(data: JSONEncoder().encode(fallbackJS), encoding: .utf8)!
+
+        let script = """
+        const vm = require('vm');
+        const ops = [];
+        class Path2D {
+          constructor(src) { this.cmds = src ? src.cmds.slice() : []; }
+          rect(x, y, w, h) { this.cmds.push(['rect', x, y, w, h]); }
+          moveTo(x, y) { this.cmds.push(['moveTo', x, y]); }
+          lineTo(x, y) { this.cmds.push(['lineTo', x, y]); }
+          closePath() { this.cmds.push(['closePath']); }
+          roundRect(x, y, w, h, r) { this.cmds.push(['roundRect', x, y, w, h, JSON.parse(JSON.stringify(r))]); }
+        }
+        class DOMMatrix {
+          constructor(init) {
+            const m = Array.isArray(init) ? init : [1, 0, 0, 1, 0, 0];
+            this.a = m[0]; this.b = m[1]; this.c = m[2]; this.d = m[3]; this.e = m[4]; this.f = m[5];
+          }
+        }
+        class HTMLCanvasElement {
+          constructor() { this._w = 100; this._h = 100; }
+          get width() { return this._w; }
+          set width(v) { this._w = v; }
+          get height() { return this._h; }
+          set height(v) { this._h = v; }
+          getContext() { return new CanvasRenderingContext2D(this); }
+        }
+        class CanvasRenderingContext2D {
+          constructor(canvas) {
+            this.canvas = canvas;
+            this._fillStyle = '#000000';
+            this._strokeStyle = '#000000';
+            this._globalAlpha = 1;
+            this._font = '16px sans-serif';
+            this._shadowBlur = 0;
+            this._shadowColor = 'rgba(0, 0, 0, 0)';
+            this._shadowOffsetX = 0;
+            this._shadowOffsetY = 0;
+            this._filter = 'none';
+            this._mat = [1, 0, 0, 1, 0, 0];
+            this._stack = [];
+            this._dash = [];
+            this.liveBeginPathCalls = 0;
+          }
+          get fillStyle() { return this._fillStyle; }
+          set fillStyle(v) { this._fillStyle = v; }
+          get strokeStyle() { return this._strokeStyle; }
+          set strokeStyle(v) { this._strokeStyle = v; }
+          get globalAlpha() { return this._globalAlpha; }
+          set globalAlpha(v) { this._globalAlpha = v; }
+          get font() { return this._font; }
+          set font(v) { this._font = v; }
+          get shadowBlur() { return this._shadowBlur; }
+          set shadowBlur(v) { this._shadowBlur = v; }
+          get shadowColor() { return this._shadowColor; }
+          set shadowColor(v) { this._shadowColor = v; }
+          get shadowOffsetX() { return this._shadowOffsetX; }
+          set shadowOffsetX(v) { this._shadowOffsetX = v; }
+          get shadowOffsetY() { return this._shadowOffsetY; }
+          set shadowOffsetY(v) { this._shadowOffsetY = v; }
+          get filter() { return this._filter; }
+          set filter(v) { this._filter = v; }
+          save() { this._stack.push({ f: this._fillStyle, a: this._globalAlpha, m: this._mat.slice(), sb: this._shadowBlur }); }
+          restore() { const s = this._stack.pop(); if (s) { this._fillStyle = s.f; this._globalAlpha = s.a; this._mat = s.m; this._shadowBlur = s.sb; } }
+          translate(x, y) { this._mat[4] += this._mat[0] * x + this._mat[2] * y; this._mat[5] += this._mat[1] * x + this._mat[3] * y; }
+          scale(x, y) { this._mat[0] *= x; this._mat[3] *= y; }
+          rotate() {}
+          transform(a, b, c, d, e, f) { this._mat = [a, b, c, d, this._mat[4] + e, this._mat[5] + f]; }
+          setTransform(m) { this._mat = [m.a, m.b, m.c, m.d, m.e, m.f]; }
+          resetTransform() { this._mat = [1, 0, 0, 1, 0, 0]; }
+          getTransform() { return new DOMMatrix(this._mat); }
+          getLineDash() { return this._dash.slice(); }
+          setLineDash(d) { this._dash = d.slice(); }
+          beginPath() { this.liveBeginPathCalls++; }
+          rect() {}
+          moveTo() {}
+          lineTo() {}
+          closePath() {}
+          roundRect() {}
+          fillRect(x, y, w, h) { ops.push(['fillRect', x, y, w, h, this._fillStyle, this._mat[4]]); }
+          fill(p, rule) { ops.push(['fill', p ? p.cmds.slice() : null, rule || 'nonzero', this._fillStyle]); }
+          stroke(p) { ops.push(['stroke', p ? p.cmds.slice() : null]); }
+          drawImage(img, x, y) { ops.push(['drawImage', img.width, img.height, x, y]); }
+          measureText(txt) { return { width: (this._font.includes('32px') ? 20 : 10) * txt.length }; }
+          isPointInPath() { return true; }
+          isPointInStroke() { return true; }
+        }
+        const sandbox = {
+          CanvasRenderingContext2D, HTMLCanvasElement, Path2D, DOMMatrix,
+          document: { createElement: () => new HTMLCanvasElement() },
+        };
+        vm.runInNewContext(\(fallbackJSJSON), sandbox);
+
+        const canvas = new HTMLCanvasElement();
+        const ctx = canvas.getContext('2d');
+        const boundFillRect = ctx.fillRect.bind(ctx);
+        const zeroImg = { width: 0, height: 10 };
+        const liveImg = { width: 16, height: 16 };
+        const p2d = new Path2D(); p2d.rect(1, 2, 3, 4);
+        const mat = { a: 1, b: 0, c: 0, d: 1, e: 7, f: 0 };
+
+        ctx.beginDrawList();
+        boundFillRect(1, 1, 5, 5); // previously bound method must record, not paint live!
+        ctx.font = '32px sans-serif';
+        const w32 = ctx.measureText('ab').width;
+        ctx.setTransform(mat);
+        const txRec = ctx.getTransform().e;
+        mat.e = 999; // mutate after recording — must NOT affect replay!
+        ctx.fillRect(2, 2, 3, 3); // must replay with tx = 10 + 7 = 17, not 1009!
+        ctx.fill(p2d);
+        p2d.rect(99, 99, 99, 99); // mutate Path2D after recording — must NOT affect replay!
+        ctx.beginPath(); ctx.rect(2, 3, 4, 5); ctx.fill();
+        ctx.drawImage(zeroImg, 0, 0);
+        ctx.drawImage(liveImg, 5, 6);
+        const hitDuring = ctx.isPointInPath(0, 0) || ctx.isPointInStroke(0, 0);
+        const list = ctx.endDrawList();
+
+        if (ops.length !== 0) throw new Error('Captured commands painted live: ' + JSON.stringify(ops));
+        if (w32 !== 40) throw new Error('measureText during capture read live font: ' + w32);
+        if (txRec !== 7) throw new Error('getTransform during capture read live matrix: ' + txRec);
+        if (hitDuring) throw new Error('isPointInPath/Stroke must return false during capture');
+
+        // Replay must NOT call live ctx.beginPath() (preserving caller's current path).
+        ctx.beginPath();
+        const beforeCalls = ctx.liveBeginPathCalls;
+        ctx.drawList(list, 10, 0);
+        if (ctx.liveBeginPathCalls !== beforeCalls) throw new Error('drawList destroyed caller live path');
+        // Check snapshotted Path2D (only 1 rect), snapshotted matrix (tx = 10 + 7 = 17), and zero-img skipped.
+        const transformedFillRect = ops.find((o) => o[0] === 'fillRect' && o[1] === 2);
+        if (!transformedFillRect || transformedFillRect[6] !== 17) throw new Error('setTransform matrix was not snapshotted: ' + JSON.stringify(transformedFillRect));
+        const fillP2d = ops.find((o) => o[0] === 'fill' && o[1] && o[1][0][1] === 1);
+        if (!fillP2d || fillP2d[1].length !== 1) throw new Error('Path2D was not cloned at record time');
+        const drawImgs = ops.filter((o) => o[0] === 'drawImage');
+        if (drawImgs.length !== 1 || drawImgs[0][1] !== 16) throw new Error('Zero-sized image was not skipped');
+
+        // Resize must abort active recording.
+        ctx.beginDrawList();
+        ctx.fillRect(0, 0, 4, 4);
+        canvas.width = 50;
+        if (ctx.endDrawList() !== null) throw new Error('Canvas resize did not abort browser recording');
+        list.dispose();
+        console.log('BROWSER_FALLBACK_OK');
+        """
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        proc.arguments = ["node", "-e", script]
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
+        try proc.run()
+        proc.waitUntilExit()
+        let stdout = String(data: outPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        let stderr = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        XCTAssertEqual(proc.terminationStatus, 0, "Browser fallback check failed:\n\(stderr)\n\(stdout)")
+        XCTAssertTrue(stdout.contains("BROWSER_FALLBACK_OK"))
+    }
 }

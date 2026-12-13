@@ -51,6 +51,7 @@ extension CouchCanvasEngine {
                 if w <= 0 && h <= 0 && id != self.mainCanvasId {
                     if let existing = self.canvas(for: id) {
                         existing.freeBuffer()
+                        _ = self.allocateCanvasGeneration(for: id)
                         self.setCanvas(nil, for: id)
                         self.freeIds.append(id)
                     }
@@ -60,9 +61,15 @@ extension CouchCanvasEngine {
                     if let fIdx = self.freeIds.firstIndex(of: id) {
                         self.freeIds.remove(at: fIdx)
                     }
-                    self.setCanvas(self.makeCanvas(id: id), for: id)
+                    let gen = self.allocateCanvasGeneration(for: id)
+                    self.setCanvas(self.makeCanvas(id: id, generation: gen), for: id)
                 }
-                self.canvas(for: id)?.resize(w: w, h: h)
+                if let cv = self.canvas(for: id) {
+                    if w <= 0 || h <= 0 {
+                        cv.generation = self.allocateCanvasGeneration(for: id)
+                    }
+                    cv.resize(w: w, h: h)
+                }
             }
         }
     }
@@ -443,6 +450,20 @@ extension CouchCanvasEngine {
             }
 
             var i = 0
+            var timingStarted: UInt64 = 0
+            func beginDirectTimingIfNeeded() {
+                if self.frameTimingEnabled && timingStarted == 0 {
+                    timingStarted = mach_absolute_time()
+                }
+            }
+            func endDirectTimingIfNeeded() {
+                if timingStarted != 0 {
+                    self.rasterTicks &+= mach_absolute_time() &- timingStarted
+                    timingStarted = 0
+                }
+            }
+            defer { endDirectTimingIfNeeded() }
+
             while i + 1 < end {
                 let op = Int(q[i])
                 let id = Int(q[i + 1])
@@ -468,6 +489,7 @@ extension CouchCanvasEngine {
                     continue
                 }
                 if cv.recorder != nil {
+                    endDirectTimingIfNeeded()
                     if recordedId != id {
                         flushRecorded()
                         recordedId = id
@@ -480,22 +502,21 @@ extension CouchCanvasEngine {
                     continue
                 }
                 flushRecorded()
-                self.measureRaster {
-                    switch op {
-                    case 1: cv.pathBegin()
-                    case 2: cv.pathMoveTo(x: q[a], y: q[a + 1])
-                    case 3: cv.pathLineTo(x: q[a], y: q[a + 1])
-                    case 4: cv.pathClose()
-                    case 5: cv.pathQuadTo(cpx: q[a], cpy: q[a + 1], x: q[a + 2], y: q[a + 3])
-                    case 6: cv.pathBezierTo(c1x: q[a], c1y: q[a + 1], c2x: q[a + 2], c2y: q[a + 3], x: q[a + 4], y: q[a + 5])
-                    case 7: cv.pathArcTo(x1: q[a], y1: q[a + 1], x2: q[a + 2], y2: q[a + 3], r: q[a + 4])
-                    case 8: cv.pathRect(x: q[a], y: q[a + 1], w: q[a + 2], h: q[a + 3])
-                    case 9: cv.pathArc(cx: q[a], cy: q[a + 1], r: q[a + 2], sa: q[a + 3], ea: q[a + 4], ccw: q[a + 5] != 0)
-                    case 10: cv.pathEllipse(cx: q[a], cy: q[a + 1], rx: q[a + 2], ry: q[a + 3], rot: q[a + 4], sa: q[a + 5], ea: q[a + 6], ccw: q[a + 7] != 0)
-                    case 11: cv.pathRoundRect(x: q[a], y: q[a + 1], w: q[a + 2], h: q[a + 3], radius: q[a + 4])
-                    case 12: cv.pathRoundRect4(x: q[a], y: q[a + 1], w: q[a + 2], h: q[a + 3], tl: q[a + 4], tr: q[a + 5], br: q[a + 6], bl: q[a + 7])
-                    default: break
-                    }
+                beginDirectTimingIfNeeded()
+                switch op {
+                case 1: cv.pathBegin()
+                case 2: cv.pathMoveTo(x: q[a], y: q[a + 1])
+                case 3: cv.pathLineTo(x: q[a], y: q[a + 1])
+                case 4: cv.pathClose()
+                case 5: cv.pathQuadTo(cpx: q[a], cpy: q[a + 1], x: q[a + 2], y: q[a + 3])
+                case 6: cv.pathBezierTo(c1x: q[a], c1y: q[a + 1], c2x: q[a + 2], c2y: q[a + 3], x: q[a + 4], y: q[a + 5])
+                case 7: cv.pathArcTo(x1: q[a], y1: q[a + 1], x2: q[a + 2], y2: q[a + 3], r: q[a + 4])
+                case 8: cv.pathRect(x: q[a], y: q[a + 1], w: q[a + 2], h: q[a + 3])
+                case 9: cv.pathArc(cx: q[a], cy: q[a + 1], r: q[a + 2], sa: q[a + 3], ea: q[a + 4], ccw: q[a + 5] != 0)
+                case 10: cv.pathEllipse(cx: q[a], cy: q[a + 1], rx: q[a + 2], ry: q[a + 3], rot: q[a + 4], sa: q[a + 5], ea: q[a + 6], ccw: q[a + 7] != 0)
+                case 11: cv.pathRoundRect(x: q[a], y: q[a + 1], w: q[a + 2], h: q[a + 3], radius: q[a + 4])
+                case 12: cv.pathRoundRect4(x: q[a], y: q[a + 1], w: q[a + 2], h: q[a + 3], tl: q[a + 4], tr: q[a + 5], br: q[a + 6], bl: q[a + 7])
+                default: break
                 }
                 i = a + argCount
             }
@@ -531,13 +552,13 @@ extension CouchCanvasEngine {
         }
 
         let isPointInPathFn: @convention(block) (Int, Double, Double, Int) -> Bool = { [weak self] id, x, y, rule in
-            guard let cv = self?.canvas(for: id), let c = cv.ctx, x.isFinite, y.isFinite, !c.isPathEmpty else { return false }
+            guard let cv = self?.canvas(for: id), cv.recorder == nil, let c = cv.ctx, x.isFinite, y.isFinite, !c.isPathEmpty else { return false }
             return c.pathContains(userPoint(cv, c, x, y), mode: rule == 1 ? .eoFill : .fill)
         }
         jsCtx.setObject(isPointInPathFn, forKeyedSubscript: "__CK_C_IS_POINT_IN_PATH" as NSString)
 
         let isPointInStrokeFn: @convention(block) (Int, Double, Double) -> Bool = { [weak self] id, x, y in
-            guard let cv = self?.canvas(for: id), let c = cv.ctx, x.isFinite, y.isFinite, !c.isPathEmpty else { return false }
+            guard let cv = self?.canvas(for: id), cv.recorder == nil, let c = cv.ctx, x.isFinite, y.isFinite, !c.isPathEmpty else { return false }
             return c.pathContains(userPoint(cv, c, x, y), mode: .stroke)
         }
         jsCtx.setObject(isPointInStrokeFn, forKeyedSubscript: "__CK_C_IS_POINT_IN_STROKE" as NSString)

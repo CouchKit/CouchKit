@@ -870,7 +870,8 @@ interface CanvasRenderingContext2D {
   /**
    * Finish capture-only recording and return an opaque `CouchDrawList` handle, or `null` when not recording,
    * when zero commands were recorded, or when the 64-live-list cap is exceeded.
-   * Commands per list are capped at `8192` (extra commands are truncated cleanly).
+   * Recording stops atomically once a list reaches `8192` commands or `65536` path words (additional commands
+   * after the first overflow are ignored so partial paths cannot corrupt replay).
    */
   endDrawList(): CouchDrawList | null;
   /**

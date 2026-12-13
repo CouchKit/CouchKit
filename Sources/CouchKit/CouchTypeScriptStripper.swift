@@ -552,6 +552,8 @@ private struct Stripper {
     let tokens: [Token]
     let filename: String?
     var idx: Int = 0
+    /// Token indices blanked as erasable TS syntax (`as T`, `: T`, `<T>`, `!`, …).
+    var blankedTokenIdx = Set<Int>()
 
     init(bytes: [UInt8], tokens: [Token], filename: String?) {
         self.bytes = bytes
@@ -585,6 +587,19 @@ private struct Stripper {
         let startByte = tokens[startIdx].start
         let endByte = tokens[endIdx - 1].end
         blankBytes(startByte, endByte)
+        blankedTokenIdx.formUnion(startIdx..<endIdx)
+    }
+
+    /// Last token before `idx` that was not blanked as erasable TS syntax.
+    ///
+    /// Postfix-operator and ASI checks must look past blanked runs: after
+    /// blanking `as const`, the raw predecessor `const` cannot end an
+    /// expression, but the blanked cast itself can — so `as const satisfies T`,
+    /// `x! as T`, and a following statement all key off this token.
+    private func lastLiveToken(before idx: Int) -> Token? {
+        var i = idx - 1
+        while i >= 0 && blankedTokenIdx.contains(i) { i -= 1 }
+        return i >= 0 ? tokens[i] : nil
     }
 
     func unsupported(_ tok: Token, feature: String, hint: String) -> CouchTypeScriptError {
@@ -1438,7 +1453,7 @@ private struct Stripper {
             let before = idx
             try handleExpressionToken(atStatementStart: &atStart)
             if idx == before { idx += 1 }
-            prevEndedExpr = tokenCanEndExpression(tokens[idx - 1])
+            prevEndedExpr = lastLiveToken(before: idx).map { tokenCanEndExpression($0) } ?? false
         }
     }
 
@@ -1519,9 +1534,11 @@ private struct Stripper {
             }
         }
 
-        // Postfix `as Type` / `satisfies Type`
+        // Postfix `as Type` / `satisfies Type` — chainable in TS:
+        // `x as const satisfies T`, `x as A as B`, `x! as T`
         if tok.kind == .ident && (tok.text == "as" || tok.text == "satisfies") && !tok.precededByNewline {
-            if idx > 0 && tokenCanEndExpression(tokens[idx - 1]) && tokens[idx - 1].text != "." && tokens[idx - 1].text != "?." {
+            if let prev = lastLiveToken(before: idx),
+               tokenCanEndExpression(prev) && prev.text != "." && prev.text != "?." {
                 let s = idx
                 idx += 1
                 skipType(stopAtComma: true, stopAtAssign: true, stopAtCloseAngle: false, stopAtArrow: true, stopAtBrace: false)
@@ -1532,11 +1549,13 @@ private struct Stripper {
         }
 
         // Postfix non-null assertion `expr!` (not `!=`, not prefix `!expr`, not on new line)
-        if tok.text == "!" && !tok.precededByNewline && idx > 0 && tokenCanEndExpression(tokens[idx - 1]) {
-            blankTokens(idx, idx + 1)
-            idx += 1
-            atStatementStart = false
-            return
+        if tok.text == "!" && !tok.precededByNewline {
+            if let prev = lastLiveToken(before: idx), tokenCanEndExpression(prev) {
+                blankTokens(idx, idx + 1)
+                idx += 1
+                atStatementStart = false
+                return
+            }
         }
 
         // Generic call / instantiation type arguments: `fn<A, B>(...)`, `new Map<string, number>()`, `tag<T>`...``

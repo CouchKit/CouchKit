@@ -185,13 +185,18 @@ private final class HarnessHost {
                         family: CouchControllerFamily.siriRemote.rawValue
                     )
                 }
+                let defaultId = "DualSense Wireless Controller"
                 return HarnessPadMeta(
-                    id: "DualSense Wireless Controller",
+                    id: defaultId,
                     index: Self.maxPads,
                     remote: false,
                     isMicroGamepad: false,
                     style: "ps",
-                    family: CouchControllerFamily.generic.rawValue
+                    family: CouchControllerFamily.classify(
+                        id: defaultId,
+                        isMicroGamepad: false,
+                        isRemote: false
+                    ).rawValue
                 )
             }
             return HarnessPadMeta(

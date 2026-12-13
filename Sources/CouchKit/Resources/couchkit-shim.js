@@ -1585,6 +1585,7 @@
 
   function classifyControllerFamily(id, isMicroGamepad, remote) {
     if (remote) return 'generic';
+    if (isMicroGamepad) return 'siri_remote';
     const s = typeof id === 'string' ? id.trim().toLowerCase() : '';
     if (
       s.indexOf('dualsense') >= 0 ||

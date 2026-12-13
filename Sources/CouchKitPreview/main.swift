@@ -231,6 +231,7 @@ final class PreviewHost {
                 onStopMusic()
             } else if !headless {
                 audioEngine.stopMusic()
+                audioEngine.stopSound()
             }
         }
         storage = staged.stagedStorage
@@ -316,8 +317,30 @@ final class PreviewHost {
             let noiseFn: @convention(block) (Double, Double, Double) -> Void = { [weak self] durMs, vol, cutoffHz in
                 performOrBuffer { self?.audioEngine.playNoise(durationMs: durMs, volume: vol, cutoffHz: cutoffHz) }
             }
-            let sampleFn: @convention(block) (String, Double) -> Void = { [weak self] name, vol in
-                performOrBuffer { self?.audioEngine.playSound(name: name, volume: vol) }
+            let sampleFn: @convention(block) (JSValue?, JSValue?, JSValue?) -> Void = { [weak self] nameVal, volVal, priVal in
+                guard let nameVal, nameVal.isString, let name = nameVal.toString() else { return }
+                let vol: Double
+                if let volVal, !volVal.isUndefined {
+                    guard volVal.isNumber else { return }
+                    vol = volVal.toDouble()
+                } else {
+                    vol = 1.0
+                }
+                let pri: Int
+                if let priVal, !priVal.isUndefined, !priVal.isNull, priVal.isNumber {
+                    pri = CouchAudioEngine.priorityFromBridge(priVal.toDouble())
+                } else {
+                    pri = 0
+                }
+                performOrBuffer { self?.audioEngine.playSound(name: name, volume: vol, priority: pri) }
+            }
+            let stopSoundFn: @convention(block) (JSValue?) -> Void = { [weak self] nameVal in
+                guard let nameVal, !nameVal.isUndefined, !nameVal.isNull else {
+                    performOrBuffer { self?.audioEngine.stopSound(name: nil) }
+                    return
+                }
+                guard nameVal.isString, let name = nameVal.toString() else { return }
+                performOrBuffer { self?.audioEngine.stopSound(name: name) }
             }
             let sfxVolFn: @convention(block) (Double) -> Void = { [weak self] vol in
                 performOrBuffer { self?.audioEngine.setSfxVolume(vol) }
@@ -377,6 +400,7 @@ final class PreviewHost {
             jsCtx.setObject(epochFn, forKeyedSubscript: "__CK_AUDIO_EPOCH" as NSString)
             jsCtx.setObject(cancelVoicesFn, forKeyedSubscript: "__CK_AUDIO_CANCEL_VOICES" as NSString)
             jsCtx.setObject(sampleFn, forKeyedSubscript: "__CK_AUDIO_SAMPLE" as NSString)
+            jsCtx.setObject(stopSoundFn, forKeyedSubscript: "__CK_AUDIO_STOP_SOUND" as NSString)
             jsCtx.setObject(sfxVolFn, forKeyedSubscript: "__CK_AUDIO_SFX_VOL" as NSString)
             jsCtx.setObject(musicPlayFn, forKeyedSubscript: "__CK_AUDIO_MUSIC_PLAY" as NSString)
             jsCtx.setObject(musicVolFn, forKeyedSubscript: "__CK_AUDIO_MUSIC_VOL" as NSString)
@@ -397,6 +421,7 @@ final class PreviewHost {
             let noopVoiceNoise: @convention(block) (Double, Double, Double, Double, Double, Double) -> Void = { _, _, _, _, _, _ in }
             let noopTime: @convention(block) () -> Double = { -1 }
             let noopEpoch: @convention(block) () -> Double = { 0 }
+            let noopSample: @convention(block) (JSValue?, JSValue?, JSValue?) -> Void = { _, _, _ in }
             let noopMusic: @convention(block) (String, Double) -> Void = { _, _ in }
             let noopDuck: @convention(block) (Double, Double) -> Void = { _, _ in }
             jsCtx.setObject(noopTone, forKeyedSubscript: "__CK_AUDIO_TONE" as NSString)
@@ -406,7 +431,8 @@ final class PreviewHost {
             jsCtx.setObject(noopTime, forKeyedSubscript: "__CK_AUDIO_TIME" as NSString)
             jsCtx.setObject(noopEpoch, forKeyedSubscript: "__CK_AUDIO_EPOCH" as NSString)
             jsCtx.setObject(noop1OptV, forKeyedSubscript: "__CK_AUDIO_CANCEL_VOICES" as NSString)
-            jsCtx.setObject(noopMusic, forKeyedSubscript: "__CK_AUDIO_SAMPLE" as NSString)
+            jsCtx.setObject(noopSample, forKeyedSubscript: "__CK_AUDIO_SAMPLE" as NSString)
+            jsCtx.setObject(noop1OptV, forKeyedSubscript: "__CK_AUDIO_STOP_SOUND" as NSString)
             jsCtx.setObject(noop1D, forKeyedSubscript: "__CK_AUDIO_SFX_VOL" as NSString)
             jsCtx.setObject(noopMusic, forKeyedSubscript: "__CK_AUDIO_MUSIC_PLAY" as NSString)
             jsCtx.setObject(noop1D, forKeyedSubscript: "__CK_AUDIO_MUSIC_VOL" as NSString)

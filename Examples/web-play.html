@@ -1700,6 +1700,7 @@
     audioEpoch() { return audioEpoch; },
     cancelVoices(bus) { cancelVoices(bus === 'music' || bus === 'sfx' ? bus : undefined); },
     playSound() {},
+    stopSound() {},
     setSfxVolume(v) {
       sfxVolume = Math.max(0, Math.min(1, +v || 0));
       applyAudioGains();

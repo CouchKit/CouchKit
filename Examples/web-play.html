@@ -805,15 +805,15 @@
   });
 
   function parseUsbIds(s) {
-    const vm = /(?:^|[\s(])vendor:\s*(?:0x)?([0-9a-f]{1,4})(?![0-9a-f])/.exec(s);
-    const pm = /(?:^|[\s(])product:\s*(?:0x)?([0-9a-f]{1,4})(?![0-9a-f])/.exec(s);
+    const vm = /(?:^|[ \t\r\n(])vendor:[ \t\r\n]*(?:0x)?([0-9a-f]{1,4})(?=$|[ \t\r\n),;-])/.exec(s);
+    const pm = /(?:^|[ \t\r\n(])product:[ \t\r\n]*(?:0x)?([0-9a-f]{1,4})(?=$|[ \t\r\n),;-])/.exec(s);
     if (vm || pm) {
       return {
         vid: vm ? parseInt(vm[1], 16) : -1,
         pid: pm ? parseInt(pm[1], 16) : -1,
       };
     }
-    const hm = /(?:^|[\s(])([0-9a-f]{3,4})-([0-9a-f]{3,4})(?:[-)\s]|$)/.exec(s);
+    const hm = /(?:^|[ \t\r\n(])([0-9a-f]{3,4})-([0-9a-f]{3,4})(?=$|[ \t\r\n)-])/.exec(s);
     if (hm) {
       return {
         vid: parseInt(hm[1], 16),
@@ -895,16 +895,16 @@
   function decorateBrowserGamepad(gp) {
     const isRemote = !!gp.remote;
     const isMicro = !!gp.isMicroGamepad;
-    const cacheKey = String(gp.id || '') + '\0' + (isRemote ? '1' : '0') + '\0' + (isMicro ? '1' : '0');
-    const explicit = (!isRemote && !isMicro && typeof gp.family === 'string' && VALID_FAMILIES[gp.family] &&
-      (gp.__ckClassifiedKey === undefined || gp.__ckClassifiedKey === cacheKey))
-      ? gp.family
-      : undefined;
+    let explicit = gp.__ckExplicitFamily;
+    if (gp.family !== gp.__ckLastAppliedFamily) {
+      explicit = (typeof gp.family === 'string' && VALID_FAMILIES[gp.family]) ? gp.family : undefined;
+    }
     const family = resolveControllerFamily(explicit, gp.id, isMicro, isRemote);
-    if (gp.family !== family || gp.__ckClassifiedKey !== cacheKey) {
+    if (gp.family !== family || gp.__ckLastAppliedFamily !== family || gp.__ckExplicitFamily !== explicit) {
       try {
         gp.family = family;
-        Object.defineProperty(gp, '__ckClassifiedKey', { value: cacheKey, configurable: true, writable: true, enumerable: false });
+        Object.defineProperty(gp, '__ckExplicitFamily', { value: explicit, configurable: true, writable: true, enumerable: false });
+        Object.defineProperty(gp, '__ckLastAppliedFamily', { value: family, configurable: true, writable: true, enumerable: false });
       } catch (_) {}
     }
     if (gp.family === family) return gp;

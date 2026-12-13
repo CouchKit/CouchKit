@@ -247,6 +247,27 @@ final class CouchControllerFamilyTests: XCTestCase {
             expected: .generic
         ),
         ClassificationVector(
+            label: "Malformed labeled Vendor hex with trailing non-hex letter must stay generic",
+            id: "Generic Pad (Vendor: 045eg Product: 028e)",
+            isMicroGamepad: false,
+            isRemote: false,
+            expected: .generic
+        ),
+        ClassificationVector(
+            label: "Malformed labeled Product hex with trailing non-hex letter falls back to Sony dualshock, not dualsense",
+            id: "Generic Pad (Vendor: 054c Product: 0ce6z)",
+            isMicroGamepad: false,
+            isRemote: false,
+            expected: .dualshock
+        ),
+        ClassificationVector(
+            label: "Newline whitespace after Vendor: matches identically across Swift and JS",
+            id: "Wireless Controller (Vendor:\n054c Product: 0ce6)",
+            isMicroGamepad: false,
+            isRemote: false,
+            expected: .dualsense
+        ),
+        ClassificationVector(
             label: "Empty id fallback",
             id: "",
             isMicroGamepad: false,
@@ -819,6 +840,41 @@ final class CouchControllerFamilyTests: XCTestCase {
         flipOut = ctx.navigator.getGamepads();
         assert.strictEqual(flipOut[1].family, 'xbox', 'reusedPad clearing flags must reclassify to xbox');
         assert.strictEqual(ctx.CouchKit.gamepadFamily(1), 'xbox');
+
+        // Explicit family on a pad whose ID cannot infer that family must survive temporary remote/micro toggles.
+        const customExplicitPad = {
+          index: 2,
+          id: 'Custom Pad',
+          connected: true,
+          mapping: 'standard',
+          remote: false,
+          isMicroGamepad: false,
+          family: 'switch',
+          axes: [0, 0, 0, 0],
+          buttons: [],
+        };
+        mockRawPads = [customExplicitPad];
+        flipOut = ctx.navigator.getGamepads();
+        assert.strictEqual(flipOut[0].family, 'switch', 'initial explicit family must be preserved');
+        assert.strictEqual(ctx.CouchKit.gamepadFamily(0), 'switch');
+
+        customExplicitPad.remote = true;
+        flipOut = ctx.navigator.getGamepads();
+        assert.strictEqual(flipOut[0].family, 'generic', 'remote=true must temporarily override explicit switch');
+
+        customExplicitPad.remote = false;
+        flipOut = ctx.navigator.getGamepads();
+        assert.strictEqual(flipOut[0].family, 'switch', 'clearing remote=false must restore explicit switch');
+        assert.strictEqual(ctx.CouchKit.gamepadFamily(0), 'switch');
+
+        customExplicitPad.isMicroGamepad = true;
+        flipOut = ctx.navigator.getGamepads();
+        assert.strictEqual(flipOut[0].family, 'siri_remote', 'isMicroGamepad=true must temporarily override explicit switch');
+
+        customExplicitPad.isMicroGamepad = false;
+        flipOut = ctx.navigator.getGamepads();
+        assert.strictEqual(flipOut[0].family, 'switch', 'clearing isMicroGamepad=false must restore explicit switch');
+        assert.strictEqual(ctx.CouchKit.gamepadFamily(0), 'switch');
 
         // 4. Verify all 7 canonical families were exercised and matched.
         const canonical = ['dualsense', 'dualshock', 'xbox', 'switch', 'siri_remote', 'keyboard', 'generic'];

@@ -588,10 +588,14 @@ interface CouchPerfMetrics {
   readonly avgTickMs: number;
   readonly maxTickMs: number;
   readonly avgPresentMs: number;
+  readonly avgRasterMs?: number;
+  readonly avgSurfaceWaitMs?: number;
   readonly hitches: number;
   readonly offscreenCount?: number;
   readonly peakOffscreenCount?: number;
   readonly totalCanvasMB?: number;
+  readonly surfaceWaitCount?: number;
+  readonly surfaceFallbackCount?: number;
 }
 ```
 

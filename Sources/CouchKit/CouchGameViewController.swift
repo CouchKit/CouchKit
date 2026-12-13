@@ -160,6 +160,8 @@ public final class CouchGameViewController: GCEventViewController {
     private var perfLastAvgTickMs = 0.0
     private var perfLastMaxTickMs = 0.0
     private var perfLastAvgPresentMs = 0.0
+    private var perfLastAvgRasterMs = 0.0
+    private var perfLastAvgSurfaceWaitMs = 0.0
     private var perfHitches = 0
     private var preferredFramesPerSecond: Int
     private var menuPressFilter = CouchTVMenuPressFilter()
@@ -173,6 +175,7 @@ public final class CouchGameViewController: GCEventViewController {
         self.remoteServer = server
         self.teardown = SessionTeardown(audioBridge: audioBridge, remoteServer: server)
         self.inputManager = CouchInputManager(maxPadSlots: server.maxSeats)
+        self.canvasEngine.frameTimingEnabled = true
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -253,15 +256,20 @@ public final class CouchGameViewController: GCEventViewController {
         let perfFn: @convention(block) () -> [String: Double] = { [weak self] in
             guard let self = self else { return [:] }
             let canvas = self.canvasEngine.metrics()
+            let timing = self.canvasEngine.frameTiming()
             return [
                 "fps": self.perfLastFps,
                 "avgTickMs": self.perfLastAvgTickMs,
                 "maxTickMs": self.perfLastMaxTickMs,
                 "avgPresentMs": self.perfLastAvgPresentMs,
+                "avgRasterMs": self.perfLastAvgRasterMs,
+                "avgSurfaceWaitMs": self.perfLastAvgSurfaceWaitMs,
                 "hitches": Double(self.perfHitches),
                 "offscreenCount": Double(canvas.offscreenCount),
                 "peakOffscreenCount": Double(canvas.peakOffscreenCount),
                 "totalCanvasMB": canvas.totalCanvasMB,
+                "surfaceWaitCount": Double(timing.surfaceWaitCount),
+                "surfaceFallbackCount": Double(timing.surfaceFallbackCount),
             ]
         }
         jsCtx.setObject(perfFn, forKeyedSubscript: "__CK_PERF" as NSString)
@@ -426,6 +434,8 @@ public final class CouchGameViewController: GCEventViewController {
     }
 
     private func startLoop() {
+        perfWindowStart = CACurrentMediaTime()
+        _ = canvasEngine.consumeFrameTimingWindow(frames: 1)
         let dl = CADisplayLink(target: DisplayLinkProxy(target: self), selector: #selector(DisplayLinkProxy.onFrame))
         dl.preferredFramesPerSecond = preferredFramesPerSecond
         dl.add(to: .main, forMode: .common)
@@ -479,10 +489,13 @@ public final class CouchGameViewController: GCEventViewController {
         }
         if perfFrames >= 30 {
             let elapsed = max(0.001, t2 - perfWindowStart)
+            let windowTiming = canvasEngine.consumeFrameTimingWindow(frames: perfFrames)
             perfLastFps = Double(perfFrames) / elapsed
             perfLastAvgTickMs = perfTickSumMs / Double(perfFrames)
             perfLastMaxTickMs = perfTickMaxMs
             perfLastAvgPresentMs = perfPresentSumMs / Double(perfFrames)
+            perfLastAvgRasterMs = windowTiming.avgRasterMs
+            perfLastAvgSurfaceWaitMs = windowTiming.avgSurfaceWaitMs
             perfFrames = 0
             perfWindowStart = t2
             perfTickSumMs = 0.0

@@ -23,6 +23,20 @@ public struct CanvasMetrics: Equatable, Sendable {
     }
 }
 
+enum CouchMachClock {
+    static let ticksToMsFactor: Double = {
+        var info = mach_timebase_info_data_t()
+        mach_timebase_info(&info)
+        let denom = max(1, UInt64(info.denom))
+        return Double(info.numer) / (Double(denom) * 1_000_000.0)
+    }()
+
+    @inline(__always)
+    static func ticksToMs(_ ticks: UInt64) -> Double {
+        return Double(ticks) * ticksToMsFactor
+    }
+}
+
 // Conservative record of which 32x32 pixel tiles of a buffer may hold non-zero pixels. Pixels outside marked
 // tiles are guaranteed zero, so a full-canvas clearRect only has to zero the marked tiles. A HUD that clears and
 // redraws a few panels each frame then touches a fraction of the buffer instead of all of it.
@@ -424,6 +438,15 @@ final class CouchBitmapCanvas {
     // Visibility is internal (not private) so the filter extension in CouchCanvasFilter.swift can reach them.
     var filterScratch: CGContext?
     var filterOutput: PixelBufferBox?
+    private(set) var surfaceWaitTicks: UInt64 = 0
+    private(set) var surfaceWaitCount: Int = 0
+    private(set) var surfaceFallbackCount: Int = 0
+
+    func resetSurfaceTelemetry() {
+        surfaceWaitTicks = 0
+        surfaceWaitCount = 0
+        surfaceFallbackCount = 0
+    }
 
     static let colorSpace = CGColorSpaceCreateDeviceRGB()
     static let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue)
@@ -547,12 +570,15 @@ final class CouchBitmapCanvas {
     }
 
     @inline(__always)
-    func ensureBackSynced() {
+    func ensureBackSynced(trackSurfaceLock: Bool = false) {
         guard needsSyncFromFront, slots.count >= 2,
               presentedSlot < slots.count, activeSlot < slots.count else { return }
         let front = slots[presentedSlot].box
         let back = slots[activeSlot].box
+        let timeLock = trackSurfaceLock && prefersIOSurface && front.surface != nil
+        let tLock0 = timeLock ? mach_absolute_time() : 0
         let locked = front.lockForCPURead()
+        if timeLock { surfaceWaitTicks &+= mach_absolute_time() &- tLock0 }
         if let pending = back.syncPending, pending.width == width, pending.height == height, !pending.isFull {
             let w = width
             if CouchHUDDiagnostics.enabled { CouchHUDDiagnostics.noteSync(bytes: pending.tilePixels * 4, full: nil) }
@@ -571,7 +597,11 @@ final class CouchBitmapCanvas {
             }
             memcpy(back.bytes, front.bytes, back.byteCount)
         }
-        if locked { front.unlockCPURead() }
+        if locked {
+            let tUnlock0 = timeLock ? mach_absolute_time() : 0
+            front.unlockCPURead()
+            if timeLock { surfaceWaitTicks &+= mach_absolute_time() &- tUnlock0 }
+        }
         back.tiles = front.tiles
         back.syncPending = CanvasTileMask(width: width, height: height)
         needsSyncFromFront = false
@@ -970,10 +1000,21 @@ final class CouchBitmapCanvas {
     // pooled slots are still held externally so published CGImages are strictly immutable.
     // IOSurface-backed slots must additionally be released by the compositor (IOSurfaceIsInUse == false).
     private func selectWritableBackSlot(excluding frontIdx: Int) -> Int? {
+        var skippedCompositorHeld = false
         for idx in 0..<slots.count where idx != frontIdx {
-            if isKnownUniquelyReferenced(&slots[idx].box) && !slots[idx].box.isInUseByCompositor {
+            if slots[idx].box.isInUseByCompositor {
+                skippedCompositorHeld = true
+                continue
+            }
+            if isKnownUniquelyReferenced(&slots[idx].box) {
+                if skippedCompositorHeld {
+                    surfaceWaitCount += 1
+                }
                 return idx
             }
+        }
+        if skippedCompositorHeld {
+            surfaceWaitCount += 1
         }
         guard let fresh = Self.makeSlot(width: width, height: height, useIOSurface: prefersIOSurface) else { return nil }
         if slots.count < 4 {
@@ -993,6 +1034,13 @@ final class CouchBitmapCanvas {
     // the active buffer, which drawing keeps writing.
     @discardableResult
     private func swapToBackSlot(publishing frontIdx: Int) -> Bool {
+        let trackSurfaceWait = prefersIOSurface && usesIOSurface
+        let t0 = trackSurfaceWait ? mach_absolute_time() : 0
+        defer {
+            if trackSurfaceWait {
+                surfaceWaitTicks &+= mach_absolute_time() &- t0
+            }
+        }
         if frontIdx == activeSlot { ensureBackSynced() }  // never publish a buffer still waiting on its sync
         guard let nextIdx = selectWritableBackSlot(excluding: frontIdx) else { return false }
         let frontBox = slots[frontIdx].box
@@ -1018,11 +1066,17 @@ final class CouchBitmapCanvas {
     // Zero-copy immutable multi-buffered presentation for main display canvas.
     // Returns nil when nothing changed since the previous presentation.
     func presentImage() -> CGImage? {
+        return presentImageImpl(countFallback: prefersIOSurface && doubleBuffered)
+    }
+
+    private func presentImageImpl(countFallback: Bool) -> CGImage? {
         guard width > 0, height > 0, let c = ctx else { return nil }
         if !dirty && !layerStale { return nil }
         if doubleBuffered && slots.count >= 2 && canSwapSafely(c) {
             let frontIdx = activeSlot
             guard let img = makeZeroCopyImage(for: slots[frontIdx]) else {
+                if countFallback { surfaceFallbackCount += 1 }
+                ensureBackSynced(trackSurfaceLock: true)
                 let img = snapshotImage()
                 if img != nil { layerStale = false }
                 return img
@@ -1037,7 +1091,8 @@ final class CouchBitmapCanvas {
                 return img
             }
         }
-        ensureBackSynced()
+        if countFallback { surfaceFallbackCount += 1 }
+        ensureBackSynced(trackSurfaceLock: true)
         let img = snapshotImage()
         presentedSlot = activeSlot
         presentedImage = img
@@ -1082,6 +1137,9 @@ final class CouchBitmapCanvas {
         if preferSurface, doubleBuffered, let viaSurface = withSurfaceFrame(c, body) {
             consumed = viaSurface
         } else {
+            if preferSurface, prefersIOSurface, doubleBuffered {
+                surfaceFallbackCount += 1
+            }
             consumed = withUploadFrame(body)
         }
         overlayFrameCounted = !consumed  // a refused overlay falls back to the layer within this frame
@@ -1120,7 +1178,7 @@ final class CouchBitmapCanvas {
 
     private func withUploadFrame(_ body: (CouchOverlayFrame) -> Bool) -> Bool {
         surfaceFront = nil
-        ensureBackSynced()
+        ensureBackSynced(trackSurfaceLock: true)
         let box = slots[activeSlot].box
         let ring = Self.overlayRingSize
         if overlayTargets.count != ring { overlayTargets = Array(repeating: nil, count: ring); overlayCurrent = 0 }
@@ -1168,7 +1226,10 @@ final class CouchBitmapCanvas {
             layerStale = false
             return surface
         }
-        return presentImage()
+        if prefersIOSurface && doubleBuffered {
+            surfaceFallbackCount += 1
+        }
+        return presentImageImpl(countFallback: false)
     }
 
     func snapshotImage() -> CGImage? {

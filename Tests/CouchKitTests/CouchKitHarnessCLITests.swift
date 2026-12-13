@@ -22,7 +22,11 @@ final class CouchKitHarnessCLITests: XCTestCase {
         let measuredFrames: Int
         let avgMs: Double
         let avgTickMs: Double
+        let avgRasterMs: Double?
         let avgPresentMs: Double
+        let avgSurfaceWaitMs: Double?
+        let surfaceWaitCount: Int?
+        let surfaceFallbackCount: Int?
         let maxMs: Double
         let budgetAvgMs: Double?
         let budgetMaxMs: Double?
@@ -665,6 +669,124 @@ final class CouchKitHarnessCLITests: XCTestCase {
         XCTAssertTrue(report.passed, "Probe errors: \(report.probes.compactMap(\.error))")
         XCTAssertTrue(report.exceptions.isEmpty)
         XCTAssertEqual(report.probes.map(\.name), ["fps-30-budget"])
+    }
+
+    func testJSONAndPerfExposeRasterAndIOSurfaceTelemetryWithBackwardsCompatibility() throws {
+        let dir = try makeTempDir()
+        let gameURL = dir.appendingPathComponent("telemetry-game.ts")
+        let probesURL = dir.appendingPathComponent("telemetry-probes.json")
+
+        let gameSrc = """
+        const canvas = document.getElementById('game')!;
+        const ctx = canvas.getContext('2d')!;
+        const sprite = document.createElement('canvas');
+        sprite.width = 64;
+        sprite.height = 64;
+        const sctx = sprite.getContext('2d')!;
+        sctx.fillStyle = '#38bdf8';
+        sctx.fillRect(0, 0, 64, 64);
+
+        let forceUnbalancedSave = false;
+        (globalThis as any).__setForceSave = (v: boolean): void => { forceUnbalancedSave = v; };
+
+        function loop(now: number): void {
+          if (forceUnbalancedSave) ctx.save();
+          ctx.clearRect(0, 0, 1280, 720);
+          ctx.fillStyle = '#0f172a';
+          ctx.fillRect(0, 0, 1280, 720);
+          ctx.beginPath();
+          ctx.roundRect(60, 60, 520, 280, 20);
+          ctx.arc(900, 360, 140, 0, Math.PI * 2);
+          ctx.fillStyle = '#1d4ed8';
+          ctx.fill();
+          ctx.strokeStyle = '#f8fafc';
+          ctx.lineWidth = 4;
+          ctx.stroke();
+          ctx.font = '700 40px sans-serif';
+          ctx.fillStyle = '#ffffff';
+          ctx.fillText('Frame ' + Math.floor(now), 96, 140);
+          ctx.drawImage(sprite, 96, 180, 96, 96);
+          requestAnimationFrame(loop);
+        }
+        requestAnimationFrame(loop);
+        """
+        try gameSrc.write(to: gameURL, atomically: true, encoding: .utf8)
+
+        let probesJSON = """
+        [
+          {
+            "name": "clean-surface",
+            "warmup": 2,
+            "measure": 5,
+            "budgetAvg": 500,
+            "budgetMax": 500,
+            "assert": "(() => { const p = CouchKit.perf(); return !!p && typeof p.avgRasterMs === 'number' && p.avgRasterMs > 0 && typeof p.avgSurfaceWaitMs === 'number' && p.avgSurfaceWaitMs >= 0 && p.surfaceWaitCount === 0 && p.surfaceFallbackCount === 0; })()"
+          },
+          {
+            "name": "fallback-save",
+            "eval": "globalThis.__setForceSave(true)",
+            "warmup": 0,
+            "measure": 3,
+            "budgetAvg": 500,
+            "budgetMax": 500,
+            "assert": "(() => { const p = CouchKit.perf(); return !!p && (p.avgRasterMs ?? 0) > 0 && (p.surfaceFallbackCount ?? 0) === 3; })()"
+          }
+        ]
+        """
+        try probesJSON.write(to: probesURL, atomically: true, encoding: .utf8)
+
+        let surfaceRes = try runHarness([
+            "--bundle", gameURL.path,
+            "--probes", probesURL.path,
+            "--iosurface",
+            "--json",
+        ])
+        XCTAssertEqual(surfaceRes.status, 0, "stderr: \(surfaceRes.stderr)\nstdout: \(surfaceRes.stdout)")
+
+        let rawJSON = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(surfaceRes.stdout.utf8)) as? [String: Any]
+        )
+        for rootKey in ["bundle", "shim", "passed", "exceptions", "probes"] {
+            XCTAssertNotNil(rawJSON[rootKey], "Missing existing root JSON key \(rootKey)")
+        }
+        let rawProbes = try XCTUnwrap(rawJSON["probes"] as? [[String: Any]])
+        XCTAssertEqual(rawProbes.count, 2)
+        for probeKey in [
+            "name", "warmupFrames", "measuredFrames", "avgMs", "avgTickMs", "avgPresentMs",
+            "maxMs", "budgetAvgMs", "budgetMaxMs", "passed", "frameHash",
+            "avgRasterMs", "avgSurfaceWaitMs", "surfaceWaitCount", "surfaceFallbackCount",
+        ] {
+            XCTAssertNotNil(rawProbes[0][probeKey], "Missing expected probe JSON key \(probeKey)")
+        }
+
+        let surfaceReport = try JSONDecoder().decode(HarnessReport.self, from: Data(surfaceRes.stdout.utf8))
+        XCTAssertTrue(surfaceReport.passed, "Probe errors: \(surfaceReport.probes.compactMap(\.error))")
+        let cleanProbe = surfaceReport.probes[0]
+        XCTAssertGreaterThan(try XCTUnwrap(cleanProbe.avgRasterMs), 0)
+        XCTAssertGreaterThan(try XCTUnwrap(cleanProbe.avgSurfaceWaitMs), 0)
+        XCTAssertEqual(cleanProbe.surfaceWaitCount, 0)
+        XCTAssertEqual(cleanProbe.surfaceFallbackCount, 0)
+
+        let fallbackProbe = surfaceReport.probes[1]
+        XCTAssertGreaterThan(try XCTUnwrap(fallbackProbe.avgRasterMs), 0)
+        XCTAssertEqual(fallbackProbe.surfaceWaitCount, 0)
+        XCTAssertEqual(fallbackProbe.surfaceFallbackCount, 3)
+
+        // Default plain-memory run reports real avgRasterMs > 0 and 0 IOSurface metrics.
+        let heapRes = try runHarness([
+            "--bundle", gameURL.path,
+            "--frames", "2",
+            "--measure", "4",
+            "--json",
+        ])
+        XCTAssertEqual(heapRes.status, 0, "stderr: \(heapRes.stderr)")
+        let heapReport = try JSONDecoder().decode(HarnessReport.self, from: Data(heapRes.stdout.utf8))
+        XCTAssertTrue(heapReport.passed)
+        let heapProbe = try XCTUnwrap(heapReport.probes.first)
+        XCTAssertGreaterThan(try XCTUnwrap(heapProbe.avgRasterMs), 0)
+        XCTAssertEqual(heapProbe.avgSurfaceWaitMs, 0)
+        XCTAssertEqual(heapProbe.surfaceWaitCount, 0)
+        XCTAssertEqual(heapProbe.surfaceFallbackCount, 0)
     }
 }
 #endif

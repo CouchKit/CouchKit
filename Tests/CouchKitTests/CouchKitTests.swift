@@ -487,4 +487,39 @@ final class CouchKitTests: XCTestCase {
         XCTAssertEqual(after?[2] as? Double, 0.0)
         XCTAssertEqual(after?[3] as? Bool, false)
     }
+
+    func testSetFrameRateShimForwardsValidNonNegativeNumbersOnly() throws {
+        let (ctx, engine) = try makeContext()
+        var jsException: String?
+        ctx.exceptionHandler = { _, exc in jsException = exc?.toString() }
+        // Without a native hook installed, setFrameRate must be a safe no-op.
+        withExtendedLifetime(engine) {
+            ctx.evaluateScript("CouchKit.setFrameRate(30); CouchKit.setFrameRate(60);")
+        }
+        XCTAssertNil(jsException, "setFrameRate without native hook should not throw: \(jsException ?? "")")
+
+        var recorded: [Int] = []
+        let setFrameRateFn: @convention(block) (Int) -> Void = { fps in
+            recorded.append(fps)
+        }
+        ctx.setObject(setFrameRateFn, forKeyedSubscript: "__CK_SET_FRAME_RATE" as NSString)
+
+        withExtendedLifetime(engine) {
+            ctx.evaluateScript("""
+            CouchKit.setFrameRate(30);
+            CouchKit.setFrameRate(60);
+            CouchKit.setFrameRate(0);
+            CouchKit.setFrameRate(59.6);
+            CouchKit.setFrameRate(-1);
+            CouchKit.setFrameRate(NaN);
+            CouchKit.setFrameRate(Infinity);
+            CouchKit.setFrameRate(1001);
+            CouchKit.setFrameRate(null);
+            CouchKit.setFrameRate(undefined);
+            CouchKit.setFrameRate('60');
+            """)
+        }
+        XCTAssertNil(jsException, "setFrameRate with native hook should not throw: \(jsException ?? "")")
+        XCTAssertEqual(recorded, [30, 60, 0, 60])
+    }
 }

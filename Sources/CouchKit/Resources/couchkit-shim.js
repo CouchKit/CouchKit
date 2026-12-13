@@ -2006,6 +2006,12 @@
         global.__CK_SET_MENU_EXITS(!!exits);
       }
     },
+    setFrameRate(fps) {
+      if (typeof fps !== 'number' || !Number.isFinite(fps) || fps < 0 || fps > 1000) return;
+      if (typeof global.__CK_SET_FRAME_RATE === 'function') {
+        global.__CK_SET_FRAME_RATE(Math.round(fps));
+      }
+    },
     setPadHTML(html) {
       if (typeof global.__CK_PAD_SET_HTML === 'function') {
         global.__CK_PAD_SET_HTML(String(html));

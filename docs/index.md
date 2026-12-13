@@ -1384,9 +1384,9 @@ const onPedalKeyUp = (label, bit) => {
 
 <p class="ck-reload-more">Swap phone layouts between rounds or send private cards to one player. <a :href="withBase('/guide/controllers')">Read the Gamepads &amp; Phone Controllers guide <span aria-hidden="true">→</span></a></p>
 
-## Built-in sound and music, no audio files
+## Built-in sound and music, or bring your own
 
-<p class="ck-sec-lead">Sound effects and background music are built in, and the music dips on its own when something big happens. Tap one to hear it.</p>
+<p class="ck-sec-lead">Start with zero audio files, or bundle your own .m4a, .wav, .caf, or .mp3 tracks. Music dips on its own when something big happens. Tap one to hear it.</p>
 
 <FoleySoundboard compact />
 

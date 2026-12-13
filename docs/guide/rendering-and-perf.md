@@ -277,7 +277,7 @@ if (p) {
 
 | Field | Meaning |
 |---|---|
-| `fps` | Frames per second over the last 30-frame window |
+| `fps` | Frames per second over the last 30-frame window on tvOS (or the effective synthetic target rate from `setFrameRate`, default `60`, in `couchkit-harness`) |
 | `avgTickMs` / `maxTickMs` | Average and max JS tick time in that window |
 | `avgPresentMs` | Average present time in that window |
 | `hitches` | Frames over 50 ms (tick + present) since launch |
@@ -287,7 +287,7 @@ if (p) {
 
 The counters are maintained incrementally, so `perf()` is O(1) and safe to call every frame. Natively, `CouchCanvasEngine.metrics()` returns `CanvasMetrics`, which also has `mainCanvasBytes`, `offscreenBytes`, `totalCanvasBytes`, and `usesIOSurface`.
 
-`perf()` returns `null` when the host doesn't provide `__CK_PERF`. Hosts that do: `CouchGameViewController` and `couchkit-harness`. In the harness, the timing fields are fixed placeholders and the canvas fields are real.
+`perf()` returns `null` when the host doesn't provide `__CK_PERF`. Hosts that do: `CouchGameViewController` and `couchkit-harness`. In the harness, `fps` reports the effective synthetic target frame rate (`setFrameRate`, default `60`) immediately, the remaining timing fields (`avgTickMs`, `maxTickMs`, `avgPresentMs`, `hitches`) are fixed placeholders, and the canvas fields are real.
 
 ## Release-only rules for tvOS
 

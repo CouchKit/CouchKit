@@ -17,6 +17,102 @@ public enum CouchControllerFamily: String, CaseIterable, Sendable, Equatable {
         case xbox
     }
 
+    private static func isHexDigit(_ u: UInt8) -> Bool {
+        (u >= 48 && u <= 57) || (u >= 97 && u <= 102)
+    }
+
+    private static func isBoundaryBefore(_ u: UInt8) -> Bool {
+        u == 32 || u == 9 || u == 10 || u == 13 || u == 40 // space, tab, nl, cr, '('
+    }
+
+    private static func isBoundaryAfter(_ u: UInt8) -> Bool {
+        u == 32 || u == 9 || u == 10 || u == 13 || u == 41 || u == 45 // space, tab, nl, cr, ')', '-'
+    }
+
+    private static func parseHexUInt16(_ bytes: [UInt8], start: Int, count: Int) -> UInt16? {
+        guard count >= 1 && count <= 4 else { return nil }
+        var val: UInt16 = 0
+        for i in start..<(start + count) {
+            let b = bytes[i]
+            let digit: UInt16
+            if b >= 48 && b <= 57 {
+                digit = UInt16(b - 48)
+            } else if b >= 97 && b <= 102 {
+                digit = UInt16(b - 97 + 10)
+            } else {
+                return nil
+            }
+            val = (val << 4) | digit
+        }
+        return val
+    }
+
+    private static func parseLabeledHexField(_ bytes: [UInt8], label: [UInt8]) -> UInt16? {
+        let n = bytes.count
+        let m = label.count
+        guard n > m else { return nil }
+        var i = 0
+        while i + m <= n {
+            if i == 0 || isBoundaryBefore(bytes[i - 1]) {
+                var matched = true
+                for k in 0..<m where bytes[i + k] != label[k] {
+                    matched = false
+                    break
+                }
+                if matched {
+                    var j = i + m
+                    while j < n && (bytes[j] == 32 || bytes[j] == 9) { j += 1 }
+                    if j + 1 < n && bytes[j] == 48 && bytes[j + 1] == 120 { // "0x"
+                        j += 2
+                    }
+                    let hexStart = j
+                    while j < n && isHexDigit(bytes[j]) { j += 1 }
+                    let hexLen = j - hexStart
+                    if hexLen >= 1 && hexLen <= 4 {
+                        return parseHexUInt16(bytes, start: hexStart, count: hexLen)
+                    }
+                }
+            }
+            i += 1
+        }
+        return nil
+    }
+
+    /// Parses structured USB VID/PID pairs from labeled (`Vendor: 054c Product: 0ce6`) or
+    /// Firefox-style hyphenated (`054c-0ce6-...` / `54c-df2-...`) controller ID strings.
+    private static func parseUsbIds(from lowercased: String) -> (vid: UInt16?, pid: UInt16?) {
+        let bytes = Array(lowercased.utf8)
+        let labeledVid = parseLabeledHexField(bytes, label: Array("vendor:".utf8))
+        let labeledPid = parseLabeledHexField(bytes, label: Array("product:".utf8))
+        if labeledVid != nil || labeledPid != nil {
+            return (labeledVid, labeledPid)
+        }
+        let n = bytes.count
+        var i = 0
+        while i < n {
+            if i == 0 || isBoundaryBefore(bytes[i - 1]) {
+                let vStart = i
+                var j = i
+                while j < n && isHexDigit(bytes[j]) { j += 1 }
+                let vLen = j - vStart
+                if (vLen == 3 || vLen == 4), j < n, bytes[j] == 45 { // '-'
+                    let pStart = j + 1
+                    var k = pStart
+                    while k < n && isHexDigit(bytes[k]) { k += 1 }
+                    let pLen = k - pStart
+                    if (pLen == 3 || pLen == 4), (k == n || isBoundaryAfter(bytes[k])) {
+                        return (
+                            parseHexUInt16(bytes, start: vStart, count: vLen),
+                            parseHexUInt16(bytes, start: pStart, count: pLen)
+                        )
+                    }
+                }
+            }
+            i += 1
+        }
+        return (nil, nil)
+    }
+
     /// Pure deterministic controller family classifier shared across tvOS `CouchInputManager`, desktop hosts, and tests.
     public static func classify(
         id: String? = nil,
@@ -29,6 +125,9 @@ public enum CouchControllerFamily: String, CaseIterable, Sendable, Equatable {
         if isRemote {
             return .generic
         }
+        if isMicroGamepad {
+            return .siriRemote
+        }
         if let profile {
             switch profile {
             case .dualsense: return .dualsense
@@ -36,25 +135,20 @@ public enum CouchControllerFamily: String, CaseIterable, Sendable, Equatable {
             case .xbox: return .xbox
             }
         }
-        if isMicroGamepad {
-            return .siriRemote
-        }
 
         let parts = [id, vendorName, productCategory]
             .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
         let s = parts.joined(separator: " ").lowercased()
+        let usb = parseUsbIds(from: s)
 
-        // DualSense must precede DualShock / PlayStation / Sony / 054c so PS5 controllers never misclassify as DualShock.
+        // DualSense must precede DualShock / PlayStation / Sony / Sony VID (0x054c).
         if s.contains("dualsense")
             || s.contains("dual sense")
             || s.contains("ps5")
             || s.contains("playstation 5")
             || s.contains("playstation(r)5")
-            || s.contains("0ce6")
-            || s.contains("0df2")
-            || s.contains("54c-ce6")
-            || s.contains("54c-df2")
+            || (usb.vid == 0x054c && (usb.pid == 0x0ce6 || usb.pid == 0x0df2))
         {
             return .dualsense
         }
@@ -65,13 +159,7 @@ public enum CouchControllerFamily: String, CaseIterable, Sendable, Equatable {
             || s.contains("ps3")
             || s.contains("playstation")
             || s.contains("sony")
-            || s.contains("05c4")
-            || s.contains("09cc")
-            || s.contains("054c")
-            || s.contains("54c-5c4")
-            || s.contains("54c-9cc")
-            || s.hasPrefix("54c-")
-            || s.contains(" 54c-")
+            || usb.vid == 0x054c
         {
             return .dualshock
         }
@@ -79,9 +167,7 @@ public enum CouchControllerFamily: String, CaseIterable, Sendable, Equatable {
         if s.contains("xbox")
             || s.contains("x-box")
             || s.contains("xinput")
-            || s.contains("045e")
-            || s.hasPrefix("45e-")
-            || s.contains(" 45e-")
+            || usb.vid == 0x045e
         {
             return .xbox
         }
@@ -91,9 +177,7 @@ public enum CouchControllerFamily: String, CaseIterable, Sendable, Equatable {
             || s.contains("joy-con")
             || s.contains("joycon")
             || s.contains("pro controller")
-            || s.contains("057e")
-            || s.hasPrefix("57e-")
-            || s.contains(" 57e-")
+            || usb.vid == 0x057e
         {
             return .switch
         }
@@ -104,7 +188,6 @@ public enum CouchControllerFamily: String, CaseIterable, Sendable, Equatable {
             || s.contains("tv remote")
             || s.contains("control center remote")
             || s.contains("microgamepad")
-            || isMicroGamepad
         {
             return .siriRemote
         }

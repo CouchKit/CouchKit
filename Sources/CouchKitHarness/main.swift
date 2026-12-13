@@ -434,7 +434,11 @@ private final class HarnessHost {
             if let v = opts.objectForKeyedSubscript("style"), v.isString, let s = v.toString() {
                 meta.style = s
             }
-            if let v = opts.objectForKeyedSubscript("family"), v.isString, let s = v.toString() {
+            if meta.remote {
+                meta.family = CouchControllerFamily.generic.rawValue
+            } else if meta.isMicroGamepad {
+                meta.family = CouchControllerFamily.siriRemote.rawValue
+            } else if let v = opts.objectForKeyedSubscript("family"), v.isString, let s = v.toString() {
                 meta.family = CouchControllerFamily(rawValue: s)?.rawValue ?? CouchControllerFamily.generic.rawValue
             } else if needsReclassify {
                 meta.family = CouchControllerFamily.classify(

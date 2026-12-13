@@ -166,6 +166,7 @@ public final class CouchAudioEngine: @unchecked Sendable {
         sfxVoices[index].soundName = nil
         sfxVoices[index].priority = 0
         sfxVoices[index].startSeq = 0
+        sfxVoices[index].gain = 1.0
     }
 
     private func applyMusicGainLocked() {

@@ -139,6 +139,8 @@ private final class HarnessHost {
     let allowBlank: Bool
     let padURL: String
     var fakeNow: Double = 1000.0
+    var targetFramesPerSecond: Int = 60
+    var stepIntervalMs: Double { 1000.0 / Double(targetFramesPerSecond) }
     var exceptions: [String] = []
     var storage: [String: String] = [:]
     static let maxPads = CouchPadConfig.defaultMaxSeats
@@ -305,10 +307,15 @@ private final class HarnessHost {
         }
         let noopHapticMs: @convention(block) (Int, Int) -> Void = { _, _ in }
         let noopHapticKind: @convention(block) (String, Int) -> Void = { _, _ in }
+        let setFrameRateFn: @convention(block) (Int) -> Void = { [weak self] fps in
+            guard let self = self, fps >= 0 else { return }
+            self.targetFramesPerSecond = fps == 0 ? 60 : min(max(fps, 1), 120)
+        }
         let perfFn: @convention(block) () -> [String: Double] = { [weak self] in
             let m = self?.engine.metrics()
+            let fps = Double(self?.targetFramesPerSecond ?? 60)
             return [
-                "fps": 60, "avgTickMs": 1, "maxTickMs": 2, "avgPresentMs": 0.5, "hitches": 0,
+                "fps": fps, "avgTickMs": 1, "maxTickMs": 2, "avgPresentMs": 0.5, "hitches": 0,
                 "offscreenCount": Double(m?.offscreenCount ?? 0),
                 "peakOffscreenCount": Double(m?.peakOffscreenCount ?? 0),
                 "totalCanvasMB": m?.totalCanvasMB ?? 0,
@@ -329,6 +336,7 @@ private final class HarnessHost {
         ctx.setObject(noopHapticMs, forKeyedSubscript: "__CK_REMOTE_HAPTIC" as NSString)
         ctx.setObject(noopHapticKind, forKeyedSubscript: "__CK_HAPTIC_PATTERN" as NSString)
         ctx.setObject(noop1B, forKeyedSubscript: "__CK_SET_MENU_EXITS" as NSString)
+        ctx.setObject(setFrameRateFn, forKeyedSubscript: "__CK_SET_FRAME_RATE" as NSString)
         ctx.setObject(perfFn, forKeyedSubscript: "__CK_PERF" as NSString)
         ctx.setObject(noopTone, forKeyedSubscript: "__CK_AUDIO_TONE" as NSString)
         ctx.setObject(noopNoise, forKeyedSubscript: "__CK_AUDIO_NOISE" as NSString)
@@ -440,7 +448,7 @@ private final class HarnessHost {
     func step(_ count: Int) {
         for _ in 0..<count {
             autoreleasepool {
-                fakeNow += 1000.0 / 60.0
+                fakeNow += stepIntervalMs
                 tickFn?.call(withArguments: [fakeNow])
             }
         }
@@ -466,7 +474,7 @@ private final class HarnessHost {
         for i in 0..<n {
             autoreleasepool {
                 let f0 = CFAbsoluteTimeGetCurrent()
-                fakeNow += 1000.0 / 60.0
+                fakeNow += stepIntervalMs
                 tickFn?.call(withArguments: [fakeNow])
                 let f1 = CFAbsoluteTimeGetCurrent()
                 if i == n - 1 {

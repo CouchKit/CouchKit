@@ -1,6 +1,9 @@
 import XCTest
 import JavaScriptCore
 @testable import CouchKit
+#if os(macOS)
+@testable import CouchKitPreview
+#endif
 
 final class CouchKitTests: XCTestCase {
     private func makeContext() throws -> (JSContext, CouchCanvasEngine) {
@@ -522,4 +525,68 @@ final class CouchKitTests: XCTestCase {
         XCTAssertNil(jsException, "setFrameRate with native hook should not throw: \(jsException ?? "")")
         XCTAssertEqual(recorded, [30, 60, 0, 60])
     }
+
+    #if os(macOS)
+    func testPreviewHostSetFrameRateClampsUpdatesCallbackAndResetsOnReload() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ck-preview-fps-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let scriptURL = dir.appendingPathComponent("game.ts")
+        try """
+        CouchKit.setFrameRate(30);
+        const ctx = document.getElementById('game')!.getContext('2d')!;
+        requestAnimationFrame(function loop() {
+          ctx.fillStyle = '#0f172a';
+          ctx.fillRect(0, 0, 1280, 720);
+          requestAnimationFrame(loop);
+        });
+        """.write(to: scriptURL, atomically: true, encoding: .utf8)
+
+        let host = try PreviewHost(
+            scriptPath: scriptURL.path,
+            title: "FPS Test",
+            port: 0,
+            maxSeats: 4,
+            headless: true
+        )
+        XCTAssertEqual(host.targetFramesPerSecond, 30)
+        XCTAssertEqual(host.tickIntervalSeconds, 1.0 / 30.0, accuracy: 1e-9)
+
+        var observedRates: [Int] = []
+        host.onFrameRateChange = { fps in observedRates.append(fps) }
+
+        host.jsCtx.evaluateScript("CouchKit.setFrameRate(60);")
+        XCTAssertEqual(host.targetFramesPerSecond, 60)
+        XCTAssertEqual(host.tickIntervalSeconds, 1.0 / 60.0, accuracy: 1e-9)
+
+        host.jsCtx.evaluateScript("CouchKit.setFrameRate(240);")
+        XCTAssertEqual(host.targetFramesPerSecond, 120, "FPS above 120 should clamp to 120 in preview")
+
+        host.jsCtx.evaluateScript("CouchKit.setFrameRate(0);")
+        XCTAssertEqual(host.targetFramesPerSecond, 60, "FPS 0 should restore 60 fps default")
+
+        host.jsCtx.evaluateScript("CouchKit.setFrameRate(24);")
+        XCTAssertEqual(host.targetFramesPerSecond, 24)
+        XCTAssertEqual(observedRates, [60, 120, 60, 24])
+
+        // Failed reload calling setFrameRate before throwing must not leak into live host.
+        try """
+        CouchKit.setFrameRate(15);
+        throw new Error('broken reload');
+        """.write(to: scriptURL, atomically: true, encoding: .utf8)
+        XCTAssertFalse(host.reload())
+        XCTAssertEqual(host.targetFramesPerSecond, 24)
+
+        // Clean reload without setFrameRate resets back to 60 fps default.
+        try """
+        const ctx = document.getElementById('game')!.getContext('2d')!;
+        ctx.fillStyle = '#1e293b';
+        ctx.fillRect(0, 0, 1280, 720);
+        """.write(to: scriptURL, atomically: true, encoding: .utf8)
+        XCTAssertTrue(host.reload())
+        XCTAssertEqual(host.targetFramesPerSecond, 60)
+    }
+    #endif
 }

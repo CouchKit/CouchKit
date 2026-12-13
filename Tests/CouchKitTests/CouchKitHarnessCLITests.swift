@@ -582,5 +582,89 @@ final class CouchKitHarnessCLITests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: copiedTS.path))
         XCTAssertEqual(try String(contentsOf: copiedTS, encoding: .utf8), expectedTS)
     }
+
+    func testSetFrameRateUpdatesHarnessStepIntervalAcross30And60And0() throws {
+        let dir = try makeTempDir()
+        let gameURL = dir.appendingPathComponent("fps-game.ts")
+        let scriptURL = dir.appendingPathComponent("fps-probe.ts")
+
+        let gameSrc = """
+        const canvas = document.getElementById('game')!;
+        const ctx = canvas.getContext('2d')!;
+        const deltas: number[] = [];
+        let prevNow: number | null = null;
+        (globalThis as any).__deltas = deltas;
+
+        function loop(now: number): void {
+          if (prevNow !== null) {
+            deltas.push(now - prevNow);
+          }
+          prevNow = now;
+          ctx.fillStyle = '#0f766e';
+          ctx.fillRect(20, 20, 300, 180);
+          requestAnimationFrame(loop);
+        }
+        requestAnimationFrame(loop);
+        """
+        try gameSrc.write(to: gameURL, atomically: true, encoding: .utf8)
+
+        let probeSrc = """
+        const recordedDeltas: number[] = (globalThis as any).__deltas;
+        function approx(actual: number, expected: number, label: string): void {
+          if (Math.abs(actual - expected) > 0.05) {
+            throw new Error(label + ': expected ~' + expected.toFixed(2) + 'ms, got ' + actual.toFixed(4) + 'ms');
+          }
+        }
+
+        // Default startup rate: 60 fps (~16.67 ms)
+        CouchKitHarness.step(2); // frame 1 primes prevNow, frame 2 records first delta
+        if (recordedDeltas.length !== 1) throw new Error('expected 1 delta at default 60fps, got ' + recordedDeltas.length);
+        approx(recordedDeltas[0], 1000 / 60, 'default 60fps');
+
+        // Switch to 30 fps (~33.33 ms)
+        CouchKit.setFrameRate(30);
+        CouchKitHarness.step(1);
+        approx(recordedDeltas[1], 1000 / 30, 'setFrameRate(30)');
+        if (CouchKit.perf()?.fps !== 30) throw new Error('expected perf().fps === 30');
+
+        // Switch to 60 fps (~16.67 ms)
+        CouchKit.setFrameRate(60);
+        CouchKitHarness.step(1);
+        approx(recordedDeltas[2], 1000 / 60, 'setFrameRate(60)');
+        if (CouchKit.perf()?.fps !== 60) throw new Error('expected perf().fps === 60');
+
+        // Clamp check (> 120 clamps to 120 -> ~8.33 ms) and reset via 0 (~16.67 ms)
+        CouchKit.setFrameRate(500);
+        CouchKitHarness.step(1);
+        approx(recordedDeltas[3], 1000 / 120, 'setFrameRate(500) clamped to 120');
+
+        CouchKit.setFrameRate(0);
+        CouchKitHarness.step(1);
+        approx(recordedDeltas[4], 1000 / 60, 'setFrameRate(0) default 60fps');
+        if (CouchKit.perf()?.fps !== 60) throw new Error('expected perf().fps === 60 after setFrameRate(0)');
+
+        // Verify measureProbe / budget also honors active setFrameRate(30)
+        CouchKit.setFrameRate(30);
+        const beforeBudgetLen = recordedDeltas.length;
+        const ok = CouchKitHarness.budget('fps-30-budget', 3, 500, 500);
+        if (!ok) throw new Error('budget probe failed');
+        if (recordedDeltas.length !== beforeBudgetLen + 3) throw new Error('expected 3 measured deltas');
+        for (let i = beforeBudgetLen; i < recordedDeltas.length; i++) {
+          approx(recordedDeltas[i], 1000 / 30, 'budget frame at 30fps');
+        }
+        """
+        try probeSrc.write(to: scriptURL, atomically: true, encoding: .utf8)
+
+        let res = try runHarness([
+            "--bundle", gameURL.path,
+            "--script", scriptURL.path,
+            "--json",
+        ])
+        XCTAssertEqual(res.status, 0, "stderr: \(res.stderr)\nstdout: \(res.stdout)")
+        let report = try JSONDecoder().decode(HarnessReport.self, from: Data(res.stdout.utf8))
+        XCTAssertTrue(report.passed, "Probe errors: \(report.probes.compactMap(\.error))")
+        XCTAssertTrue(report.exceptions.isEmpty)
+        XCTAssertEqual(report.probes.map(\.name), ["fps-30-budget"])
+    }
 }
 #endif

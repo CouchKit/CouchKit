@@ -53,6 +53,16 @@ final class PreviewHost {
     let headless: Bool
     let simulateSiriRemote: Bool
     private(set) var menuExitsApp: Bool = false
+    private(set) var targetFramesPerSecond: Int = 60
+    var onFrameRateChange: ((Int) -> Void)?
+
+    static func effectiveFramesPerSecond(_ fps: Int) -> Int {
+        fps == 0 ? 60 : min(max(fps, 1), 120)
+    }
+
+    var tickIntervalSeconds: Double {
+        1.0 / Double(targetFramesPerSecond)
+    }
 
     init(
         scriptPath: String,
@@ -222,6 +232,8 @@ final class PreviewHost {
             }
         }
         storage = staged.stagedStorage
+        menuExitsApp = false
+        applyTargetFrameRate(60)
         if let padUpdate = staged.pendingPadUpdate {
             switch padUpdate {
             case let .customHTML(html):
@@ -483,6 +495,12 @@ final class PreviewHost {
             performOrBuffer { self?.menuExitsApp = exits }
         }
         jsCtx.setObject(setMenuExitsFn, forKeyedSubscript: "__CK_SET_MENU_EXITS" as NSString)
+        let setFrameRateFn: @convention(block) (Int) -> Void = { [weak self] fps in
+            guard fps >= 0 else { return }
+            let effective = Self.effectiveFramesPerSecond(fps)
+            performOrBuffer { self?.applyTargetFrameRate(effective) }
+        }
+        jsCtx.setObject(setFrameRateFn, forKeyedSubscript: "__CK_SET_FRAME_RATE" as NSString)
         CouchJSBridge.installMaxPads(into: jsCtx, count: padCount)
         CouchJSBridge.installPadURL(into: jsCtx) { [weak self] in
             self?.remoteServer.joinURL() ?? ""
@@ -561,6 +579,14 @@ final class PreviewHost {
         jsCtx.setObject(padSendFn, forKeyedSubscript: "__CK_PAD_SEND" as NSString)
         jsCtx.setObject(padSendToFn, forKeyedSubscript: "__CK_PAD_SEND_TO" as NSString)
         jsCtx.setObject(padOccupantFn, forKeyedSubscript: "__CK_PAD_OCCUPANT" as NSString)
+    }
+
+    private func applyTargetFrameRate(_ effective: Int) {
+        let changed = targetFramesPerSecond != effective
+        targetFramesPerSecond = effective
+        if changed {
+            onFrameRateChange?(effective)
+        }
     }
 
     func tick(nowMs: Double) -> CGImage? {
@@ -1036,8 +1062,12 @@ do {
             fputs("[couchkit-preview] --watch is ignored in --headless mode.\n", stderr)
         }
         var lastImg: CGImage?
+        var simulatedNowMs = 0.0
         for f in 0..<frames {
-            if let img = host.tick(nowMs: Double(f) * (1000.0 / 60.0)) {
+            if f > 0 {
+                simulatedNowMs += host.tickIntervalSeconds * 1000.0
+            }
+            if let img = host.tick(nowMs: simulatedNowMs) {
                 lastImg = img
             }
         }
@@ -1101,14 +1131,30 @@ private func runPreviewGUI(host: PreviewHost, title: String, resolvedScript: Str
     }
 
     let tickTarget = PreviewTickTarget(host: host, view: view)
-    let timer = Timer.scheduledTimer(
-        timeInterval: 1.0 / 60.0,
-        target: tickTarget,
-        selector: #selector(PreviewTickTarget.onTick(_:)),
-        userInfo: nil,
-        repeats: true
-    )
-    RunLoop.main.add(timer, forMode: .common)
+    var timer: Timer?
+    let scheduleTickTimer: (Int) -> Void = { fps in
+        timer?.invalidate()
+        let interval = 1.0 / Double(PreviewHost.effectiveFramesPerSecond(fps))
+        let next = Timer.scheduledTimer(
+            timeInterval: interval,
+            target: tickTarget,
+            selector: #selector(PreviewTickTarget.onTick(_:)),
+            userInfo: nil,
+            repeats: true
+        )
+        RunLoop.main.add(next, forMode: .common)
+        timer = next
+    }
+    host.onFrameRateChange = { fps in
+        if Thread.isMainThread {
+            MainActor.assumeIsolated { scheduleTickTimer(fps) }
+        } else {
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { scheduleTickTimer(fps) }
+            }
+        }
+    }
+    scheduleTickTimer(host.targetFramesPerSecond)
 
     var watcher: ScriptWatcher?
     if watch {
@@ -1121,7 +1167,9 @@ private func runPreviewGUI(host: PreviewHost, title: String, resolvedScript: Str
     appDelegate.onCleanup = {
         guard !didCleanup else { return }
         didCleanup = true
-        timer.invalidate()
+        host.onFrameRateChange = nil
+        timer?.invalidate()
+        timer = nil
         watcher?.stop()
         host.audioEngine.stopMusic()
         host.remoteServer.stop()

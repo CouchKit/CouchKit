@@ -1217,6 +1217,9 @@ final class CouchAudioEngineTests: XCTestCase {
         headless.simulateEngineStartFailureForTesting = true
         headless.seedSampleCacheForTesting("beep", frames: 512, value: 0.5)
         headless.playSound(name: "beep", volume: 1.0, priority: 5)
+        headless.drainQueueForTesting()
+        XCTAssertFalse(headless.engineForTesting.isRunning)
+        XCTAssertEqual(headless.activeSfxVoiceCountForTesting, 0, "failed engine start must not reserve a voice slot")
         headless.stopSound(name: "beep")
         headless.stopSound()
         headless.drainQueueForTesting()
@@ -1358,5 +1361,29 @@ final class CouchAudioEngineTests: XCTestCase {
         audio.drainQueueForTesting()
         XCTAssertEqual(exceptions, [])
         XCTAssertEqual(audio.activeSfxVoiceCountForTesting, 0)
+    }
+
+    func testPlaySoundTwoArgSourceCompatAndNaturalCompletionReclaimsSlot() throws {
+        let audio = CouchAudioEngine()
+        try audio.enableOfflineRenderingForTesting()
+        audio.seedSampleCacheForTesting("blip", frames: 256, value: 0.4)
+
+        // Source compatibility: explicit two-parameter method reference and closure assignment must compile.
+        let legacyPlay: (String, Double) -> Void = audio.playSound(name:volume:)
+        legacyPlay("blip", 0.5)
+        audio.drainQueueForTesting()
+        XCTAssertEqual(audio.activeSfxVoiceCountForTesting, 1)
+
+        // Render past the 256-frame sample so AVAudioPlayerNode's real completion callback reclaims the voice.
+        let rendered = try audio.renderOfflineForTesting(frames: 1024)
+        XCTAssertEqual(rendered[64], 0.4 * 0.5 * Self.offlineMixerGain, accuracy: 1e-4)
+
+        let deadline = Date().addingTimeInterval(2.0)
+        while Date() < deadline {
+            audio.drainQueueForTesting()
+            if audio.activeSfxVoiceCountForTesting == 0 { break }
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        XCTAssertEqual(audio.activeSfxVoiceCountForTesting, 0, "natural AVAudioPlayerNode completion should free the voice slot")
     }
 }

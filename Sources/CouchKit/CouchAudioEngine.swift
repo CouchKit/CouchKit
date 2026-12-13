@@ -532,7 +532,11 @@ public final class CouchAudioEngine: @unchecked Sendable {
         return Int(t)
     }
 
-    public func playSound(name: String, volume: Double = 1.0, priority: Int = 0) {
+    public func playSound(name: String, volume: Double = 1.0) {
+        playSound(name: name, volume: volume, priority: 0)
+    }
+
+    public func playSound(name: String, volume: Double = 1.0, priority: Int) {
         let key = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty, volume.isFinite else { return }
         let gain = Float(max(0.0, min(1.0, volume)))
@@ -572,11 +576,13 @@ public final class CouchAudioEngine: @unchecked Sendable {
             self.sfxVoices[idx].gain = gain
             self.sfxVoices[idx].node.volume = self.sfxVolume * gain
 
+            let callbackType: AVAudioPlayerNodeCompletionCallbackType =
+                self.engine.isInManualRenderingMode ? .dataRendered : .dataPlayedBack
             self.sfxVoices[idx].node.scheduleBuffer(
                 src,
                 at: nil,
                 options: [],
-                completionCallbackType: .dataPlayedBack
+                completionCallbackType: callbackType
             ) { [weak self] _ in
                 self?.queue.async { [weak self] in
                     self?.completeSfxVoiceLocked(index: idx, generation: capturedGen)

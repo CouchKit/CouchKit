@@ -413,11 +413,13 @@ public final class CouchGameViewController: GCEventViewController {
         CouchJSBridge.installTransportConfig(
             into: jsCtx,
             get: { [weak self] in self?.remoteServer.transport ?? .lan },
-            set: { [weak self] transport in self?.remoteServer.setTransport(transport) }
+            set: { [weak self] transport in self?.remoteServer.setTransport(transport) },
+            providesSecureContext: { [weak self] in self?.remoteServer.providesActiveSecureContext ?? false }
         )
         CouchJSBridge.installLayoutValidator(
             into: jsCtx,
-            transport: { [weak self] in self?.remoteServer.transport ?? .lan }
+            transport: { [weak self] in self?.remoteServer.transport ?? .lan },
+            providesSecureContext: { [weak self] in self?.remoteServer.providesActiveSecureContext ?? false }
         )
         CouchJSBridge.installPadSend(into: jsCtx, server: remoteServer)
         CouchJSBridge.routePadEvents(from: remoteServer) { [weak self] in self?.jsCtx }

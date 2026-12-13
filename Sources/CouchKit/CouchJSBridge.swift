@@ -73,23 +73,29 @@ public enum CouchJSBridge {
     }
 
     /// Installs `__CK_CONFIGURE(json)` and `__CK_GET_CONFIG()`, parsing untrusted JS config into
-    /// `CouchPadTransport` at the Swift boundary.
+    /// `CouchPadTransport` at the Swift boundary. Pass `providesSecureContext` on live server hosts so
+    /// `secureContext` reflects whether an active HTTPS/WSS backend is actually serving the pad.
     public static func installTransportConfig(
         into jsCtx: JSContext,
         get: @escaping () -> CouchPadTransport,
-        set: @escaping (CouchPadTransport) -> Void
+        set: @escaping (CouchPadTransport) -> Void,
+        providesSecureContext: (() -> Bool)? = nil
     ) {
+        let resolvedSecure: (CouchPadTransport) -> Bool = { transport in
+            providesSecureContext?() ?? transport.providesSecureContext
+        }
         let configureFn: @convention(block) (String) -> [String: Any] = { json in
             do {
                 let parsed = try CouchPadTransport.parse(json: json)
                 set(parsed)
-                return ["ok": true, "config": parsed.toDictionary()]
+                return ["ok": true, "config": parsed.toDictionary(activeSecureContext: resolvedSecure(parsed))]
             } catch {
                 return ["ok": false, "error": error.localizedDescription]
             }
         }
         let getConfigFn: @convention(block) () -> [String: Any] = {
-            get().toDictionary()
+            let current = get()
+            return current.toDictionary(activeSecureContext: resolvedSecure(current))
         }
         jsCtx.setObject(configureFn, forKeyedSubscript: "__CK_CONFIGURE" as NSString)
         jsCtx.setObject(getConfigFn, forKeyedSubscript: "__CK_GET_CONFIG" as NSString)
@@ -100,10 +106,16 @@ public enum CouchJSBridge {
     public static func installLayoutValidator(
         into jsCtx: JSContext,
         transport: @escaping () -> CouchPadTransport,
+        providesSecureContext: (() -> Bool)? = nil,
         onIssues: @escaping (String, [CouchPadLayoutIssue]) -> Void = { _, _ in }
     ) {
         let validateFn: @convention(block) (String, String) -> [[String: Any]] = { json, source in
-            let issues = CouchPadLayoutValidator.validate(layoutJSON: json, transport: transport())
+            let current = transport()
+            let issues = CouchPadLayoutValidator.validate(
+                layoutJSON: json,
+                transport: current,
+                activeSecureContext: providesSecureContext?()
+            )
             onIssues(source, issues)
             return issues.map { $0.toDictionary() }
         }

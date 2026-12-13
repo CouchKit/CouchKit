@@ -21,11 +21,21 @@ public enum CouchPadTransportError: LocalizedError, Equatable, Sendable {
         case let .unknownTransport(value):
             return "Unknown pad transport '\(value)'. Expected 'lan', 'relay', or 'localTls'."
         case let .invalidRelayURL(value):
-            return "Invalid relay.url '\(value)'. Expected an https:// URL with a host and no credentials, query, or fragment."
+            return "Invalid relay.url '\(value)'. Expected an https:// URL with a valid host/port (1-65535) and no credentials, query, or fragment."
         case let .unexpectedRelayConfig(transport):
             return "relay options are only valid when transport is 'relay' (got '\(transport)')."
         }
     }
+}
+
+/// Live secure-transport backend plugged into `CouchPadServer` when `transport` is `.relay` or `.localTls`
+/// (for example, the `@couchkit/relay` client or a local TLS listener). Until a backend is attached and
+/// active, `CouchPadServer` will not advertise a plain `http://` join URL for a secure transport.
+public protocol CouchPadTransportBackend: AnyObject, Sendable {
+    /// True while this backend is actively serving phone pages over a browser Secure Context (`https://`).
+    var providesSecureContext: Bool { get }
+    /// Join URL phones should open (e.g. `https://relay.couchkit.dev/r/...`), or `""` while not ready.
+    func joinURL() -> String
 }
 
 /// Validated configuration for the `'relay'` pad transport.
@@ -43,6 +53,7 @@ public struct CouchPadRelayConfig: Equatable, Hashable, Sendable {
     }
 
     public init(url: URL = CouchPadRelayConfig.defaultURL) throws {
+        let raw = url.absoluteString
         guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
               let scheme = components.scheme?.lowercased(), scheme == "https",
               let host = components.host, !host.isEmpty,
@@ -50,17 +61,35 @@ public struct CouchPadRelayConfig: Equatable, Hashable, Sendable {
               components.password == nil,
               components.query == nil,
               components.fragment == nil else {
-            throw CouchPadTransportError.invalidRelayURL(url.absoluteString)
+            throw CouchPadTransportError.invalidRelayURL(raw)
+        }
+        if let port = components.port {
+            guard (1...65535).contains(port) else {
+                throw CouchPadTransportError.invalidRelayURL(raw)
+            }
+        }
+        // Reject explicit ports outside 1...65535 (e.g. :0, :65536, or overflowing digits that URLComponents
+        // may normalize away or clamp differently from JavaScript).
+        if let portRange = components.rangeOfPort {
+            let portStr = String(raw[portRange])
+            guard let parsedPort = Int(portStr), (1...65535).contains(parsedPort) else {
+                throw CouchPadTransportError.invalidRelayURL(raw)
+            }
         }
         self.url = url
     }
 
     public init(urlString: String) throws {
-        let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = Self.trimASCIIWhitespace(urlString)
         guard !trimmed.isEmpty, let parsed = URL(string: trimmed) else {
             throw CouchPadTransportError.invalidRelayURL(urlString)
         }
         try self.init(url: parsed)
+    }
+
+    static func trimASCIIWhitespace(_ s: String) -> String {
+        let asciiWS = CharacterSet(charactersIn: " \t\r\n")
+        return s.trimmingCharacters(in: asciiWS)
     }
 }
 
@@ -81,7 +110,7 @@ public enum CouchPadTransport: Equatable, Hashable, Sendable {
         }
     }
 
-    /// True when this transport delivers the phone pad page in a browser Secure Context (`https://`).
+    /// True when this transport mode is designed to deliver a browser Secure Context (`https://`).
     public var providesSecureContext: Bool {
         switch self {
         case .lan: return false
@@ -89,7 +118,7 @@ public enum CouchPadTransport: Equatable, Hashable, Sendable {
         }
     }
 
-    /// Capabilities satisfied by this transport.
+    /// Capabilities satisfied by this transport mode when active.
     public var capabilities: Set<CouchPadCapability> {
         providesSecureContext ? [.secureContext] : []
     }
@@ -101,10 +130,10 @@ public enum CouchPadTransport: Equatable, Hashable, Sendable {
     }
 
     /// JSON-bridgeable dictionary matching `CouchKitResolvedConfig`.
-    public func toDictionary() -> [String: Any] {
+    public func toDictionary(activeSecureContext: Bool? = nil) -> [String: Any] {
         var dict: [String: Any] = [
             "transport": kindName,
-            "secureContext": providesSecureContext,
+            "secureContext": activeSecureContext ?? providesSecureContext,
         ]
         if let relay = relayConfig {
             dict["relay"] = ["url": relay.url.absoluteString]
@@ -220,36 +249,46 @@ public enum CouchPadLayoutValidator {
     ]
 
     /// Validates a `CouchPadLayoutSpec` JSON string against `transport`.
-    /// Returns an empty array when all widgets are satisfied or explicitly declare a fallback.
-    public static func validate(layoutJSON: String, transport: CouchPadTransport) -> [CouchPadLayoutIssue] {
+    /// Pass `activeSecureContext` when validating against a live `CouchPadServer` whose secure backend
+    /// may not yet be attached/ready; omit it to validate against `transport.providesSecureContext`.
+    public static func validate(
+        layoutJSON: String,
+        transport: CouchPadTransport,
+        activeSecureContext: Bool? = nil
+    ) -> [CouchPadLayoutIssue] {
         guard let data = layoutJSON.data(using: .utf8),
               let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
             return []
         }
-        return validate(layoutObject: obj, transport: transport)
+        return validate(layoutObject: obj, transport: transport, activeSecureContext: activeSecureContext)
     }
 
     /// Validates a parsed `CouchPadLayoutSpec` dictionary against `transport`.
-    public static func validate(layoutObject spec: [String: Any], transport: CouchPadTransport) -> [CouchPadLayoutIssue] {
+    public static func validate(
+        layoutObject spec: [String: Any],
+        transport: CouchPadTransport,
+        activeSecureContext: Bool? = nil
+    ) -> [CouchPadLayoutIssue] {
+        let effectiveSecure = activeSecureContext ?? transport.providesSecureContext
         var issues: [CouchPadLayoutIssue] = []
-        collectBodyIssues(spec, prefix: "", transport: transport, into: &issues)
+        collectBodyIssues(spec, prefix: "", transport: transport, effectiveSecure: effectiveSecure, into: &issues)
 
         if let landscape = spec["landscape"] as? [String: Any] {
-            collectBodyIssues(landscape, prefix: "landscape", transport: transport, into: &issues)
+            collectBodyIssues(landscape, prefix: "landscape", transport: transport, effectiveSecure: effectiveSecure, into: &issues)
         }
         if let portrait = spec["portrait"] as? [String: Any] {
-            collectBodyIssues(portrait, prefix: "portrait", transport: transport, into: &issues)
+            collectBodyIssues(portrait, prefix: "portrait", transport: transport, effectiveSecure: effectiveSecure, into: &issues)
         }
         if let phases = spec["phases"] as? [String: Any] {
             for name in phases.keys.sorted() {
                 if let phaseSpec = phases[name] as? [String: Any] {
                     let phasePrefix = "phases.\(name)"
-                    collectBodyIssues(phaseSpec, prefix: phasePrefix, transport: transport, into: &issues)
+                    collectBodyIssues(phaseSpec, prefix: phasePrefix, transport: transport, effectiveSecure: effectiveSecure, into: &issues)
                     if let landscape = phaseSpec["landscape"] as? [String: Any] {
-                        collectBodyIssues(landscape, prefix: "\(phasePrefix).landscape", transport: transport, into: &issues)
+                        collectBodyIssues(landscape, prefix: "\(phasePrefix).landscape", transport: transport, effectiveSecure: effectiveSecure, into: &issues)
                     }
                     if let portrait = phaseSpec["portrait"] as? [String: Any] {
-                        collectBodyIssues(portrait, prefix: "\(phasePrefix).portrait", transport: transport, into: &issues)
+                        collectBodyIssues(portrait, prefix: "\(phasePrefix).portrait", transport: transport, effectiveSecure: effectiveSecure, into: &issues)
                     }
                 }
             }
@@ -261,6 +300,7 @@ public enum CouchPadLayoutValidator {
         _ body: [String: Any],
         prefix: String,
         transport: CouchPadTransport,
+        effectiveSecure: Bool,
         into issues: inout [CouchPadLayoutIssue]
     ) {
         for key in ["widgets", "left", "center", "right"] {
@@ -269,11 +309,11 @@ public enum CouchPadLayoutValidator {
             if let arr = raw as? [Any] {
                 for (index, item) in arr.enumerated() {
                     if let widget = item as? [String: Any] {
-                        validateWidget(widget, location: "\(basePath)[\(index)]", transport: transport, into: &issues)
+                        validateWidget(widget, location: "\(basePath)[\(index)]", transport: transport, effectiveSecure: effectiveSecure, into: &issues)
                     }
                 }
             } else if let widget = raw as? [String: Any] {
-                validateWidget(widget, location: basePath, transport: transport, into: &issues)
+                validateWidget(widget, location: basePath, transport: transport, effectiveSecure: effectiveSecure, into: &issues)
             }
         }
     }
@@ -282,6 +322,7 @@ public enum CouchPadLayoutValidator {
         _ widget: [String: Any],
         location: String,
         transport: CouchPadTransport,
+        effectiveSecure: Bool,
         into issues: inout [CouchPadLayoutIssue]
     ) {
         let typeName = (widget["type"] as? String) ?? ""
@@ -295,22 +336,24 @@ public enum CouchPadLayoutValidator {
         }
 
         if !required.isEmpty {
-            let provided = transport.capabilities
+            let provided: Set<CouchPadCapability> = effectiveSecure ? [.secureContext] : []
             let explicitFallback = validExplicitFallback(forWidgetType: typeName, rawFallback: widget["fallback"])
             for cap in required where !provided.contains(cap) {
                 if explicitFallback {
                     continue
                 }
-                let fallbackSuggestion: String
-                if typeName == "tilt" {
-                    fallbackSuggestion = "fallback: 'drag'"
-                } else {
-                    fallbackSuggestion = "fallback: 'flick'"
-                }
+                let fallbackSuggestion = typeName == "tilt" ? "fallback: 'drag'" : "fallback: 'flick'"
                 let label = typeName.isEmpty ? "widget" : typeName
                 let idSuffix = widgetId.map { " id=\"\($0)\"" } ?? ""
-                let msg = "Widget \"\(label)\"\(idSuffix) at \(location) requires \(cap.rawValue), which is unavailable under transport \"\(transport.kindName)\"."
-                let hint = "Opt into a secure transport with CouchKit.configure({ transport: 'relay' }) or { transport: 'localTls' }, or set \(fallbackSuggestion) on the widget."
+                let msg: String
+                let hint: String
+                if transport.providesSecureContext && !effectiveSecure {
+                    msg = "Widget \"\(label)\"\(idSuffix) at \(location) requires \(cap.rawValue), and transport \"\(transport.kindName)\" has no active secure transport backend attached on this host."
+                    hint = "Attach a \(transport.kindName) transport backend on CouchPadServer, or set \(fallbackSuggestion) on the widget."
+                } else {
+                    msg = "Widget \"\(label)\"\(idSuffix) at \(location) requires \(cap.rawValue), which is unavailable under transport \"\(transport.kindName)\"."
+                    hint = "Opt into a secure transport with CouchKit.configure({ transport: 'relay' }) or { transport: 'localTls' }, or set \(fallbackSuggestion) on the widget."
+                }
                 issues.append(CouchPadLayoutIssue(
                     widgetType: label,
                     widgetId: widgetId,
@@ -324,30 +367,32 @@ public enum CouchPadLayoutValidator {
         }
 
         if let shoulder = widget["shoulder"] as? [String: Any] {
-            validateWidget(shoulder, location: "\(location).shoulder", transport: transport, into: &issues)
+            validateWidget(shoulder, location: "\(location).shoulder", transport: transport, effectiveSecure: effectiveSecure, into: &issues)
         }
     }
 
+    // Strict exact string match (no Unicode whitespace trimming) so Swift and JS runtimes never drift.
     private static func parseCapabilities(_ raw: Any) -> [CouchPadCapability] {
-        if let str = raw as? String, let cap = CouchPadCapability(rawValue: str.trimmingCharacters(in: .whitespaces)) {
+        if let str = raw as? String, let cap = CouchPadCapability(rawValue: str) {
             return [cap]
         }
         if let arr = raw as? [Any] {
             return arr.compactMap { item -> CouchPadCapability? in
                 guard let str = item as? String else { return nil }
-                return CouchPadCapability(rawValue: str.trimmingCharacters(in: .whitespaces))
+                return CouchPadCapability(rawValue: str)
             }
         }
         return []
     }
 
+    // Exact match for built-in fallbacks; ASCII-non-blank exact token for custom widget fallbacks.
     private static func validExplicitFallback(forWidgetType typeName: String, rawFallback: Any?) -> Bool {
-        guard let str = rawFallback as? String else { return false }
-        let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return false }
+        guard let str = rawFallback as? String, !str.isEmpty else { return false }
+        let asciiTrimmed = CouchPadRelayConfig.trimASCIIWhitespace(str)
+        guard !asciiTrimmed.isEmpty else { return false }
         if let allowed = builtInFallbacks[typeName] {
-            return allowed.contains(trimmed)
+            return allowed.contains(str)
         }
-        return true
+        return str == asciiTrimmed
     }
 }

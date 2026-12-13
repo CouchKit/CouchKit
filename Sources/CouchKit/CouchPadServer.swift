@@ -165,12 +165,31 @@ public final class CouchPadServer: @unchecked Sendable {
     public let config: CouchPadConfig
     public let maxSeats: Int
     private var _transport: CouchPadTransport
+    private var _transportBackend: CouchPadTransportBackend?
     /// Active pad transport mode. Defaults to `config.transport` (`.lan`) and may be updated via `setTransport(_:)`
     /// or `CouchKit.configure(...)`.
     public var transport: CouchPadTransport {
         lock.lock()
         defer { lock.unlock() }
         return _transport
+    }
+    /// True when an attached `CouchPadTransportBackend` is actively providing a browser Secure Context.
+    public var hasActiveSecureBackend: Bool {
+        lock.lock()
+        let backend = _transportBackend
+        lock.unlock()
+        return backend?.providesSecureContext ?? false
+    }
+    /// True only when this server is actively serving phone pages over a browser Secure Context (`https://`).
+    /// For `.lan` this is always `false`. For `.relay` / `.localTls` this requires an attached, active
+    /// `CouchPadTransportBackend` so the server never falsely claims HTTPS while only serving LAN HTTP.
+    public var providesActiveSecureContext: Bool {
+        lock.lock()
+        let t = _transport
+        let backend = _transportBackend
+        lock.unlock()
+        guard t.providesSecureContext else { return false }
+        return backend?.providesSecureContext ?? false
     }
     private var renderedPadHTML: Data
     private var _onCustomMessage: CallbackBox<(Int, String) -> Void>?
@@ -306,6 +325,13 @@ public final class CouchPadServer: @unchecked Sendable {
     public func setTransport(_ transport: CouchPadTransport) {
         lock.lock()
         _transport = transport
+        lock.unlock()
+    }
+
+    /// Attaches or clears the live secure-transport backend (used by `.relay` / `.localTls` modes).
+    public func setTransportBackend(_ backend: CouchPadTransportBackend?) {
+        lock.lock()
+        _transportBackend = backend
         lock.unlock()
     }
 
@@ -590,6 +616,14 @@ public final class CouchPadServer: @unchecked Sendable {
     public func joinURL() -> String {
         let now = CFAbsoluteTimeGetCurrent()
         lock.lock()
+        let activeTransport = _transport
+        let backend = _transportBackend
+        if activeTransport.providesSecureContext {
+            lock.unlock()
+            // Never advertise a plain LAN http:// join URL when a secure transport is configured.
+            guard let backend, backend.providesSecureContext else { return "" }
+            return backend.joinURL()
+        }
         let p = activeHttpPort
         if p == 0 {
             cachedJoinURL = ""

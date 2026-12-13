@@ -1,4 +1,5 @@
 /// <reference path="../../Sources/CouchKit/Resources/couchkit.d.ts" />
+/// <reference path="../../Sources/CouchKit/Resources/couchkit-phone.d.ts" />
 
 // Static type-check fixture verifying CouchPad widget declarations match runtime contracts.
 const _padLayoutCheck = {
@@ -79,6 +80,28 @@ const _lobbyAutoReadyCheck: CouchLobbyOptions = {
   autoReadyPhones: true,
 };
 
+function _checkCustomPhoneWidgetMount(root: HTMLElement): void {
+  CouchPhone.defineWidget(
+    'swing',
+    (cfg) => ({
+      el: document.createElement('div'),
+      patch: () => {
+        void cfg.fallback;
+      },
+    }),
+    { requires: ['secureContext'] },
+  );
+  const reqs: CouchPadCapability[] = CouchPhone.widgetRequirements('swing');
+  const secure: boolean = CouchPhone.isSecureContext();
+  const handle = CouchPhone.mount(root, {
+    title: 'Bowling',
+    center: { type: 'swing', id: 'bowl', fallback: 'flick' },
+  });
+  handle.setPhase({ center: { type: 'swing', id: 'bowl2' } });
+  void reqs;
+  void secure;
+}
+
 void _padLayoutCheck;
 void _buzzerDefaultsCheck;
 void _buttonHapticVariants;
@@ -87,5 +110,6 @@ void _transportConfigCheck;
 void _resolvedConfigCheck;
 void _currentConfigCheck;
 void _secureWidgetFallbackCheck;
+void _checkCustomPhoneWidgetMount;
 
 export {};

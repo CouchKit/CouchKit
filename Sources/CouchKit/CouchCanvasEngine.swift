@@ -71,6 +71,10 @@ public final class CouchCanvasEngine {
     // createPattern snapshots, released by the shim's FinalizationRegistry when the CanvasPattern is collected.
     var patterns: [Int: CanvasPattern] = [:]
     var nextPatternId: Int = 1
+    // Dedicated unclipped developer-error overlay canvas composited at present time without touching mainCanvas.
+    var devOverlayCanvasId: Int = 0
+    private var devOverlayDirty: Bool = false
+    private var devOverlayComposite: CouchBitmapCanvas?
 
     public init(prefersIOSurface: Bool = true) {
         self.prefersIOSurface = prefersIOSurface
@@ -456,12 +460,70 @@ public final class CouchCanvasEngine {
         canvases[id] = cv
     }
 
+    func setDevOverlayCanvas(_ id: Int) {
+        let next = id > 0 ? id : 0
+        if devOverlayCanvasId != next {
+            devOverlayCanvasId = next
+            devOverlayDirty = true
+            if next == 0 {
+                devOverlayComposite = nil
+                canvas(for: mainCanvasId)?.markDirty()
+            }
+        } else if next > 0 {
+            devOverlayDirty = true
+        }
+    }
+
+    private func compositeMainWithDevOverlay(onlyIfDirty: Bool) -> CGImage? {
+        guard let main = canvas(for: mainCanvasId), main.width > 0, main.height > 0 else { return nil }
+        guard devOverlayCanvasId > 0,
+              let overlay = canvas(for: devOverlayCanvasId),
+              overlay.width > 0, overlay.height > 0 else {
+            return onlyIfDirty ? main.presentImage() : main.snapshotImage()
+        }
+        if onlyIfDirty && !main.dirty && !overlay.dirty && !devOverlayDirty {
+            return nil
+        }
+        guard let mainImg = main.snapshotImage(), let overlayImg = overlay.snapshotImage() else {
+            return nil
+        }
+        let comp: CouchBitmapCanvas
+        if let existing = devOverlayComposite, existing.width == main.width, existing.height == main.height {
+            comp = existing
+        } else {
+            let fresh = CouchBitmapCanvas(id: -1, doubleBuffered: false, prefersIOSurface: false)
+            fresh.resize(w: main.width, h: main.height)
+            devOverlayComposite = fresh
+            comp = fresh
+        }
+        guard let c = comp.ctx else { return overlayImg }
+        let rect = CGRect(x: 0, y: 0, width: main.width, height: main.height)
+        c.saveGState()
+        c.clear(rect)
+        c.translateBy(x: 0, y: CGFloat(main.height))
+        c.scaleBy(x: 1, y: -1)
+        c.setBlendMode(.copy)
+        c.draw(mainImg, in: rect)
+        c.setBlendMode(.normal)
+        c.draw(overlayImg, in: rect)
+        c.restoreGState()
+        comp.markDirty()
+        devOverlayDirty = false
+        return comp.snapshotImage()
+    }
+
     public func mainImage() -> CGImage? {
+        if devOverlayCanvasId > 0 {
+            return compositeMainWithDevOverlay(onlyIfDirty: false)
+        }
         return canvas(for: mainCanvasId)?.snapshotImage()
     }
 
     public func presentMainImage() -> CGImage? {
         presentedFrameCount += 1
+        if devOverlayCanvasId > 0 {
+            return compositeMainWithDevOverlay(onlyIfDirty: true)
+        }
         return canvas(for: mainCanvasId)?.presentImage()
     }
 
@@ -472,6 +534,10 @@ public final class CouchCanvasEngine {
     @discardableResult
     public func withMainOverlayFrame(preferSurface: Bool = false, _ body: (CouchOverlayFrame) -> Bool) -> Bool? {
         guard let cv = canvas(for: mainCanvasId), cv.width > 0, cv.height > 0 else { return nil }
+        if devOverlayCanvasId > 0 {
+            // Fall back to presentMainDrawable() so the developer error composites cleanly above 3D.
+            return false
+        }
         let consumed = cv.withOverlayFrame(preferSurface: preferSurface, body)
         if consumed { presentedFrameCount += 1 }
         return consumed
@@ -481,6 +547,9 @@ public final class CouchCanvasEngine {
     // nil when nothing changed since the previous presentation.
     public func presentMainDrawable() -> Any? {
         presentedFrameCount += 1
+        if devOverlayCanvasId > 0 {
+            return compositeMainWithDevOverlay(onlyIfDirty: true)
+        }
         return canvas(for: mainCanvasId)?.presentDrawable()
     }
 

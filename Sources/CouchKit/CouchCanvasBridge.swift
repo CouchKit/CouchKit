@@ -1080,5 +1080,10 @@ extension CouchCanvasEngine {
             }
         }
         jsCtx.setObject(getImgFn, forKeyedSubscript: "__CK_C_GET_IMG" as NSString)
+
+        let setDevOverlayFn: @convention(block) (Int) -> Void = { [weak self] id in
+            self?.setDevOverlayCanvas(id)
+        }
+        jsCtx.setObject(setDevOverlayFn, forKeyedSubscript: "__CK_C_SET_DEV_OVERLAY" as NSString)
     }
 }

@@ -1973,11 +1973,26 @@
     ? freezeTransportConfig(global.__CK_GET_CONFIG())
     : freezeTransportConfig({ transport: 'lan' });
   let lastPadLayoutJSON = null;
+  let knownLayoutPhases = Object.create(null); // phaseName -> true (from active declarative setPadLayout)
   let inlineBroadcastLayoutJSON = null;
   let inlineLayoutsBySlot = Object.create(null); // slot -> jsonString
   let layoutIssuesBySource = Object.create(null); // source -> issue[]
   let activeDevErrors = [];
   let devErrorCanvas = null;
+
+  function updateKnownLayoutPhases(jsonStr) {
+    knownLayoutPhases = Object.create(null);
+    if (typeof jsonStr !== 'string' || !jsonStr) return;
+    let spec;
+    try { spec = JSON.parse(jsonStr); } catch (_) { return; }
+    if (!spec || typeof spec !== 'object' || Array.isArray(spec)) return;
+    const phases = spec.phases;
+    if (!phases || typeof phases !== 'object' || Array.isArray(phases)) return;
+    const keys = Object.keys(phases);
+    for (let i = 0; i < keys.length; i++) {
+      knownLayoutPhases[keys[i]] = true;
+    }
+  }
 
   function currentTransportConfig() {
     if (typeof global.__CK_GET_CONFIG === 'function') {
@@ -2165,12 +2180,17 @@
     return issues;
   }
 
+  // Called by live-reload hosts (e.g. couchkit-preview) before evaluating a reloaded script so named
+  // phase lookups know the retained layout's phases without prematurely validating it.
+  global.__CK_SEED_RETAINED_PHASES = updateKnownLayoutPhases;
+
   // Called by live-reload hosts (e.g. couchkit-preview) when a reloaded script omits setPadLayout/setPadHTML
   // and retains the previously served declarative layout under the new context's transport config.
+  // Preserves any inline couchLayout issues already recorded by the reloaded script.
   global.__CK_SYNC_RETAINED_LAYOUT = function (json) {
     if (typeof json !== 'string' || !json) return;
     lastPadLayoutJSON = json;
-    clearInlineSources();
+    updateKnownLayoutPhases(json);
     validatePadLayout(json, 'layout');
   };
 
@@ -2639,6 +2659,7 @@
     },
     setPadHTML(html) {
       lastPadLayoutJSON = null;
+      knownLayoutPhases = Object.create(null);
       clearInlineSources();
       if (typeof global.__CK_VALIDATE_LAYOUT === 'function') {
         global.__CK_VALIDATE_LAYOUT('{}', 'layout');
@@ -2653,6 +2674,7 @@
     setPadLayout(spec) {
       const json = typeof spec === 'string' ? spec : JSON.stringify(spec || {});
       lastPadLayoutJSON = json;
+      updateKnownLayoutPhases(json);
       clearInlineSources();
       validatePadLayout(json, 'layout');
       if (typeof global.__CK_PAD_SET_LAYOUT === 'function') {
@@ -2685,21 +2707,24 @@
       if (parsedPayload && parsedPayload.couchLayout != null) {
         const cl = parsedPayload.couchLayout;
         if (typeof cl === 'string') {
-          // Switching to a named phase from setPadLayout clears the inline override for the targeted seat(s).
-          if (target < 0) {
-            clearInlineSources();
-            if (typeof global.__CK_VALIDATE_LAYOUT === 'function') {
-              global.__CK_VALIDATE_LAYOUT('{}', 'inline:broadcast');
+          // Only clear inline overrides when the active declarative layout actually defines this phase;
+          // unknown phase names are rejected by CouchPhone.mount().setPhase() and leave the inline layout active.
+          if (knownLayoutPhases[cl]) {
+            if (target < 0) {
+              clearInlineSources();
+              if (typeof global.__CK_VALIDATE_LAYOUT === 'function') {
+                global.__CK_VALIDATE_LAYOUT('{}', 'inline:broadcast');
+              }
+              rebuildDevErrors();
+            } else {
+              const key = String(target);
+              delete inlineLayoutsBySlot[key];
+              if (typeof global.__CK_VALIDATE_LAYOUT === 'function') {
+                global.__CK_VALIDATE_LAYOUT('{}', 'inline:slot:' + key);
+              }
+              delete layoutIssuesBySource['inline:slot:' + key];
+              rebuildDevErrors();
             }
-            rebuildDevErrors();
-          } else {
-            const key = String(target);
-            delete inlineLayoutsBySlot[key];
-            if (typeof global.__CK_VALIDATE_LAYOUT === 'function') {
-              global.__CK_VALIDATE_LAYOUT('{}', 'inline:slot:' + key);
-            }
-            delete layoutIssuesBySource['inline:slot:' + key];
-            rebuildDevErrors();
           }
         } else if (typeof cl === 'object' && !Array.isArray(cl)) {
           const inlineJSON = JSON.stringify(cl);

@@ -223,6 +223,9 @@ final class PreviewHost {
             return try? String(contentsOf: candidate, encoding: .utf8)
         }
 
+        if let retainedLayout = committedPadLayoutJSON {
+            staged.ctx.objectForKeyedSubscript("__CK_SEED_RETAINED_PHASES")?.call(withArguments: [retainedLayout])
+        }
         staged.ctx.evaluateScript(staged.gameSrc, withSourceURL: staged.scriptURL)
         try check(staged.scriptURL.lastPathComponent)
     }
@@ -250,6 +253,10 @@ final class PreviewHost {
                 remoteServer.setPadLayoutJSON(json)
             }
             staged.pendingPadUpdate = nil
+        } else if !staged.hadPadModeChange, let retainedLayout = committedPadLayoutJSON {
+            // If a reload omitted setPadLayout/setPadHTML, the server retains the prior layout page;
+            // sync and re-validate it before flushing buffered inline sends so inline issues are preserved.
+            staged.ctx.objectForKeyedSubscript("__CK_SYNC_RETAINED_LAYOUT")?.call(withArguments: [retainedLayout])
         }
         let actions = staged.pendingActions
         staged.pendingActions.removeAll()
@@ -262,11 +269,6 @@ final class PreviewHost {
         jsCtx = staged.ctx
         canvasEngine = staged.engine
         tickFn = staged.ctx.objectForKeyedSubscript("__CK_TICK")
-        // If a reload omitted setPadLayout/setPadHTML, the server retains the prior layout page;
-        // re-validate it in the new context against the new transport so regressions surface loudly.
-        if !staged.hadPadModeChange, let retainedLayout = committedPadLayoutJSON {
-            staged.ctx.objectForKeyedSubscript("__CK_SYNC_RETAINED_LAYOUT")?.call(withArguments: [retainedLayout])
-        }
     }
 
     /// Host-side hooks bound to this PreviewHost; re-run per context. Never restarts `remoteServer`.

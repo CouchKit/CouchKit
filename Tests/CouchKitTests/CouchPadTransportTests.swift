@@ -370,4 +370,117 @@ final class CouchPadTransportTests: XCTestCase {
         XCTAssertTrue(errorLogs.contains { $0.contains("\"constructor\"") })
         XCTAssertTrue(errorLogs.contains { $0.contains("\"tilt\"") })
     }
+
+    func testRelayURLValidationMatchesBetweenSwiftAndJSForTrailingColonAndMalformedPorts() throws {
+        let invalidURLs = [
+            "https://example.test:",
+            "https://example.test:/relay",
+            "https://[::1]:",
+            "https://example.test:0",
+            "https://example.test:65536",
+            "https://example.test:99999999999999999999",
+            "https://example.test?",
+            "https://example.test#",
+            "https://user:pass@example.test",
+            "http://example.test",
+        ]
+        let validURLs = [
+            "https://relay.couchkit.dev",
+            "https://example.test:443",
+            "https://example.test:8443/v1/relay",
+            "https://[::1]:8443/relay",
+        ]
+
+        // Swift boundary check
+        for bad in invalidURLs {
+            XCTAssertThrowsError(try CouchPadRelayConfig(urlString: bad), "Swift should reject invalid relay URL: \(bad)")
+            XCTAssertThrowsError(
+                try CouchPadTransport.parse(json: "{\"transport\":\"relay\",\"relay\":{\"url\":\"\(bad)\"}}"),
+                "Swift transport parse should reject: \(bad)"
+            )
+        }
+        for good in validURLs {
+            XCTAssertNoThrow(try CouchPadRelayConfig(urlString: good), "Swift should accept valid relay URL: \(good)")
+        }
+
+        // Standalone JS shim check (no native __CK_CONFIGURE)
+        let shimURL = try XCTUnwrap(Bundle.module.url(forResource: "couchkit-shim", withExtension: "js"))
+        let shimSrc = try String(contentsOf: shimURL, encoding: .utf8)
+        let ctx = JSContext()!
+        let engine = CouchCanvasEngine(prefersIOSurface: false)
+        engine.install(into: ctx)
+        ctx.evaluateScript(shimSrc, withSourceURL: shimURL)
+
+        for bad in invalidURLs {
+            let escaped = bad.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+            let rejected = ctx.evaluateScript("""
+            (function() {
+              try { CouchKit.configure({ transport: 'relay', relay: { url: "\(escaped)" } }); return false; }
+              catch (e) { return true; }
+            })()
+            """)?.toBool()
+            XCTAssertEqual(rejected, true, "Standalone JS should reject invalid relay URL: \(bad)")
+        }
+        for good in validURLs {
+            let escaped = good.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+            let accepted = ctx.evaluateScript("""
+            (function() {
+              try { CouchKit.configure({ transport: 'relay', relay: { url: "\(escaped)" } }); return true; }
+              catch (e) { return false; }
+            })()
+            """)?.toBool()
+            XCTAssertEqual(accepted, true, "Standalone JS should accept valid relay URL: \(good)")
+        }
+    }
+
+    func testDevOverlayYieldsMainOverlayFrameAsNilSo3DPresentationDoesNotStall() throws {
+        let shimURL = try XCTUnwrap(Bundle.module.url(forResource: "couchkit-shim", withExtension: "js"))
+        let shimSrc = try String(contentsOf: shimURL, encoding: .utf8)
+        let ctx = JSContext()!
+        let engine = CouchCanvasEngine(prefersIOSurface: false)
+        engine.install(into: ctx)
+        ctx.evaluateScript(shimSrc, withSourceURL: shimURL)
+
+        // Draw a baseline frame so mainCanvas exists and has pixels
+        ctx.evaluateScript("""
+        const c = document.getElementById('game').getContext('2d');
+        c.fillStyle = '#112233';
+        c.fillRect(0, 0, 1280, 720);
+        """)
+        XCTAssertFalse(engine.hasDevOverlay)
+
+        var bodyCalls = 0
+        let normalResult = engine.withMainOverlayFrame { _ in
+            bodyCalls += 1
+            return true
+        }
+        XCTAssertEqual(normalResult, true)
+        XCTAssertEqual(bodyCalls, 1)
+
+        // Trigger TV developer error overlay (tilt under lan)
+        ctx.evaluateScript("CouchKit.setPadLayout({ center: { type: 'tilt', id: 'steer' } });")
+        XCTAssertTrue(engine.hasDevOverlay)
+
+        // With dev overlay active, withMainOverlayFrame must return nil WITHOUT calling body
+        // so CouchGameViewController falls through to surface.present() + presentMainDrawable().
+        bodyCalls = 0
+        let blockedResult = engine.withMainOverlayFrame { _ in
+            bodyCalls += 1
+            return true
+        }
+        XCTAssertNil(blockedResult, "withMainOverlayFrame must return nil when dev overlay is active")
+        XCTAssertEqual(bodyCalls, 0)
+        XCTAssertNotNil(engine.presentMainDrawable(), "2D layer must still receive the composited developer overlay")
+
+        // Clearing the error restores 3D overlay compositing cleanly
+        ctx.evaluateScript("CouchKit.setPadLayout({ center: { type: 'button', label: 'OK', bit: 0 } });")
+        XCTAssertFalse(engine.hasDevOverlay)
+        bodyCalls = 0
+        let restoredResult = engine.withMainOverlayFrame { _ in
+            bodyCalls += 1
+            return true
+        }
+        XCTAssertEqual(restoredResult, true)
+        XCTAssertEqual(bodyCalls, 1)
+    }
 }

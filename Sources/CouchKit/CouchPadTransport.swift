@@ -54,13 +54,24 @@ public struct CouchPadRelayConfig: Equatable, Hashable, Sendable {
 
     public init(url: URL = CouchPadRelayConfig.defaultURL) throws {
         let raw = url.absoluteString
-        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+        guard raw.lowercased().hasPrefix("https://"),
+              let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
               let scheme = components.scheme?.lowercased(), scheme == "https",
               let host = components.host, !host.isEmpty,
               components.user == nil,
               components.password == nil,
               components.query == nil,
-              components.fragment == nil else {
+              components.fragment == nil,
+              !raw.contains("?"),
+              !raw.contains("#") else {
+            throw CouchPadTransportError.invalidRelayURL(raw)
+        }
+        // Validate the raw authority directly so Foundation edge cases (such as a bare trailing colon
+        // `https://example.test:` where both `port` and `rangeOfPort` are nil, or overflowing ports)
+        // match JavaScript URL validation 1:1.
+        let afterScheme = raw.dropFirst("https://".count)
+        let authority = String(afterScheme.prefix { $0 != "/" })
+        guard Self.isValidAuthority(authority) else {
             throw CouchPadTransportError.invalidRelayURL(raw)
         }
         if let port = components.port {
@@ -68,15 +79,47 @@ public struct CouchPadRelayConfig: Equatable, Hashable, Sendable {
                 throw CouchPadTransportError.invalidRelayURL(raw)
             }
         }
-        // Reject explicit ports outside 1...65535 (e.g. :0, :65536, or overflowing digits that URLComponents
-        // may normalize away or clamp differently from JavaScript).
-        if let portRange = components.rangeOfPort {
-            let portStr = String(raw[portRange])
-            guard let parsedPort = Int(portStr), (1...65535).contains(parsedPort) else {
-                throw CouchPadTransportError.invalidRelayURL(raw)
-            }
-        }
         self.url = url
+    }
+
+    private static func isValidAuthority(_ authority: String) -> Bool {
+        guard !authority.isEmpty,
+              !authority.contains("@"),
+              !authority.contains(where: { $0.isWhitespace }) else {
+            return false
+        }
+        if authority.hasPrefix("[") {
+            guard let closeIdx = authority.firstIndex(of: "]"), closeIdx > authority.index(after: authority.startIndex) else {
+                return false
+            }
+            let tail = authority[authority.index(after: closeIdx)...]
+            if tail.isEmpty { return true }
+            guard tail.hasPrefix(":") else { return false }
+            let portStr = tail.dropFirst()
+            return isValidPortString(portStr)
+        }
+        let parts = authority.split(separator: ":", omittingEmptySubsequences: false)
+        switch parts.count {
+        case 1:
+            return !parts[0].isEmpty && !parts[0].contains("[") && !parts[0].contains("]")
+        case 2:
+            return !parts[0].isEmpty
+                && !parts[0].contains("[")
+                && !parts[0].contains("]")
+                && isValidPortString(parts[1])
+        default:
+            return false
+        }
+    }
+
+    private static func isValidPortString(_ portStr: Substring) -> Bool {
+        guard !portStr.isEmpty,
+              portStr.allSatisfy({ $0.isASCII && $0.isNumber }),
+              let port = Int(portStr),
+              (1...65535).contains(port) else {
+            return false
+        }
+        return true
     }
 
     public init(urlString: String) throws {

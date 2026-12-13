@@ -246,6 +246,35 @@
     ? new global.FinalizationRegistry((pid) => { if (global.__CK_C_RELEASE_PATTERN) global.__CK_C_RELEASE_PATTERN(pid); })
     : null;
 
+  const drawListRegistry = typeof global.FinalizationRegistry === 'function'
+    ? new global.FinalizationRegistry((lid) => { if (global.__CK_C_DRAW_LIST_RELEASE) global.__CK_C_DRAW_LIST_RELEASE(lid); })
+    : null;
+  const drawListWarned = Object.create(null);
+  function warnDrawListUnsupported(feature) {
+    if (drawListWarned[feature]) return;
+    drawListWarned[feature] = true;
+    if (global.console && typeof global.console.warn === 'function') {
+      global.console.warn('[CouchKit] DrawList v1 ignores ' + feature + ' during beginDrawList()..endDrawList()');
+    }
+  }
+
+  class CouchDrawListShim {
+    constructor(lid, commandCount) {
+      this._id = lid;
+      this._commandCount = commandCount | 0;
+      this._disposed = false;
+      if (drawListRegistry) drawListRegistry.register(this, lid, this);
+    }
+    get commandCount() { return this._commandCount; }
+    get disposed() { return this._disposed; }
+    dispose() {
+      if (this._disposed) return;
+      this._disposed = true;
+      if (drawListRegistry) drawListRegistry.unregister(this);
+      if (global.__CK_C_DRAW_LIST_RELEASE) global.__CK_C_DRAW_LIST_RELEASE(this._id);
+    }
+  }
+
   class CanvasPatternShim {
     constructor(pid) {
       this._pid = pid;
@@ -789,7 +818,12 @@
     return at;
   }
   for (const name of pathBatchNative ? Object.getOwnPropertyNames(global) : []) {
-    if (name.indexOf('__CK_C_') !== 0 || name === '__CK_C_PATH_BATCH') continue;
+    if (
+      name.indexOf('__CK_C_') !== 0 ||
+      name === '__CK_C_PATH_BATCH' ||
+      name === '__CK_C_DRAW_LIST_RELEASE' ||
+      name === '__CK_C_RELEASE_PATTERN'
+    ) continue;
     const native = global[name];
     if (typeof native !== 'function') continue;
     global[name] = function (a, b, c, d, e, f, g, h, i, j) {
@@ -805,11 +839,25 @@
       this._id = id;
       this._stack = [];
       this._depth = 0;
+      this._recordingDrawList = false;
+      this._preRecordSnap = null;
+      this._preRecordStack = null;
+      this._preRecordDepth = 0;
       this._initState();
     }
 
     // Resizing a canvas resets its context state (the native side resets its GState in resize()).
     _resetForResize() {
+      if (this._recordingDrawList && typeof global.__CK_C_DRAW_LIST_END === 'function') {
+        const meta = global.__CK_C_DRAW_LIST_END(this._id);
+        if (meta && meta[0] > 0 && typeof global.__CK_C_DRAW_LIST_RELEASE === 'function') {
+          global.__CK_C_DRAW_LIST_RELEASE(meta[0]);
+        }
+      }
+      this._recordingDrawList = false;
+      this._preRecordSnap = null;
+      this._preRecordStack = null;
+      this._preRecordDepth = 0;
       this._depth = 0;
       this._stack.length = 0;
       this._initState();
@@ -859,6 +907,10 @@
           global.__CK_C_SET_FILL(this._id, c[0], c[1], c[2], c[3]);
         }
       } else if (v instanceof CanvasGradientShim || v instanceof CanvasPatternShim) {
+        if (this._recordingDrawList) {
+          warnDrawListUnsupported('gradients and patterns');
+          return;
+        }
         if (isStroke) this._strokeStyle = v; else this._fillStyle = v;
         this._syncPaint(isStroke);
       }
@@ -1009,6 +1061,7 @@
 
     get shadowBlur() { return this._shadowBlur; }
     set shadowBlur(v) {
+      if (this._recordingDrawList) { warnDrawListUnsupported('shadows'); return; }
       const n = +v;
       if (!(n >= 0) || n === Infinity) return;
       this._shadowBlur = n;
@@ -1017,6 +1070,7 @@
 
     get shadowColor() { return serializeColor(parseColor(this._shadowColor) || [0, 0, 0, 0]); }
     set shadowColor(v) {
+      if (this._recordingDrawList) { warnDrawListUnsupported('shadows'); return; }
       if (typeof v !== 'string' || !parseColor(v)) return;
       this._shadowColor = v;
       this._syncShadow();
@@ -1024,6 +1078,7 @@
 
     get shadowOffsetX() { return this._shadowOffsetX; }
     set shadowOffsetX(v) {
+      if (this._recordingDrawList) { warnDrawListUnsupported('shadows'); return; }
       const n = +v;
       if (!Number.isFinite(n)) return;
       this._shadowOffsetX = n;
@@ -1032,6 +1087,7 @@
 
     get shadowOffsetY() { return this._shadowOffsetY; }
     set shadowOffsetY(v) {
+      if (this._recordingDrawList) { warnDrawListUnsupported('shadows'); return; }
       const n = +v;
       if (!Number.isFinite(n)) return;
       this._shadowOffsetY = n;
@@ -1042,6 +1098,10 @@
     get filter() { return this._filter; }
     set filter(v) {
       const s = String(v);
+      if (this._recordingDrawList) {
+        if (s.trim().toLowerCase() !== 'none') warnDrawListUnsupported('filter');
+        return;
+      }
       if (s === this._filter) return;
       const encoded = parseFilter(s);
       if (!encoded) return;
@@ -1061,14 +1121,7 @@
       if (global.__CK_C_SET_LETTER_SPACING) global.__CK_C_SET_LETTER_SPACING(this._id, px);
     }
 
-    // Snapshots every JS-side state property (unrolled for monomorphic access); the native side keeps a
-    // parallel GState stack.
-    save() {
-      let snap = this._stack[this._depth];
-      if (!snap) {
-        snap = {};
-        this._stack[this._depth] = snap;
-      }
+    _writeStateTo(snap) {
       snap._fillStyle = this._fillStyle;
       snap._fillVer = this._fillVer;
       snap._strokeStyle = this._strokeStyle;
@@ -1094,13 +1147,9 @@
       snap._filter = this._filter;
       snap._letterSpacing = this._letterSpacing;
       snap._fontVariantNumeric = this._fontVariantNumeric;
-      this._depth++;
-      global.__CK_C_SAVE(this._id);
     }
-    restore() {
-      if (this._depth === 0) return;
-      this._depth--;
-      const snap = this._stack[this._depth];
+
+    _readStateFrom(snap) {
       this._fillStyle = snap._fillStyle;
       this._fillVer = snap._fillVer;
       this._strokeStyle = snap._strokeStyle;
@@ -1126,15 +1175,111 @@
       this._filter = snap._filter;
       this._letterSpacing = snap._letterSpacing;
       this._fontVariantNumeric = snap._fontVariantNumeric;
+    }
+
+    // Snapshots every JS-side state property (unrolled for monomorphic access); the native side keeps a
+    // parallel GState stack.
+    save() {
+      let snap = this._stack[this._depth];
+      if (!snap) {
+        snap = {};
+        this._stack[this._depth] = snap;
+      }
+      this._writeStateTo(snap);
+      this._depth++;
+      global.__CK_C_SAVE(this._id);
+    }
+    restore() {
+      if (this._depth === 0) {
+        // Still forward during draw-list recording so the list can balance or safely ignore it at replay.
+        if (this._recordingDrawList) global.__CK_C_RESTORE(this._id);
+        return;
+      }
+      this._depth--;
+      const snap = this._stack[this._depth];
+      this._readStateFrom(snap);
       snap._fillStyle = snap._strokeStyle = null;
       global.__CK_C_RESTORE(this._id);
     }
     // __CK_C_RESTORE restores font + letter-spacing on the native side alongside the rest of the GState.
     reset() {
+      if (this._recordingDrawList) {
+        warnDrawListUnsupported('reset()');
+        return;
+      }
       this._depth = 0;
       this._stack.length = 0;
       this._initState();
       if (global.__CK_C_RESET) global.__CK_C_RESET(this._id);
+    }
+
+    _restoreAfterDrawList() {
+      this._recordingDrawList = false;
+      if (this._preRecordSnap) {
+        this._readStateFrom(this._preRecordSnap);
+        this._preRecordSnap = null;
+      }
+      if (this._preRecordStack) {
+        this._stack = this._preRecordStack;
+        this._depth = this._preRecordDepth;
+        this._preRecordStack = null;
+        this._preRecordDepth = 0;
+      }
+    }
+
+    beginDrawList() {
+      if (this._recordingDrawList) {
+        throw new Error('beginDrawList: already recording on this context');
+      }
+      if (typeof global.__CK_C_DRAW_LIST_BEGIN !== 'function') return;
+      const snap = {};
+      this._writeStateTo(snap);
+      this._preRecordSnap = snap;
+      this._preRecordStack = this._stack;
+      this._preRecordDepth = this._depth;
+      this._stack = [];
+      this._depth = 0;
+      if (typeof this._fillStyle !== 'string') { this._fillStyle = '#000000'; this._fillVer = -1; }
+      if (typeof this._strokeStyle !== 'string') { this._strokeStyle = '#000000'; this._strokeVer = -1; }
+      this._shadowBlur = 0;
+      this._shadowColor = 'rgba(0, 0, 0, 0)';
+      this._shadowOffsetX = 0;
+      this._shadowOffsetY = 0;
+      this._filter = 'none';
+      if (!global.__CK_C_DRAW_LIST_BEGIN(this._id)) {
+        this._restoreAfterDrawList();
+        throw new Error('beginDrawList: already recording on this context');
+      }
+      this._recordingDrawList = true;
+    }
+
+    endDrawList() {
+      if (!this._recordingDrawList) return null;
+      let meta = null;
+      try {
+        if (typeof global.__CK_C_DRAW_LIST_END === 'function') {
+          meta = global.__CK_C_DRAW_LIST_END(this._id);
+        }
+      } finally {
+        this._restoreAfterDrawList();
+      }
+      if (!meta || !(meta[0] > 0) || !(meta[1] > 0)) return null;
+      return new CouchDrawListShim(meta[0], meta[1]);
+    }
+
+    drawList(list, dx, dy) {
+      if (!(list instanceof CouchDrawListShim)) {
+        throw new TypeError('drawList: first argument must be a CouchDrawList');
+      }
+      if (this._recordingDrawList) {
+        warnDrawListUnsupported('nested drawList()');
+        return;
+      }
+      if (list._disposed || typeof global.__CK_C_DRAW_LIST_PLAY !== 'function') return;
+      const ox = dx === undefined ? 0 : +dx;
+      const oy = dy === undefined ? 0 : +dy;
+      if (!Number.isFinite(ox) || !Number.isFinite(oy)) return;
+      global.__CK_C_DRAW_LIST_PLAY(this._id, list._id, ox, oy);
     }
     getContextAttributes() {
       return { alpha: true, colorSpace: 'srgb', desynchronized: false, willReadFrequently: false };
@@ -1287,6 +1432,10 @@
       else global.__CK_C_STROKE(this._id);
     }
     clip(a, b) {
+      if (this._recordingDrawList) {
+        warnDrawListUnsupported('clip()');
+        return;
+      }
       const path = a instanceof Path2DShim ? a : null;
       const rule = (path ? b : a) === 'evenodd' ? 1 : 0;
       this._withPath(path, () => global.__CK_C_CLIP(this._id, rule));
@@ -1357,6 +1506,10 @@
       return { width: w, height: h, data };
     }
     putImageData(imgData, dx, dy, dirtyX, dirtyY, dirtyW, dirtyH) {
+      if (this._recordingDrawList) {
+        warnDrawListUnsupported('putImageData()');
+        return;
+      }
       const sw = imgData.width | 0, sh = imgData.height | 0;
       const dX = dirtyX !== undefined ? (dirtyX | 0) : 0;
       const dY = dirtyY !== undefined ? (dirtyY | 0) : 0;
@@ -1998,6 +2151,10 @@
     },
     drawQR(ctx, text, x, y, size, darkColor, lightColor) {
       if (!ctx || !ctx._id || typeof global.__CK_C_DRAW_QR !== 'function') return false;
+      if (ctx._recordingDrawList) {
+        warnDrawListUnsupported('CouchKit.drawQR()');
+        return false;
+      }
       const d = parseColor(darkColor || '#111111') || [17, 17, 17, 255];
       const l = parseColor(lightColor || '#ffffff') || [255, 255, 255, 255];
       const darkRGB = ((d[0] & 0xff) << 16) | ((d[1] & 0xff) << 8) | (d[2] & 0xff);

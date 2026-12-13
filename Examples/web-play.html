@@ -162,6 +162,192 @@
   const canvas = document.getElementById('game');
   canvas.focus();
 
+  // ---- Browser CouchDrawList fallback (matches native CouchCanvasEngine v1 semantics) ----
+  if (typeof CanvasRenderingContext2D !== 'undefined' && !CanvasRenderingContext2D.prototype.beginDrawList) {
+    const MAX_CMDS = 8192;
+    const MAX_LISTS = 64;
+    let liveLists = 0;
+    const proto = CanvasRenderingContext2D.prototype;
+    const listRegistry = typeof FinalizationRegistry === 'function'
+      ? new FinalizationRegistry((token) => {
+          if (!token.released) {
+            token.released = true;
+            if (liveLists > 0) liveLists--;
+          }
+        })
+      : null;
+
+    class BrowserCouchDrawList {
+      constructor(cmds) {
+        this._cmds = cmds;
+        this._count = cmds.length;
+        this._token = { released: false };
+        if (listRegistry) listRegistry.register(this, this._token, this);
+      }
+      get commandCount() { return this._count; }
+      get disposed() { return this._token.released; }
+      dispose() {
+        if (this._token.released) return;
+        this._token.released = true;
+        this._cmds = null;
+        if (listRegistry) listRegistry.unregister(this);
+        if (liveLists > 0) liveLists--;
+      }
+    }
+
+    const STYLE_PROPS = [
+      'fillStyle', 'strokeStyle', 'globalAlpha', 'globalCompositeOperation',
+      'lineWidth', 'lineCap', 'lineJoin', 'miterLimit', 'lineDashOffset',
+      'imageSmoothingEnabled', 'font', 'fontVariantNumeric', 'letterSpacing',
+      'textAlign', 'textBaseline',
+    ];
+    const IGNORED_PROPS = ['shadowBlur', 'shadowColor', 'shadowOffsetX', 'shadowOffsetY', 'filter'];
+    const DRAW_METHODS = [
+      'fillRect', 'strokeRect', 'clearRect', 'drawImage', 'fillText', 'strokeText',
+      'beginPath', 'moveTo', 'lineTo', 'closePath', 'quadraticCurveTo', 'bezierCurveTo',
+      'arcTo', 'rect', 'roundRect', 'arc', 'ellipse', 'fill', 'stroke',
+      'translate', 'scale', 'rotate', 'transform',
+    ];
+    const ALL_SHADOWED = STYLE_PROPS.concat(IGNORED_PROPS, DRAW_METHODS, [
+      'save', 'restore', 'setTransform', 'resetTransform', 'setLineDash', 'getLineDash',
+      'clip', 'putImageData', 'reset',
+    ]);
+
+    function pushCmd(rec, fn) {
+      if (rec.cmds.length < MAX_CMDS) rec.cmds.push(fn);
+    }
+
+    proto.beginDrawList = function beginDrawList() {
+      if (this.__ckDrawListRec) {
+        throw new Error('beginDrawList: already recording on this context');
+      }
+      const state = { lineDash: typeof this.getLineDash === 'function' ? this.getLineDash() : [] };
+      for (let i = 0; i < STYLE_PROPS.length; i++) {
+        const k = STYLE_PROPS[i];
+        state[k] = typeof this[k] === 'object' && this[k] !== null ? '#000000' : this[k];
+      }
+      const rec = { cmds: [], state, stack: [] };
+      this.__ckDrawListRec = rec;
+
+      for (let i = 0; i < STYLE_PROPS.length; i++) {
+        const prop = STYLE_PROPS[i];
+        Object.defineProperty(this, prop, {
+          configurable: true,
+          get() { return rec.state[prop]; },
+          set(v) {
+            if ((prop === 'fillStyle' || prop === 'strokeStyle') && typeof v !== 'string') return;
+            rec.state[prop] = v;
+            pushCmd(rec, (c, rt) => {
+              if (prop === 'globalAlpha') {
+                const n = +v;
+                if (n >= 0 && n <= 1) c.globalAlpha = rt.baseAlpha * n;
+              } else {
+                c[prop] = v;
+              }
+            });
+          },
+        });
+      }
+      for (let i = 0; i < IGNORED_PROPS.length; i++) {
+        const prop = IGNORED_PROPS[i];
+        const fallback = prop === 'filter' ? 'none' : prop === 'shadowColor' ? 'rgba(0, 0, 0, 0)' : 0;
+        Object.defineProperty(this, prop, {
+          configurable: true,
+          get() { return fallback; },
+          set() {},
+        });
+      }
+      for (let i = 0; i < DRAW_METHODS.length; i++) {
+        const name = DRAW_METHODS[i];
+        Object.defineProperty(this, name, {
+          configurable: true,
+          value(...args) { pushCmd(rec, (c) => { proto[name].apply(c, args); }); },
+        });
+      }
+      Object.defineProperty(this, 'save', {
+        configurable: true,
+        value() {
+          rec.stack.push(Object.assign({}, rec.state, { lineDash: rec.state.lineDash.slice() }));
+          pushCmd(rec, (c, rt) => { c.save(); rt.depth++; });
+        },
+      });
+      Object.defineProperty(this, 'restore', {
+        configurable: true,
+        value() {
+          if (rec.stack.length > 0) rec.state = rec.stack.pop();
+          pushCmd(rec, (c, rt) => { if (rt.depth > 0) { c.restore(); rt.depth--; } });
+        },
+      });
+      Object.defineProperty(this, 'setTransform', {
+        configurable: true,
+        value(...args) {
+          pushCmd(rec, (c, rt) => {
+            c.setTransform(rt.baseTransform);
+            if (args.length === 1 && args[0] && typeof args[0] === 'object') {
+              const m = args[0];
+              c.transform(m.a ?? 1, m.b ?? 0, m.c ?? 0, m.d ?? 1, m.e ?? 0, m.f ?? 0);
+            } else if (args.length >= 6) {
+              c.transform(args[0], args[1], args[2], args[3], args[4], args[5]);
+            }
+          });
+        },
+      });
+      Object.defineProperty(this, 'resetTransform', {
+        configurable: true,
+        value() { pushCmd(rec, (c, rt) => { c.setTransform(rt.baseTransform); }); },
+      });
+      Object.defineProperty(this, 'setLineDash', {
+        configurable: true,
+        value(segs) {
+          const copy = Array.from(segs || [], Number);
+          rec.state.lineDash = copy;
+          pushCmd(rec, (c) => { c.setLineDash(copy); });
+        },
+      });
+      Object.defineProperty(this, 'getLineDash', {
+        configurable: true,
+        value() { return rec.state.lineDash.slice(); },
+      });
+      Object.defineProperty(this, 'clip', { configurable: true, value() {} });
+      Object.defineProperty(this, 'putImageData', { configurable: true, value() {} });
+      Object.defineProperty(this, 'reset', { configurable: true, value() {} });
+    };
+
+    proto.endDrawList = function endDrawList() {
+      const rec = this.__ckDrawListRec;
+      if (!rec) return null;
+      try {
+        for (let i = 0; i < ALL_SHADOWED.length; i++) delete this[ALL_SHADOWED[i]];
+      } finally {
+        delete this.__ckDrawListRec;
+      }
+      if (rec.cmds.length === 0 || liveLists >= MAX_LISTS) return null;
+      liveLists++;
+      return new BrowserCouchDrawList(rec.cmds);
+    };
+
+    proto.drawList = function drawList(list, dx, dy) {
+      if (!(list instanceof BrowserCouchDrawList)) {
+        throw new TypeError('drawList: first argument must be a CouchDrawList');
+      }
+      if (this.__ckDrawListRec || list.disposed || !list._cmds) return;
+      const ox = dx === undefined ? 0 : +dx;
+      const oy = dy === undefined ? 0 : +dy;
+      if (!Number.isFinite(ox) || !Number.isFinite(oy)) return;
+      this.save();
+      const rt = { depth: 0, baseAlpha: this.globalAlpha, baseTransform: null };
+      try {
+        if (ox !== 0 || oy !== 0) this.translate(ox, oy);
+        rt.baseTransform = this.getTransform();
+        const cmds = list._cmds;
+        for (let i = 0; i < cmds.length; i++) cmds[i](this, rt);
+      } finally {
+        while (rt.depth > 0) { this.restore(); rt.depth--; }
+        this.restore();
+      }
+    };
+  }
+
   // Keyboard modal boundaries in embedded mode (Shift+Escape closes; Tab cycles to parent modal controls).
   window.addEventListener('keydown', (e) => {
     if (!window.parent || window.parent === window) return;

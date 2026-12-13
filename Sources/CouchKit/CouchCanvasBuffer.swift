@@ -410,6 +410,8 @@ final class CouchBitmapCanvas {
     let id: Int
     let doubleBuffered: Bool
     let prefersIOSurface: Bool
+    var generation: UInt64 = 0
+    var recorder: CouchDrawListRecorder?
     var width: Int = 0
     var height: Int = 0
     var bytes: UnsafeMutablePointer<UInt8>?
@@ -492,6 +494,7 @@ final class CouchBitmapCanvas {
         pathStash.removeAll(keepingCapacity: false)
         hasPendingRect = false
         pendingRectInvalid = false
+        recorder = nil
         filterScratch = nil
         filterOutput = nil
     }

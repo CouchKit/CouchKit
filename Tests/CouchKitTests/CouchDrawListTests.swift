@@ -1,0 +1,663 @@
+import XCTest
+import CoreGraphics
+import IOSurface
+import JavaScriptCore
+@testable import CouchKit
+
+final class CouchDrawListTests: XCTestCase {
+    private var ctx: JSContext!
+    private var engine: CouchCanvasEngine!
+    private var exceptions: [String] = []
+
+    override func setUpWithError() throws {
+        ctx = JSContext()!
+        exceptions = []
+        ctx.exceptionHandler = { [weak self] _, exc in
+            self?.exceptions.append(exc?.toString() ?? "unknown")
+        }
+        engine = CouchCanvasEngine(prefersIOSurface: true)
+        engine.install(into: ctx)
+        ctx.evaluateScript(try XCTUnwrap(CouchKitResources.loadBundledShim()))
+        XCTAssertEqual(exceptions, [], "Shim evaluation failed")
+    }
+
+    override func tearDown() {
+        XCTAssertEqual(exceptions, [], "Unexpected JS exceptions")
+        ctx = nil
+        engine = nil
+    }
+
+    @discardableResult
+    private func js(_ script: String, file: StaticString = #filePath, line: UInt = #line) -> JSValue {
+        let before = exceptions.count
+        let value = ctx.evaluateScript(script)!
+        if exceptions.count > before {
+            XCTFail("JS exception: \(exceptions[before...].joined(separator: "; "))", file: file, line: line)
+            exceptions.removeSubrange(before...)
+        }
+        return value
+    }
+
+    private func makeCanvas(_ name: String, _ w: Int, _ h: Int) {
+        js("""
+        var \(name)Canvas = document.createElement('canvas');
+        \(name)Canvas.width = \(w);
+        \(name)Canvas.height = \(h);
+        var \(name) = \(name)Canvas.getContext('2d');
+        """)
+    }
+
+    private func px(_ x: Int, _ y: Int, _ ctxName: String) -> [Int] {
+        return js("Array.from(\(ctxName).getImageData(\(x), \(y), 1, 1).data)").toArray() as? [Int] ?? []
+    }
+
+    private func allBytes(_ ctxName: String, _ w: Int, _ h: Int) -> [Int] {
+        return js("Array.from(\(ctxName).getImageData(0, 0, \(w), \(h)).data)").toArray() as? [Int] ?? []
+    }
+
+    private func assertPixel(
+        _ x: Int,
+        _ y: Int,
+        _ expected: [Int],
+        tolerance: Int = 0,
+        ctx ctxName: String,
+        _ message: String = "",
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        let actual = px(x, y, ctxName)
+        guard actual.count == 4 else {
+            XCTFail("No pixel read at (\(x), \(y)) \(message)", file: file, line: line)
+            return
+        }
+        let ok = zip(actual, expected).allSatisfy { abs($0 - $1) <= tolerance }
+        XCTAssertTrue(ok, "Pixel (\(x), \(y)) = \(actual), expected \(expected) ±\(tolerance) \(message)", file: file, line: line)
+    }
+
+    // MARK: - Pixel-for-Pixel Parity
+
+    func testRichHudScenePixelForPixelParity() {
+        let w = 320, h = 220
+        makeCanvas("direct", w, h)
+        makeCanvas("replayed", w, h)
+
+        js("""
+        // Prepare an offscreen sprite with multiple sub-regions for 3-arg, 5-arg, and 9-arg drawImage.
+        var sprite = document.createElement('canvas');
+        sprite.width = 24;
+        sprite.height = 24;
+        var sctx = sprite.getContext('2d');
+        sctx.fillStyle = '#38bdf8';
+        sctx.fillRect(0, 0, 12, 12);
+        sctx.fillStyle = '#f43f5e';
+        sctx.fillRect(12, 0, 12, 12);
+        sctx.fillStyle = '#a3e635';
+        sctx.fillRect(0, 12, 12, 12);
+        sctx.fillStyle = '#facc15';
+        sctx.fillRect(12, 12, 12, 12);
+
+        var badgePath = new Path2D('M 0 0 L 18 0 L 14 12 L 0 12 Z');
+
+        function drawHudScene(c) {
+          // Backdrop + cleared cutout + stroked frame
+          c.fillStyle = '#0f172a';
+          c.fillRect(0, 0, 320, 220);
+          c.fillStyle = '#1e293b';
+          c.fillRect(12, 12, 296, 196);
+          c.clearRect(280, 16, 20, 12);
+
+          c.strokeStyle = '#38bdf8';
+          c.lineWidth = 2;
+          c.lineJoin = 'round';
+          c.lineCap = 'square';
+          c.miterLimit = 6;
+          c.strokeRect(12, 12, 296, 196);
+
+          // Dashed divider
+          c.save();
+          c.setLineDash([6, 4]);
+          c.lineDashOffset = 2;
+          c.strokeStyle = '#64748b';
+          c.lineWidth = 2;
+          c.beginPath();
+          c.moveTo(20, 56);
+          c.lineTo(300, 56);
+          c.stroke();
+          c.restore();
+
+          // Rounded cards (1-radius & 4-radius), arcs, ellipses, curves, evenodd fill
+          c.fillStyle = '#334155';
+          c.beginPath();
+          c.roundRect(22, 68, 128, 72, 12);
+          c.fill();
+
+          c.fillStyle = '#1d4ed8';
+          c.beginPath();
+          c.roundRect(164, 68, 134, 72, [14, 4, 14, 4]);
+          c.fill();
+
+          c.save();
+          c.imageSmoothingEnabled = true;
+          c.fillStyle = '#22c55e';
+          c.beginPath();
+          c.arc(54, 104, 18, 0, Math.PI * 2);
+          c.arc(54, 104, 8, 0, Math.PI * 2);
+          c.fill('evenodd');
+
+          c.strokeStyle = '#fbbf24';
+          c.lineWidth = 3;
+          c.beginPath();
+          c.ellipse(112, 104, 22, 12, 0.25, 0, Math.PI * 1.5, false);
+          c.stroke();
+
+          c.strokeStyle = '#f472b6';
+          c.lineWidth = 2;
+          c.beginPath();
+          c.moveTo(24, 156);
+          c.quadraticCurveTo(60, 142, 96, 158);
+          c.bezierCurveTo(124, 170, 152, 144, 182, 160);
+          c.arcTo(210, 160, 210, 188, 10);
+          c.stroke();
+          c.restore();
+
+          // Transforms, Path2D, alpha, and blend mode
+          c.save();
+          c.translate(176, 80);
+          c.rotate(0.12);
+          c.scale(1.2, 1.1);
+          c.fillStyle = '#e2e8f0';
+          c.fill(badgePath);
+          c.transform(1, 0, 0.15, 1, 28, 2);
+          c.fillStyle = '#f97316';
+          c.fillRect(0, 0, 16, 10);
+          c.restore();
+
+          c.save();
+          c.globalAlpha = 0.65;
+          c.globalCompositeOperation = 'lighter';
+          c.fillStyle = '#38bdf8';
+          c.fillRect(190, 96, 44, 26);
+          c.fillStyle = '#f43f5e';
+          c.fillRect(210, 104, 44, 26);
+          c.restore();
+
+          // Offscreen sprite blits (3-arg, 5-arg, 9-arg)
+          c.drawImage(sprite, 22, 174);
+          c.drawImage(sprite, 54, 174, 32, 24);
+          c.drawImage(sprite, 12, 12, 12, 12, 94, 174, 18, 18);
+
+          // Typography + measureText inside recording + tabular numerals + letterSpacing + strokeText
+          c.font = '800 20px ui-rounded, system-ui';
+          c.fontVariantNumeric = 'tabular-nums';
+          c.letterSpacing = '1.5px';
+          c.textAlign = 'left';
+          c.textBaseline = 'top';
+          var titleW = Math.round(c.measureText('SCORE 01420').width);
+          c.fillStyle = '#0ea5e9';
+          c.fillRect(22, 22, titleW + 12, 26);
+          c.fillStyle = '#f8fafc';
+          c.fillText('SCORE 01420', 28, 25);
+
+          c.letterSpacing = '0px';
+          c.font = 'bold 16px monospace';
+          c.textAlign = 'right';
+          c.textBaseline = 'alphabetic';
+          c.strokeStyle = '#fde047';
+          c.lineWidth = 1.5;
+          c.strokeText('READY', 268, 40, 80);
+
+          // Controller badge helper (built on Canvas2D primitives)
+          CouchKit.drawPadBadge(c, 276, 184, 12, 'A', 'ps');
+        }
+
+        drawHudScene(direct);
+
+        replayed.beginDrawList();
+        drawHudScene(replayed);
+        var hudList = replayed.endDrawList();
+        """)
+
+        let count = js("hudList ? hudList.commandCount : 0").toInt32()
+        XCTAssertGreaterThan(count, 40, "Expected rich HUD scene to record dozens of commands")
+        XCTAssertFalse(js("hudList.disposed").toBool())
+
+        // Replayed canvas must still be completely blank before drawList() is called.
+        let blankSum = allBytes("replayed", w, h).reduce(0, +)
+        XCTAssertEqual(blankSum, 0, "beginDrawList..endDrawList must be strictly capture-only")
+
+        js("replayed.drawList(hudList);")
+
+        let directBytes = allBytes("direct", w, h)
+        let replayedBytes = allBytes("replayed", w, h)
+        XCTAssertEqual(directBytes.count, w * h * 4)
+        XCTAssertEqual(directBytes, replayedBytes, "Direct drawing and drawList replay must match pixel-for-pixel")
+    }
+
+    // MARK: - Capture-Only & State Isolation
+
+    func testCaptureOnlyAndOuterStateIsolationWithUnbalancedStacks() throws {
+        makeCanvas("g", 80, 80)
+
+        js("""
+        // Pre-draw a green sentinel pixel and establish rich outer context state + stack + active path.
+        g.fillStyle = '#00ff00';
+        g.fillRect(2, 2, 6, 6);
+
+        g.save();
+        g.fillStyle = '#112233';
+        g.save();
+        g.fillStyle = '#abcdef';
+        g.strokeStyle = '#fedcba';
+        g.globalAlpha = 0.75;
+        g.lineWidth = 4;
+        g.lineCap = 'round';
+        g.lineJoin = 'bevel';
+        g.miterLimit = 6;
+        g.font = 'bold 22px monospace';
+        g.textAlign = 'right';
+        g.textBaseline = 'middle';
+        g.globalCompositeOperation = 'screen';
+        g.translate(15, 25);
+        g.beginPath();
+        g.rect(0, 0, 10, 10); // at (15, 25) in device space
+
+        // Record list A: assigns the SAME fillStyle ('#abcdef') as outer state, mutates everything,
+        // and leaves 3 unbalanced save() calls.
+        g.beginDrawList();
+        g.fillStyle = '#abcdef';
+        g.fillRect(40, 40, 12, 12);
+        g.save();
+        g.translate(100, 100);
+        g.save();
+        g.globalAlpha = 0.2;
+        g.font = '10px serif';
+        g.textAlign = 'center';
+        g.save();
+        g.setTransform(2, 0, 0, 2, 5, 5);
+        var listUnbalancedSave = g.endDrawList();
+
+        // Record list B: starts with 4 unbalanced restore() calls attempting to pop outer saves!
+        g.beginDrawList();
+        g.restore();
+        g.restore();
+        g.restore();
+        g.restore();
+        g.fillStyle = '#ff00ff';
+        g.fillRect(0, 20, 8, 8);
+        var listUnbalancedRestore = g.endDrawList();
+        """)
+
+        // 1. No pixels were touched during recording of either list.
+        assertPixel(3, 3, [0, 255, 0, 255], ctx: "g", "Pre-existing pixel must remain intact")
+        assertPixel(45, 45, [0, 0, 0, 0], ctx: "g", "Recorded fillRect must not draw during recording")
+        assertPixel(18, 48, [0, 0, 0, 0], ctx: "g", "Second recorded fillRect must not draw during recording")
+
+        // 2. Every outer JS getter & transform is untouched after endDrawList().
+        XCTAssertEqual(js("g.fillStyle").toString(), "#abcdef")
+        XCTAssertEqual(js("g.strokeStyle").toString(), "#fedcba")
+        XCTAssertEqual(js("g.globalAlpha").toDouble(), 0.75, accuracy: 1e-6)
+        XCTAssertEqual(js("g.lineWidth").toDouble(), 4.0, accuracy: 1e-6)
+        XCTAssertEqual(js("g.lineCap").toString(), "round")
+        XCTAssertEqual(js("g.lineJoin").toString(), "bevel")
+        XCTAssertEqual(js("g.miterLimit").toDouble(), 6.0, accuracy: 1e-6)
+        XCTAssertEqual(js("g.font").toString(), "bold 22px monospace")
+        XCTAssertEqual(js("g.textAlign").toString(), "right")
+        XCTAssertEqual(js("g.textBaseline").toString(), "middle")
+        XCTAssertEqual(js("g.globalCompositeOperation").toString(), "screen")
+        XCTAssertEqual(js("[g.getTransform().a, g.getTransform().d, g.getTransform().e, g.getTransform().f]").toArray() as? [Int], [1, 1, 15, 25])
+
+        // 3. Change outer fillStyle to red, replay both unbalanced lists, and verify:
+        //    - listUnbalancedSave still used its captured '#abcdef' (even though outer fillStyle matched at record time!)
+        //    - outer state, stack depth, and outer pending path (rect at 15,25) survive replay untouched!
+        js("""
+        g.globalCompositeOperation = 'source-over';
+        g.globalAlpha = 1.0;
+        g.fillStyle = '#ff0000';
+        g.drawList(listUnbalancedSave);
+        g.drawList(listUnbalancedRestore);
+        """)
+
+        // Under outer translate(15, 25): listUnbalancedSave drew at (40+15, 40+25) = (55, 65) with '#abcdef'.
+        assertPixel(58, 68, [0xAB, 0xCD, 0xEF, 255], ctx: "g", "Same-value fillStyle inside recording must be captured")
+        // Under outer translate(15, 25): listUnbalancedRestore drew at (0+15, 20+25) = (15, 45) with '#ff00ff'
+        // (proving its 4 extra restore() calls did NOT pop the caller's translate(15, 25)!).
+        assertPixel(18, 48, [255, 0, 255, 255], ctx: "g", "Unbalanced restore() in list must not pop caller transform")
+
+        // Outer path built BEFORE beginDrawList() must still fill at (15, 25) with current '#ff0000'!
+        js("g.fill();")
+        assertPixel(18, 28, [255, 0, 0, 255], ctx: "g", "Caller path must survive both recording and replay")
+
+        // Pop the two outer saves and verify outer stack frames were never overwritten.
+        js("g.restore();")
+        XCTAssertEqual(js("g.fillStyle").toString(), "#112233")
+        js("g.restore();")
+        XCTAssertEqual(js("g.fillStyle").toString(), "#00ff00")
+
+        // Also verify main IOSurface canvas stays clean during recording and zero-copy swappable after unbalanced replay.
+        js("""
+        var mainCtx = CouchKit.canvas.getContext('2d');
+        mainCtx.fillStyle = '#102030';
+        mainCtx.fillRect(0, 0, 1280, 720);
+        """)
+        XCTAssertNotNil(engine.presentMainDrawable())
+        XCTAssertNil(engine.presentMainDrawable())
+
+        js("""
+        mainCtx.beginDrawList();
+        mainCtx.save();
+        mainCtx.fillStyle = '#4080c0';
+        mainCtx.fillRect(10, 10, 50, 50);
+        var mainList = mainCtx.endDrawList();
+        """)
+        XCTAssertNil(engine.presentMainDrawable(), "Recording on main canvas must not mark frame dirty")
+
+        js("mainCtx.drawList(mainList);")
+        let presented = try XCTUnwrap(engine.presentMainDrawable())
+        XCTAssertEqual(CFGetTypeID(presented as CFTypeRef), IOSurfaceGetTypeID())
+        XCTAssertEqual(engine.frameTiming().surfaceFallbackCount, 0, "Unbalanced save inside list must not block zero-copy swap")
+    }
+
+    // MARK: - Offset Replay & Caller Composition
+
+    func testOffsetReplayAndCallerTransformClipAlphaComposition() {
+        makeCanvas("g", 160, 140)
+
+        js("""
+        g.beginDrawList();
+        g.fillStyle = '#ff0000';
+        g.fillRect(10, 15, 20, 20);
+        g.globalAlpha = 0.5;
+        g.fillStyle = '#00ff00';
+        g.fillRect(40, 15, 20, 20);
+        // resetTransform / setTransform inside list should stay relative to replay origin + caller CTM!
+        g.translate(999, 999);
+        g.resetTransform();
+        g.globalAlpha = 1.0;
+        g.fillStyle = '#0000ff';
+        g.fillRect(70, 15, 10, 10);
+        var panel = g.endDrawList();
+
+        // 1. Simple offset replay (dx = 40, dy = 25)
+        g.drawList(panel, 40, 25);
+        """)
+
+        assertPixel(15, 20, [0, 0, 0, 0], ctx: "g", "Unshifted origin stays empty")
+        assertPixel(55, 45, [255, 0, 0, 255], ctx: "g", "Red rect shifted to (50, 40)")
+        assertPixel(85, 45, [0, 255, 0, 128], tolerance: 2, ctx: "g", "Green 50% alpha rect shifted to (80, 40)")
+        assertPixel(115, 45, [0, 0, 255, 255], ctx: "g", "resetTransform rect stays relative to (40, 25)")
+
+        // 2. Caller scale(2, 2) + caller globalAlpha(0.5) + caller clip rect
+        js("""
+        g.clearRect(0, 0, 160, 140);
+        g.save();
+        g.beginPath();
+        g.rect(0, 0, 130, 140); // clips away the blue rect at x >= 160
+        g.clip();
+        g.globalAlpha = 0.5;
+        g.scale(2, 2);
+        g.drawList(panel, 10, 5); // list origin at device (20, 10), scaled 2x
+        g.restore();
+        """)
+
+        // Red rect: list (10, 15) + offset (10, 5) = (20, 20) * 2 = device (40, 40), alpha = 0.5 * 1.0 = 0.5 (~128)
+        assertPixel(45, 45, [255, 0, 0, 128], tolerance: 2, ctx: "g")
+        // Green rect: list (40, 15) + offset (10, 5) = (50, 20) * 2 = device (100, 40), alpha = 0.5 * 0.5 = 0.25 (~64)
+        assertPixel(105, 45, [0, 255, 0, 64], tolerance: 3, ctx: "g")
+        // Blue rect: list (70, 15) + offset (10, 5) = (80, 20) * 2 = device (160, 40) -> clipped out by rect(0,0,130,140),
+        // and let's also check x=135 is empty if drawn near clip edge:
+        js("""
+        g.save();
+        g.beginPath();
+        g.rect(0, 0, 50, 140);
+        g.clip();
+        g.clearRect(0, 0, 160, 140);
+        g.drawList(panel, 35, 0); // red rect spans x=45..65, clipped at x=50
+        g.restore();
+        """)
+        assertPixel(47, 20, [255, 0, 0, 255], ctx: "g", "Inside caller clip")
+        assertPixel(55, 20, [0, 0, 0, 0], ctx: "g", "Outside caller clip")
+    }
+
+    // MARK: - Edge Cases, Caps, Lifecycle, Exclusions & Telemetry
+
+    func testEmptyNestedInvalidArgsDisposeAndGenerationInvalidation() {
+        makeCanvas("g", 40, 40)
+
+        // endDrawList() when not recording -> null
+        XCTAssertTrue(js("g.endDrawList() === null").toBool())
+
+        // Empty recording -> null
+        XCTAssertTrue(js("g.beginDrawList(); g.endDrawList() === null").toBool())
+
+        // Nested beginDrawList() -> throws clear Error, and active recording can still end cleanly
+        let nestedMsg = js("""
+        (() => {
+          g.beginDrawList();
+          g.fillStyle = '#ff0000';
+          g.fillRect(0, 0, 10, 10);
+          var errMsg = '';
+          try {
+            g.beginDrawList();
+          } catch (e) {
+            errMsg = e.message;
+          }
+          var list = g.endDrawList();
+          return errMsg + '|' + (list ? list.commandCount : -1);
+        })()
+        """).toString()
+        XCTAssertEqual(nestedMsg, "beginDrawList: already recording on this context|2")
+
+        // Invalid drawList target -> TypeError; non-finite dx/dy -> safe no-op
+        XCTAssertEqual(
+            js("(() => { try { g.drawList(null); return 'ok'; } catch (e) { return e.name; } })()").toString(),
+            "TypeError"
+        )
+
+        // Idempotent dispose() + safe no-op replay after dispose
+        js("""
+        g.beginDrawList();
+        g.fillStyle = '#00ff00';
+        g.fillRect(0, 0, 20, 20);
+        var disposable = g.endDrawList();
+        """)
+        XCTAssertFalse(js("disposable.disposed").toBool())
+        js("disposable.dispose(); disposable.dispose();")
+        XCTAssertTrue(js("disposable.disposed").toBool())
+        js("g.drawList(disposable);")
+        assertPixel(5, 5, [0, 0, 0, 0], ctx: "g", "Disposed list must be a no-op")
+
+        // Engine generation invalidation makes existing live handles safe no-ops
+        js("""
+        g.beginDrawList();
+        g.fillStyle = '#0000ff';
+        g.fillRect(0, 0, 20, 20);
+        var genList = g.endDrawList();
+        """)
+        engine.invalidateDrawLists()
+        js("g.drawList(genList);")
+        assertPixel(5, 5, [0, 0, 0, 0], ctx: "g", "Invalidated generation list must be a no-op")
+    }
+
+    func testCommandCapLiveListCapResizeAbortFreedImageAndV1Exclusions() {
+        makeCanvas("g", 64, 64)
+
+        // 1. Command cap (8192): recording 9000 commands truncates cleanly at 8192 without crashing.
+        let cappedCount = js("""
+        (() => {
+          g.beginDrawList();
+          for (var i = 0; i < 9000; i++) {
+            g.fillRect(i & 31, (i >> 5) & 31, 1, 1);
+          }
+          var big = g.endDrawList();
+          var c = big.commandCount;
+          g.fillStyle = '#ff0000';
+          g.drawList(big);
+          big.dispose();
+          return c;
+        })()
+        """).toInt32()
+        XCTAssertEqual(Int(cappedCount), CouchDrawList.maxCommandsPerList)
+        assertPixel(0, 0, [255, 0, 0, 255], ctx: "g")
+
+        // 2. Live-list cap (64): 64 live lists succeed, 65th returns null, disposing one frees a slot.
+        let capReport = js("""
+        (() => {
+          var lists = [];
+          for (var i = 0; i < 64; i++) {
+            g.beginDrawList();
+            g.fillRect(0, 0, 1, 1);
+            var l = g.endDrawList();
+            if (l) lists.push(l);
+          }
+          g.beginDrawList();
+          g.fillRect(0, 0, 1, 1);
+          var overflow = g.endDrawList();
+
+          lists[0].dispose();
+          g.beginDrawList();
+          g.fillRect(0, 0, 1, 1);
+          var recovered = g.endDrawList();
+
+          for (var j = 0; j < lists.length; j++) lists[j].dispose();
+          if (recovered) recovered.dispose();
+          return [lists.length, overflow === null ? 1 : 0, recovered !== null ? 1 : 0];
+        })()
+        """).toArray() as? [Int]
+        XCTAssertEqual(capReport, [CouchDrawList.maxLiveDrawLists, 1, 1])
+
+        // 3. Canvas resize during active recording aborts cleanly (both full resize and single-axis 0 resize).
+        let resizeReport = js("""
+        (() => {
+          g.beginDrawList();
+          g.fillRect(0, 0, 10, 10);
+          gCanvas.width = 48;
+          var afterFullResize = g.endDrawList();
+
+          g.beginDrawList();
+          g.beginPath();
+          g.rect(0, 0, 5, 5);
+          gCanvas.width = 0; // height is still 64, so only JS _resetForResize runs
+          var afterZeroWidth = g.endDrawList();
+
+          gCanvas.width = 64;
+          gCanvas.height = 64;
+          g.beginDrawList();
+          g.fillStyle = '#00ff00';
+          g.fillRect(4, 4, 8, 8);
+          var fresh = g.endDrawList();
+          var ok = fresh ? fresh.commandCount : 0;
+          if (fresh) fresh.dispose();
+          return [afterFullResize === null ? 1 : 0, afterZeroWidth === null ? 1 : 0, ok];
+        })()
+        """).toArray() as? [Int]
+        XCTAssertEqual(resizeReport, [1, 1, 2])
+
+        // 4. Freed & recycled offscreen drawImage source is safely skipped rather than crashing or drawing recycled pixels.
+        js("""
+        g.clearRect(0, 0, 64, 64);
+        var tempSrc = document.createElement('canvas');
+        tempSrc.width = 8; tempSrc.height = 8;
+        var tctx = tempSrc.getContext('2d');
+        tctx.fillStyle = '#00ff00';
+        tctx.fillRect(0, 0, 8, 8);
+
+        g.beginDrawList();
+        g.drawImage(tempSrc, 10, 10);
+        var spriteList = g.endDrawList();
+
+        // Free tempSrc and allocate an unrelated red canvas (which recycles tempSrc's id from freeIds).
+        tempSrc.width = 0; tempSrc.height = 0;
+        var recycled = document.createElement('canvas');
+        recycled.width = 8; recycled.height = 8;
+        var rctx = recycled.getContext('2d');
+        rctx.fillStyle = '#ff0000';
+        rctx.fillRect(0, 0, 8, 8);
+
+        g.drawList(spriteList);
+        spriteList.dispose();
+        """)
+        assertPixel(12, 12, [0, 0, 0, 0], ctx: "g", "Freed/recycled source canvas must be skipped safely")
+
+        // 5. v1 exclusions (gradient, pattern, shadow, filter, clip, putImageData, drawQR) fail safely without pixel mutation.
+        js("""
+        g.clearRect(0, 0, 64, 64);
+        var patCanvas = document.createElement('canvas');
+        patCanvas.width = 4; patCanvas.height = 4;
+        patCanvas.getContext('2d').fillRect(0, 0, 4, 4);
+        var pat = g.createPattern(patCanvas, 'repeat');
+        var grad = g.createLinearGradient(0, 0, 32, 32);
+        grad.addColorStop(0, '#ff0000');
+        grad.addColorStop(1, '#0000ff');
+        var imgData = g.createImageData(4, 4);
+        imgData.data[0] = 255; imgData.data[3] = 255;
+
+        g.beginDrawList();
+        g.fillStyle = '#12ab34';
+        g.fillStyle = grad;         // ignored; solid '#12ab34' stays active
+        g.strokeStyle = pat;        // ignored
+        g.shadowBlur = 12;          // ignored
+        g.shadowColor = '#000000';  // ignored
+        g.shadowOffsetX = 4;        // ignored
+        g.shadowOffsetY = 4;        // ignored
+        g.filter = 'blur(6px)';     // ignored
+        g.beginPath();
+        g.rect(0, 0, 4, 4);
+        g.clip();                   // ignored
+        g.putImageData(imgData, 0, 0); // ignored
+        CouchKit.drawQR(g, 'https://couchkit.github.io', 0, 0, 32); // ignored
+        g.fillRect(20, 20, 16, 16);
+        var safeList = g.endDrawList();
+        """)
+        assertPixel(2, 2, [0, 0, 0, 0], ctx: "g", "putImageData/drawQR during recording must not touch pixels")
+        assertPixel(24, 24, [0, 0, 0, 0], ctx: "g", "fillRect during recording must not touch pixels")
+
+        js("g.drawList(safeList); safeList.dispose();")
+        assertPixel(24, 24, [0x12, 0xAB, 0x34, 255], ctx: "g", "Valid solid command still replays cleanly outside ignored clip/filter")
+
+        // 6. Frame timing telemetry (#675) counts drawList replay in rasterMs / avgRasterMs.
+        engine.frameTimingEnabled = true
+        engine.resetFrameTiming()
+        js("""
+        var main = CouchKit.canvas.getContext('2d');
+        main.beginDrawList();
+        main.fillStyle = '#1e293b';
+        for (var k = 0; k < 40; k++) main.fillRect(k * 4, k * 4, 48, 32);
+        var timedList = main.endDrawList();
+        """)
+        XCTAssertEqual(engine.frameTiming().rasterMs, 0.0, "Recording must not accrue rasterMs")
+        js("main.drawList(timedList); timedList.dispose();")
+        _ = engine.presentMainDrawable()
+        XCTAssertGreaterThan(engine.frameTiming().rasterMs, 0.0, "drawList replay must accrue rasterMs")
+        XCTAssertGreaterThan(engine.frameTiming().avgRasterMs, 0.0)
+    }
+
+    // MARK: - Unbatched Path Recording Fallback & .d.ts Parity
+
+    func testUnbatchedDirectPathBindingsRecordIntoDrawList() {
+        makeCanvas("g", 40, 40)
+        js("""
+        g.beginDrawList();
+        g.fillStyle = '#ff8800';
+        __CK_C_BEGIN_PATH(g._id);
+        __CK_C_RECT(g._id, 6, 8, 14, 12);
+        g.fill();
+        var unbatched = g.endDrawList();
+        g.drawList(unbatched);
+        unbatched.dispose();
+        """)
+        assertPixel(10, 12, [255, 0x88, 0, 255], ctx: "g")
+    }
+
+    func testBundledTypeScriptDeclarationsIncludeDrawListAPI() throws {
+        let url = try XCTUnwrap(Bundle.module.url(forResource: "couchkit.d", withExtension: "ts"))
+        let dts = try String(contentsOf: url, encoding: .utf8)
+
+        XCTAssertTrue(dts.contains("interface CouchDrawList {"))
+        XCTAssertTrue(dts.contains("readonly commandCount: number;"))
+        XCTAssertTrue(dts.contains("readonly disposed: boolean;"))
+        XCTAssertTrue(dts.contains("dispose(): void;"))
+        XCTAssertTrue(dts.contains("beginDrawList(): void;"))
+        XCTAssertTrue(dts.contains("endDrawList(): CouchDrawList | null;"))
+        XCTAssertTrue(dts.contains("drawList(list: CouchDrawList, dx?: number, dy?: number): void;"))
+    }
+}

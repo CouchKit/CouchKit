@@ -71,6 +71,12 @@ public final class CouchCanvasEngine {
     // createPattern snapshots, released by the shim's FinalizationRegistry when the CanvasPattern is collected.
     var patterns: [Int: CanvasPattern] = [:]
     var nextPatternId: Int = 1
+    // Recorded static Canvas2D display lists, released explicitly via dispose() or FinalizationRegistry.
+    var drawLists: [Int: CouchDrawList] = [:]
+    var nextDrawListId: Int = 1
+    var drawListGeneration: UInt64 = 1
+    var nextCanvasGeneration: UInt64 = 1
+    var canvasGenerations: [UInt64] = [0, 0]
 
     public init(prefersIOSurface: Bool = true) {
         self.prefersIOSurface = prefersIOSurface
@@ -159,9 +165,28 @@ public final class CouchCanvasEngine {
         }
     }
 
-    func makeCanvas(id: Int) -> CouchBitmapCanvas {
+    func allocateCanvasGeneration(for id: Int) -> UInt64 {
+        let gen = nextCanvasGeneration
+        nextCanvasGeneration &+= 1
+        if id >= canvasGenerations.count {
+            canvasGenerations.append(contentsOf: repeatElement(0, count: id - canvasGenerations.count + 1))
+        }
+        canvasGenerations[id] = gen
+        return gen
+    }
+
+    func currentCanvasGeneration(for id: Int) -> UInt64 {
+        if id >= 0 && id < canvasGenerations.count && canvasGenerations[id] != 0 {
+            return canvasGenerations[id]
+        }
+        return allocateCanvasGeneration(for: id)
+    }
+
+    func makeCanvas(id: Int, generation: UInt64? = nil) -> CouchBitmapCanvas {
         let isMain = id == mainCanvasId
-        return CouchBitmapCanvas(id: id, doubleBuffered: isMain, prefersIOSurface: isMain && prefersIOSurface)
+        let cv = CouchBitmapCanvas(id: id, doubleBuffered: isMain, prefersIOSurface: isMain && prefersIOSurface)
+        cv.generation = generation ?? currentCanvasGeneration(for: id)
+        return cv
     }
 
     // (family, size, bold, italic) key -> resolved CTFont, so measureText and glyph-run building stay O(1) across
@@ -586,6 +611,7 @@ public final class CouchCanvasEngine {
             nextId += 1
         }
         let cv = CouchBitmapCanvas(id: id, doubleBuffered: false)
+        cv.generation = allocateCanvasGeneration(for: id)
         cv.resize(w: dstW, h: dstH)
         guard let c = cv.ctx else { return [] }
         c.saveGState()

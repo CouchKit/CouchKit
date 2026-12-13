@@ -13,7 +13,7 @@ Signatures and defaults below are taken from those files.
 |---|---|
 | [Environment (TV)](#environment-tv) | `document`, `window` (`1280×720`), `requestAnimationFrame`, `localStorage`, `new Image()`, `Path2D`, `DOMMatrix`, [events](#events) |
 | [Gamepads](#gamepads) | `navigator.getGamepads()` (`family`, `style`, `remote`, `isMicroGamepad`, 4 axes, 17 buttons), `CouchControllerFamily` |
-| [Canvas & Typography](#couchkit-canvas) | [`CouchKit.canvas`](#couchkit-canvas), CoreText weights/families, [`loadFont`](#loadfont-path) |
+| [Canvas & Typography](#couchkit-canvas) | [`CouchKit.canvas`](#couchkit-canvas), CoreText weights/families, [`loadFont`](#loadfont-path), [draw lists](#draw-lists) (`beginDrawList`, `endDrawList`, `drawList`, `CouchDrawList`) |
 | [Pad server](#pad-server) | [`padUrl`](#padurl), [`setPadLayout`](#setpadlayout-spec), [`setPadHTML`](#setpadhtml-html), [`sendToPad`](#sendtopad-slot-payload), [`padOccupant`](#padoccupant-slot), [`onPadMessage`](#onpadmessage-cb), [seat events](#seat-occupancy) |
 | [Profiles](#profiles) | [`getPadProfile`](#getpadprofile-slot), [`onPadProfile`](#onpadprofile-cb), [`hostProfile`](#hostprofile) |
 | [Game Center](#game-center) | [`submitScore`](#submitscore-leaderboardid-value), [`unlockAchievement`](#unlockachievement-achievementid-percent), [`showGameCenter`](#showgamecenter) |
@@ -124,6 +124,30 @@ CouchKit.loadFont(path: string): string | null
 ```
 
 Registers a bundled or local `.ttf` / `.otf` file for the current process via `CTFontManagerRegisterFontsForURL` and returns its family name (or `null` if not found). The path is tried as given, then relative to the app bundle and its resources, then relative to the working directory. Full resolution rules are in [Rendering & Performance → Text & typography](/guide/rendering-and-perf#text-typography).
+
+### Draw lists {#draw-lists}
+
+```ts
+interface CouchDrawList {
+  readonly commandCount: number;
+  readonly disposed: boolean;
+  dispose(): void;
+}
+
+// On CanvasRenderingContext2D:
+ctx.beginDrawList(): void
+ctx.endDrawList(): CouchDrawList | null
+ctx.drawList(list: CouchDrawList, dx?: number, dy?: number): void
+```
+
+Records a sequence of static Canvas2D commands once into a native `CouchDrawList` and replays them every frame in a single JS→native call, avoiding per-command JavaScriptCore bridge overhead for unchanging HUD chrome, board grids, and menu backdrops.
+
+- **Capture-only recording.** `ctx.beginDrawList()` diverts subsequent supported calls on `ctx` into a native recorder without mutating any canvas pixels. At `ctx.endDrawList()`, the outer JS and native context state (`fillStyle`, `font`, transforms, current path, and `save()` / `restore()` depth) is restored untouched.
+- **Return values & errors.** Calling `beginDrawList()` while `ctx` is already recording throws an `Error`. Calling `endDrawList()` returns `null` when `ctx` is not recording, when zero commands were recorded, or when `64` undisposed draw lists are already live. Resizing `ctx.canvas` during recording aborts the active recorder cleanly.
+- **Isolated replay.** `ctx.drawList(list, dx, dy)` shifts user space by `(dx, dy)` (default `0, 0`) on top of the caller's current transform, clip, and `globalAlpha` (`setTransform` / `resetTransform` inside the list compose relative to that replay origin, and internal `globalAlpha` assignments scale by the caller's `globalAlpha`). Unbalanced `save()` or `restore()` calls inside `list` are bounded to the replay scope and cannot corrupt the caller's stack. Replay time is included in `CouchKit.perf().avgRasterMs`.
+- **v1 supported commands.** `fillRect`, `strokeRect`, `clearRect`, `drawImage` (safely skipped at replay if the source canvas was freed or its slot recycled), `fillText`, `strokeText`, all path-building methods (including `Path2D` passed to `fill` / `stroke`), `fill` (`'nonzero'` / `'evenodd'`), `stroke`, `save`, `restore`, `translate`, `scale`, `rotate`, `transform`, `setTransform`, `resetTransform`, solid-color `fillStyle` / `strokeStyle`, `globalAlpha`, `globalCompositeOperation`, `lineWidth`, `lineCap`, `lineJoin`, `miterLimit`, `setLineDash`, `lineDashOffset`, `imageSmoothingEnabled`, `font`, `fontVariantNumeric`, `letterSpacing`, `textAlign`, and `textBaseline`. `CouchKit.drawPadBadge(ctx, …)` also records cleanly because it builds on these primitives.
+- **v1 exclusions.** `CanvasGradient`, `CanvasPattern`, `shadow*`, `ctx.filter`, `ctx.clip()`, `putImageData()`, `CouchKit.drawQR()`, and nested `ctx.drawList()` are not recorded in v1; calling or assigning them during recording logs a one-time warning and leaves native state and live pixels unchanged. Bake gradients, patterns, shadows, or blurs into an offscreen sprite canvas first and record `ctx.drawImage(sprite, …)` inside the list.
+- **Caps & lifecycle.** Each list records up to **`8,192`** native commands (additional commands are truncated cleanly), and up to **`64`** undisposed lists may be live per engine. Call `list.dispose()` (idempotent) before replacing a list so its slot is freed immediately; `FinalizationRegistry` acts as a GC backstop. Replaying a disposed list is a no-op.
 
 ### Pad server
 

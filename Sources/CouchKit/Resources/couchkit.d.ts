@@ -54,6 +54,19 @@ interface CouchImage {
   readonly complete: true;
 }
 
+/**
+ * Opaque handle to a recorded static native Canvas2D display list (`ctx.beginDrawList()` / `ctx.endDrawList()`).
+ * Replayed in a single JS→native crossing via `ctx.drawList(list, dx?, dy?)`.
+ */
+interface CouchDrawList {
+  /** Number of recorded native draw commands (`1`–`8192`). */
+  readonly commandCount: number;
+  /** True after `dispose()` has been called. */
+  readonly disposed: boolean;
+  /** Release native storage immediately (idempotent; `FinalizationRegistry` is a backstop). */
+  dispose(): void;
+}
+
 /** Player profile sent from a phone pad (`couchkit:profile` message). */
 interface CouchPadProfile {
   readonly slot: number;
@@ -844,4 +857,26 @@ interface CanvasFillStrokeStyles {
 interface CanvasTextDrawingStyles {
   /** Supported natively by `CouchCanvasEngine` (`'tabular-nums'` keeps clocks/scores fixed-width). */
   fontVariantNumeric: 'normal' | 'tabular-nums' | (string & {});
+}
+
+interface CanvasRenderingContext2D {
+  /**
+   * Begin capture-only recording of static Canvas2D commands on this context.
+   * No pixels are mutated during recording, and outer context state is restored at `endDrawList()`.
+   * Throws an `Error` if this context is already recording.
+   * v1 excludes gradients, patterns, shadows, `filter`, and `clip()` (ignored safely during recording).
+   */
+  beginDrawList(): void;
+  /**
+   * Finish capture-only recording and return an opaque `CouchDrawList` handle, or `null` when not recording,
+   * when zero commands were recorded, or when the 64-live-list cap is exceeded.
+   * Commands per list are capped at `8192` (extra commands are truncated cleanly).
+   */
+  endDrawList(): CouchDrawList | null;
+  /**
+   * Replay a recorded `CouchDrawList` in a single native call, optionally shifted by `(dx, dy)` in user space.
+   * Preserves all caller context state (`save`/`restore` stack, styles, transforms, and current path) and
+   * respects the caller's active transform, clip, and `globalAlpha`. Safe no-op if `list` was disposed.
+   */
+  drawList(list: CouchDrawList, dx?: number, dy?: number): void;
 }

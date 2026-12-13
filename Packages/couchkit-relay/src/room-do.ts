@@ -27,10 +27,10 @@ export const DEFAULT_ROOM_TTL_SECONDS = 6 * 60 * 60; // 6 hours
 export const DEFAULT_IDLE_GRACE_MS = 5 * 60 * 1000; // 5 minutes
 export const DEFAULT_MAX_PHONES_PER_ROOM = 16;
 export const DEFAULT_ASSET_TIMEOUT_MS = 5_000; // 5 seconds
+export const DEFAULT_TV_HANDSHAKE_TIMEOUT_MS = 15_000; // 15 seconds
 
 const MAX_CONCURRENT_ASSET_REQUESTS = 32;
 const MAX_UNAUTHED_TV_SOCKETS = 4;
-const UNAUTHED_TV_HANDSHAKE_TTL_MS = 15_000;
 // Outer frame safety ceiling before JSON parsing on an authenticated TV socket
 // (accommodates 512 KiB asset body + JSON string escaping overhead while bounding memory).
 const HARD_TV_FRAME_CEILING_BYTES = 2 * 1024 * 1024;
@@ -72,6 +72,7 @@ export interface RoomInitPayload {
   protoMax: number;
   maxPhonesPerRoom: number;
   assetTimeoutMs: number;
+  tvHandshakeTimeoutMs?: number;
   maxMessageBytes: number;
   maxAssetBytes: number;
   allowedAssetPaths: string[];
@@ -88,6 +89,7 @@ export interface RoomMeta {
   protoMax: number;
   maxPhonesPerRoom: number;
   assetTimeoutMs: number;
+  tvHandshakeTimeoutMs: number;
   maxMessageBytes: number;
   maxAssetBytes: number;
   allowedAssetPaths: string[];
@@ -156,6 +158,10 @@ function emptyProxyErrorResponse(status: number, statusText: string): Response {
 export class RoomDurableObject extends DurableObject<RelayEnv> {
   private cachedMeta: RoomMeta | null = null;
   private readonly pendingAssets: Map<string, PendingAssetRequest> = new Map();
+  private readonly pendingTvHandshakeTimers: Map<
+    string,
+    ReturnType<typeof setTimeout>
+  > = new Map();
   private upgradeIpLimiter: TokenBucketLimiter | null = null;
   private msgConnLimiter: TokenBucketLimiter | null = null;
   private msgIpLimiter: TokenBucketLimiter | null = null;
@@ -334,6 +340,10 @@ export class RoomDurableObject extends DurableObject<RelayEnv> {
         50,
         payload.assetTimeoutMs ?? DEFAULT_ASSET_TIMEOUT_MS,
       ),
+      tvHandshakeTimeoutMs: Math.max(
+        20,
+        payload.tvHandshakeTimeoutMs ?? DEFAULT_TV_HANDSHAKE_TIMEOUT_MS,
+      ),
       maxMessageBytes: Math.max(
         256,
         payload.maxMessageBytes ?? DEFAULT_MAX_MESSAGE_BYTES,
@@ -393,14 +403,21 @@ export class RoomDurableObject extends DurableObject<RelayEnv> {
 
     // Evict stale unauthenticated TV handshakes and cap concurrent unauthed /tv sockets.
     const now = Date.now();
+    const handshakeTtlMs =
+      meta.tvHandshakeTimeoutMs ?? DEFAULT_TV_HANDSHAKE_TIMEOUT_MS;
     let unauthedTvCount = 0;
     for (const existing of this.ctx.getWebSockets("role:tv")) {
       if (existing.readyState !== 1) continue;
       const existingAtt = this.readAttachment(existing);
       if (!existingAtt || existingAtt.closed || existingAtt.authed) continue;
-      if (now - existingAtt.connectedAt >= UNAUTHED_TV_HANDSHAKE_TTL_MS) {
+      if (now - existingAtt.connectedAt >= handshakeTtlMs) {
+        this.clearTvHandshakeTimer(existingAtt.sessionId);
         this.markClosed(existing, existingAtt);
-        this.safeClose(existing, RELAY_CLOSE_CODES.AUTH_FAILED, "Handshake timeout");
+        this.safeClose(
+          existing,
+          RELAY_CLOSE_CODES.AUTH_FAILED,
+          "Handshake timeout",
+        );
       } else {
         unauthedTvCount++;
       }
@@ -434,6 +451,27 @@ export class RoomDurableObject extends DurableObject<RelayEnv> {
 
     this.ctx.acceptWebSocket(server, ["role:tv", `id:${sessionId}`]);
     server.serializeAttachment(attachment);
+
+    // Enforce the unauthenticated TV handshake deadline independently of subsequent upgrades.
+    const handshakeTimer = setTimeout(() => {
+      this.pendingTvHandshakeTimers.delete(sessionId);
+      const currentAtt = this.readAttachment(server);
+      if (
+        server.readyState === 1 &&
+        currentAtt &&
+        currentAtt.role === "tv" &&
+        !currentAtt.authed &&
+        !currentAtt.closed
+      ) {
+        this.markClosed(server, currentAtt);
+        this.safeClose(
+          server,
+          RELAY_CLOSE_CODES.AUTH_FAILED,
+          "Handshake timeout",
+        );
+      }
+    }, handshakeTtlMs);
+    this.pendingTvHandshakeTimers.set(sessionId, handshakeTimer);
 
     return new Response(null, { status: 101, webSocket: client });
   }
@@ -645,6 +683,19 @@ export class RoomDurableObject extends DurableObject<RelayEnv> {
     }
 
     if (!att.authed) {
+      this.clearTvHandshakeTimer(att.sessionId);
+      const handshakeTtlMs =
+        meta.tvHandshakeTimeoutMs ?? DEFAULT_TV_HANDSHAKE_TIMEOUT_MS;
+      if (Date.now() - att.connectedAt >= handshakeTtlMs) {
+        this.sendToTv(ws, {
+          t: "error",
+          code: "auth_failed",
+          message: "TV handshake timed out.",
+        });
+        this.markClosed(ws, att);
+        this.safeClose(ws, RELAY_CLOSE_CODES.AUTH_FAILED, "Handshake timeout");
+        return;
+      }
       if (exceedsUtf8Bytes(message, meta.maxMessageBytes)) {
         this.markClosed(ws, att);
         this.safeClose(
@@ -933,6 +984,7 @@ export class RoomDurableObject extends DurableObject<RelayEnv> {
           }
         }
       } else {
+        this.clearTvHandshakeTimer(att.sessionId);
         const wasAuthed = att.authed;
         this.markClosed(ws, att);
         if (wasAuthed && !this.getAuthedTvSocket()) {
@@ -951,7 +1003,7 @@ export class RoomDurableObject extends DurableObject<RelayEnv> {
       return;
     }
 
-    if (this.getOpenAuthedSockets().length === 0) {
+    if (this.getOpenAuthedSockets().length === 0 && meta.alarmReason !== "idle") {
       meta.alarmReason = "idle";
       this.cachedMeta = meta;
       const idleAt = Math.min(meta.ttlExpiresAt, Date.now() + meta.idleGraceMs);
@@ -1021,7 +1073,23 @@ export class RoomDurableObject extends DurableObject<RelayEnv> {
     }
   }
 
+  private clearTvHandshakeTimer(sessionId: string): void {
+    const timer = this.pendingTvHandshakeTimers.get(sessionId);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      this.pendingTvHandshakeTimers.delete(sessionId);
+    }
+  }
+
+  private clearAllTvHandshakeTimers(): void {
+    for (const [id, timer] of this.pendingTvHandshakeTimers) {
+      clearTimeout(timer);
+      this.pendingTvHandshakeTimers.delete(id);
+    }
+  }
+
   private async expireRoom(): Promise<void> {
+    this.clearAllTvHandshakeTimers();
     this.abortPendingAssets(503, "Room expired");
 
     for (const ws of this.ctx.getWebSockets()) {

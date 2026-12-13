@@ -915,4 +915,49 @@ describe("@couchkit/relay workerd integration", () => {
     expect(throttled.status).toBe(429);
     tv.close();
   });
+
+  it("closes unauthenticated /tv sockets after tvHandshakeTimeoutMs independently of subsequent upgrades and preserves existing idle alarm deadline", async () => {
+    const timedHandler = createRelayHandler({
+      idleGraceMs: 60_000,
+      tvHandshakeTimeoutMs: 60,
+    });
+    const fetcher = {
+      fetch: (input: RequestInfo | URL, init?: RequestInit) =>
+        timedHandler.fetch(new Request(input, init), env),
+    };
+
+    const createRes = await fetcher.fetch(`${BASE_URL}/room`, {
+      method: "POST",
+      headers: { "CF-Connecting-IP": "198.51.100.90" },
+    });
+    expect(createRes.status).toBe(200);
+    const roomInfo = (await createRes.json()) as CreateRoomResponse;
+
+    const stub = env.ROOM.get(env.ROOM.idFromName(roomInfo.room));
+    const initialIdleAlarm = await runInDurableObject(
+      stub,
+      async (_instance, state) => state.storage.getAlarm(),
+    );
+    expect(typeof initialIdleAlarm).toBe("number");
+
+    // Wait briefly so any recalculated idle deadline would move strictly forward.
+    await new Promise((r) => setTimeout(r, 25));
+
+    // Open an unauthenticated /tv socket and send nothing: it must close automatically
+    // after 60 ms without any subsequent /tv upgrade arriving.
+    const { client: silentTv } = await upgradeWs(
+      roomInfo.tvWsPath,
+      { "CF-Connecting-IP": "198.51.100.91" },
+      fetcher,
+    );
+    const closeInfo = await silentTv.waitForClose();
+    expect(closeInfo.code).toBe(RELAY_CLOSE_CODES.AUTH_FAILED);
+
+    // Closing an unauthenticated socket on an already-idle room must preserve the original idle deadline.
+    const alarmAfterClose = await runInDurableObject(
+      stub,
+      async (_instance, state) => state.storage.getAlarm(),
+    );
+    expect(alarmAfterClose).toBe(initialIdleAlarm);
+  });
 });

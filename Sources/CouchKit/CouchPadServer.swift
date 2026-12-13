@@ -740,10 +740,14 @@ public final class CouchPadServer: @unchecked Sendable {
         var i = html.startIndex
         let end = html.endIndex
 
+        func isHTMLSpace(_ c: Character) -> Bool {
+            c == " " || c == "\t" || c == "\n" || c == "\r" || c == "\r\n" || c == "\u{0C}"
+        }
+
         func isTagBoundary(_ idx: String.Index) -> Bool {
             guard idx < end else { return true }
             let c = html[idx]
-            return c == ">" || c == "/" || c == " " || c == "\t" || c == "\n" || c == "\r" || c == "\u{0C}"
+            return c == ">" || c == "/" || isHTMLSpace(c)
         }
 
         func hasPrefixCI(_ prefix: String, at idx: String.Index) -> String.Index? {
@@ -793,17 +797,13 @@ public final class CouchPadServer: @unchecked Sendable {
         }
 
         func rewriteScriptOpenTag(_ tag: String, scopedSDKPath: String) -> String {
-            // Parse attributes after `<script` so `src = "/couchkit-phone.js"`, uppercase `SRC`,
-            // single/double quotes, and unquoted `src=/couchkit-phone.js` are all rewritten safely.
+            // Parse attributes after `<script` so `src = "/couchkit-phone.js"`, CRLF-separated attributes,
+            // uppercase `SRC`, single/double quotes, and unquoted `src=/couchkit-phone.js` are rewritten safely.
             let tEnd = tag.endIndex
             var pos = tag.startIndex
             // Advance past `<script`
-            while pos < tEnd && tag[pos] != " " && tag[pos] != "\t" && tag[pos] != "\n" && tag[pos] != "\r" && tag[pos] != "\u{0C}" && tag[pos] != ">" && tag[pos] != "/" {
+            while pos < tEnd && !isHTMLSpace(tag[pos]) && tag[pos] != ">" && tag[pos] != "/" {
                 pos = tag.index(after: pos)
-            }
-
-            func isHTMLSpace(_ c: Character) -> Bool {
-                c == " " || c == "\t" || c == "\n" || c == "\r" || c == "\u{0C}"
             }
 
             var result = String(tag[tag.startIndex..<pos])
@@ -862,9 +862,17 @@ public final class CouchPadServer: @unchecked Sendable {
                     if rawVal == phoneSDKPath
                         || rawVal.hasPrefix(phoneSDKPath + "?")
                         || rawVal.hasPrefix(phoneSDKPath + "#") {
-                        let suffix = String(rawVal.dropFirst(phoneSDKPath.count))
+                        // Strip cache-busting query strings (rejected by relay strict path allowlist)
+                        // while preserving any optional `#fragment`.
+                        let remainder = rawVal.dropFirst(phoneSDKPath.count)
+                        let fragment: String
+                        if let hashIdx = remainder.firstIndex(of: "#") {
+                            fragment = String(remainder[hashIdx...])
+                        } else {
+                            fragment = ""
+                        }
                         result += tag[copyFrom..<valStart]
-                        result += scopedSDKPath + suffix
+                        result += scopedSDKPath + fragment
                         copyFrom = valEnd
                     }
                 }

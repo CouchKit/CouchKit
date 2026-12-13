@@ -10,6 +10,7 @@ import {
   DEFAULT_IDLE_GRACE_MS,
   DEFAULT_MAX_PHONES_PER_ROOM,
   DEFAULT_ROOM_TTL_SECONDS,
+  DEFAULT_TV_HANDSHAKE_TIMEOUT_MS,
   DEFAULT_WS_MESSAGE_PER_CONN_RATE_LIMIT,
   DEFAULT_WS_MESSAGE_PER_IP_RATE_LIMIT,
   DEFAULT_WS_UPGRADE_RATE_LIMIT,
@@ -51,6 +52,8 @@ export interface RelayOptions {
   maxPhonesPerRoom?: number;
   /** On-demand TV asset proxy timeout in milliseconds. Default: `5000`. */
   assetTimeoutMs?: number;
+  /** Unauthenticated TV WebSocket hello handshake deadline in milliseconds. Default: `15000`. */
+  tvHandshakeTimeoutMs?: number;
   /** Maximum UTF-8 byte size for phone/TV messages. Default: `65536` (64 KiB). */
   maxMessageBytes?: number;
   /** Maximum UTF-8 byte size for proxied asset bodies. Default: `524288` (512 KiB). */
@@ -106,6 +109,12 @@ export function createRelayHandler(
   const assetTimeoutMs = Math.max(
     50,
     Math.floor(options.assetTimeoutMs ?? DEFAULT_ASSET_TIMEOUT_MS),
+  );
+  const tvHandshakeTimeoutMs = Math.max(
+    20,
+    Math.floor(
+      options.tvHandshakeTimeoutMs ?? DEFAULT_TV_HANDSHAKE_TIMEOUT_MS,
+    ),
   );
   const maxMessageBytes = Math.max(
     256,
@@ -229,6 +238,7 @@ export function createRelayHandler(
             protoMax: MAX_PROTOCOL_VERSION,
             maxPhonesPerRoom,
             assetTimeoutMs,
+            tvHandshakeTimeoutMs,
             maxMessageBytes,
             maxAssetBytes,
             allowedAssetPaths,

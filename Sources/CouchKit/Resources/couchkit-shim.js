@@ -2405,7 +2405,10 @@
   // ready, disconnects, or stops with a terminal handshake error (such as protocol_mismatch).
   global.__CK_NOTIFY_TRANSPORT_STATE = function (terminalError) {
     currentTransportConfig();
-    const nextErr = (typeof terminalError === 'string' && terminalError.length > 0) ? terminalError : null;
+    const rawErr = (typeof terminalError === 'string' && terminalError.length > 0)
+      ? terminalError.replace(/[\r\n\t\x00-\x1f\x7f]+/g, ' ').trim()
+      : '';
+    const nextErr = rawErr.length > 0 ? rawErr : null;
     const errChanged = nextErr !== activeTransportBackendError;
     activeTransportBackendError = nextErr;
     if (nextErr && errChanged) {

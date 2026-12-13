@@ -408,30 +408,30 @@ public final class CouchPadRelayBackend: CouchPadTransportBackend, @unchecked Se
         let jsonObj = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
 
         if !(200..<300).contains(statusCode) {
-            let errCode = (jsonObj?["code"] as? String) ?? ""
-            let errMsg = jsonObj?["message"] as? String
-            if errCode == "protocol_mismatch" || statusCode == 426 {
+            let rawCode = (jsonObj?["code"] as? String) ?? ""
+            if rawCode == "protocol_mismatch" || statusCode == 426 {
                 let protoObj = jsonObj?["proto"] as? [String: Any]
                 let rMin = (jsonObj?["min"] as? Int) ?? (protoObj?["min"] as? Int)
                 let rMax = (jsonObj?["max"] as? Int) ?? (protoObj?["max"] as? Int)
                 handleTerminalError(
                     code: "protocol_mismatch",
-                    message: Self.formatProtocolMismatchMessage(errMsg, relayMin: rMin, relayMax: rMax),
+                    message: Self.formatProtocolMismatchMessage(relayMin: rMin, relayMax: rMax),
                     runGen: runGen
                 )
                 return
             }
-            if errCode == "auth_failed" || statusCode == 401 || statusCode == 403 {
+            if rawCode == "auth_failed" || statusCode == 401 || statusCode == 403 {
                 handleTerminalError(
                     code: "auth_failed",
-                    message: errMsg ?? "Relay authentication failed (HTTP \(statusCode)).",
+                    message: Self.formatLocalRelayError(code: "auth_failed", httpStatus: statusCode),
                     runGen: runGen
                 )
                 return
             }
+            let normalizedCode = Self.recognizedErrorCode(rawCode) ?? "http_\(statusCode)"
             recordTransientError(
-                errMsg ?? "Relay POST /room failed with HTTP \(statusCode).",
-                code: errCode.isEmpty ? "http_\(statusCode)" : errCode,
+                Self.formatLocalRelayError(code: normalizedCode, httpStatus: statusCode),
+                code: normalizedCode,
                 runGen: runGen
             )
             scheduleReconnect(runGen: runGen)
@@ -445,23 +445,22 @@ public final class CouchPadRelayBackend: CouchPadTransportBackend, @unchecked Se
         }
 
         if (obj["t"] as? String) == "error" || obj["code"] != nil {
-            let code = (obj["code"] as? String) ?? "relay_error"
-            let msg = obj["message"] as? String
-            if code == "protocol_mismatch" {
+            let rawCode = (obj["code"] as? String) ?? ""
+            if rawCode == "protocol_mismatch" {
                 let protoObj = obj["proto"] as? [String: Any]
                 let rMin = (obj["min"] as? Int) ?? (protoObj?["min"] as? Int)
                 let rMax = (obj["max"] as? Int) ?? (protoObj?["max"] as? Int)
                 handleTerminalError(
                     code: "protocol_mismatch",
-                    message: Self.formatProtocolMismatchMessage(msg, relayMin: rMin, relayMax: rMax),
+                    message: Self.formatProtocolMismatchMessage(relayMin: rMin, relayMax: rMax),
                     runGen: runGen
                 )
                 return
             }
-            if code == "auth_failed" {
+            if rawCode == "auth_failed" || rawCode == "unauthorized" || rawCode == "forbidden" {
                 handleTerminalError(
-                    code: "auth_failed",
-                    message: msg ?? "Relay authentication failed.",
+                    code: rawCode,
+                    message: Self.formatLocalRelayError(code: rawCode, httpStatus: nil),
                     runGen: runGen
                 )
                 return
@@ -683,14 +682,9 @@ public final class CouchPadRelayBackend: CouchPadTransportBackend, @unchecked Se
               (Self.minProtocolVersion...Self.maxProtocolVersion).contains(negotiatedProto) else {
             let rMin = (obj["min"] as? Int) ?? credentials.roomProtoMin
             let rMax = (obj["max"] as? Int) ?? credentials.roomProtoMax
-            let rawProtoDesc = obj["proto"].map { "\($0)" } ?? "missing"
             handleTerminalError(
                 code: "protocol_mismatch",
-                message: Self.formatProtocolMismatchMessage(
-                    "Protocol version mismatch (relay welcomed with proto=\(rawProtoDesc))",
-                    relayMin: rMin,
-                    relayMax: rMax
-                ),
+                message: Self.formatProtocolMismatchMessage(relayMin: rMin, relayMax: rMax),
                 runGen: runGen
             )
             return
@@ -746,15 +740,14 @@ public final class CouchPadRelayBackend: CouchPadTransportBackend, @unchecked Se
         wsGen: UInt64,
         credentials: RoomCredentials
     ) {
-        let code = (obj["code"] as? String) ?? "relay_error"
-        let rawMessage = obj["message"] as? String
+        let code = Self.recognizedErrorCode(obj["code"] as? String) ?? "relay_error"
 
         if code == "protocol_mismatch" {
             let rMin = (obj["min"] as? Int) ?? credentials.roomProtoMin
             let rMax = (obj["max"] as? Int) ?? credentials.roomProtoMax
             handleTerminalError(
                 code: code,
-                message: Self.formatProtocolMismatchMessage(rawMessage, relayMin: rMin, relayMax: rMax),
+                message: Self.formatProtocolMismatchMessage(relayMin: rMin, relayMax: rMax),
                 runGen: runGen
             )
             return
@@ -763,7 +756,7 @@ public final class CouchPadRelayBackend: CouchPadTransportBackend, @unchecked Se
         if code == "auth_failed" || code == "unauthorized" || code == "forbidden" {
             handleTerminalError(
                 code: code,
-                message: rawMessage ?? "Relay authentication failed (\(code)).",
+                message: Self.formatLocalRelayError(code: code, httpStatus: nil),
                 runGen: runGen
             )
             return
@@ -777,7 +770,7 @@ public final class CouchPadRelayBackend: CouchPadTransportBackend, @unchecked Se
             lock.unlock()
         }
 
-        recordTransientError(rawMessage ?? "Relay error (\(code)).", code: code, runGen: runGen)
+        recordTransientError(Self.formatLocalRelayError(code: code, httpStatus: nil), code: code, runGen: runGen)
         dropCurrentWebSocketAndReconnect(runGen: runGen, wsGen: wsGen)
     }
 
@@ -903,7 +896,7 @@ public final class CouchPadRelayBackend: CouchPadTransportBackend, @unchecked Se
         if !roomProtoCompatible {
             handleTerminalError(
                 code: "protocol_mismatch",
-                message: Self.formatProtocolMismatchMessage(nil, relayMin: rMin, relayMax: rMax),
+                message: Self.formatProtocolMismatchMessage(relayMin: rMin, relayMax: rMax),
                 runGen: runGen
             )
             return
@@ -1169,16 +1162,54 @@ public final class CouchPadRelayBackend: CouchPadTransportBackend, @unchecked Se
         return "/r/\(room)"
     }
 
-    static func formatProtocolMismatchMessage(_ raw: String?, relayMin: Int?, relayMax: Int?) -> String {
-        let base = (raw?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
-            ?? "Protocol version mismatch between CouchKit TV (proto \(protocolVersion)) and relay"
-        if base.lowercased().contains("update your relay") {
-            return base
+    static func recognizedErrorCode(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        switch raw {
+        case "protocol_mismatch",
+             "auth_failed",
+             "unauthorized",
+             "forbidden",
+             "bad_request",
+             "room_expired",
+             "room_not_found",
+             "rate_limited",
+             "room_unavailable",
+             "tv_offline",
+             "room_full":
+            return raw
+        default:
+            return nil
         }
+    }
+
+    static func formatLocalRelayError(code: String, httpStatus: Int?) -> String {
+        switch code {
+        case "auth_failed", "unauthorized", "forbidden":
+            if let status = httpStatus {
+                return "Relay authentication failed (\(code), HTTP \(status))."
+            }
+            return "Relay authentication failed (\(code))."
+        case "room_expired", "room_not_found":
+            return "Relay room expired or was not found (\(code))."
+        case "rate_limited":
+            return "Relay rate limit exceeded (\(code))."
+        case "bad_request":
+            return "Relay rejected request (\(code))."
+        case "room_unavailable":
+            return "Relay could not allocate a room (\(code))."
+        default:
+            if let status = httpStatus {
+                return "Relay POST /room failed with HTTP \(status)."
+            }
+            return "Relay transport error (\(code))."
+        }
+    }
+
+    static func formatProtocolMismatchMessage(relayMin: Int?, relayMax: Int?) -> String {
         var rangeNote = ""
-        if let rMin = relayMin, let rMax = relayMax {
+        if let rMin = relayMin, let rMax = relayMax, rMin >= 1, rMax >= rMin, rMax <= 10_000 {
             rangeNote = " (relay supports v\(rMin)..v\(rMax), TV supports v\(minProtocolVersion)..v\(maxProtocolVersion))"
         }
-        return "\(base)\(rangeNote) — update your relay (@couchkit/relay) and CouchKit to compatible versions."
+        return "Protocol version mismatch between CouchKit TV (proto \(protocolVersion)) and relay\(rangeNote) — update your relay (@couchkit/relay) and CouchKit to compatible versions."
     }
 }

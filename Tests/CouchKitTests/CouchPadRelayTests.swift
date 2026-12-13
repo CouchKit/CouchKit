@@ -704,7 +704,8 @@ final class CouchPadRelayTests: XCTestCase {
         XCTAssertEqual(backend.joinURL(), "")
         XCTAssertEqual(srv.joinURL(), "")
         XCTAssertEqual(backend.lastErrorCode, "auth_failed")
-        XCTAssertEqual(capturedError, "TV secret did not match active room.")
+        XCTAssertEqual(capturedError, "Relay authentication failed (auth_failed).")
+        XCTAssertFalse(capturedError?.contains("TV secret did not match") ?? true)
 
         pumpRunLoop(0.15)
         XCTAssertEqual(mockRelay.roomRequests.count, 1)
@@ -1227,20 +1228,18 @@ final class CouchPadRelayTests: XCTestCase {
     }
 
     func testRewritePadHTMLForRelaySkipsCommentsAndHandlesWhitespaceAndUnquotedSrc() throws {
-        let html = """
-        <!doctype html>
-        <html>
-        <head>
-        <!-- <script src="/couchkit-phone.js"></script> -->
-        <style>.x::after { content: "<script src=\\"/couchkit-phone.js\\">"; }</style>
-        </head>
-        <body>
-        <script   SRC = "/couchkit-phone.js" defer></script>
-        <script src = '/couchkit-phone.js?v=2'></script>
-        <script src=/couchkit-phone.js#hash></script>
-        </body>
-        </html>
-        """
+        let html = "<!doctype html>\r\n"
+            + "<html>\r\n"
+            + "<head>\r\n"
+            + "<!-- <script src=\"/couchkit-phone.js\"></script> -->\r\n"
+            + "<style>.x::after { content: \"<script src=\\\"/couchkit-phone.js\\\">\"; }</style>\r\n"
+            + "</head>\r\n"
+            + "<body>\r\n"
+            + "<script\r\n  SRC\r\n=\r\n\"/couchkit-phone.js\"\r\n  defer></script>\r\n"
+            + "<script src = '/couchkit-phone.js?v=2'></script>\r\n"
+            + "<script src=/couchkit-phone.js?cache=1#hash></script>\r\n"
+            + "</body>\r\n"
+            + "</html>"
         let rewritten = CouchPadServer.rewritePadHTMLForRelay(
             html: html,
             roomBasePath: "/r/ROOM99",
@@ -1252,14 +1251,43 @@ final class CouchPadRelayTests: XCTestCase {
         XCTAssertTrue(rewritten.contains(#"<!-- <script src="/couchkit-phone.js"></script> -->"#))
         let commentEnd = try XCTUnwrap(rewritten.range(of: "-->")).upperBound
         let bootstrapStart = try XCTUnwrap(rewritten.range(of: bootstrap)).lowerBound
-        let firstLiveScript = try XCTUnwrap(rewritten.range(of: "<script   SRC")).lowerBound
+        let firstLiveScript = try XCTUnwrap(rewritten.range(of: "<script\r\n  SRC")).lowerBound
         XCTAssertGreaterThan(bootstrapStart, commentEnd, "Bootstrap script must appear after HTML comments")
         XCTAssertLessThan(bootstrapStart, firstLiveScript, "Bootstrap script must precede the first live <script> tag")
 
-        // All three live script attribute syntaxes must be room-scoped.
-        XCTAssertTrue(rewritten.contains(#"<script   SRC = "/r/ROOM99/couchkit-phone.js" defer></script>"#))
-        XCTAssertTrue(rewritten.contains(#"<script src = '/r/ROOM99/couchkit-phone.js?v=2'></script>"#))
+        // CRLF-separated attributes must be recognized and cache-busting query strings must be stripped
+        // (relay strict path allowlist rejects query strings), while `#hash` fragments are preserved.
+        XCTAssertTrue(rewritten.contains("<script\r\n  SRC\r\n=\r\n\"/r/ROOM99/couchkit-phone.js\"\r\n  defer></script>"))
+        XCTAssertTrue(rewritten.contains(#"<script src = '/r/ROOM99/couchkit-phone.js'></script>"#))
         XCTAssertTrue(rewritten.contains(#"<script src=/r/ROOM99/couchkit-phone.js#hash></script>"#))
+        XCTAssertFalse(rewritten.contains("?v=2"))
+        XCTAssertFalse(rewritten.contains("?cache=1"))
+    }
+
+    func testRelayErrorsUseLocalDiagnosticsAndNeverReflectUntrustedRelayText() throws {
+        let untrusted = "INJECTED_SECRET_OR_LOG_FORGERY\nFAKE_LOG_LINE"
+        mockRelay.helloBehavior = .error(
+            code: "protocol_mismatch",
+            message: untrusted,
+            min: 2,
+            max: 3,
+            closeAfter: true
+        )
+        var capturedError: String?
+        let backend = try CouchPadRelayBackend(
+            insecureLoopbackURL: mockRelay.baseURL,
+            onError: { capturedError = $0 }
+        )
+        defer { backend.stop() }
+        backend.start()
+
+        waitUntil { backend.isTerminalError && capturedError != nil }
+        XCTAssertEqual(backend.lastErrorCode, "protocol_mismatch")
+        let err = try XCTUnwrap(backend.lastError)
+        XCTAssertTrue(err.lowercased().contains("update your relay"))
+        XCTAssertTrue(err.contains("v2..v3"))
+        XCTAssertFalse(err.contains("INJECTED_SECRET_OR_LOG_FORGERY"), "Untrusted relay message text must never be reflected or logged")
+        XCTAssertEqual(capturedError, err)
     }
 
     func testExplicitRestartAfterTerminalErrorAllocatesFreshRoomAndReachesReady() throws {

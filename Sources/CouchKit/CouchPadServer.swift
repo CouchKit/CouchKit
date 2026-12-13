@@ -395,9 +395,8 @@ public final class CouchPadServer: @unchecked Sendable {
     }
 
     public func setTransport(_ transport: CouchPadTransport) {
-        var relayToStop: CouchPadRelayBackend?
-        var customRelayToStop: CouchPadRelayBackend?
-        var relayToStart: CouchPadRelayBackend?
+        var toStop: [CouchPadRelayBackend] = []
+        var toStart: [CouchPadRelayBackend] = []
         var peersToClose: [CouchPadPeerChannel] = []
         var didChange = false
 
@@ -407,24 +406,20 @@ public final class CouchPadServer: @unchecked Sendable {
         if oldTransport != transport {
             didChange = true
         }
-        let result = reconcileManagedRelayLocked(now: CFAbsoluteTimeGetCurrent())
-        relayToStop = result.toStop
-        relayToStart = result.toStart
+        let result = reconcileRelayBackendsLocked(now: CFAbsoluteTimeGetCurrent())
+        toStop = result.toStop
+        toStart = result.toStart
         peersToClose = result.peersToClose
         if result.didChange {
             didChange = true
         }
-        if !transport.providesSecureContext, let customRelay = _customTransportBackend as? CouchPadRelayBackend {
-            customRelayToStop = customRelay
-        }
         lock.unlock()
 
-        relayToStop?.stop()
-        customRelayToStop?.stop()
+        for rb in toStop { rb.stop() }
         for peer in peersToClose {
             closePeer(peer, notifyRelay: false)
         }
-        relayToStart?.start()
+        for rb in toStart { rb.start() }
         if didChange {
             notifyTransportBackendStateChanged()
         }
@@ -435,23 +430,30 @@ public final class CouchPadServer: @unchecked Sendable {
         if let rb = backend as? CouchPadRelayBackend {
             rb.attachServer(self)
         }
-        var relayToStop: CouchPadRelayBackend?
-        var relayToStart: CouchPadRelayBackend?
+        var toStop: [CouchPadRelayBackend] = []
+        var toDetach: [CouchPadRelayBackend] = []
+        var toStart: [CouchPadRelayBackend] = []
         var peersToClose: [CouchPadPeerChannel] = []
 
         lock.lock()
+        let oldCustom = _customTransportBackend
         _customTransportBackend = backend
-        let result = reconcileManagedRelayLocked(now: CFAbsoluteTimeGetCurrent())
-        relayToStop = result.toStop
-        relayToStart = result.toStart
+        let result = reconcileRelayBackendsLocked(
+            now: CFAbsoluteTimeGetCurrent(),
+            replacedCustomBackend: oldCustom
+        )
+        toStop = result.toStop
+        toDetach = result.toDetach
+        toStart = result.toStart
         peersToClose = result.peersToClose
         lock.unlock()
 
-        relayToStop?.stop()
+        for rb in toDetach { rb.attachServer(nil) }
+        for rb in toStop { rb.stop() }
         for peer in peersToClose {
             closePeer(peer, notifyRelay: false)
         }
-        relayToStart?.start()
+        for rb in toStart { rb.start() }
         notifyTransportBackendStateChanged()
     }
 
@@ -495,32 +497,78 @@ public final class CouchPadServer: @unchecked Sendable {
         return vacated
     }
 
-    private func reconcileManagedRelayLocked(
-        now: CFAbsoluteTime
-    ) -> (toStop: CouchPadRelayBackend?, toStart: CouchPadRelayBackend?, peersToClose: [CouchPadPeerChannel], didChange: Bool) {
+    private func reconcileRelayBackendsLocked(
+        now: CFAbsoluteTime,
+        replacedCustomBackend: CouchPadTransportBackend? = nil
+    ) -> (
+        toStop: [CouchPadRelayBackend],
+        toDetach: [CouchPadRelayBackend],
+        toStart: [CouchPadRelayBackend],
+        peersToClose: [CouchPadPeerChannel],
+        didChange: Bool
+    ) {
+        var toStop: [CouchPadRelayBackend] = []
+        var toDetach: [CouchPadRelayBackend] = []
+        var toStart: [CouchPadRelayBackend] = []
+        var peersToClose: [CouchPadPeerChannel] = []
+        var didChange = false
+
+        // 1. Clean up any previously injected CouchPadRelayBackend that was replaced or cleared.
+        if let oldCustomRelay = replacedCustomBackend as? CouchPadRelayBackend,
+           oldCustomRelay !== (_customTransportBackend as? CouchPadRelayBackend) {
+            toStop.append(oldCustomRelay)
+            toDetach.append(oldCustomRelay)
+            peersToClose.append(contentsOf: vacateAllPeersForBackendLocked(ObjectIdentifier(oldCustomRelay), now: now))
+            didChange = true
+        }
+
+        // 2. Reconcile active injected CouchPadRelayBackend (if any) alongside managed backends.
+        if let customRelay = _customTransportBackend as? CouchPadRelayBackend {
+            if let oldManaged = _managedRelayBackend {
+                _managedRelayBackend = nil
+                toStop.append(oldManaged)
+                peersToClose.append(contentsOf: vacateAllPeersForBackendLocked(ObjectIdentifier(oldManaged), now: now))
+                didChange = true
+            }
+            if isRunning && _transport.providesSecureContext {
+                toStart.append(customRelay)
+            } else {
+                toStop.append(customRelay)
+                peersToClose.append(contentsOf: vacateAllPeersForBackendLocked(ObjectIdentifier(customRelay), now: now))
+            }
+            return (toStop, toDetach, toStart, peersToClose, didChange)
+        }
+
+        // 3. Reconcile managed CouchPadRelayBackend when no custom override is attached.
         guard isRunning, _customTransportBackend == nil, case let .relay(relayCfg) = _transport else {
             if let old = _managedRelayBackend {
                 _managedRelayBackend = nil
-                let peers = vacateAllPeersForBackendLocked(ObjectIdentifier(old), now: now)
-                return (old, nil, peers, true)
+                toStop.append(old)
+                peersToClose.append(contentsOf: vacateAllPeersForBackendLocked(ObjectIdentifier(old), now: now))
+                didChange = true
             }
-            return (nil, nil, [], false)
+            return (toStop, toDetach, toStart, peersToClose, didChange)
         }
 
         if let existing = _managedRelayBackend {
             if existing.config == relayCfg && !existing.isTerminalError {
-                return (nil, nil, [], false)
+                return (toStop, toDetach, toStart, peersToClose, didChange)
             }
             _managedRelayBackend = nil
-            let peers = vacateAllPeersForBackendLocked(ObjectIdentifier(existing), now: now)
+            toStop.append(existing)
+            peersToClose.append(contentsOf: vacateAllPeersForBackendLocked(ObjectIdentifier(existing), now: now))
             let created = makeManagedRelayBackendLocked(config: relayCfg)
             _managedRelayBackend = created
-            return (existing, created, peers, true)
+            toStart.append(created)
+            didChange = true
+            return (toStop, toDetach, toStart, peersToClose, didChange)
         }
 
         let created = makeManagedRelayBackendLocked(config: relayCfg)
         _managedRelayBackend = created
-        return (nil, created, [], true)
+        toStart.append(created)
+        didChange = true
+        return (toStop, toDetach, toStart, peersToClose, didChange)
     }
 
     /// Parses a `CouchKit.configure(...)` JSON object into a strong `CouchPadTransport` and applies it.
@@ -680,45 +728,230 @@ public final class CouchPadServer: @unchecked Sendable {
     }
 
     static func rewritePadHTMLForRelay(html: String, roomBasePath: String, socketURL: String) -> String {
-        var rewritten = html
-        if !roomBasePath.isEmpty {
-            let scopedSDKPath = roomBasePath + phoneSDKPath
-            rewritten = rewritten
-                .replacingOccurrences(of: "src=\"\(phoneSDKPath)\"", with: "src=\"\(scopedSDKPath)\"")
-                .replacingOccurrences(of: "src=\"\(phoneSDKPath)?", with: "src=\"\(scopedSDKPath)?")
-                .replacingOccurrences(of: "src='\(phoneSDKPath)'", with: "src='\(scopedSDKPath)'")
-                .replacingOccurrences(of: "src='\(phoneSDKPath)?", with: "src='\(scopedSDKPath)?")
-        }
-
+        let scopedSDKPath = roomBasePath.isEmpty ? nil : (roomBasePath + phoneSDKPath)
         let bootstrapTag = "<script>window.__CK_SOCKET_URL=\(jsStringLiteral(socketURL));</script>"
-        if let scriptIdx = firstScriptTagIndex(in: rewritten) {
-            rewritten.insert(contentsOf: bootstrapTag + "\n", at: scriptIdx)
-            return rewritten
-        }
-        if let headClose = rewritten.range(of: "</head>", options: .caseInsensitive) {
-            rewritten.insert(contentsOf: bootstrapTag + "\n", at: headClose.lowerBound)
-            return rewritten
-        }
-        if let bodyClose = rewritten.range(of: "</body>", options: .caseInsensitive) {
-            rewritten.insert(contentsOf: bootstrapTag + "\n", at: bodyClose.lowerBound)
-            return rewritten
-        }
-        return bootstrapTag + "\n" + rewritten
-    }
 
-    private static func firstScriptTagIndex(in html: String) -> String.Index? {
-        var searchStart = html.startIndex
-        while let match = html.range(of: "<script", options: .caseInsensitive, range: searchStart..<html.endIndex) {
-            if match.upperBound == html.endIndex {
-                return match.lowerBound
-            }
-            let nextChar = html[match.upperBound]
-            if nextChar == ">" || nextChar == "/" || nextChar == " " || nextChar == "\t" || nextChar == "\n" || nextChar == "\r" {
-                return match.lowerBound
-            }
-            searchStart = match.upperBound
+        var out = ""
+        out.reserveCapacity(html.count + bootstrapTag.count + 64)
+        var insertedBootstrap = false
+        var firstHeadCloseOutOffset: String.Index?
+        var firstBodyCloseOutOffset: String.Index?
+
+        var i = html.startIndex
+        let end = html.endIndex
+
+        func isTagBoundary(_ idx: String.Index) -> Bool {
+            guard idx < end else { return true }
+            let c = html[idx]
+            return c == ">" || c == "/" || c == " " || c == "\t" || c == "\n" || c == "\r" || c == "\u{0C}"
         }
-        return nil
+
+        func hasPrefixCI(_ prefix: String, at idx: String.Index) -> String.Index? {
+            var cur = idx
+            for pChar in prefix {
+                guard cur < end else { return nil }
+                if html[cur].lowercased() != String(pChar).lowercased() {
+                    return nil
+                }
+                cur = html.index(after: cur)
+            }
+            return cur
+        }
+
+        func findClosingTagEnd(name: String, from start: String.Index) -> String.Index {
+            let needle = "</" + name
+            var cur = start
+            while let lt = html[cur..<end].firstIndex(of: "<") {
+                if let afterName = hasPrefixCI(needle, at: lt), isTagBoundary(afterName) {
+                    if let gt = html[afterName..<end].firstIndex(of: ">") {
+                        return html.index(after: gt)
+                    }
+                    return end
+                }
+                cur = html.index(after: lt)
+            }
+            return end
+        }
+
+        func findTagEnd(from tagStart: String.Index) -> String.Index? {
+            var cur = html.index(after: tagStart)
+            var quote: Character? = nil
+            while cur < end {
+                let c = html[cur]
+                if let q = quote {
+                    if c == q { quote = nil }
+                } else {
+                    if c == "\"" || c == "'" {
+                        quote = c
+                    } else if c == ">" {
+                        return html.index(after: cur)
+                    }
+                }
+                cur = html.index(after: cur)
+            }
+            return nil
+        }
+
+        func rewriteScriptOpenTag(_ tag: String, scopedSDKPath: String) -> String {
+            // Parse attributes after `<script` so `src = "/couchkit-phone.js"`, uppercase `SRC`,
+            // single/double quotes, and unquoted `src=/couchkit-phone.js` are all rewritten safely.
+            let tEnd = tag.endIndex
+            var pos = tag.startIndex
+            // Advance past `<script`
+            while pos < tEnd && tag[pos] != " " && tag[pos] != "\t" && tag[pos] != "\n" && tag[pos] != "\r" && tag[pos] != "\u{0C}" && tag[pos] != ">" && tag[pos] != "/" {
+                pos = tag.index(after: pos)
+            }
+
+            func isHTMLSpace(_ c: Character) -> Bool {
+                c == " " || c == "\t" || c == "\n" || c == "\r" || c == "\u{0C}"
+            }
+
+            var result = String(tag[tag.startIndex..<pos])
+            var copyFrom = pos
+
+            while pos < tEnd {
+                while pos < tEnd && (isHTMLSpace(tag[pos]) || tag[pos] == "/") {
+                    pos = tag.index(after: pos)
+                }
+                if pos >= tEnd || tag[pos] == ">" { break }
+
+                let nameStart = pos
+                while pos < tEnd && !isHTMLSpace(tag[pos]) && tag[pos] != "=" && tag[pos] != ">" && tag[pos] != "/" {
+                    pos = tag.index(after: pos)
+                }
+                let attrName = tag[nameStart..<pos].lowercased()
+
+                var afterName = pos
+                while afterName < tEnd && isHTMLSpace(tag[afterName]) {
+                    afterName = tag.index(after: afterName)
+                }
+                guard afterName < tEnd && tag[afterName] == "=" else {
+                    pos = afterName
+                    continue
+                }
+                var valPos = tag.index(after: afterName)
+                while valPos < tEnd && isHTMLSpace(tag[valPos]) {
+                    valPos = tag.index(after: valPos)
+                }
+                if valPos >= tEnd { break }
+
+                let valStart: String.Index
+                let valEnd: String.Index
+                let nextPos: String.Index
+                if tag[valPos] == "\"" || tag[valPos] == "'" {
+                    let q = tag[valPos]
+                    valStart = tag.index(after: valPos)
+                    var scan = valStart
+                    while scan < tEnd && tag[scan] != q {
+                        scan = tag.index(after: scan)
+                    }
+                    valEnd = scan
+                    nextPos = scan < tEnd ? tag.index(after: scan) : tEnd
+                } else {
+                    valStart = valPos
+                    var scan = valStart
+                    while scan < tEnd && !isHTMLSpace(tag[scan]) && tag[scan] != ">" {
+                        scan = tag.index(after: scan)
+                    }
+                    valEnd = scan
+                    nextPos = scan
+                }
+
+                if attrName == "src" {
+                    let rawVal = String(tag[valStart..<valEnd])
+                    if rawVal == phoneSDKPath
+                        || rawVal.hasPrefix(phoneSDKPath + "?")
+                        || rawVal.hasPrefix(phoneSDKPath + "#") {
+                        let suffix = String(rawVal.dropFirst(phoneSDKPath.count))
+                        result += tag[copyFrom..<valStart]
+                        result += scopedSDKPath + suffix
+                        copyFrom = valEnd
+                    }
+                }
+                pos = nextPos
+            }
+
+            result += tag[copyFrom..<tEnd]
+            return result
+        }
+
+        while i < end {
+            guard let lt = html[i..<end].firstIndex(of: "<") else {
+                out += html[i..<end]
+                break
+            }
+            out += html[i..<lt]
+
+            // Skip HTML comments `<!-- ... -->` verbatim so commented `<script>` tags never attract bootstrap or rewrite.
+            if html[lt..<end].hasPrefix("<!--") {
+                let afterOpen = html.index(lt, offsetBy: 4)
+                if let closeRange = html.range(of: "-->", range: afterOpen..<end) {
+                    out += html[lt..<closeRange.upperBound]
+                    i = closeRange.upperBound
+                } else {
+                    out += html[lt..<end]
+                    break
+                }
+                continue
+            }
+
+            // Live `<script ...>` opening tag
+            if let afterName = hasPrefixCI("<script", at: lt), isTagBoundary(afterName),
+               let tagEnd = findTagEnd(from: lt) {
+                if !insertedBootstrap {
+                    out += bootstrapTag + "\n"
+                    insertedBootstrap = true
+                }
+                let rawTag = String(html[lt..<tagEnd])
+                if let scopedSDKPath {
+                    out += rewriteScriptOpenTag(rawTag, scopedSDKPath: scopedSDKPath)
+                } else {
+                    out += rawTag
+                }
+                let closeEnd = findClosingTagEnd(name: "script", from: tagEnd)
+                out += html[tagEnd..<closeEnd]
+                i = closeEnd
+                continue
+            }
+
+            // Skip raw-text element bodies (`<style>`, `<textarea>`, `<title>`) so literal `<script>` text inside them is ignored.
+            var skippedRawText = false
+            for rawName in ["style", "textarea", "title"] {
+                if let afterName = hasPrefixCI("<" + rawName, at: lt), isTagBoundary(afterName),
+                   let tagEnd = findTagEnd(from: lt) {
+                    let closeEnd = findClosingTagEnd(name: rawName, from: tagEnd)
+                    out += html[lt..<closeEnd]
+                    i = closeEnd
+                    skippedRawText = true
+                    break
+                }
+            }
+            if skippedRawText { continue }
+
+            // Record non-comment `</head>` / `</body>` positions in case the document has no `<script>` tags.
+            if firstHeadCloseOutOffset == nil,
+               let afterName = hasPrefixCI("</head", at: lt), isTagBoundary(afterName) {
+                firstHeadCloseOutOffset = out.endIndex
+            } else if firstBodyCloseOutOffset == nil,
+                      let afterName = hasPrefixCI("</body", at: lt), isTagBoundary(afterName) {
+                firstBodyCloseOutOffset = out.endIndex
+            }
+
+            let next = html.index(after: lt)
+            out.append("<")
+            i = next
+        }
+
+        if !insertedBootstrap {
+            if let idx = firstHeadCloseOutOffset {
+                out.insert(contentsOf: bootstrapTag + "\n", at: idx)
+            } else if let idx = firstBodyCloseOutOffset {
+                out.insert(contentsOf: bootstrapTag + "\n", at: idx)
+            } else {
+                out = bootstrapTag + "\n" + out
+            }
+        }
+        return out
     }
 
     public func sendCustom(slot: Int, jsonPayload: String) {
@@ -770,9 +1003,8 @@ public final class CouchPadServer: @unchecked Sendable {
     }
 
     public func start() {
-        var relayToStop: CouchPadRelayBackend?
-        var relayToStart: CouchPadRelayBackend?
-        var customRelayToStart: CouchPadRelayBackend?
+        var toStop: [CouchPadRelayBackend] = []
+        var toStart: [CouchPadRelayBackend] = []
         var peersToClose: [CouchPadPeerChannel] = []
 
         lock.lock()
@@ -783,20 +1015,16 @@ public final class CouchPadServer: @unchecked Sendable {
         isRunning = true
         listenerGeneration &+= 1
         let gen = listenerGeneration
-        let result = reconcileManagedRelayLocked(now: CFAbsoluteTimeGetCurrent())
-        relayToStop = result.toStop
-        relayToStart = result.toStart
+        let result = reconcileRelayBackendsLocked(now: CFAbsoluteTimeGetCurrent())
+        toStop = result.toStop
+        toStart = result.toStart
         peersToClose = result.peersToClose
-        if _transport.providesSecureContext, let customRelay = _customTransportBackend as? CouchPadRelayBackend {
-            customRelayToStart = customRelay
-        }
         lock.unlock()
 
-        relayToStop?.stop()
+        for rb in toStop { rb.stop() }
         for peer in peersToClose { closePeer(peer, notifyRelay: false) }
         startHTTP(port: config.httpPort, generation: gen)
-        relayToStart?.start()
-        customRelayToStart?.start()
+        for rb in toStart { rb.start() }
     }
 
     private func startHTTP(port: UInt16?, generation: UInt64) {
@@ -1137,14 +1365,40 @@ public final class CouchPadServer: @unchecked Sendable {
         return toClose
     }
 
-    private func assignSlot(for peer: CouchPadPeerChannel, name: String, token: String? = nil) -> Int? {
+    private enum SeatAssignmentResult {
+        case assigned(Int)
+        case full
+        case unregistered
+    }
+
+    private func assignSlot(for peer: CouchPadPeerChannel, name: String, token: String? = nil) -> SeatAssignmentResult {
         let key = peer.key
         let now = CFAbsoluteTimeGetCurrent()
         let tok = token ?? ""
         lock.lock()
+        guard isRunning else {
+            lock.unlock()
+            return .unregistered
+        }
+        if case let .relay(backend, _, _) = peer {
+            guard _transport.providesSecureContext, activeTransportBackendLocked === backend else {
+                lock.unlock()
+                return .unregistered
+            }
+        }
+        guard peerToSlot[key] != nil || pendingPeers[key] != nil else {
+            lock.unlock()
+            return .unregistered
+        }
         if let seat = peerToSlot[key] { slots[seat].lastSeen = now }
         var stale = evictStaleLocked(now: now)
         pruneReservationsLocked(now: now)
+        // Re-verify peer survived stale eviction before seating.
+        guard peerToSlot[key] != nil || pendingPeers[key] != nil else {
+            lock.unlock()
+            for p in stale { closePeer(p) }
+            return .unregistered
+        }
 
         var assigned: Int? = nil
         if let seat = peerToSlot[key] {
@@ -1182,7 +1436,10 @@ public final class CouchPadServer: @unchecked Sendable {
         }
         lock.unlock()
         for p in stale { closePeer(p) }
-        return assigned
+        if let seat = assigned {
+            return .assigned(seat)
+        }
+        return .full
     }
 
     private func releaseConnection(_ conn: NWConnection) {
@@ -1212,34 +1469,38 @@ public final class CouchPadServer: @unchecked Sendable {
         let peer = CouchPadPeerChannel.relay(backend: backend, generation: generation, sessionId: sessionId)
         let key = peer.key
         var accepted = false
+        var backendStillActive = false
         var stale: [CouchPadPeerChannel] = []
 
         lock.lock()
-        stale = evictStalePendingLocked(now: now)
-        if peerToSlot[key] != nil {
-            accepted = true
-        } else {
-            if pendingPeers.count >= maxPendingConnections {
-                if let silent = pendingPeers
-                    .filter({ !$0.value.receivedData })
-                    .min(by: { $0.value.openedAt < $1.value.openedAt }) {
-                    pendingPeers.removeValue(forKey: silent.key)
-                    if case let .lan(connId) = silent.key {
-                        wsBuffers.removeValue(forKey: connId)
-                    }
-                    stale.append(silent.value.peer)
-                }
-            }
-            if pendingPeers.count < maxPendingConnections {
-                pendingPeers[key] = (peer, now, false)
-                armPendingSweepTimerLocked()
+        if isRunning, _transport.providesSecureContext, activeTransportBackendLocked === backend {
+            backendStillActive = true
+            stale = evictStalePendingLocked(now: now)
+            if peerToSlot[key] != nil {
                 accepted = true
+            } else {
+                if pendingPeers.count >= maxPendingConnections {
+                    if let silent = pendingPeers
+                        .filter({ !$0.value.receivedData })
+                        .min(by: { $0.value.openedAt < $1.value.openedAt }) {
+                        pendingPeers.removeValue(forKey: silent.key)
+                        if case let .lan(connId) = silent.key {
+                            wsBuffers.removeValue(forKey: connId)
+                        }
+                        stale.append(silent.value.peer)
+                    }
+                }
+                if pendingPeers.count < maxPendingConnections {
+                    pendingPeers[key] = (peer, now, false)
+                    armPendingSweepTimerLocked()
+                    accepted = true
+                }
             }
         }
         lock.unlock()
 
         for p in stale { closePeer(p) }
-        if !accepted {
+        if backendStillActive && !accepted {
             backend.closePhone(sessionId: sessionId, generation: generation, code: 1013, reason: "busy")
         }
     }
@@ -1247,12 +1508,20 @@ public final class CouchPadServer: @unchecked Sendable {
     func handleRelayPhoneData(sessionId: String, message: String, backend: CouchPadRelayBackend, generation: UInt64) {
         let peer = CouchPadPeerChannel.relay(backend: backend, generation: generation, sessionId: sessionId)
         let key = peer.key
+        var registered = false
         lock.lock()
-        if var entry = pendingPeers[key], !entry.receivedData {
-            entry.receivedData = true
-            pendingPeers[key] = entry
+        if isRunning,
+           _transport.providesSecureContext,
+           activeTransportBackendLocked === backend,
+           peerToSlot[key] != nil || pendingPeers[key] != nil {
+            registered = true
+            if var entry = pendingPeers[key], !entry.receivedData {
+                entry.receivedData = true
+                pendingPeers[key] = entry
+            }
         }
         lock.unlock()
+        guard registered else { return }
         _ = processJSONPacket(Data(message.utf8), from: peer)
     }
 
@@ -1737,9 +2006,16 @@ public final class CouchPadServer: @unchecked Sendable {
         guard isHello || kind == "s" else { return true }
         let name = (obj["n"] as? String) ?? "Phone"
         let token = obj["tok"] as? String
-        if isHello && assignSlot(for: peer, name: name, token: token) == nil {
-            sendFullAndClose(peer)
-            return false
+        if isHello {
+            switch assignSlot(for: peer, name: name, token: token) {
+            case .assigned:
+                break
+            case .full:
+                sendFullAndClose(peer)
+                return false
+            case .unregistered:
+                return false
+            }
         }
         let now = CFAbsoluteTimeGetCurrent()
         let mx = (obj["mx"] as? Double) ?? 0

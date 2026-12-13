@@ -199,6 +199,7 @@ public final class CouchPadRelayBackend: CouchPadTransportBackend, @unchecked Se
 
     public func start() {
         var gen: UInt64 = 0
+        var staleSession: URLSession?
         lock.lock()
         if isRunning {
             lock.unlock()
@@ -212,17 +213,20 @@ public final class CouchPadRelayBackend: CouchPadTransportBackend, @unchecked Se
         _activeJoinURL = ""
         _activeRoomBasePath = ""
         _activePhoneSocketURL = ""
+        roomInfo = nil
         reconnectAttempt = 0
         consecutiveRoomReconnectFailures = 0
         closedByTVSessionIds.removeAll()
         runGeneration &+= 1
         gen = runGeneration
         if injectedURLSession == nil {
+            staleSession = ownedURLSession
             ownedURLSession = URLSession(configuration: .ephemeral)
         }
         lock.unlock()
 
         queue.async { [weak self] in
+            staleSession?.invalidateAndCancel()
             self?.beginConnectAttempt(runGen: gen)
         }
     }
@@ -990,6 +994,7 @@ public final class CouchPadRelayBackend: CouchPadTransportBackend, @unchecked Se
     private func handleTerminalError(code: String, message: String, runGen: UInt64) {
         var httpToCancel: URLSessionDataTask?
         var wsToCancel: URLSessionWebSocketTask?
+        var sessionToInvalidate: URLSession?
         var workToCancel: DispatchWorkItem?
         var errorCallback: (@Sendable (String) -> Void)?
         var activeServer: CouchPadServer?
@@ -1008,6 +1013,9 @@ public final class CouchPadRelayBackend: CouchPadTransportBackend, @unchecked Se
         _activePhoneSocketURL = ""
         _lastError = message
         _lastErrorCode = code
+        roomInfo = nil
+        reconnectAttempt = 0
+        consecutiveRoomReconnectFailures = 0
         closedByTVSessionIds.removeAll()
         droppedWsGen = wsGeneration
         wsGeneration &+= 1
@@ -1017,6 +1025,8 @@ public final class CouchPadRelayBackend: CouchPadTransportBackend, @unchecked Se
         httpTask = nil
         wsToCancel = wsTask
         wsTask = nil
+        sessionToInvalidate = ownedURLSession
+        ownedURLSession = nil
         errorCallback = _onError?.value
         activeServer = server
         lock.unlock()
@@ -1024,6 +1034,11 @@ public final class CouchPadRelayBackend: CouchPadTransportBackend, @unchecked Se
         workToCancel?.cancel()
         httpToCancel?.cancel()
         wsToCancel?.cancel(with: .normalClosure, reason: nil)
+        if let sessionToInvalidate {
+            queue.async {
+                sessionToInvalidate.invalidateAndCancel()
+            }
+        }
         if droppedWsGen != 0 {
             activeServer?.releaseRelayPeers(for: self, generation: droppedWsGen)
         }

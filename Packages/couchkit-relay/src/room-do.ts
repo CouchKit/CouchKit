@@ -340,7 +340,7 @@ export class RoomDurableObject extends DurableObject<RelayEnv> {
         wsMessagePerConnection: DEFAULT_WS_MESSAGE_PER_CONN_RATE_LIMIT,
         wsMessagePerIp: DEFAULT_WS_MESSAGE_PER_IP_RATE_LIMIT,
       },
-      alarmReason: "ttl",
+      alarmReason: "idle",
     };
 
     this.cachedMeta = meta;
@@ -348,8 +348,9 @@ export class RoomDurableObject extends DurableObject<RelayEnv> {
     this.msgConnLimiter = null;
     this.msgIpLimiter = null;
 
+    const initialAlarmAt = Math.min(meta.ttlExpiresAt, now + meta.idleGraceMs);
     await this.ctx.storage.put(META_STORAGE_KEY, meta);
-    await this.ctx.storage.setAlarm(meta.ttlExpiresAt);
+    await this.ctx.storage.setAlarm(initialAlarmAt);
 
     return jsonResponse(201, { ok: true });
   }

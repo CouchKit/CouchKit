@@ -1155,6 +1155,131 @@ final class CouchPadRelayTests: XCTestCase {
         ))
     }
 
+    // MARK: - 10b. R1 review regression tests (custom_relay_lifecycle, relay_teardown_race, custom_html_rewrite, terminal_restart_state)
+
+    func testInjectedCustomRelayBackendLifecycleAcrossLanSwitchAndReplacement() throws {
+        let srv = CouchPadServer(config: CouchPadConfig(httpPort: 0, maxSeats: 4, transport: .relay(.official)))
+        let relayA = try CouchPadRelayBackend(insecureLoopbackURL: mockRelay.baseURL, server: srv)
+        srv.setTransportBackend(relayA)
+        srv.start()
+        defer { srv.stop() }
+
+        waitUntil { srv.providesActiveSecureContext && srv.joinURL() == self.mockRelay.defaultHTTPSJoinURL }
+
+        // Seat a phone on injected relayA
+        mockRelay.sendToTV(["t": "phone:open", "id": "pA"])
+        try sendPhoneJSON(id: "pA", ["t": "hi", "n": "Alice", "tok": "tok-a"])
+        waitUntil { srv.activePads()[0]?.connected == true }
+
+        // 1. Switch to LAN: injected relayA must stop and vacate its peers; joinURL switches to LAN HTTP.
+        srv.setTransport(.lan)
+        waitUntil { !relayA.providesSecureContext && srv.activePads().isEmpty }
+        XCTAssertTrue(srv.joinURL().hasPrefix("http://"))
+
+        // 2. Switch BACK to relay: injected relayA must restart and regain secure context + joinURL.
+        let prevRoomReqs = mockRelay.roomRequests.count
+        srv.setTransport(.relay(.official))
+        waitUntil { srv.providesActiveSecureContext && srv.joinURL() == self.mockRelay.defaultHTTPSJoinURL }
+        XCTAssertGreaterThan(mockRelay.roomRequests.count, prevRoomReqs, "Switching back to .relay must restart injected backend")
+
+        // 3. Replace injected relayA with a second injected relayB (with relayA still retained by caller):
+        //    relayA must stop, detach, and vacate its peers while relayB starts and becomes active.
+        mockRelay.sendToTV(["t": "phone:open", "id": "pA2"])
+        try sendPhoneJSON(id: "pA2", ["t": "hi", "n": "Alice2", "tok": "tok-a2"])
+        waitUntil { !srv.activePads().isEmpty }
+
+        let mockRelayB = LoopbackMockRelayServer()
+        try mockRelayB.start()
+        defer { mockRelayB.stop() }
+        let relayB = try CouchPadRelayBackend(insecureLoopbackURL: mockRelayB.baseURL, server: srv)
+
+        srv.setTransportBackend(relayB)
+        waitUntil { !relayA.providesSecureContext && srv.providesActiveSecureContext && srv.joinURL() == mockRelayB.defaultHTTPSJoinURL }
+        XCTAssertTrue(srv.activePads().isEmpty, "Replacing injected backend must vacate previous backend's peers")
+        XCTAssertNil(relayA.roomCode, "Stopped predecessor relayA must clear room state")
+
+        // Late phone open on detached relayA must be ignored by srv.
+        srv.handleRelayPhoneOpen(sessionId: "stale-on-A", backend: relayA, generation: 1)
+        srv.handleRelayPhoneData(sessionId: "stale-on-A", message: #"{"t":"hi","n":"Ghost"}"#, backend: relayA, generation: 1)
+        XCTAssertTrue(srv.activePads().isEmpty)
+        XCTAssertEqual(srv.pendingConnectionCountForTesting, 0)
+    }
+
+    func testLateRelayPhoneOpenAndHiAfterStopDoNotAssignSeats() throws {
+        try startRelayServer(seats: 2)
+        waitUntil { self.server.providesActiveSecureContext }
+
+        let activeBackend = try XCTUnwrap(server.relayBackend)
+        server.stop()
+
+        // Late phone:open and hi frames arriving after server.stop() must be rejected without seating or pending leaks.
+        server.handleRelayPhoneOpen(sessionId: "late-1", backend: activeBackend, generation: 1)
+        server.handleRelayPhoneData(sessionId: "late-1", message: #"{"t":"hi","n":"LatePhone","tok":"tok-late"}"#, backend: activeBackend, generation: 1)
+        XCTAssertTrue(server.activePads().isEmpty)
+        XCTAssertEqual(server.pendingConnectionCountForTesting, 0)
+
+        // Even if server is running again, a hi for an unregistered / already-evicted relay session must not assign a seat.
+        try startRelayServer(seats: 2)
+        waitUntil { self.server.providesActiveSecureContext }
+        let runningBackend = try XCTUnwrap(server.relayBackend)
+        server.handleRelayPhoneData(sessionId: "never-opened", message: #"{"t":"hi","n":"Unregistered","tok":"tok-unreg"}"#, backend: runningBackend, generation: 1)
+        XCTAssertTrue(server.activePads().isEmpty)
+    }
+
+    func testRewritePadHTMLForRelaySkipsCommentsAndHandlesWhitespaceAndUnquotedSrc() throws {
+        let html = """
+        <!doctype html>
+        <html>
+        <head>
+        <!-- <script src="/couchkit-phone.js"></script> -->
+        <style>.x::after { content: "<script src=\\"/couchkit-phone.js\\">"; }</style>
+        </head>
+        <body>
+        <script   SRC = "/couchkit-phone.js" defer></script>
+        <script src = '/couchkit-phone.js?v=2'></script>
+        <script src=/couchkit-phone.js#hash></script>
+        </body>
+        </html>
+        """
+        let rewritten = CouchPadServer.rewritePadHTMLForRelay(
+            html: html,
+            roomBasePath: "/r/ROOM99",
+            socketURL: "wss://relay.couchkit.test/r/ROOM99/ws"
+        )
+        let bootstrap = #"<script>window.__CK_SOCKET_URL="wss://relay.couchkit.test/r/ROOM99/ws";</script>"#
+
+        // Comment must remain verbatim and bootstrap must NOT land inside the comment.
+        XCTAssertTrue(rewritten.contains(#"<!-- <script src="/couchkit-phone.js"></script> -->"#))
+        let commentEnd = try XCTUnwrap(rewritten.range(of: "-->")).upperBound
+        let bootstrapStart = try XCTUnwrap(rewritten.range(of: bootstrap)).lowerBound
+        let firstLiveScript = try XCTUnwrap(rewritten.range(of: "<script   SRC")).lowerBound
+        XCTAssertGreaterThan(bootstrapStart, commentEnd, "Bootstrap script must appear after HTML comments")
+        XCTAssertLessThan(bootstrapStart, firstLiveScript, "Bootstrap script must precede the first live <script> tag")
+
+        // All three live script attribute syntaxes must be room-scoped.
+        XCTAssertTrue(rewritten.contains(#"<script   SRC = "/r/ROOM99/couchkit-phone.js" defer></script>"#))
+        XCTAssertTrue(rewritten.contains(#"<script src = '/r/ROOM99/couchkit-phone.js?v=2'></script>"#))
+        XCTAssertTrue(rewritten.contains(#"<script src=/r/ROOM99/couchkit-phone.js#hash></script>"#))
+    }
+
+    func testExplicitRestartAfterTerminalErrorAllocatesFreshRoomAndReachesReady() throws {
+        mockRelay.helloBehavior = .error(code: "auth_failed", message: "TV secret rejected.", closeAfter: true)
+        let backend = try CouchPadRelayBackend(insecureLoopbackURL: mockRelay.baseURL)
+        defer { backend.stop() }
+
+        backend.start()
+        waitUntil { backend.isTerminalError && backend.lastErrorCode == "auth_failed" }
+        XCTAssertEqual(mockRelay.roomRequests.count, 1)
+        XCTAssertNil(backend.roomCode, "Terminal failure must clear failed room credentials")
+
+        // Fix mock relay and explicitly restart backend: must allocate a fresh room (POST /room #2) and reach ready.
+        mockRelay.helloBehavior = .welcome()
+        backend.start()
+        waitUntil { backend.providesSecureContext && !backend.isTerminalError && backend.joinURL() == self.mockRelay.defaultHTTPSJoinURL }
+        XCTAssertEqual(mockRelay.roomRequests.count, 2, "Explicit restart after terminal error must call POST /room for a fresh room")
+        XCTAssertNotNil(backend.roomCode)
+    }
+
     // MARK: - 11. Opt-in live wrangler dev HTTPS/WSS end-to-end test with Examples/CouchPoker/game.ts
 
     #if os(macOS)

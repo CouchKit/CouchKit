@@ -892,20 +892,25 @@
     return classifyControllerFamily(id, false, false);
   }
 
+  // Family bookkeeping lives in a WeakMap, not on the gamepad object: Object.seal() pads
+  // (and sealed browser Gamepads) reject defineProperty, which used to lose the explicit
+  // family across remote / isMicroGamepad toggles.
+  const gamepadFamilyMeta = new WeakMap();
+
   function decorateBrowserGamepad(gp) {
     const isRemote = !!gp.remote;
     const isMicro = !!gp.isMicroGamepad;
-    let explicit = gp.__ckExplicitFamily;
-    if (gp.family !== gp.__ckLastAppliedFamily) {
+    const meta = gamepadFamilyMeta.get(gp);
+    let explicit = meta ? meta.explicit : undefined;
+    if (!meta || gp.family !== meta.lastApplied) {
       explicit = (typeof gp.family === 'string' && VALID_FAMILIES[gp.family]) ? gp.family : undefined;
     }
     const family = resolveControllerFamily(explicit, gp.id, isMicro, isRemote);
-    if (gp.family !== family || gp.__ckLastAppliedFamily !== family || gp.__ckExplicitFamily !== explicit) {
+    if (!meta || gp.family !== family || meta.lastApplied !== family || meta.explicit !== explicit) {
       try {
         gp.family = family;
-        Object.defineProperty(gp, '__ckExplicitFamily', { value: explicit, configurable: true, writable: true, enumerable: false });
-        Object.defineProperty(gp, '__ckLastAppliedFamily', { value: family, configurable: true, writable: true, enumerable: false });
       } catch (_) {}
+      gamepadFamilyMeta.set(gp, { explicit, lastApplied: family });
     }
     if (gp.family === family) return gp;
     return {

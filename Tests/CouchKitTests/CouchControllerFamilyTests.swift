@@ -876,6 +876,40 @@ final class CouchControllerFamilyTests: XCTestCase {
         assert.strictEqual(flipOut[0].family, 'switch', 'clearing isMicroGamepad=false must restore explicit switch');
         assert.strictEqual(ctx.CouchKit.gamepadFamily(0), 'switch');
 
+        // A sealed pad with a writable family property must preserve the explicit family
+        // across remote / isMicroGamepad toggles; defineProperty bookkeeping on the object
+        // would be rejected by Object.seal() and lose the explicit family.
+        const sealedPad = Object.seal({
+          connected: true,
+          index: 3,
+          id: 'Custom Pad',
+          family: 'switch',
+          remote: false,
+          isMicroGamepad: false,
+        });
+        mockRawPads = [sealedPad];
+        flipOut = ctx.navigator.getGamepads();
+        assert.strictEqual(flipOut[0].family, 'switch', 'sealed pad must keep explicit switch family');
+        assert.strictEqual(ctx.CouchKit.gamepadFamily(0), 'switch');
+
+        sealedPad.remote = true;
+        flipOut = ctx.navigator.getGamepads();
+        assert.strictEqual(flipOut[0].family, 'generic', 'sealed pad remote=true must temporarily override explicit switch');
+
+        sealedPad.remote = false;
+        flipOut = ctx.navigator.getGamepads();
+        assert.strictEqual(flipOut[0].family, 'switch', 'sealed pad clearing remote=false must restore explicit switch');
+        assert.strictEqual(ctx.CouchKit.gamepadFamily(0), 'switch');
+
+        sealedPad.isMicroGamepad = true;
+        flipOut = ctx.navigator.getGamepads();
+        assert.strictEqual(flipOut[0].family, 'siri_remote', 'sealed pad isMicroGamepad=true must temporarily override explicit switch');
+
+        sealedPad.isMicroGamepad = false;
+        flipOut = ctx.navigator.getGamepads();
+        assert.strictEqual(flipOut[0].family, 'switch', 'sealed pad clearing isMicroGamepad=false must restore explicit switch');
+        assert.strictEqual(ctx.CouchKit.gamepadFamily(0), 'switch');
+
         // 4. Verify all 7 canonical families were exercised and matched.
         const canonical = ['dualsense', 'dualshock', 'xbox', 'switch', 'siri_remote', 'keyboard', 'generic'];
         for (const fam of canonical) {

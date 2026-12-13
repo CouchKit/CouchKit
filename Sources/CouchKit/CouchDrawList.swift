@@ -167,11 +167,19 @@ final class CouchDrawListRecorder {
     }
 
     func recordSave() {
+        guard commands.count < CouchDrawList.maxCommandsPerList else {
+            lastWasFont = false
+            return
+        }
         stateStack.append(state)
         append(.save)
     }
 
     func recordRestore() {
+        guard commands.count < CouchDrawList.maxCommandsPerList else {
+            lastWasFont = false
+            return
+        }
         if let prev = stateStack.popLast() {
             state = prev
         }

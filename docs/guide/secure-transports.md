@@ -38,7 +38,41 @@ Read the active validated configuration at any time with `CouchKit.config()`, wh
 ### Active host backends vs. headless CI
 
 - In **`couchkit-harness`** (headless CI with no live network server), `CouchKit.configure({ transport: 'relay' | 'localTls' })` declares the game's transport opt-in so CI verifies that every secure-only widget is paired with a secure transport or an explicit fallback.
-- On a live **`CouchPadServer`** (tvOS or `couchkit-preview`), `'relay'` and `'localTls'` require an active `CouchPadTransportBackend` attached to `CouchPadServer` (such as the `@couchkit/relay` client). If no secure backend is attached yet, `CouchPadServer.joinURL()` returns `''` instead of advertising a plain `http://` LAN URL, `CouchKit.config().secureContext` stays `false`, and the TV runtime displays a developer error rather than silently downgrading to HTTP.
+- On a live **`CouchPadServer`** (tvOS or `couchkit-preview`):
+  - **`'relay'`** automatically starts CouchKit's built-in `CouchPadRelayBackend` against `https://relay.couchkit.dev` (or your configured `relay.url`). The TV allocates an ephemeral room via `POST /room`, authenticates over a single outbound `wss://` WebSocket with a versioned `hello`/`welcome` handshake, serves `/pad` and `/couchkit-phone.js` live on demand through the relay (nothing is cached or stored on the relay), and multiplexes phone WebSocket sessions directly into `CouchPadServer`'s seat and `occupant` state machine. Until `welcome` completes (or if a terminal `protocol_mismatch` / `auth_failed` error occurs), `CouchPadServer.joinURL()` returns `''` instead of silently downgrading to plain `http://`.
+  - **`'localTls'`** requires an attached `CouchPadTransportBackend` providing a local TLS endpoint; when none is attached, `CouchPadServer.joinURL()` returns `''` and the TV runtime displays a developer error instead of falling back to HTTP.
+
+## Self-hosting `@couchkit/relay`
+
+`@couchkit/relay` (`Packages/couchkit-relay`) is a message-only Cloudflare Worker + SQLite-backed Durable Object (`RoomDurableObject`) using the WebSocket Hibernation API. One Durable Object serves one room, and nothing is persisted beyond the room's TTL or idle grace window.
+
+Deploy your own relay from `Templates/RelayWorker` (a 1-line `src/index.ts` importing `@couchkit/relay` and a minimal `wrangler.toml`):
+
+```bash
+cd Templates/RelayWorker
+npm install
+npx wrangler login
+npm run deploy
+```
+
+Then point your game at the deployed Worker URL:
+
+```ts
+CouchKit.configure({
+  transport: 'relay',
+  relay: { url: 'https://couchkit-relay.<your-subdomain>.workers.dev' },
+});
+```
+
+SQLite-backed Durable Objects work on the **Cloudflare Workers Free plan** as well as Workers Paid; exceeding Free-plan limits fails with an error rather than billing overages.
+
+### Upgrading a self-hosted relay
+
+The TV and relay negotiate a protocol version range during the `hello`/`welcome` handshake. If a newer CouchKit SDK requires a newer relay protocol, the TV stops reconnecting and surfaces a clear `"update your relay"` error on screen and in logs. Upgrade your template Worker with:
+
+```bash
+npm update @couchkit/relay && npx wrangler deploy
+```
 
 ### Boundary validation
 

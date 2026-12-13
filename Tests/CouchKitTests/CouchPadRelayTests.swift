@@ -1098,4 +1098,301 @@ final class CouchPadRelayTests: XCTestCase {
         XCTAssertEqual(urls, ["wss://relay.couchkit.test/r/ABCDEF1234/ws"])
     }
     #endif
+
+    func testResolveJoinURLRejectsForeignOriginAndCredentialsUnderHTTPS() throws {
+        let base = try XCTUnwrap(URL(string: "https://relay.couchkit.dev"))
+
+        // Same-origin HTTPS welcome joinUrl is accepted (default port 443 normalized).
+        XCTAssertEqual(
+            CouchPadRelayBackend.resolveJoinURL(
+                welcomeJoinURL: "https://relay.couchkit.dev/r/ABCDEF1234/pad",
+                baseURL: base,
+                joinPath: "/r/ABCDEF1234/pad",
+                allowInsecureHTTP: false
+            )?.absoluteString,
+            "https://relay.couchkit.dev/r/ABCDEF1234/pad"
+        )
+        XCTAssertEqual(
+            CouchPadRelayBackend.resolveJoinURL(
+                welcomeJoinURL: "https://RELAY.COUCHKIT.DEV:443/r/ABCDEF1234/pad",
+                baseURL: base,
+                joinPath: "/r/ABCDEF1234/pad",
+                allowInsecureHTTP: false
+            )?.absoluteString,
+            "https://RELAY.COUCHKIT.DEV:443/r/ABCDEF1234/pad"
+        )
+
+        // Foreign host, non-matching port, HTTP downgrade, credentials, or fragment are rejected.
+        XCTAssertNil(CouchPadRelayBackend.resolveJoinURL(
+            welcomeJoinURL: "https://evil.example/r/ABCDEF1234/pad",
+            baseURL: base,
+            joinPath: "/r/ABCDEF1234/pad",
+            allowInsecureHTTP: false
+        ))
+        XCTAssertNil(CouchPadRelayBackend.resolveJoinURL(
+            welcomeJoinURL: "https://relay.couchkit.dev:8443/r/ABCDEF1234/pad",
+            baseURL: base,
+            joinPath: "/r/ABCDEF1234/pad",
+            allowInsecureHTTP: false
+        ))
+        XCTAssertNil(CouchPadRelayBackend.resolveJoinURL(
+            welcomeJoinURL: "http://relay.couchkit.dev/r/ABCDEF1234/pad",
+            baseURL: base,
+            joinPath: "/r/ABCDEF1234/pad",
+            allowInsecureHTTP: false
+        ))
+        XCTAssertNil(CouchPadRelayBackend.resolveJoinURL(
+            welcomeJoinURL: "https://user@relay.couchkit.dev/r/ABCDEF1234/pad",
+            baseURL: base,
+            joinPath: "/r/ABCDEF1234/pad",
+            allowInsecureHTTP: false
+        ))
+        XCTAssertNil(CouchPadRelayBackend.resolveJoinURL(
+            welcomeJoinURL: "https://relay.couchkit.dev/r/ABCDEF1234/pad#frag",
+            baseURL: base,
+            joinPath: "/r/ABCDEF1234/pad",
+            allowInsecureHTTP: false
+        ))
+    }
+
+    // MARK: - 11. Opt-in live wrangler dev HTTPS/WSS end-to-end test with Examples/CouchPoker/game.ts
+
+    #if os(macOS)
+    private final class LoopbackTrustDelegate: NSObject, URLSessionDelegate, @unchecked Sendable {
+        func urlSession(
+            _ session: URLSession,
+            didReceive challenge: URLAuthenticationChallenge,
+            completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+        ) {
+            let host = challenge.protectionSpace.host.lowercased()
+            if challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
+               let trust = challenge.protectionSpace.serverTrust,
+               (host == "127.0.0.1" || host == "localhost" || host == "::1") {
+                completionHandler(.useCredential, URLCredential(trust: trust))
+                return
+            }
+            completionHandler(.performDefaultHandling, nil)
+        }
+    }
+
+    func testLiveWranglerRelayEndToEndWithExampleGameOverHTTPS() throws {
+        guard let rawURL = ProcessInfo.processInfo.environment["COUCHKIT_LIVE_RELAY_URL"],
+              !rawURL.isEmpty else {
+            throw XCTSkip("Set COUCHKIT_LIVE_RELAY_URL=https://127.0.0.1:18787 against live `wrangler dev --local-protocol https` to run this live E2E test.")
+        }
+
+        let relayCfg = try CouchPadRelayConfig(urlString: rawURL)
+        let trustDelegate = LoopbackTrustDelegate()
+        let session = URLSession(configuration: .ephemeral, delegate: trustDelegate, delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
+
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let exampleSource = try String(
+            contentsOf: repoRoot.appendingPathComponent("Examples/CouchDotsTS/game.ts"),
+            encoding: .utf8
+        )
+        let exampleJS = try CouchTypeScriptStripper.strip(exampleSource)
+
+        let srv = CouchPadServer(config: CouchPadConfig(httpPort: 0, maxSeats: 1, seatHoldSeconds: 0))
+        srv.relayURLSessionForTesting = session
+        srv.setTransport(.relay(relayCfg))
+
+        let ctx = JSContext()!
+        var jsExceptions: [String] = []
+        ctx.exceptionHandler = { _, exc in
+            jsExceptions.append(exc?.toString() ?? "unknown")
+        }
+        let engine = CouchCanvasEngine()
+        engine.install(into: ctx)
+        let padSetHtmlFn: @convention(block) (String) -> Void = { html in
+            srv.setCustomPadHTML(html)
+        }
+        let padSetLayoutFn: @convention(block) (String) -> Void = { json in
+            srv.setPadLayoutJSON(json)
+        }
+        ctx.setObject(padSetHtmlFn, forKeyedSubscript: "__CK_PAD_SET_HTML" as NSString)
+        ctx.setObject(padSetLayoutFn, forKeyedSubscript: "__CK_PAD_SET_LAYOUT" as NSString)
+        CouchJSBridge.installTransportConfig(
+            into: ctx,
+            get: { srv.transport },
+            set: { srv.setTransport($0) },
+            providesSecureContext: { srv.providesActiveSecureContext }
+        )
+        CouchJSBridge.installLayoutValidator(
+            into: ctx,
+            transport: { srv.transport },
+            providesSecureContext: { srv.providesActiveSecureContext }
+        )
+        CouchJSBridge.installPadSend(into: ctx, server: srv)
+        CouchJSBridge.routePadEvents(from: srv) { ctx }
+        CouchJSBridge.routeTransportState(from: srv) { ctx }
+        ctx.evaluateScript(try XCTUnwrap(CouchKitResources.loadBundledShim()))
+
+        // Install event observers for padconnect + padmessage (properties sit directly on the shim event).
+        ctx.evaluateScript("""
+        var __e2eConnects = [];
+        var __e2eMessages = [];
+        window.addEventListener('padconnect', function(e) {
+          __e2eConnects.push({ slot: e.slot, occupant: e.occupant, name: e.name });
+        });
+        window.addEventListener('padmessage', function(e) {
+          __e2eMessages.push({ slot: e.slot, occupant: e.occupant, raw: e.raw, data: e.data });
+        });
+        """)
+        ctx.evaluateScript(exampleJS)
+        XCTAssertTrue(jsExceptions.isEmpty, "CouchDotsTS script evaluation threw JS exceptions: \(jsExceptions)")
+
+        // Start CouchPadServer against the live HTTPS wrangler dev relay and wait for POST /room + hello/welcome.
+        srv.start()
+        defer { srv.stop() }
+        waitUntil(timeout: 8.0) { srv.providesActiveSecureContext && !srv.joinURL().isEmpty }
+
+        let joinURLString = srv.joinURL()
+        XCTAssertTrue(joinURLString.hasPrefix("https://"), "Expected HTTPS join URL, got \(joinURLString)")
+        let joinURL = try XCTUnwrap(URL(string: joinURLString))
+        let roomCode = try XCTUnwrap(srv.relayBackend?.roomCode)
+        XCTAssertEqual(joinURL.path, "/r/\(roomCode)/pad")
+
+        func httpGet(_ url: URL) throws -> (HTTPURLResponse, Data) {
+            let exp = expectation(description: "GET \(url.path)")
+            var outResp: HTTPURLResponse?
+            var outData: Data?
+            var outErr: Error?
+            session.dataTask(with: url) { data, resp, err in
+                outResp = resp as? HTTPURLResponse
+                outData = data
+                outErr = err
+                exp.fulfill()
+            }.resume()
+            wait(for: [exp], timeout: 5.0)
+            if let outErr { throw outErr }
+            return (try XCTUnwrap(outResp), try XCTUnwrap(outData))
+        }
+
+        // 1. Phone fetches /r/<room>/pad over HTTPS from the real Cloudflare Worker + Durable Object.
+        let (padResp, padData) = try httpGet(joinURL)
+        XCTAssertEqual(padResp.statusCode, 200)
+        XCTAssertEqual(padResp.value(forHTTPHeaderField: "Cache-Control"), "no-store")
+        XCTAssertEqual(padResp.value(forHTTPHeaderField: "X-Content-Type-Options"), "nosniff")
+        let padHTML = String(decoding: padData, as: UTF8.self)
+        let expectedPhoneWS = "wss://\(joinURL.host!)\(joinURL.port.map { ":\($0)" } ?? "")/r/\(roomCode)/ws"
+        XCTAssertTrue(padHTML.contains("window.__CK_SOCKET_URL=\"\(expectedPhoneWS)\""), "Missing __CK_SOCKET_URL in proxied pad HTML")
+        XCTAssertTrue(padHTML.contains("/r/\(roomCode)/couchkit-phone.js"), "Missing room-scoped phone SDK script tag")
+
+        // 2. Phone fetches /r/<room>/couchkit-phone.js (~95 KiB) proxied live over relay:asset.
+        var sdkComp = URLComponents(url: joinURL, resolvingAgainstBaseURL: false)!
+        sdkComp.path = "/r/\(roomCode)/couchkit-phone.js"
+        let (sdkResp, sdkData) = try httpGet(try XCTUnwrap(sdkComp.url))
+        XCTAssertEqual(sdkResp.statusCode, 200)
+        XCTAssertEqual(sdkResp.value(forHTTPHeaderField: "Cache-Control"), "no-store")
+        XCTAssertGreaterThan(sdkData.count, 50_000)
+        let sdkText = String(decoding: sdkData, as: UTF8.self)
+        XCTAssertTrue(sdkText.contains("__CK_SOCKET_URL"))
+
+        // 3. Phone 1 (Alice) opens WSS /r/<room>/ws, sits in seat 0, sends inputs, and receives occupant-guarded private hand.
+        func receiveJSON(from ws: URLSessionWebSocketTask, timeout: TimeInterval = 5.0) throws -> [String: Any] {
+            let exp = expectation(description: "WS receive")
+            var received: [String: Any]?
+            var recvErr: Error?
+            ws.receive { result in
+                switch result {
+                case let .success(.string(str)):
+                    if let d = str.data(using: .utf8),
+                       let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
+                        received = obj
+                    }
+                case let .failure(err):
+                    recvErr = err
+                default:
+                    break
+                }
+                exp.fulfill()
+            }
+            wait(for: [exp], timeout: timeout)
+            if let recvErr { throw recvErr }
+            return try XCTUnwrap(received)
+        }
+
+        func sendText(_ text: String, on ws: URLSessionWebSocketTask) throws {
+            let exp = expectation(description: "WS send")
+            var sendErr: Error?
+            ws.send(.string(text)) { err in
+                sendErr = err
+                exp.fulfill()
+            }
+            wait(for: [exp], timeout: 5.0)
+            if let sendErr { throw sendErr }
+        }
+
+        let phoneWSURL = try XCTUnwrap(URL(string: expectedPhoneWS))
+        let aliceWS = session.webSocketTask(with: phoneWSURL)
+        aliceWS.resume()
+        defer { aliceWS.cancel(with: .normalClosure, reason: nil) }
+
+        try sendText(#"{"t":"hi","n":"Alice","tok":"tok-alice-e2e"}"#, on: aliceWS)
+        let aliceWelcome = try receiveJSON(from: aliceWS)
+        XCTAssertEqual(aliceWelcome["t"] as? String, "ok")
+        XCTAssertEqual(aliceWelcome["slot"] as? Int, 1)
+
+        waitUntil(timeout: 4.0) {
+            (ctx.evaluateScript("__e2eConnects.length")?.toInt32() ?? 0) >= 1
+        }
+        let occ1 = Int(ctx.evaluateScript("__e2eConnects[0].occupant")?.toInt32() ?? 0)
+        XCTAssertGreaterThan(occ1, 0)
+
+        // Send button + custom message input over the real relay WSS and verify TV receives them.
+        try sendText(#"{"t":"s","mx":0.75,"my":-0.25,"b":16,"n":"Alice"}"#, on: aliceWS)
+        try sendText(#"{"t":"m","action":"check_live_relay","amount":50}"#, on: aliceWS)
+        waitUntil(timeout: 4.0) {
+            srv.activePads()[0]?.buttonsMask == 16 && (ctx.evaluateScript("__e2eMessages.length")?.toInt32() ?? 0) >= 1
+        }
+        XCTAssertEqual(srv.activePads()[0]?.buttonsMask, 16)
+        XCTAssertEqual(ctx.evaluateScript("JSON.parse(__e2eMessages[0].raw).action")?.toString(), "check_live_relay")
+
+        // Private sendToPad with Alice's occupant reaches Alice wrapped as {"t":"m","d":{...}}.
+        let sentAlice = ctx.evaluateScript("CouchKit.sendToPad(0, { t: 'hand', cards: ['AS','KH'] }, { occupant: \(occ1) })")?.toBool() ?? false
+        XCTAssertTrue(sentAlice)
+        let aliceFrame = try receiveJSON(from: aliceWS)
+        XCTAssertEqual(aliceFrame["t"] as? String, "m")
+        let alicePayload = try XCTUnwrap(aliceFrame["d"] as? [String: Any])
+        XCTAssertEqual(alicePayload["cards"] as? [String], ["AS", "KH"])
+
+        // 4. Alice explicitly vacates seat 0 (`bye`) and disconnects; Bob takes seat 0 with a higher occupant;
+        //    stale sendToPad(occ1) is DROPPED and never reaches Bob!
+        try sendText(#"{"t":"bye"}"#, on: aliceWS)
+        aliceWS.cancel(with: .normalClosure, reason: nil)
+        waitUntil(timeout: 4.0) { srv.activePads()[0]?.connected != true }
+
+        let bobWS = session.webSocketTask(with: phoneWSURL)
+        bobWS.resume()
+        defer { bobWS.cancel(with: .normalClosure, reason: nil) }
+
+        try sendText(#"{"t":"hi","n":"Bob","tok":"tok-bob-e2e"}"#, on: bobWS)
+        let bobWelcome = try receiveJSON(from: bobWS)
+        XCTAssertEqual(bobWelcome["t"] as? String, "ok")
+        XCTAssertEqual(bobWelcome["slot"] as? Int, 1)
+
+        waitUntil(timeout: 4.0) {
+            (ctx.evaluateScript("__e2eConnects.length")?.toInt32() ?? 0) >= 2
+        }
+        let occ2 = Int(ctx.evaluateScript("__e2eConnects[1].occupant")?.toInt32() ?? 0)
+        XCTAssertGreaterThan(occ2, occ1)
+
+        // Stale send for Alice's old occupant MUST return false and NEVER reach Bob.
+        let staleSent = ctx.evaluateScript("CouchKit.sendToPad(0, { t: 'hand', cards: ['STALE_SECRET'] }, { occupant: \(occ1) })")?.toBool() ?? true
+        XCTAssertFalse(staleSent, "Stale occupant send must return false")
+
+        let freshSent = ctx.evaluateScript("CouchKit.sendToPad(0, { t: 'hand', cards: ['QD','JC'] }, { occupant: \(occ2) })")?.toBool() ?? false
+        XCTAssertTrue(freshSent)
+
+        let bobFrame = try receiveJSON(from: bobWS)
+        XCTAssertEqual(bobFrame["t"] as? String, "m")
+        let bobPayload = try XCTUnwrap(bobFrame["d"] as? [String: Any])
+        XCTAssertEqual(bobPayload["cards"] as? [String], ["QD", "JC"])
+        XCTAssertTrue(jsExceptions.isEmpty, "Unexpected JS exceptions during live relay E2E: \(jsExceptions)")
+    }
+    #endif
 }

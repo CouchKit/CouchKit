@@ -15,8 +15,10 @@ CouchKit is a native Apple TV (tvOS 15+) and macOS (13+) runtime for TypeScript 
 - `Sources/CouchKitPreview/` — `couchkit-preview` macOS desktop live-reload previewer (`--watch`)
 - `Sources/CouchKitHarness/` — `couchkit-harness` headless CI runner (`--check-ts`, `--strip-ts`, `--print-types`, `--probes`, `--out-dir`, `--budget-avg`, `--budget-max`, `--json`)
 - `Packages/CouchKit3D/` — Experimental opt-in WebGL 1/2 (`CanvasNative`) layer beneath the 2D HUD (clone-based local package via `path: "../.."`)
+- `Packages/couchkit-relay/` — `@couchkit/relay` message-only Cloudflare Worker + SQLite Durable Object HTTPS/WSS phone relay
 - `Examples/` — Playable TypeScript examples (`CouchPoker`, `CouchWords`, `CouchSudoku`, `CouchShowcase`, `CouchDotsTS`) + `web-play.html`
 - `Templates/DownstreamGame/` — Starter `AGENTS.md`, `tsconfig.json`, `deploy-tvos.sh`, and pre-push hook for game repos
+- `Templates/RelayWorker/` — Minimal 1-line Cloudflare Worker deploy template importing `@couchkit/relay`
 - `skills/` — Portable agent skills (`couchkit-game`, `couchkit-phone-ui`)
 - `scripts/` — `new-game.sh` (scaffold a game), `bundle-game-script.sh` (Xcode build-phase TS stripper)
 - `docs/` — VitePress docs site (deploys to `https://couchkit.github.io/CouchKit/` on push to `main`; root `https://couchkit.github.io/` is built by `CouchKit/couchkit.github.io`)

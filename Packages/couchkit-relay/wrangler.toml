@@ -1,5 +1,5 @@
 name = "couchkit-relay-dev"
-main = "src/index.ts"
+main = "src/worker.ts"
 compatibility_date = "2026-08-01"
 
 [[durable_objects.bindings]]

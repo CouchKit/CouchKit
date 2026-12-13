@@ -1112,9 +1112,24 @@ public final class CouchPadRelayBackend: CouchPadTransportBackend, @unchecked Se
             guard let parsed = URL(string: raw),
                   let comp = URLComponents(url: parsed, resolvingAgainstBaseURL: false),
                   let scheme = comp.scheme?.lowercased(),
-                  let host = comp.host, !host.isEmpty,
+                  let host = comp.host?.lowercased(), !host.isEmpty,
+                  comp.user == nil,
+                  comp.password == nil,
+                  comp.fragment == nil,
                   scheme == "https" || (allowInsecureHTTP && scheme == "http") else {
                 return nil
+            }
+            if !allowInsecureHTTP {
+                guard let baseComp = URLComponents(url: baseURL, resolvingAgainstBaseURL: false),
+                      let baseScheme = baseComp.scheme?.lowercased(),
+                      let baseHost = baseComp.host?.lowercased() else {
+                    return nil
+                }
+                let effectivePort = comp.port ?? (scheme == "https" ? 443 : 80)
+                let baseEffectivePort = baseComp.port ?? (baseScheme == "https" ? 443 : 80)
+                guard scheme == baseScheme, host == baseHost, effectivePort == baseEffectivePort else {
+                    return nil
+                }
             }
             return parsed
         }

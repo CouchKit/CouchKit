@@ -27,6 +27,12 @@ interface CouchVoiceOptions {
   bus?: 'sfx' | 'music';
 }
 
+/** Options for `CouchKit.playSound`. */
+interface CouchSoundOptions {
+  /** Voice-stealing priority when all 12 SFX voices are busy (default `0`; higher wins, ties steal oldest). */
+  priority?: number;
+}
+
 /** Built-in haptic presets. Hosts may register extra named presets, so any string is accepted. */
 type CouchHapticKind = 'light' | 'medium' | 'heavy' | 'impact' | 'success' | 'error' | (string & {});
 
@@ -593,8 +599,14 @@ interface CouchKitAPI {
    * Legacy queued `playTone`/`playNoise` calls, samples, foley and `playMusic` are unaffected.
    */
   cancelVoices(bus?: 'music' | 'sfx'): void;
-  /** Play a bundled sound sample by name. `volume` 0–1, default 1. */
-  playSound(name: string, volume?: number): void;
+  /**
+   * Play a bundled sound sample by name on the 12-voice polyphonic SFX pool.
+   * @param volume 0–1, default 1.
+   * @param options Optional priority for voice stealing when all 12 voices are active (default 0).
+   */
+  playSound(name: string, volume?: number, options?: CouchSoundOptions): void;
+  /** Stop active `playSound` voices matching `name`, or all active sample SFX voices when `name` is omitted. */
+  stopSound(name?: string): void;
   /** Set the sound-effects bus volume, clamped to 0–1. */
   setSfxVolume(volume: number): void;
   /** Loop bundled music by name (default `'jazz'`). `volume` is clamped to 0–1; omit to keep the current level. */

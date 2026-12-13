@@ -18,7 +18,7 @@ Signatures and defaults below are taken from those files.
 | [Profiles](#profiles) | [`getPadProfile`](#getpadprofile-slot), [`onPadProfile`](#onpadprofile-cb), [`hostProfile`](#hostprofile) |
 | [Game Center](#game-center) | [`submitScore`](#submitscore-leaderboardid-value), [`unlockAchievement`](#unlockachievement-achievementid-percent), [`showGameCenter`](#showgamecenter) |
 | [Haptics & input](#haptics-input) | [`haptic`](#haptic-kindorms-slot), [`setMenuExitsApp`](#setmenuexitsapp-exits) |
-| [Audio](#audio) | [`playFoley`](#playfoley-name), [`playTone`](#playtone-freq-durationms-wave-volume-endfreq-opts), [`playNoise`](#playnoise-durationms-volume-cutoffhz-opts), [`audioTime`](#audiotime), [`audioEpoch`](#audioepoch), [`cancelVoices`](#cancelvoices-bus), [`playSound`](#playsound-name-volume), [`setSfxVolume`](#setsfxvolume-volume), [`playMusic`](#playmusic-name-volume), [`setMusicVolume`](#setmusicvolume-volume), [`stopMusic`](#stopmusic), [`duckMusic`](#duckmusic-factor-durationms) |
+| [Audio](#audio) | [`playFoley`](#playfoley-name), [`playTone`](#playtone-freq-durationms-wave-volume-endfreq-opts), [`playNoise`](#playnoise-durationms-volume-cutoffhz-opts), [`audioTime`](#audiotime), [`audioEpoch`](#audioepoch), [`cancelVoices`](#cancelvoices-bus), [`playSound`](#playsound-name-volume), [`stopSound`](#stopsound-name), [`setSfxVolume`](#setsfxvolume-volume), [`playMusic`](#playmusic-name-volume), [`setMusicVolume`](#setmusicvolume-volume), [`stopMusic`](#stopmusic), [`duckMusic`](#duckmusic-factor-durationms) |
 | [Drawing & assets](#drawing-helpers) | [`drawQR`](#drawqr-ctx-text-x-y-size-darkcolor-lightcolor), [`drawPadBadge`](#drawpadbadge-ctx-x-y-r-button-style), [`loadImage`](#loadimage-dataurl), [`loadText`](#loadtext-filename) |
 | [Lobby & telemetry](#multiplayer-lobby) | [`createLobby`](#createlobby-opts), [`perf`](#perf), [`setFrameRate`](#setframerate-fps) |
 | [3D surface (`CouchKit3D`)](/guide/3d#the-javascript-side) | `CouchKit.gl`, `CouchKit.canvas3d`, `loadBinary`, `decodeImage`, `loadImageData`, `memoryInfo`, `collectGarbage`, `poseCompose`, `posePalette`, `poseEvalClip`, `poseBlend`, `poseRenormRot` (experimental opt-in companion package) |
@@ -367,13 +367,26 @@ cancelVoices(bus?: 'music' | 'sfx'): void
 
 Fades out over ~30 ms (click-free) and drops every pending and sounding mixed voice, or only those on `'music'` or `'sfx'`. Legacy queued `playTone` / `playNoise`, samples, foley, and `playMusic` are unaffected.
 
-#### `playSound(name, volume?)`
+#### `playSound(name, volume?, options?)` {#playsound-name-volume}
 
 ```ts
-playSound(name: string, volume?: number): void
+interface CouchSoundOptions {
+  /** Voice-stealing priority when all 12 SFX voices are busy (default 0; higher wins, ties steal oldest). */
+  priority?: number;
+}
+
+playSound(name: string, volume?: number, options?: CouchSoundOptions): void
 ```
 
-Decodes and caches a bundled audio sample (`m4a`, `caf`, `wav`, `mp3`) from `Bundle.main` and plays it on the SFX bus (`volume` defaults to `1`).
+Decodes and caches a bundled audio sample (`m4a`, `caf`, `wav`, `mp3`) from `Bundle.main` and plays it on a pre-allocated 12-voice polyphonic SFX pool (`volume` defaults to `1`, clamped `0–1`, combined with `setSfxVolume` via per-voice node gain without copying the decoded buffer). Up to 12 sample voices overlap simultaneously. When all 12 voices are busy, the engine steals the active voice with the lowest `priority` (default `0`, truncated to an integer; non-finite values fall back to `0`), breaking ties by the oldest playing voice; if the incoming sound has a strictly lower `priority` than every active voice, it is dropped.
+
+#### `stopSound(name?)`
+
+```ts
+stopSound(name?: string): void
+```
+
+Stops every active `playSound` voice matching `name` (unknown or empty names are a no-op), or stops all active SFX pool voices when `name` is omitted (`undefined` / `null`). Does not affect `playMusic`, mixed voices, or legacy queued `playTone` / `playNoise` / `playFoley`.
 
 #### `setSfxVolume(volume)`
 

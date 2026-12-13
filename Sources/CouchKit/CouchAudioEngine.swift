@@ -8,8 +8,35 @@ import CouchAtomics
 /// Provides separate SFX and Music channels with independent volumes, zero-asset synth tones,
 /// filtered noise percussion, bundled sample playback, and a built-in chill lounge jazz loop.
 public final class CouchAudioEngine: @unchecked Sendable {
+    /// Fixed number of pre-allocated polyphonic sample-SFX player voices (`playSound`).
+    public static let sfxVoicePoolSize = 12
+
+    struct SfxVoice {
+        let node: AVAudioPlayerNode
+        var inUse: Bool = false
+        var generation: UInt64 = 0
+        var startSeq: UInt64 = 0
+        var priority: Int = 0
+        var soundName: String? = nil
+        var gain: Float = 1.0
+    }
+
+    struct SfxVoiceSnapshot: Equatable {
+        let index: Int
+        let inUse: Bool
+        let generation: UInt64
+        let startSeq: UInt64
+        let priority: Int
+        let soundName: String?
+        let gain: Float
+        let nodeVolume: Float
+        let isNodePlaying: Bool
+    }
+
     let engine = AVAudioEngine()
     private let player = AVAudioPlayerNode()
+    private var sfxVoices: [SfxVoice]
+    private var nextSfxStartSeq: UInt64 = 0
     private let musicPlayer = AVAudioPlayerNode()
     private let format: AVAudioFormat
     private let queue = DispatchQueue(label: "io.github.couchkit.audio")
@@ -50,14 +77,21 @@ public final class CouchAudioEngine: @unchecked Sendable {
         // a raw pointer, so CoreAudio never enters a Swift closure thunk (which retains its context). The
         // block owns a +1 reference on the mixer, released when the block is disposed, so a node (or an
         // AVAudioEngine) that outlives this object never renders into a freed mixer.
+        self.sfxVoices = (0..<Self.sfxVoicePoolSize).map { _ in SfxVoice(node: AVAudioPlayerNode()) }
         self.voiceNode = couch_make_source_node(format, VoiceMixer.renderFunction,
                                                 Unmanaged.passRetained(mixer).toOpaque(),
                                                 VoiceMixer.releaseFunction)
         engine.attach(player)
+        for voice in sfxVoices {
+            engine.attach(voice.node)
+        }
         engine.attach(musicPlayer)
         engine.attach(voiceNode)
         connectGraphLocked()
         player.volume = sfxVolume
+        for voice in sfxVoices {
+            voice.node.volume = sfxVolume * voice.gain
+        }
         musicPlayer.volume = musicVolume
         voices.setGains(sfx: sfxVolume, music: musicVolume)
         engine.mainMixerNode.outputVolume = 0.85
@@ -105,8 +139,33 @@ public final class CouchAudioEngine: @unchecked Sendable {
 
     private func connectGraphLocked() {
         engine.connect(player, to: engine.mainMixerNode, format: format)
+        for voice in sfxVoices {
+            engine.connect(voice.node, to: engine.mainMixerNode, format: format)
+        }
         engine.connect(musicPlayer, to: engine.mainMixerNode, format: format)
         engine.connect(voiceNode, to: engine.mainMixerNode, format: format)
+    }
+
+    private func stopAllSfxVoicesLocked() {
+        for i in sfxVoices.indices {
+            sfxVoices[i].generation &+= 1
+            sfxVoices[i].inUse = false
+            sfxVoices[i].soundName = nil
+            sfxVoices[i].priority = 0
+            sfxVoices[i].startSeq = 0
+            sfxVoices[i].gain = 1.0
+            sfxVoices[i].node.stop()
+        }
+    }
+
+    private func completeSfxVoiceLocked(index: Int, generation: UInt64) {
+        guard sfxVoices.indices.contains(index),
+              sfxVoices[index].generation == generation,
+              sfxVoices[index].inUse else { return }
+        sfxVoices[index].inUse = false
+        sfxVoices[index].soundName = nil
+        sfxVoices[index].priority = 0
+        sfxVoices[index].startSeq = 0
     }
 
     private func applyMusicGainLocked() {
@@ -146,6 +205,7 @@ public final class CouchAudioEngine: @unchecked Sendable {
 
     private func handleInterruptionBeganLocked() {
         player.pause()
+        stopAllSfxVoicesLocked()
         musicPlayer.pause()
         isRunning = false
     }
@@ -158,6 +218,7 @@ public final class CouchAudioEngine: @unchecked Sendable {
         bumpEpoch()
         if engine.isRunning { engine.stop() }
         player.stop()
+        stopAllSfxVoicesLocked()
         musicPlayer.stop()
         connectGraphLocked()
         engine.prepare()
@@ -223,6 +284,48 @@ public final class CouchAudioEngine: @unchecked Sendable {
         queue.sync { recoverLocked(reason: .configurationChange) }
     }
 
+    /// Test seam: simulates a headless environment where `AVAudioEngine.start()` throws / cannot start.
+    var simulateEngineStartFailureForTesting = false
+
+    /// Test seam: number of pre-allocated voices in the SFX pool.
+    var sfxVoicePoolSizeForTesting: Int {
+        queue.sync { sfxVoices.count }
+    }
+
+    /// Test seam: number of SFX pool voices currently marked `inUse`.
+    var activeSfxVoiceCountForTesting: Int {
+        queue.sync { sfxVoices.reduce(0) { $0 + ($1.inUse ? 1 : 0) } }
+    }
+
+    /// Test seam: immutable snapshot of all SFX pool voice states.
+    var sfxVoiceSnapshotsForTesting: [SfxVoiceSnapshot] {
+        queue.sync {
+            sfxVoices.enumerated().map { idx, v in
+                SfxVoiceSnapshot(
+                    index: idx,
+                    inUse: v.inUse,
+                    generation: v.generation,
+                    startSeq: v.startSeq,
+                    priority: v.priority,
+                    soundName: v.soundName,
+                    gain: v.gain,
+                    nodeVolume: v.node.volume,
+                    isNodePlaying: v.node.isPlaying
+                )
+            }
+        }
+    }
+
+    /// Test seam: invokes the SFX voice completion handler logic for `(index, generation)` synchronously on `queue`.
+    func simulateSfxVoiceCompletionForTesting(index: Int, generation: UInt64) {
+        queue.sync { completeSfxVoiceLocked(index: index, generation: generation) }
+    }
+
+    /// Test seam: returns the cached `AVAudioPCMBuffer` for `name`, if resident.
+    func cachedSampleBufferForTesting(_ name: String) -> AVAudioPCMBuffer? {
+        queue.sync { sampleCache[name] }
+    }
+
     public func start() {
         queue.async { [weak self] in
             self?.ensureRunningLocked()
@@ -245,7 +348,14 @@ public final class CouchAudioEngine: @unchecked Sendable {
         // them, and hands their slots back, on its next callback. The one submission whose call triggered
         // this restart is re-stamped by its caller, so it still plays.
         let flushed = hasStartedOnce
-        if flushed { voices.flush() }
+        if flushed {
+            voices.flush()
+            stopAllSfxVoicesLocked()
+        }
+        if simulateEngineStartFailureForTesting {
+            isRunning = false
+            return false
+        }
         do {
             try engine.start()
             hasStartedOnce = true
@@ -270,6 +380,7 @@ public final class CouchAudioEngine: @unchecked Sendable {
             self.voices.flush()
             self.muted = true
             self.player.pause()
+            self.stopAllSfxVoicesLocked()
             self.musicPlayer.pause()
             self.engine.pause()
             self.isRunning = false
@@ -287,11 +398,15 @@ public final class CouchAudioEngine: @unchecked Sendable {
     }
 
     public func setSfxVolume(_ volume: Double) {
+        guard volume.isFinite else { return }
         let clamped = Float(max(0.0, min(1.0, volume)))
         queue.async { [weak self] in
             guard let self = self else { return }
             self.sfxVolume = clamped
             self.player.volume = clamped
+            for voice in self.sfxVoices {
+                voice.node.volume = clamped * voice.gain
+            }
             self.applyMusicGainLocked()
         }
     }
@@ -395,32 +510,103 @@ public final class CouchAudioEngine: @unchecked Sendable {
         }
     }
 
-    /// Test seam: places a silent mono buffer in the sample cache as if it had been decoded.
-    func seedSampleCacheForTesting(_ name: String, frames: Int = 1024) {
+    /// Test seam: places a constant-valued mono buffer in the sample cache as if it had been decoded.
+    func seedSampleCacheForTesting(_ name: String, frames: Int = 1024, value: Float = 0) {
         queue.sync {
-            guard let buf = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frames)) else { return }
+            guard frames > 0,
+                  let buf = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frames)),
+                  let ch = buf.floatChannelData?[0] else { return }
             buf.frameLength = AVAudioFrameCount(frames)
+            for i in 0..<frames { ch[i] = value }
             sampleCache[name] = buf
         }
     }
 
-    public func playSound(name: String, volume: Double = 1.0) {
+    /// Sanitizes bridge priority numbers: non-finite values default to 0; finite values truncate and clamp safely.
+    public static func priorityFromBridge(_ v: Double) -> Int {
+        guard v.isFinite else { return 0 }
+        let t = v.rounded(.towardZero)
+        if t >= Double(Int32.max) { return Int(Int32.max) }
+        if t <= Double(Int32.min) { return Int(Int32.min) }
+        return Int(t)
+    }
+
+    public func playSound(name: String, volume: Double = 1.0, priority: Int = 0) {
         let key = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !key.isEmpty else { return }
+        guard !key.isEmpty, volume.isFinite else { return }
         let gain = Float(max(0.0, min(1.0, volume)))
+        guard gain > 0.001 else { return }
         queue.async { [weak self] in
             guard let self = self, !self.muted, self.sfxVolume > 0.001 else { return }
             guard let src = self.loadBundleAudioLocked(name: key) else { return }
             self.ensureRunningLocked()
-            guard self.isRunning else { return }
-            if abs(gain - 1.0) < 0.01 {
-                self.player.scheduleBuffer(src, at: nil, options: [], completionHandler: nil)
-            } else if let copy = AVAudioPCMBuffer(pcmFormat: self.format, frameCapacity: src.frameLength),
-                      let srcCh = src.floatChannelData?[0], let dstCh = copy.floatChannelData?[0] {
-                copy.frameLength = src.frameLength
-                let n = Int(src.frameLength)
-                for i in 0..<n { dstCh[i] = srcCh[i] * gain }
-                self.player.scheduleBuffer(copy, at: nil, options: [], completionHandler: nil)
+            guard self.isRunning, self.engine.isRunning else { return }
+
+            let idx: Int
+            if let freeIdx = self.sfxVoices.firstIndex(where: { !$0.inUse }) {
+                idx = freeIdx
+            } else {
+                var victimIdx = 0
+                for i in 1..<self.sfxVoices.count {
+                    let cand = self.sfxVoices[i]
+                    let best = self.sfxVoices[victimIdx]
+                    if cand.priority < best.priority || (cand.priority == best.priority && cand.startSeq < best.startSeq) {
+                        victimIdx = i
+                    }
+                }
+                if priority < self.sfxVoices[victimIdx].priority {
+                    return
+                }
+                idx = victimIdx
+            }
+
+            self.sfxVoices[idx].generation &+= 1
+            let capturedGen = self.sfxVoices[idx].generation
+            self.sfxVoices[idx].node.stop()
+            self.nextSfxStartSeq &+= 1
+            self.sfxVoices[idx].inUse = true
+            self.sfxVoices[idx].startSeq = self.nextSfxStartSeq
+            self.sfxVoices[idx].priority = priority
+            self.sfxVoices[idx].soundName = key
+            self.sfxVoices[idx].gain = gain
+            self.sfxVoices[idx].node.volume = self.sfxVolume * gain
+
+            self.sfxVoices[idx].node.scheduleBuffer(
+                src,
+                at: nil,
+                options: [],
+                completionCallbackType: .dataPlayedBack
+            ) { [weak self] _ in
+                self?.queue.async { [weak self] in
+                    self?.completeSfxVoiceLocked(index: idx, generation: capturedGen)
+                }
+            }
+            if !self.sfxVoices[idx].node.isPlaying {
+                self.sfxVoices[idx].node.play()
+            }
+        }
+    }
+
+    /// Stops active sample-SFX voices matching `name`, or stops all active sample-SFX pool voices when `name` is `nil`.
+    public func stopSound(name: String? = nil) {
+        if let raw = name {
+            let key = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !key.isEmpty else { return }
+            queue.async { [weak self] in
+                guard let self = self else { return }
+                for i in self.sfxVoices.indices where self.sfxVoices[i].inUse && self.sfxVoices[i].soundName == key {
+                    self.sfxVoices[i].generation &+= 1
+                    self.sfxVoices[i].inUse = false
+                    self.sfxVoices[i].soundName = nil
+                    self.sfxVoices[i].priority = 0
+                    self.sfxVoices[i].startSeq = 0
+                    self.sfxVoices[i].gain = 1.0
+                    self.sfxVoices[i].node.stop()
+                }
+            }
+        } else {
+            queue.async { [weak self] in
+                self?.stopAllSfxVoicesLocked()
             }
         }
     }
@@ -1192,10 +1378,34 @@ public final class CouchAudioEngine: @unchecked Sendable {
         }
         jsCtx.setObject(epochFn, forKeyedSubscript: "__CK_AUDIO_EPOCH" as NSString)
 
-        let sampleFn: @convention(block) (String, Double) -> Void = { [weak self] name, vol in
-            self?.playSound(name: name, volume: vol)
+        let sampleFn: @convention(block) (JSValue?, JSValue?, JSValue?) -> Void = { [weak self] nameVal, volVal, priVal in
+            guard let nameVal, nameVal.isString, let name = nameVal.toString() else { return }
+            let vol: Double
+            if let volVal, !volVal.isUndefined {
+                guard volVal.isNumber else { return }
+                vol = volVal.toDouble()
+            } else {
+                vol = 1.0
+            }
+            let pri: Int
+            if let priVal, !priVal.isUndefined, !priVal.isNull, priVal.isNumber {
+                pri = CouchAudioEngine.priorityFromBridge(priVal.toDouble())
+            } else {
+                pri = 0
+            }
+            self?.playSound(name: name, volume: vol, priority: pri)
         }
         jsCtx.setObject(sampleFn, forKeyedSubscript: "__CK_AUDIO_SAMPLE" as NSString)
+
+        let stopSoundFn: @convention(block) (JSValue?) -> Void = { [weak self] nameVal in
+            guard let nameVal, !nameVal.isUndefined, !nameVal.isNull else {
+                self?.stopSound(name: nil)
+                return
+            }
+            guard nameVal.isString, let name = nameVal.toString() else { return }
+            self?.stopSound(name: name)
+        }
+        jsCtx.setObject(stopSoundFn, forKeyedSubscript: "__CK_AUDIO_STOP_SOUND" as NSString)
 
         let sfxVolFn: @convention(block) (Double) -> Void = { [weak self] vol in
             self?.setSfxVolume(vol)

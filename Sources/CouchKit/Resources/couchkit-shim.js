@@ -1852,9 +1852,21 @@
         global.__CK_AUDIO_CANCEL_VOICES(bus === 'music' || bus === 'sfx' ? bus : undefined);
       }
     },
-    playSound(name, volume) {
-      if (typeof global.__CK_AUDIO_SAMPLE === 'function') {
-        global.__CK_AUDIO_SAMPLE(String(name || ''), volume !== undefined ? +volume : 1.0);
+    playSound(name, volume, opts) {
+      if (typeof global.__CK_AUDIO_SAMPLE === 'function' && typeof name === 'string') {
+        const pri = opts && typeof opts === 'object' && typeof opts.priority === 'number' && Number.isFinite(opts.priority)
+          ? (Math.trunc(opts.priority) || 0)
+          : 0;
+        global.__CK_AUDIO_SAMPLE(name, volume !== undefined ? +volume : 1.0, pri);
+      }
+    },
+    stopSound(name) {
+      if (typeof global.__CK_AUDIO_STOP_SOUND === 'function') {
+        if (name === undefined || name === null) {
+          global.__CK_AUDIO_STOP_SOUND(undefined);
+        } else if (typeof name === 'string') {
+          global.__CK_AUDIO_STOP_SOUND(name);
+        }
       }
     },
     setSfxVolume(volume) {

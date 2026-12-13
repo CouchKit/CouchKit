@@ -66,6 +66,7 @@ public final class CouchInputManager {
         let stableSlot: Int
         let isMicroGamepad: Bool
         let style: String
+        let family: CouchControllerFamily
     }
 
     private struct SlotMeta: Sendable {
@@ -76,6 +77,7 @@ public final class CouchInputManager {
         var remote: Bool = false
         var isMicroGamepad: Bool = false
         var style: String = "xbox"
+        var family: String = CouchControllerFamily.generic.rawValue
     }
 
     /// Gamepad slots exposed to JS; phone seats are `0..<maxPadSlots`, hardware pads report `maxPadSlots + n`.
@@ -158,6 +160,26 @@ public final class CouchInputManager {
         return "xbox"
     }
 
+    private static func classifyFamily(for c: GCController, isMicro: Bool) -> CouchControllerFamily {
+        let profile: CouchControllerFamily.HardwareProfile?
+        if c.extendedGamepad is GCDualSenseGamepad {
+            profile = .dualsense
+        } else if c.extendedGamepad is GCDualShockGamepad {
+            profile = .dualshock
+        } else if c.extendedGamepad is GCXboxGamepad {
+            profile = .xbox
+        } else {
+            profile = nil
+        }
+        return CouchControllerFamily.classify(
+            vendorName: c.vendorName,
+            productCategory: c.productCategory,
+            profile: profile,
+            isMicroGamepad: isMicro || (c.extendedGamepad == nil && c.microGamepad != nil),
+            isRemote: false
+        )
+    }
+
     @objc nonisolated func refreshControllers() {
         if Thread.isMainThread {
             MainActor.assumeIsolated { self.refreshControllersOnMain() }
@@ -197,7 +219,8 @@ public final class CouchInputManager {
                 idStr: Self.formatId(for: c, fallbackIndex: maxPadSlots + slot),
                 stableSlot: slot,
                 isMicroGamepad: false,
-                style: Self.classifyStyle(for: c, isMicro: false)
+                style: Self.classifyStyle(for: c, isMicro: false),
+                family: Self.classifyFamily(for: c, isMicro: false)
             ))
         }
         extendedControllers = nextExtended.sorted { $0.stableSlot < $1.stableSlot }
@@ -207,7 +230,8 @@ public final class CouchInputManager {
                 idStr: Self.formatId(for: c, fallbackIndex: i),
                 stableSlot: i,
                 isMicroGamepad: true,
-                style: "siri"
+                style: "siri",
+                family: Self.classifyFamily(for: c, isMicro: true)
             )
         }
         remoteServer?.setExtendedPadCount(ext.count)
@@ -570,9 +594,9 @@ public final class CouchInputManager {
     }
 
     @inline(__always)
-    private func updateSlotMeta(_ outSlot: Int, connected: Bool, index: Int, id: String, remote: Bool, isMicroGamepad: Bool, style: String) {
+    private func updateSlotMeta(_ outSlot: Int, connected: Bool, index: Int, id: String, remote: Bool, isMicroGamepad: Bool, style: String, family: String) {
         var cur = slotMeta[outSlot]
-        if cur.connected != connected || cur.index != index || cur.remote != remote || cur.id != id || cur.isMicroGamepad != isMicroGamepad || cur.style != style {
+        if cur.connected != connected || cur.index != index || cur.remote != remote || cur.id != id || cur.isMicroGamepad != isMicroGamepad || cur.style != style || cur.family != family {
             cur.connected = connected
             cur.index = index
             cur.id = id
@@ -580,6 +604,7 @@ public final class CouchInputManager {
             cur.remote = remote
             cur.isMicroGamepad = isMicroGamepad
             cur.style = style
+            cur.family = family
             slotMeta[outSlot] = cur
             metaVersion &+= 1
         }
@@ -600,7 +625,7 @@ public final class CouchInputManager {
             case let .extended(ordinal, _):
                 let entry = extendedControllers[ordinal]
                 writeController(entry, index: assignment.gamepadIndex, into: base)
-                updateSlotMeta(outSlot, connected: true, index: assignment.gamepadIndex, id: entry.idStr, remote: false, isMicroGamepad: entry.isMicroGamepad, style: entry.style)
+                updateSlotMeta(outSlot, connected: true, index: assignment.gamepadIndex, id: entry.idStr, remote: false, isMicroGamepad: entry.isMicroGamepad, style: entry.style, family: entry.family.rawValue)
             case let .phone(slot):
                 guard let r = remotes[slot] else { continue }
                 if remoteRawNames[slot] != r.name || remoteFormattedIds[slot].isEmpty {
@@ -608,11 +633,11 @@ public final class CouchInputManager {
                     remoteFormattedIds[slot] = "Phone (\(r.name))"
                 }
                 writeCouchPad(r, into: base)
-                updateSlotMeta(outSlot, connected: true, index: assignment.gamepadIndex, id: remoteFormattedIds[slot], remote: true, isMicroGamepad: false, style: "phone")
+                updateSlotMeta(outSlot, connected: true, index: assignment.gamepadIndex, id: remoteFormattedIds[slot], remote: true, isMicroGamepad: false, style: "phone", family: CouchControllerFamily.generic.rawValue)
             case let .micro(ordinal):
                 let entry = microControllers[ordinal]
                 writeController(entry, index: assignment.gamepadIndex, into: base)
-                updateSlotMeta(outSlot, connected: true, index: assignment.gamepadIndex, id: entry.idStr, remote: false, isMicroGamepad: true, style: "siri")
+                updateSlotMeta(outSlot, connected: true, index: assignment.gamepadIndex, id: entry.idStr, remote: false, isMicroGamepad: true, style: "siri", family: entry.family.rawValue)
             }
         }
         // Drop buffered ring presses, touch anchors, and latched button taps for any unseated Siri Remote
@@ -627,7 +652,7 @@ public final class CouchInputManager {
         while outSlot < self.maxPadSlots {
             let base = dst + outSlot * Self.padSlotStride
             for k in 0..<Self.padSlotStride { base[k] = 0.0 }
-            updateSlotMeta(outSlot, connected: false, index: -1, id: "", remote: false, isMicroGamepad: false, style: "xbox")
+            updateSlotMeta(outSlot, connected: false, index: -1, id: "", remote: false, isMicroGamepad: false, style: "xbox", family: CouchControllerFamily.generic.rawValue)
             outSlot += 1
         }
         return metaVersion
@@ -665,7 +690,8 @@ public final class CouchInputManager {
                     "mapping": m.mapping,
                     "remote": m.remote,
                     "isMicroGamepad": m.isMicroGamepad,
-                    "style": m.style
+                    "style": m.style,
+                    "family": m.family
                 ]
             }
         }

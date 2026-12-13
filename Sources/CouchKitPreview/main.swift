@@ -511,12 +511,25 @@ final class PreviewHost {
         let getPadMetaFn: @convention(block) () -> [[String: Any]] = { [weak self] in
             guard let self = self else { return [] }
             return self.padLayout.entries.map { entry in
-                [
+                let family: CouchControllerFamily
+                if entry.remoteSlot != nil {
+                    family = .generic
+                } else if entry.isMicroGamepad {
+                    family = .siriRemote
+                } else {
+                    family = CouchControllerFamily.classify(
+                        id: entry.id,
+                        isMicroGamepad: entry.isMicroGamepad,
+                        isRemote: false
+                    )
+                }
+                return [
                     "id": entry.id,
                     "mapping": "standard",
                     "remote": entry.remoteSlot != nil,
                     "isMicroGamepad": entry.isMicroGamepad,
                     "style": entry.style,
+                    "family": family.rawValue,
                 ]
             }
         }

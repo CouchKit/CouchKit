@@ -62,6 +62,13 @@ final class CouchControllerFamilyTests: XCTestCase {
 
         // 2. DualShock
         ClassificationVector(
+            label: "Micro gamepad takes precedence over vendor string",
+            id: "Sony TV Micro Remote",
+            isMicroGamepad: true,
+            isRemote: false,
+            expected: .siriRemote
+        ),
+        ClassificationVector(
             label: "DualShock 4 standard name",
             id: "DUALSHOCK 4 Wireless Controller Extended Gamepad",
             isMicroGamepad: false,
@@ -485,8 +492,8 @@ final class CouchControllerFamilyTests: XCTestCase {
         let defaultScriptURL = dir.appendingPathComponent("probe-default.ts")
         try """
         const p0 = navigator.getGamepads()[0]!;
-        if (p0.family !== 'generic' || CouchKit.gamepadFamily() !== 'generic') {
-          throw new Error('expected default harness slot 0 family === generic, got ' + p0.family);
+        if (p0.family !== 'dualsense' || CouchKit.gamepadFamily() !== 'dualsense') {
+          throw new Error('expected default harness slot 0 family === dualsense, got ' + p0.family);
         }
         if (p0.style !== 'ps') {
           throw new Error('expected default harness slot 0 style === ps preserved, got ' + p0.style);

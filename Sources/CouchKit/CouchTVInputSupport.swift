@@ -36,6 +36,9 @@ public enum CouchControllerFamily: String, CaseIterable, Sendable, Equatable {
             case .xbox: return .xbox
             }
         }
+        if isMicroGamepad {
+            return .siriRemote
+        }
 
         let parts = [id, vendorName, productCategory]
             .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }

@@ -162,6 +162,7 @@ private final class HarnessHost {
     var lastAvgRasterMs = 0.0
     var lastAvgSurfaceWaitMs = 0.0
     var activeProbeStartTiming: CanvasFrameTiming?
+    var activeProbeCompletedTiming: CanvasFrameTiming?
     var activeProbeFramesCompleted = 0
 
     init(
@@ -357,9 +358,14 @@ private final class HarnessHost {
             let avgRasterMs: Double
             let avgSurfaceWaitMs: Double
             if let start = self.activeProbeStartTiming {
-                let denom = Double(max(1, self.activeProbeFramesCompleted))
-                avgRasterMs = max(0.0, t.rasterMs - start.rasterMs) / denom
-                avgSurfaceWaitMs = max(0.0, t.surfaceWaitMs - start.surfaceWaitMs) / denom
+                if let completed = self.activeProbeCompletedTiming, self.activeProbeFramesCompleted > 0 {
+                    let denom = Double(self.activeProbeFramesCompleted)
+                    avgRasterMs = max(0.0, completed.rasterMs - start.rasterMs) / denom
+                    avgSurfaceWaitMs = max(0.0, completed.surfaceWaitMs - start.surfaceWaitMs) / denom
+                } else {
+                    avgRasterMs = self.hasMeasuredProbe ? self.lastAvgRasterMs : 0.0
+                    avgSurfaceWaitMs = self.hasMeasuredProbe ? self.lastAvgSurfaceWaitMs : 0.0
+                }
             } else if self.hasMeasuredProbe {
                 avgRasterMs = self.lastAvgRasterMs
                 avgSurfaceWaitMs = self.lastAvgSurfaceWaitMs
@@ -548,6 +554,7 @@ private final class HarnessHost {
         engine.frameTimingEnabled = true
         let startTiming = engine.frameTiming()
         activeProbeStartTiming = startTiming
+        activeProbeCompletedTiming = nil
         activeProbeFramesCompleted = 0
         var maxMs = 0.0
         var tickSumMs = 0.0
@@ -571,11 +578,13 @@ private final class HarnessHost {
                 let dt = (f2 - f0) * 1000.0
                 if dt > maxMs { maxMs = dt }
                 activeProbeFramesCompleted = i + 1
+                activeProbeCompletedTiming = engine.frameTiming()
             }
         }
         let elapsedMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
         let endTiming = engine.frameTiming()
         activeProbeStartTiming = nil
+        activeProbeCompletedTiming = nil
         engine.frameTimingEnabled = wasTimingEnabled
         let avgMs = elapsedMs / Double(n)
         let avgTickMs = tickSumMs / Double(n)

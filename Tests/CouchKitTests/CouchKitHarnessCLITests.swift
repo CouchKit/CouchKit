@@ -787,6 +787,58 @@ final class CouchKitHarnessCLITests: XCTestCase {
         XCTAssertEqual(heapProbe.avgSurfaceWaitMs, 0)
         XCTAssertEqual(heapProbe.surfaceWaitCount, 0)
         XCTAssertEqual(heapProbe.surfaceFallbackCount, 0)
+
+        // PutImageData-only scene reports avgRasterMs > 0, and a mid-tick perf() call after drawing
+        // reflects only completed frames (not inflated by the in-flight frame's raster work).
+        let putGameURL = dir.appendingPathComponent("put-imagedata-game.ts")
+        try """
+        const canvas = document.getElementById('game')!;
+        const ctx = canvas.getContext('2d')!;
+        const img = ctx.createImageData(256, 256);
+        img.data.fill(255);
+        let tickIdx = 0;
+        const midTickReadings: Array<{ tick: number; before: number; after: number }> = [];
+        (globalThis as any).__midTickReadings = midTickReadings;
+
+        function loop(): void {
+          tickIdx++;
+          const before = CouchKit.perf()?.avgRasterMs ?? -1;
+          // Heavy putImageData work inside tick 2 (after 1 completed frame) must not inflate mid-tick avgRasterMs.
+          const reps = tickIdx === 2 ? 12 : 1;
+          for (let r = 0; r < reps; r++) {
+            ctx.putImageData(img, 0, 0);
+          }
+          const after = CouchKit.perf()?.avgRasterMs ?? -1;
+          midTickReadings.push({ tick: tickIdx, before, after });
+          requestAnimationFrame(loop);
+        }
+        requestAnimationFrame(loop);
+        """.write(to: putGameURL, atomically: true, encoding: .utf8)
+
+        let putProbesURL = dir.appendingPathComponent("put-probes.json")
+        try """
+        [
+          {
+            "name": "put-imagedata-only",
+            "warmup": 0,
+            "measure": 3,
+            "budgetAvg": 500,
+            "budgetMax": 500,
+            "assert": "(() => { const r = globalThis.__midTickReadings; return r.length === 3 && r[0].before === 0 && r[0].after === 0 && r[1].before > 0 && r[1].after === r[1].before && (CouchKit.perf()?.avgRasterMs ?? 0) > 0; })()"
+          }
+        ]
+        """.write(to: putProbesURL, atomically: true, encoding: .utf8)
+
+        let putRes = try runHarness([
+            "--bundle", putGameURL.path,
+            "--probes", putProbesURL.path,
+            "--json",
+        ])
+        XCTAssertEqual(putRes.status, 0, "stderr: \(putRes.stderr)\nstdout: \(putRes.stdout)")
+        let putReport = try JSONDecoder().decode(HarnessReport.self, from: Data(putRes.stdout.utf8))
+        XCTAssertTrue(putReport.passed, "Probe errors: \(putReport.probes.compactMap(\.error))")
+        let putProbe = try XCTUnwrap(putReport.probes.first)
+        XCTAssertGreaterThan(try XCTUnwrap(putProbe.avgRasterMs), 0)
     }
 }
 #endif

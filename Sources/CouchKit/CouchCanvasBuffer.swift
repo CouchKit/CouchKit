@@ -1034,6 +1034,7 @@ final class CouchBitmapCanvas {
     // the active buffer, which drawing keeps writing.
     @discardableResult
     private func swapToBackSlot(publishing frontIdx: Int) -> Bool {
+        if frontIdx == activeSlot { ensureBackSynced(trackSurfaceLock: true) }  // never publish a buffer still waiting on its sync
         let trackSurfaceWait = prefersIOSurface && usesIOSurface
         let t0 = trackSurfaceWait ? mach_absolute_time() : 0
         defer {
@@ -1041,7 +1042,6 @@ final class CouchBitmapCanvas {
                 surfaceWaitTicks &+= mach_absolute_time() &- t0
             }
         }
-        if frontIdx == activeSlot { ensureBackSynced() }  // never publish a buffer still waiting on its sync
         guard let nextIdx = selectWritableBackSlot(excluding: frontIdx) else { return false }
         let frontBox = slots[frontIdx].box
         frontBox.unlockCPUWrite()
@@ -1137,10 +1137,10 @@ final class CouchBitmapCanvas {
         if preferSurface, doubleBuffered, let viaSurface = withSurfaceFrame(c, body) {
             consumed = viaSurface
         } else {
-            if preferSurface, prefersIOSurface, doubleBuffered {
+            consumed = withUploadFrame(body)
+            if consumed, preferSurface, prefersIOSurface, doubleBuffered {
                 surfaceFallbackCount += 1
             }
-            consumed = withUploadFrame(body)
         }
         overlayFrameCounted = !consumed  // a refused overlay falls back to the layer within this frame
         return consumed

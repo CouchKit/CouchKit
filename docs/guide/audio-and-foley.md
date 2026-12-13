@@ -1,6 +1,6 @@
 # Audio & Foley
 
-`CouchAudioEngine` is an `AVAudioEngine` graph with two player nodes, **SFX** and **Music**, mixed into the main mixer (output volume 0.85). Everything runs on tvOS and macOS. Tones, noise, and foley are synthesized at call time, so a game can ship with no audio files.
+`CouchAudioEngine` is an `AVAudioEngine` graph with separate **SFX** and **Music** channels — a serial player node for queued tones/noise/foley, a pre-allocated 12-voice polyphonic player pool for `playSound`, a looping **Music** player node, and a lock-free mixed-voice source node — all mixed into the main mixer (output volume 0.85). Everything runs on tvOS and macOS. Tones, noise, and foley are synthesized at call time, so a game can ship with no audio files.
 
 | Bus | Default volume | Carries |
 |---|---|---|
@@ -161,12 +161,19 @@ CouchKit.duckMusic(0.15, 1200);  // deep dip under a voice line
 ## Bundled samples
 
 ```js
-CouchKit.playSound('dice');        // dice.m4a / .caf / .wav / .mp3 from the main bundle
-CouchKit.playSound('door.wav', 0.6);
+CouchKit.playSound('dice');                              // dice.m4a / .caf / .wav / .mp3 from the main bundle
+CouchKit.playSound('door.wav', 0.6);                     // per-play gain (zero buffer copy)
+CouchKit.playSound('explosion', 0.9, { priority: 10 });  // higher priority resists voice stealing
+CouchKit.stopSound('dice');                              // stop active 'dice' voices only
+CouchKit.stopSound();                                    // stop all active sample SFX voices
 CouchKit.setSfxVolume(0.8);
 ```
 
-`playSound(name, volume = 1)` decodes the file once, converts it to the engine format (mono, engine sample rate), and caches it by name. Files come from `Bundle.main`, so add them to your app target. For the `couchkit-preview` command-line tool, `Bundle.main` is the directory that contains the executable. `setSfxVolume` clamps to 0–1. At `≤ 0.001`, all SFX calls are skipped.
+`playSound(name, volume = 1, options?)` decodes the file once, converts it to the engine format (mono, engine sample rate), caches it by name, and schedules it onto a pre-allocated **12-voice polyphonic SFX pool** (`CouchAudioEngine.sfxVoicePoolSize = 12`). Files come from `Bundle.main`, so add them to your app target. For the `couchkit-preview` command-line tool, `Bundle.main` is the directory that contains the executable.
+
+- **Polyphony & live gain:** Up to 12 `playSound` samples overlap simultaneously, while un-optioned `playTone`, `playNoise`, and `playFoley` stay on their separate serial player node so legacy tone queuing keeps working. Per-play `volume` (`0–1`) combines with `setSfxVolume` (`sfxVolume × gain`) directly on each voice's `AVAudioPlayerNode` with no per-play buffer copy, and `setSfxVolume` updates already-playing voices live. Calls with `volume ≤ 0.001` (or while `sfxVolume ≤ 0.001`) are skipped without consuming a voice slot.
+- **Voice stealing:** When all 12 voices are active, the engine steals the voice with the lowest `options.priority` (default `0`, truncated to an integer; non-finite values default to `0`), breaking ties by the oldest playing voice. If the incoming sound has a strictly lower `priority` than every active voice, it is dropped so a low-priority ambient tick never cuts a higher-priority stinger.
+- **`stopSound(name?)`:** Stops all active pool voices playing `name` (unknown or empty names are ignored), or stops every active sample voice when `name` is omitted.
 
 ## Route-change and interruption recovery
 
@@ -174,9 +181,9 @@ Apple TV audio routes change often: HDMI renegotiates, AirPlay or Bluetooth head
 
 | Event | Response |
 |---|---|
-| `AVAudioEngineConfigurationChange` | Stops the engine, reconnects both player nodes, re-prepares, **re-schedules the looping music buffer**, and restarts |
-| `AVAudioSession.interruptionNotification` `.began` (tvOS/iOS) | Pauses both players and marks the engine stopped |
+| `AVAudioEngineConfigurationChange` | Stops the engine, stops and resets active SFX pool voices, reconnects all player and source nodes, re-prepares, **re-schedules the looping music buffer**, and restarts |
+| `AVAudioSession.interruptionNotification` `.began` (tvOS/iOS) | Pauses the serial SFX and music players, stops and resets active SFX pool voices, and marks the engine stopped |
 | Interruption `.ended` | Runs the same rebuild as a configuration change |
-| App resign / become active | `pauseForBackground()` mutes and pauses everything. `resumeFromBackground()` restarts and resumes music. |
+| App resign / become active | `pauseForBackground()` mutes, stops active SFX pool voices, and pauses the engine. `resumeFromBackground()` restarts and resumes music. |
 
 Recovery never restarts audio while the app is backgrounded. Music resumes from the start of its loop buffer.

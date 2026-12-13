@@ -869,4 +869,494 @@ final class CouchAudioEngineTests: XCTestCase {
         XCTAssertLessThanOrEqual(duck.factor, 1.0)
         XCTAssertLessThanOrEqual(duck.durationMs, 5000)
     }
+
+    // MARK: - Polyphonic SFX voice pool (playSound / stopSound)
+
+    func testSfxVoicePoolAttachesAll12VoicesOnceWithZeroNodeGrowth() throws {
+        let audio = CouchAudioEngine()
+        XCTAssertEqual(CouchAudioEngine.sfxVoicePoolSize, 12)
+        XCTAssertEqual(audio.sfxVoicePoolSizeForTesting, 12)
+        XCTAssertEqual(audio.activeSfxVoiceCountForTesting, 0)
+
+        let initialNodeIDs = Set(audio.engineForTesting.attachedNodes.map(ObjectIdentifier.init))
+        // 12 SFX pool nodes + legacy serial SFX player + musicPlayer + mixed voiceNode (+ mainMixerNode / outputNode).
+        XCTAssertGreaterThanOrEqual(initialNodeIDs.count, 15)
+
+        try audio.enableOfflineRenderingForTesting()
+        audio.seedSampleCacheForTesting("tap", frames: 2048, value: 0.1)
+        for i in 0..<30 {
+            audio.playSound(name: "tap", volume: 0.8, priority: i % 5)
+        }
+        audio.drainQueueForTesting()
+        XCTAssertEqual(audio.activeSfxVoiceCountForTesting, 12)
+        _ = try audio.renderOfflineForTesting(frames: 512)
+
+        audio.stopSound(name: "tap")
+        audio.drainQueueForTesting()
+        XCTAssertEqual(audio.activeSfxVoiceCountForTesting, 0)
+
+        for _ in 0..<8 { audio.playSound(name: "tap", volume: 0.5) }
+        audio.drainQueueForTesting()
+        audio.simulateRecovery()
+        audio.simulateRecovery()
+        XCTAssertEqual(audio.activeSfxVoiceCountForTesting, 0)
+
+        for _ in 0..<6 { audio.playSound(name: "tap", volume: 0.5) }
+        audio.stopSound()
+        audio.drainQueueForTesting()
+
+        let finalNodeIDs = Set(audio.engineForTesting.attachedNodes.map(ObjectIdentifier.init))
+        XCTAssertEqual(finalNodeIDs, initialNodeIDs, "SFX voice pool must never allocate or attach new nodes after init")
+    }
+
+    /// `mainMixerNode.outputVolume` (0.85) times `AVAudioMixerNode`'s equal-power center pan law (`sqrt(0.5)`).
+    private static let offlineMixerGain: Float = 0.85 * Float(0.5.squareRoot())
+
+    func testConcurrentPlaySoundOverlapsInPoolAndSumsAmplitudeOffline() throws {
+        let solo = CouchAudioEngine()
+        try solo.enableOfflineRenderingForTesting()
+        solo.seedSampleCacheForTesting("a", frames: 1024, value: 0.2)
+        solo.playSound(name: "a", volume: 1.0)
+        solo.drainQueueForTesting()
+        XCTAssertEqual(solo.activeSfxVoiceCountForTesting, 1)
+        let outSolo = try solo.renderOfflineForTesting(frames: 2048)
+        XCTAssertEqual(outSolo[256], 0.2 * Self.offlineMixerGain, accuracy: 1e-4)
+        XCTAssertEqual(peak(outSolo[1024..<2048]), 0, accuracy: 1e-6)
+
+        let poly = CouchAudioEngine()
+        try poly.enableOfflineRenderingForTesting()
+        poly.seedSampleCacheForTesting("a", frames: 1024, value: 0.2)
+        poly.seedSampleCacheForTesting("b", frames: 1024, value: 0.3)
+        poly.playSound(name: "a", volume: 1.0)
+        poly.playSound(name: "b", volume: 1.0)
+        poly.drainQueueForTesting()
+        XCTAssertEqual(poly.activeSfxVoiceCountForTesting, 2)
+        let activeNames = poly.sfxVoiceSnapshotsForTesting.filter(\.inUse).compactMap(\.soundName)
+        XCTAssertEqual(activeNames, ["a", "b"])
+
+        let outBoth = try poly.renderOfflineForTesting(frames: 2048)
+        XCTAssertEqual(outBoth[256], (0.2 + 0.3) * Self.offlineMixerGain, accuracy: 1e-4, "overlapping samples must mix simultaneously")
+        XCTAssertEqual(outBoth[256], outSolo[256] * 2.5, accuracy: 1e-4)
+        XCTAssertEqual(peak(outBoth[1024..<2048]), 0, accuracy: 1e-6, "second sample must not be queued serially after first")
+    }
+
+    func testLegacyPlayToneRemainsSeriallyQueuedOnDedicatedPlayer() throws {
+        let audio = CouchAudioEngine()
+        try audio.enableOfflineRenderingForTesting()
+        // Two 50 ms tones (~2205 frames each) queued on legacy serial player should span ~4410 frames without consuming SFX pool voices.
+        audio.playTone(freq: 440, durationMs: 50, wave: 0, volume: 0.4)
+        audio.playTone(freq: 660, durationMs: 50, wave: 0, volume: 0.4)
+        audio.drainQueueForTesting()
+        XCTAssertEqual(audio.activeSfxVoiceCountForTesting, 0, "legacy playTone must not consume sample SFX pool voices")
+        let out = try audio.renderOfflineForTesting(frames: 5000)
+        XCTAssertGreaterThan(peak(out[400..<1800]), 0.1)
+        XCTAssertGreaterThan(peak(out[2600..<4000]), 0.1, "second legacy tone plays serially after the first")
+    }
+
+    func testPoolExhaustionStealsLowestPriorityVoiceFirst() throws {
+        let audio = CouchAudioEngine()
+        try audio.enableOfflineRenderingForTesting()
+        let priorities = [5, 5, 4, 6, 1, 7, 3, 8, 9, 5, 4, 2]
+        for i in 0..<12 {
+            let name = "s\(i)"
+            audio.seedSampleCacheForTesting(name, frames: 4096, value: 0.05)
+            audio.playSound(name: name, volume: 1.0, priority: priorities[i])
+        }
+        audio.seedSampleCacheForTesting("newcomer", frames: 4096, value: 0.2)
+        audio.drainQueueForTesting()
+        let before = audio.sfxVoiceSnapshotsForTesting
+        XCTAssertEqual(before.filter(\.inUse).count, 12)
+        XCTAssertEqual(before[4].priority, 1)
+
+        // Slot 4 has the lowest priority (1), even though slots 0..3 started earlier.
+        audio.playSound(name: "newcomer", volume: 0.9, priority: 3)
+        audio.drainQueueForTesting()
+        let after = audio.sfxVoiceSnapshotsForTesting
+        XCTAssertEqual(after.filter(\.inUse).count, 12)
+        XCTAssertEqual(after[4].soundName, "newcomer")
+        XCTAssertEqual(after[4].priority, 3)
+        XCTAssertGreaterThan(after[4].generation, before[4].generation)
+        for i in 0..<12 where i != 4 {
+            XCTAssertEqual(after[i].soundName, "s\(i)")
+            XCTAssertEqual(after[i].generation, before[i].generation)
+        }
+    }
+
+    func testEqualPriorityStealTieBreakStealsOldestStartSeqVoice() throws {
+        let audio = CouchAudioEngine()
+        try audio.enableOfflineRenderingForTesting()
+        for i in 0..<12 {
+            audio.seedSampleCacheForTesting("v\(i)", frames: 4096, value: 0.05)
+            audio.playSound(name: "v\(i)", volume: 1.0, priority: 2)
+        }
+        audio.seedSampleCacheForTesting("reused0", frames: 4096, value: 0.05)
+        audio.seedSampleCacheForTesting("steal1", frames: 4096, value: 0.05)
+        audio.seedSampleCacheForTesting("steal2", frames: 4096, value: 0.05)
+        audio.drainQueueForTesting()
+
+        // Complete slot 0 and reuse it so slot 0 gets the newest startSeq while slot 1 is now the oldest.
+        let gen0 = audio.sfxVoiceSnapshotsForTesting[0].generation
+        audio.simulateSfxVoiceCompletionForTesting(index: 0, generation: gen0)
+        audio.playSound(name: "reused0", volume: 1.0, priority: 2)
+        audio.drainQueueForTesting()
+
+        let mid = audio.sfxVoiceSnapshotsForTesting
+        XCTAssertGreaterThan(mid[0].startSeq, mid[11].startSeq)
+        XCTAssertLessThan(mid[1].startSeq, mid[2].startSeq)
+
+        // Next equal-priority steal must pick slot 1 (oldest startSeq), not slot 0 (lowest index).
+        audio.playSound(name: "steal1", volume: 1.0, priority: 2)
+        audio.playSound(name: "steal2", volume: 1.0, priority: 2)
+        audio.drainQueueForTesting()
+
+        let after = audio.sfxVoiceSnapshotsForTesting
+        XCTAssertEqual(after[0].soundName, "reused0", "slot 0 was newer and must not be stolen")
+        XCTAssertEqual(after[1].soundName, "steal1", "oldest voice (slot 1) stolen first")
+        XCTAssertEqual(after[2].soundName, "steal2", "second-oldest voice (slot 2) stolen next")
+    }
+
+    func testLowerPriorityNewcomerIsDroppedWhenPoolIsFullOfHigherPriorityVoices() throws {
+        let audio = CouchAudioEngine()
+        try audio.enableOfflineRenderingForTesting()
+        for i in 0..<12 {
+            audio.seedSampleCacheForTesting("hi\(i)", frames: 4096, value: 0.05)
+            audio.playSound(name: "hi\(i)", volume: 1.0, priority: 5 + i)
+        }
+        audio.seedSampleCacheForTesting("low", frames: 4096, value: 0.2)
+        audio.seedSampleCacheForTesting("equal", frames: 4096, value: 0.2)
+        audio.drainQueueForTesting()
+        let before = audio.sfxVoiceSnapshotsForTesting
+
+        // Priority 4 (< min active priority 5) and priority 0 must be dropped without touching any active voice.
+        audio.playSound(name: "low", volume: 1.0, priority: 4)
+        audio.playSound(name: "low", volume: 1.0, priority: 0)
+        audio.playSound(name: "low", volume: 1.0, priority: -10)
+        audio.drainQueueForTesting()
+        XCTAssertEqual(audio.sfxVoiceSnapshotsForTesting, before)
+
+        // Equal priority (5 == min active priority 5) IS permitted to steal slot 0.
+        audio.playSound(name: "equal", volume: 1.0, priority: 5)
+        audio.drainQueueForTesting()
+        XCTAssertEqual(audio.sfxVoiceSnapshotsForTesting[0].soundName, "equal")
+    }
+
+    func testStaleCompletionCallbackCannotFreeStolenOrReusedVoice() throws {
+        let audio = CouchAudioEngine()
+        try audio.enableOfflineRenderingForTesting()
+        for i in 0..<12 {
+            audio.seedSampleCacheForTesting("p\(i)", frames: 4096, value: 0.05)
+            audio.playSound(name: "p\(i)", volume: 1.0, priority: i == 0 ? 1 : 5)
+        }
+        audio.seedSampleCacheForTesting("stolen", frames: 4096, value: 0.2)
+        audio.seedSampleCacheForTesting("afterStop", frames: 4096, value: 0.2)
+        audio.drainQueueForTesting()
+
+        let staleGenFromSteal = audio.sfxVoiceSnapshotsForTesting[0].generation
+        audio.playSound(name: "stolen", volume: 1.0, priority: 3) // steals slot 0
+        audio.drainQueueForTesting()
+        let stolenGen = audio.sfxVoiceSnapshotsForTesting[0].generation
+        XCTAssertGreaterThan(stolenGen, staleGenFromSteal)
+
+        // Stale completion from pre-steal buffer arrives late: must be ignored.
+        audio.simulateSfxVoiceCompletionForTesting(index: 0, generation: staleGenFromSteal)
+        XCTAssertTrue(audio.sfxVoiceSnapshotsForTesting[0].inUse)
+        XCTAssertEqual(audio.sfxVoiceSnapshotsForTesting[0].soundName, "stolen")
+
+        // Stop "stolen" and reuse slot 0; completion from "stolen" must also be ignored.
+        audio.stopSound(name: "stolen")
+        audio.playSound(name: "afterStop", volume: 1.0, priority: 4)
+        audio.drainQueueForTesting()
+        let reusedGen = audio.sfxVoiceSnapshotsForTesting[0].generation
+        XCTAssertGreaterThan(reusedGen, stolenGen)
+
+        audio.simulateSfxVoiceCompletionForTesting(index: 0, generation: stolenGen)
+        XCTAssertTrue(audio.sfxVoiceSnapshotsForTesting[0].inUse)
+        XCTAssertEqual(audio.sfxVoiceSnapshotsForTesting[0].soundName, "afterStop")
+
+        // Out-of-range indices are safe no-ops; matching generation releases the slot cleanly.
+        audio.simulateSfxVoiceCompletionForTesting(index: -1, generation: reusedGen)
+        audio.simulateSfxVoiceCompletionForTesting(index: 99, generation: reusedGen)
+        XCTAssertTrue(audio.sfxVoiceSnapshotsForTesting[0].inUse)
+
+        audio.simulateSfxVoiceCompletionForTesting(index: 0, generation: reusedGen)
+        XCTAssertFalse(audio.sfxVoiceSnapshotsForTesting[0].inUse)
+        XCTAssertNil(audio.sfxVoiceSnapshotsForTesting[0].soundName)
+        XCTAssertEqual(audio.activeSfxVoiceCountForTesting, 11)
+    }
+
+    func testStopSoundStopsMatchingVoicesOnlyAndNilStopsAll() throws {
+        let audio = CouchAudioEngine()
+        try audio.enableOfflineRenderingForTesting()
+        audio.seedSampleCacheForTesting("laser", frames: 4096, value: 0.2)
+        audio.seedSampleCacheForTesting("hum", frames: 4096, value: 0.3)
+
+        audio.playSound(name: "laser", volume: 1.0)
+        audio.playSound(name: "hum", volume: 1.0)
+        audio.playSound(name: "laser", volume: 1.0)
+        audio.drainQueueForTesting()
+        XCTAssertEqual(audio.activeSfxVoiceCountForTesting, 3)
+
+        // Unknown and empty names must not touch active voices.
+        audio.stopSound(name: "unknown")
+        audio.stopSound(name: "")
+        audio.stopSound(name: "   ")
+        audio.drainQueueForTesting()
+        XCTAssertEqual(audio.activeSfxVoiceCountForTesting, 3)
+
+        // Stopping "laser" stops both laser instances and leaves "hum" sounding.
+        audio.stopSound(name: "  laser  ")
+        audio.drainQueueForTesting()
+        XCTAssertEqual(audio.activeSfxVoiceCountForTesting, 1)
+        let snaps = audio.sfxVoiceSnapshotsForTesting
+        XCTAssertFalse(snaps[0].inUse)
+        XCTAssertTrue(snaps[1].inUse)
+        XCTAssertEqual(snaps[1].soundName, "hum")
+        XCTAssertFalse(snaps[2].inUse)
+
+        let outHumOnly = try audio.renderOfflineForTesting(frames: 512)
+        XCTAssertEqual(outHumOnly[128], 0.3 * Self.offlineMixerGain, accuracy: 1e-4)
+
+        // stopSound() with nil stops every remaining pool voice.
+        audio.playSound(name: "laser", volume: 1.0)
+        audio.drainQueueForTesting()
+        XCTAssertEqual(audio.activeSfxVoiceCountForTesting, 2)
+        audio.stopSound()
+        audio.drainQueueForTesting()
+        XCTAssertEqual(audio.activeSfxVoiceCountForTesting, 0)
+
+        let outSilence = try audio.renderOfflineForTesting(frames: 512)
+        XCTAssertEqual(peak(outSilence[...]), 0, accuracy: 1e-6)
+    }
+
+    func testPerVoiceGainUsesNodeVolumeWithoutCopyingBufferAndUpdatesLiveWithSetSfxVolume() throws {
+        let audio = CouchAudioEngine()
+        try audio.enableOfflineRenderingForTesting()
+        audio.seedSampleCacheForTesting("pad", frames: 4096, value: 0.4)
+        let cachedBefore = try XCTUnwrap(audio.cachedSampleBufferForTesting("pad"))
+
+        audio.playSound(name: "pad", volume: 0.5)
+        audio.drainQueueForTesting()
+
+        let cachedAfter = try XCTUnwrap(audio.cachedSampleBufferForTesting("pad"))
+        XCTAssertTrue(cachedBefore === cachedAfter, "cached buffer reference must remain unchanged")
+        XCTAssertEqual(cachedAfter.floatChannelData?[0][0], 0.4, "cached PCM samples must not be scaled in place")
+
+        let snap1 = audio.sfxVoiceSnapshotsForTesting[0]
+        XCTAssertTrue(snap1.inUse)
+        XCTAssertEqual(snap1.gain, 0.5, accuracy: 1e-6)
+        XCTAssertEqual(snap1.nodeVolume, 0.5, accuracy: 1e-6)
+
+        let firstChunk = try audio.renderOfflineForTesting(frames: 1024)
+        XCTAssertEqual(firstChunk[256], 0.4 * 0.5 * Self.offlineMixerGain, accuracy: 1e-4)
+
+        // Change global SFX volume mid-playback: active voice node.volume must update live to sfxVolume * gain.
+        audio.setSfxVolume(0.5)
+        audio.drainQueueForTesting()
+        let snap2 = audio.sfxVoiceSnapshotsForTesting[0]
+        XCTAssertEqual(snap2.gain, 0.5, accuracy: 1e-6)
+        XCTAssertEqual(snap2.nodeVolume, 0.25, accuracy: 1e-6)
+
+        let secondChunk = try audio.renderOfflineForTesting(frames: 1024)
+        XCTAssertEqual(secondChunk[512], 0.4 * 0.25 * Self.offlineMixerGain, accuracy: 1e-4)
+        XCTAssertEqual(secondChunk[512], firstChunk[256] * 0.5, accuracy: 1e-4)
+    }
+
+    func testPauseRecoveryAndUnderlyingStopResetPoolVoicesAndSubsequentPlaySoundWorks() throws {
+        let audio = CouchAudioEngine()
+        try audio.enableOfflineRenderingForTesting()
+        audio.seedSampleCacheForTesting("chime", frames: 4096, value: 0.4)
+
+        // 1. Background pause resets active voices; muted plays are ignored; resume allows fresh playback.
+        audio.playSound(name: "chime", volume: 1.0)
+        audio.playSound(name: "chime", volume: 1.0)
+        audio.drainQueueForTesting()
+        XCTAssertEqual(audio.activeSfxVoiceCountForTesting, 2)
+
+        audio.pauseForBackgroundSync()
+        XCTAssertEqual(audio.activeSfxVoiceCountForTesting, 0)
+        audio.playSound(name: "chime", volume: 1.0) // ignored while backgrounded/muted
+        audio.drainQueueForTesting()
+        XCTAssertEqual(audio.activeSfxVoiceCountForTesting, 0)
+
+        audio.resumeFromBackground()
+        audio.playSound(name: "chime", volume: 0.5)
+        audio.drainQueueForTesting()
+        XCTAssertEqual(audio.activeSfxVoiceCountForTesting, 1)
+        let afterResume = try audio.renderOfflineForTesting(frames: 512)
+        XCTAssertEqual(afterResume[128], 0.4 * 0.5 * Self.offlineMixerGain, accuracy: 1e-4)
+
+        // 2. Route-change / interruption recovery resets pool and reconnects all 12 voices cleanly.
+        audio.playSound(name: "chime", volume: 0.5)
+        audio.drainQueueForTesting()
+        XCTAssertEqual(audio.activeSfxVoiceCountForTesting, 2)
+        audio.simulateRecovery()
+        XCTAssertEqual(audio.activeSfxVoiceCountForTesting, 0)
+
+        audio.playSound(name: "chime", volume: 1.0)
+        audio.drainQueueForTesting()
+        XCTAssertEqual(audio.activeSfxVoiceCountForTesting, 1)
+        let afterRecovery = try audio.renderOfflineForTesting(frames: 512)
+        XCTAssertEqual(afterRecovery[128], 0.4 * 1.0 * Self.offlineMixerGain, accuracy: 1e-4)
+
+        // 3. Engine stopping underneath resets stale pre-stop voices on restart and plays only the triggering sound.
+        audio.playSound(name: "chime", volume: 1.0)
+        audio.drainQueueForTesting()
+        XCTAssertEqual(audio.activeSfxVoiceCountForTesting, 2)
+        audio.stopEngineUnderneathForTesting()
+
+        audio.playSound(name: "chime", volume: 0.25)
+        audio.drainQueueForTesting()
+        XCTAssertEqual(audio.activeSfxVoiceCountForTesting, 1, "restart must flush stale voices before scheduling trigger")
+        let afterRestart = try audio.renderOfflineForTesting(frames: 512)
+        XCTAssertEqual(afterRestart[128], 0.4 * 0.25 * Self.offlineMixerGain, accuracy: 1e-4)
+    }
+
+    func testHeadlessUnstartedAndNonFiniteInputsNeverTrapAndLeavePoolClean() throws {
+        // 1. Simulated headless engine where AVAudioEngine.start() fails.
+        let headless = CouchAudioEngine()
+        headless.simulateEngineStartFailureForTesting = true
+        headless.seedSampleCacheForTesting("beep", frames: 512, value: 0.5)
+        headless.playSound(name: "beep", volume: 1.0, priority: 5)
+        headless.stopSound(name: "beep")
+        headless.stopSound()
+        headless.drainQueueForTesting()
+        XCTAssertFalse(headless.engineForTesting.isRunning)
+        XCTAssertEqual(headless.activeSfxVoiceCountForTesting, 0)
+
+        // 2. Unstarted engine with stop / invalid / missing-sample calls stays unstarted and clean.
+        let cold = CouchAudioEngine()
+        cold.stopSound()
+        cold.stopSound(name: "nope")
+        cold.setSfxVolume(.nan)
+        cold.setSfxVolume(.infinity)
+        cold.playSound(name: "", volume: 1.0)
+        cold.playSound(name: "   \n\t ", volume: 1.0)
+        cold.playSound(name: "__missing_bundle_sample__", volume: 1.0)
+        cold.drainQueueForTesting()
+        XCTAssertFalse(cold.engineForTesting.isRunning)
+        XCTAssertEqual(cold.activeSfxVoiceCountForTesting, 0)
+
+        // 3. Running offline engine rejects NaN, +/-Infinity, <= 0.001 gain, empty names, and sfxVolume <= 0.001 without taking slots.
+        let audio = CouchAudioEngine()
+        try audio.enableOfflineRenderingForTesting()
+        audio.seedSampleCacheForTesting("beep", frames: 512, value: 0.5)
+        for badVol in [Double.nan, .infinity, -.infinity, 0.0, -1.0, 0.0005] {
+            audio.playSound(name: "beep", volume: badVol, priority: 9)
+        }
+        audio.playSound(name: "", volume: 1.0)
+        audio.playSound(name: "   ", volume: 1.0)
+        audio.setSfxVolume(0)
+        audio.playSound(name: "beep", volume: 1.0)
+        audio.drainQueueForTesting()
+        XCTAssertEqual(audio.activeSfxVoiceCountForTesting, 0)
+        let silent = try audio.renderOfflineForTesting(frames: 512)
+        XCTAssertEqual(peak(silent[...]), 0, accuracy: 1e-6)
+
+        // 4. Bridge priority sanitizer clamps extremes without trapping.
+        XCTAssertEqual(CouchAudioEngine.priorityFromBridge(.nan), 0)
+        XCTAssertEqual(CouchAudioEngine.priorityFromBridge(.infinity), 0)
+        XCTAssertEqual(CouchAudioEngine.priorityFromBridge(-.infinity), 0)
+        XCTAssertEqual(CouchAudioEngine.priorityFromBridge(1e30), Int(Int32.max))
+        XCTAssertEqual(CouchAudioEngine.priorityFromBridge(-1e30), Int(Int32.min))
+        XCTAssertEqual(CouchAudioEngine.priorityFromBridge(.greatestFiniteMagnitude), Int(Int32.max))
+        XCTAssertEqual(CouchAudioEngine.priorityFromBridge(-.greatestFiniteMagnitude), Int(Int32.min))
+        XCTAssertEqual(CouchAudioEngine.priorityFromBridge(4.9), 4)
+        XCTAssertEqual(CouchAudioEngine.priorityFromBridge(-4.9), -4)
+    }
+
+    func testPlaySoundAndStopSoundJSBridgeAndShimParity() throws {
+        let audio = CouchAudioEngine()
+        try audio.enableOfflineRenderingForTesting()
+        for name in ["a", "b", "c", "d", "e", "f", "g"] {
+            audio.seedSampleCacheForTesting(name, frames: 4096, value: 0.1)
+        }
+
+        let ctx = try XCTUnwrap(JSContext())
+        var exceptions: [String] = []
+        ctx.exceptionHandler = { _, exc in exceptions.append(exc?.toString() ?? "?") }
+        let canvas = CouchCanvasEngine()
+        canvas.install(into: ctx)
+        audio.install(into: ctx)
+        let shim = try XCTUnwrap(CouchKitResources.loadBundledShim())
+        ctx.evaluateScript(shim)
+        XCTAssertEqual(exceptions, [])
+        XCTAssertEqual(ctx.evaluateScript("typeof __CK_AUDIO_SAMPLE")?.toString(), "function")
+        XCTAssertEqual(ctx.evaluateScript("typeof __CK_AUDIO_STOP_SOUND")?.toString(), "function")
+        XCTAssertEqual(ctx.evaluateScript("typeof CouchKit.playSound")?.toString(), "function")
+        XCTAssertEqual(ctx.evaluateScript("typeof CouchKit.stopSound")?.toString(), "function")
+
+        withExtendedLifetime(canvas) {
+            ctx.evaluateScript("""
+                // Legacy 1-arg and 2-arg calls + new 3-arg options call
+                CouchKit.playSound('a');
+                CouchKit.playSound('b', 0.4);
+                CouchKit.playSound('c', 0.7, { priority: 8.9 });
+                CouchKit.playSound('d', undefined, { priority: -3.7 });
+                // Direct legacy 2-arg and 3-arg native bridge calls
+                __CK_AUDIO_SAMPLE('e', 0.6);
+                __CK_AUDIO_SAMPLE('f', 0.5, 1e30);
+                __CK_AUDIO_SAMPLE('g', 0.5, NaN);
+                // Malformed calls that must not throw or consume extra slots
+                CouchKit.playSound();
+                CouchKit.playSound(null);
+                CouchKit.playSound(42);
+                CouchKit.playSound({});
+                CouchKit.playSound('', 1.0, { priority: 5 });
+                CouchKit.playSound('a', NaN);
+                CouchKit.playSound('a', Infinity);
+                CouchKit.playSound('a', -Infinity);
+                CouchKit.playSound('a', 'not-a-number');
+                CouchKit.playSound('a', 0);
+                __CK_AUDIO_SAMPLE();
+                __CK_AUDIO_SAMPLE(null, 'bad', {});
+            """)
+        }
+        audio.drainQueueForTesting()
+        XCTAssertEqual(exceptions, [])
+        XCTAssertEqual(audio.activeSfxVoiceCountForTesting, 7)
+
+        let active = audio.sfxVoiceSnapshotsForTesting.filter(\.inUse)
+        XCTAssertEqual(active.map(\.soundName), ["a", "b", "c", "d", "e", "f", "g"])
+        XCTAssertEqual(active[0].gain, 1.0, accuracy: 1e-5)
+        XCTAssertEqual(active[0].priority, 0)
+        XCTAssertEqual(active[1].gain, 0.4, accuracy: 1e-5)
+        XCTAssertEqual(active[1].priority, 0)
+        XCTAssertEqual(active[2].gain, 0.7, accuracy: 1e-5)
+        XCTAssertEqual(active[2].priority, 8)
+        XCTAssertEqual(active[3].gain, 1.0, accuracy: 1e-5)
+        XCTAssertEqual(active[3].priority, -3)
+        XCTAssertEqual(active[4].gain, 0.6, accuracy: 1e-5)
+        XCTAssertEqual(active[4].priority, 0)
+        XCTAssertEqual(active[5].priority, Int(Int32.max))
+        XCTAssertEqual(active[6].priority, 0)
+
+        withExtendedLifetime(canvas) {
+            ctx.evaluateScript("""
+                // Malformed stopSound args must be safe no-ops (must NOT clear all active voices!)
+                CouchKit.stopSound('unknown');
+                CouchKit.stopSound('');
+                CouchKit.stopSound(123);
+                CouchKit.stopSound({});
+                __CK_AUDIO_STOP_SOUND(123);
+                __CK_AUDIO_STOP_SOUND({});
+            """)
+        }
+        audio.drainQueueForTesting()
+        XCTAssertEqual(exceptions, [])
+        XCTAssertEqual(audio.activeSfxVoiceCountForTesting, 7)
+
+        withExtendedLifetime(canvas) {
+            ctx.evaluateScript("CouchKit.stopSound('c'); CouchKit.stopSound('e');")
+        }
+        audio.drainQueueForTesting()
+        XCTAssertEqual(audio.activeSfxVoiceCountForTesting, 5)
+        XCTAssertEqual(audio.sfxVoiceSnapshotsForTesting.filter(\.inUse).compactMap(\.soundName), ["a", "b", "d", "f", "g"])
+
+        withExtendedLifetime(canvas) {
+            ctx.evaluateScript("CouchKit.stopSound();")
+        }
+        audio.drainQueueForTesting()
+        XCTAssertEqual(exceptions, [])
+        XCTAssertEqual(audio.activeSfxVoiceCountForTesting, 0)
+    }
 }

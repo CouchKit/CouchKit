@@ -604,4 +604,76 @@ final class CouchKitTests: XCTestCase {
         XCTAssertEqual(host.targetFramesPerSecond, 60)
     }
     #endif
+
+    func testPlaySoundAndStopSoundShimForwarding() throws {
+        let (ctx, engine) = try makeContext()
+        var jsException: String?
+        ctx.exceptionHandler = { _, exc in jsException = exc?.toString() }
+
+        // Safe no-ops when no audio bridge is installed.
+        withExtendedLifetime(engine) {
+            ctx.evaluateScript("CouchKit.playSound('coin'); CouchKit.playSound('coin', 0.5, { priority: 2 }); CouchKit.stopSound('coin'); CouchKit.stopSound();")
+        }
+        XCTAssertNil(jsException, "playSound/stopSound without native hooks should not throw: \(jsException ?? "")")
+
+        struct PlayCall: Equatable {
+            let name: String
+            let volume: Double
+            let priority: Int
+        }
+        var plays: [PlayCall] = []
+        var stops: [String?] = []
+
+        let sampleFn: @convention(block) (String, Double, Int) -> Void = { name, vol, pri in
+            plays.append(PlayCall(name: name, volume: vol, priority: pri))
+        }
+        let stopFn: @convention(block) (JSValue?) -> Void = { val in
+            if let val, !val.isUndefined, !val.isNull, val.isString {
+                stops.append(val.toString())
+            } else {
+                stops.append(nil)
+            }
+        }
+        ctx.setObject(sampleFn, forKeyedSubscript: "__CK_AUDIO_SAMPLE" as NSString)
+        ctx.setObject(stopFn, forKeyedSubscript: "__CK_AUDIO_STOP_SOUND" as NSString)
+
+        withExtendedLifetime(engine) {
+            ctx.evaluateScript("""
+                CouchKit.playSound('hit');
+                CouchKit.playSound('hit', 0.25);
+                CouchKit.playSound('boss', 0.8, { priority: 7.9 });
+                CouchKit.playSound('ambient', undefined, { priority: -2.4 });
+                CouchKit.playSound('tick', 0.5, { priority: NaN });
+                CouchKit.playSound('tick', 0.5, { priority: Infinity });
+                CouchKit.playSound('tick', 0.5, { priority: '5' });
+                CouchKit.playSound('tick', 0.5, null);
+                CouchKit.playSound(null);
+                CouchKit.playSound(123);
+                CouchKit.stopSound('hit');
+                CouchKit.stopSound();
+                CouchKit.stopSound(null);
+                CouchKit.stopSound(42);
+                CouchKit.stopSound({});
+            """)
+        }
+
+        XCTAssertNil(jsException, "playSound/stopSound with native hooks should not throw: \(jsException ?? "")")
+        XCTAssertEqual(plays, [
+            PlayCall(name: "hit", volume: 1.0, priority: 0),
+            PlayCall(name: "hit", volume: 0.25, priority: 0),
+            PlayCall(name: "boss", volume: 0.8, priority: 7),
+            PlayCall(name: "ambient", volume: 1.0, priority: -2),
+            PlayCall(name: "tick", volume: 0.5, priority: 0),
+            PlayCall(name: "tick", volume: 0.5, priority: 0),
+            PlayCall(name: "tick", volume: 0.5, priority: 0),
+            PlayCall(name: "tick", volume: 0.5, priority: 0),
+        ])
+        XCTAssertEqual(stops, ["hit", nil, nil])
+
+        let dtsURL = try XCTUnwrap(Bundle.module.url(forResource: "couchkit.d", withExtension: "ts"))
+        let dts = try String(contentsOf: dtsURL, encoding: .utf8)
+        XCTAssertTrue(dts.contains("interface CouchSoundOptions"))
+        XCTAssertTrue(dts.contains("playSound(name: string, volume?: number, options?: CouchSoundOptions): void;"))
+        XCTAssertTrue(dts.contains("stopSound(name?: string): void;"))
+    }
 }

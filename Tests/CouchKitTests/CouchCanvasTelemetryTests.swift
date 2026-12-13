@@ -1000,4 +1000,33 @@ final class CouchCanvasTelemetryTests: XCTestCase {
             XCTAssertEqual(engine.frameTiming(), CanvasFrameTiming())
         }
     }
+
+    func testRefusedOverlayFallbackAndLayerRetryCountsOnce() throws {
+        let (ctx, engine) = try makeContext(prefersIOSurface: true)
+        withExtendedLifetime(engine) {
+            // Open save() forces overlay upload fallback; returning false causes tvOS to retry via presentMainDrawable().
+            ctx.evaluateScript("const g = CouchKit.canvas.getContext('2d'); g.save(); g.fillStyle = '#ef4444'; g.fillRect(0, 0, 128, 128);")
+            let consumed = engine.withMainOverlayFrame(preferSurface: true) { _ in false }
+            XCTAssertEqual(consumed, false)
+            XCTAssertEqual(engine.frameTiming().surfaceFallbackCount, 0, "refused overlay upload must not count before layer retry")
+            XCTAssertNotNil(engine.presentMainDrawable())
+            XCTAssertEqual(engine.frameTiming().surfaceFallbackCount, 1, "refused overlay + layer retry must count fallback once")
+        }
+    }
+
+    func testPutImageDataOnlySceneAccumulatesRasterTimingWhenEnabled() throws {
+        let (ctx, engine) = try makeContext(prefersIOSurface: false)
+        withExtendedLifetime(engine) {
+            engine.frameTimingEnabled = true
+            ctx.evaluateScript("""
+                const g = CouchKit.canvas.getContext('2d');
+                const img = g.createImageData(256, 256);
+                img.data.fill(255);
+                g.putImageData(img, 0, 0);
+            """)
+            XCTAssertNotNil(engine.presentMainImage())
+            XCTAssertGreaterThan(engine.frameTiming().rasterMs, 0)
+            XCTAssertGreaterThan(engine.frameTiming().avgRasterMs, 0)
+        }
+    }
 }

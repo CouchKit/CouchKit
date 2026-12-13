@@ -998,35 +998,37 @@ extension CouchCanvasEngine {
             let sxEnd = min(sw, min(dX + dW, cw - dx))
             guard syStart < syEnd, sxStart < sxEnd else { return }
             guard let rawSrc = JSObjectGetTypedArrayBytesPtr(ctxRef, objRef, nil) else { return }
-            if dx + sxStart == 0 && dy + syStart == 0 && dx + sxEnd == cw && dy + syEnd == ch {
-                cv.needsSyncFromFront = false
-            } else {
-                cv.ensureBackSynced()
-            }
-            let src32 = rawSrc.advanced(by: srcOff).assumingMemoryBound(to: UInt32.self)
-            let count = sxEnd - sxStart
-            for sy in syStart..<syEnd {
-                let sRow = src32 + sy * sw + sxStart
-                let dRow = dst32 + (dy + sy) * cw + (dx + sxStart)
-                for i in 0..<count {
-                    let px = sRow[i]
-                    let a = Int(px >> 24)
-                    if a == 255 {
-                        dRow[i] = px
-                    } else if a == 0 {
-                        dRow[i] = 0
-                    } else {
-                        let r = Int(px & 0xFF)
-                        let g = Int((px >> 8) & 0xFF)
-                        let b = Int((px >> 16) & 0xFF)
-                        let pr = UInt32((r * a + 127) / 255)
-                        let pg = UInt32((g * a + 127) / 255)
-                        let pb = UInt32((b * a + 127) / 255)
-                        dRow[i] = pr | (pg << 8) | (pb << 16) | (UInt32(a) << 24)
+            self.measureRaster {
+                if dx + sxStart == 0 && dy + syStart == 0 && dx + sxEnd == cw && dy + syEnd == ch {
+                    cv.needsSyncFromFront = false
+                } else {
+                    cv.ensureBackSynced()
+                }
+                let src32 = rawSrc.advanced(by: srcOff).assumingMemoryBound(to: UInt32.self)
+                let count = sxEnd - sxStart
+                for sy in syStart..<syEnd {
+                    let sRow = src32 + sy * sw + sxStart
+                    let dRow = dst32 + (dy + sy) * cw + (dx + sxStart)
+                    for i in 0..<count {
+                        let px = sRow[i]
+                        let a = Int(px >> 24)
+                        if a == 255 {
+                            dRow[i] = px
+                        } else if a == 0 {
+                            dRow[i] = 0
+                        } else {
+                            let r = Int(px & 0xFF)
+                            let g = Int((px >> 8) & 0xFF)
+                            let b = Int((px >> 16) & 0xFF)
+                            let pr = UInt32((r * a + 127) / 255)
+                            let pg = UInt32((g * a + 127) / 255)
+                            let pb = UInt32((b * a + 127) / 255)
+                            dRow[i] = pr | (pg << 8) | (pb << 16) | (UInt32(a) << 24)
+                        }
                     }
                 }
+                cv.markDirty()
             }
-            cv.markDirty()
         }
         jsCtx.setObject(putImgFn, forKeyedSubscript: "__CK_C_PUT_IMG" as NSString)
 

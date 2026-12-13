@@ -161,10 +161,12 @@ public final class CouchGameViewController: GCEventViewController {
     private var perfLastMaxTickMs = 0.0
     private var perfLastAvgPresentMs = 0.0
     private var perfHitches = 0
+    private var preferredFramesPerSecond: Int
     private var menuPressFilter = CouchTVMenuPressFilter()
 
     public init(config: CouchCanvasConfig = .default, audioBridge: CouchAudioBridge? = nil, surface: CouchRenderSurface? = nil) {
         self.config = config
+        self.preferredFramesPerSecond = max(0, config.preferredFramesPerSecond)
         self.audioBridge = audioBridge
         self.surface = surface
         let server = CouchPadServer(config: config.padConfig)
@@ -313,6 +315,23 @@ public final class CouchGameViewController: GCEventViewController {
         }
         jsCtx.setObject(setMenuExitsFn, forKeyedSubscript: "__CK_SET_MENU_EXITS" as NSString)
 
+        let setFrameRateFn: @convention(block) (Int) -> Void = { [weak self] fps in
+            guard fps >= 0 else { return }
+            let apply: @MainActor () -> Void = {
+                guard let self = self else { return }
+                self.preferredFramesPerSecond = fps
+                self.displayLink?.preferredFramesPerSecond = fps
+            }
+            if Thread.isMainThread {
+                MainActor.assumeIsolated(apply)
+            } else {
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated(apply)
+                }
+            }
+        }
+        jsCtx.setObject(setFrameRateFn, forKeyedSubscript: "__CK_SET_FRAME_RATE" as NSString)
+
         CouchJSBridge.installLoadText(into: jsCtx) { name in
             let url = URL(fileURLWithPath: name)
             let ext = url.pathExtension.isEmpty ? nil : url.pathExtension
@@ -408,7 +427,7 @@ public final class CouchGameViewController: GCEventViewController {
 
     private func startLoop() {
         let dl = CADisplayLink(target: DisplayLinkProxy(target: self), selector: #selector(DisplayLinkProxy.onFrame))
-        dl.preferredFramesPerSecond = config.preferredFramesPerSecond
+        dl.preferredFramesPerSecond = preferredFramesPerSecond
         dl.add(to: .main, forMode: .common)
         displayLink = dl
     }

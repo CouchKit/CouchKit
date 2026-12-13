@@ -238,6 +238,7 @@ GAME_BUNDLE=game.ts \
 | `DEVICE_ID`, `SCHEME`, `PROJECT`, `GAME_BUNDLE` | required (use the hardware UDID from `xcrun xctrace list devices` or Xcode's Devices window so both `xcodebuild` and `devicectl` accept it) |
 | `COUCHKIT_DIR` | `Packages/CouchKit` |
 | `STRIPPED_OUT` | — (when set for a `.ts` bundle, pre-strips to this `.js` path via `--strip-ts` before `xcodebuild`) |
+| `DEVICE_LOCK` | — (when set, the deploy re-runs itself under `$DEVICE_LOCK exec --device $DEVICE_ID --holder <name> -- <script>` unless `$DEVICE_LOCK held --device $DEVICE_ID` says it already holds that Apple TV, so only one deploy uses a given TV at a time; `DEVICE_LOCK_HOLDER` names the holder) |
 | `PROBES_FILE` | — |
 | `DERIVED_DATA` | `/tmp/<SCHEME>-ReleaseDD` |
 | `SNAPSHOT_DIR` | `/tmp/tvos-snapshots` |

@@ -7,7 +7,12 @@ set -euo pipefail
 #   DEVICE_ID=<apple-tv-udid> SCHEME=<XcodeScheme> PROJECT=<App.xcodeproj> GAME_BUNDLE=<game.ts|game.js> ./deploy-tvos.sh
 # Optional:
 #   STRIPPED_OUT=<path/to/game.js>   Pre-strip game.ts to JS before xcodebuild so tvOS ships zero-overhead JS.
-
+#   DEVICE_LOCK=<executable>          Run the whole deploy while holding a per-device lock, so two agents or
+#                                     scripts never deploy to the same Apple TV at once. The executable must
+#                                     support `held --device <id>` (exit 0 only when this process already
+#                                     holds that device's lock) and `exec --device <id> --holder <name> --
+#                                     <cmd...>` (run cmd holding the lock; exit non-zero without running it
+#                                     when the device is unavailable). DEVICE_LOCK_HOLDER names the holder.
 COUCHKIT_DIR="${COUCHKIT_DIR:-Packages/CouchKit}"
 GAME_BUNDLE="${GAME_BUNDLE:?Set GAME_BUNDLE to your game.ts or game.js file}"
 STRIPPED_OUT="${STRIPPED_OUT:-}"
@@ -15,6 +20,18 @@ PROBES_FILE="${PROBES_FILE:-}"
 PROJECT="${PROJECT:?Set PROJECT to your .xcodeproj path}"
 SCHEME="${SCHEME:?Set SCHEME to your tvOS Xcode scheme}"
 DEVICE_ID="${DEVICE_ID:?Set DEVICE_ID to your Apple TV UDID (xcrun devicectl list devices)}"
+
+if [ -n "${DEVICE_LOCK:-}" ] && ! "$DEVICE_LOCK" held --device "$DEVICE_ID" 2>/dev/null; then
+  SELF="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
+  exec "$DEVICE_LOCK" exec --device "$DEVICE_ID" --holder "${DEVICE_LOCK_HOLDER:-deploy-$$}" -- bash "$SELF" "$@"
+fi
+
+# Before each step that touches the TV: still ours, and not reserved since the deploy began.
+recheck_device_lock() {
+  if [ -n "${DEVICE_LOCK:-}" ]; then
+    "$DEVICE_LOCK" held --device "$DEVICE_ID" || exit $?
+  fi
+}
 DERIVED_DATA="${DERIVED_DATA:-/tmp/${SCHEME}-ReleaseDD}"
 SNAPSHOT_DIR="${SNAPSHOT_DIR:-/tmp/tvos-snapshots}"
 
@@ -53,6 +70,7 @@ else
 fi
 
 echo "== 2. Building Release tvOS app ($SCHEME)"
+recheck_device_lock
 xcodebuild \
   -project "$PROJECT" \
   -scheme "$SCHEME" \
@@ -67,5 +85,6 @@ if [ ! -d "$APP_PATH" ]; then
   exit 1
 fi
 echo "== 3. Installing $APP_PATH onto $DEVICE_ID"
+recheck_device_lock
 xcrun devicectl device install app --device "$DEVICE_ID" "$APP_PATH"
 echo "== Done! Inspect keyframes in $SNAPSHOT_DIR"

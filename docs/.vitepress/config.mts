@@ -19,6 +19,8 @@ const PAGE_DESCRIPTIONS: Record<string, string> = {
     'Pair Xcode 15+ wirelessly with Apple TV, sign with a free Personal Team, and troubleshoot Wi-Fi controller discovery.',
   'guide/controllers.md':
     'Read Bluetooth gamepads, the Siri Remote, and Wi-Fi phones through navigator.getGamepads(), and build custom phone UIs with setPadLayout() or setPadHTML().',
+  'guide/secure-transports.md':
+    'Stay LAN-only by default, opt into relay or localTls transports with CouchKit.configure(), and enforce widget secureContext requirements loudly.',
   'guide/audio-and-foley.md':
     'Synthesize tactile foley presets, tones, noise, and procedural background music in CouchAudioEngine with zero audio asset files.',
   'guide/rendering-and-perf.md':
@@ -189,6 +191,7 @@ export default defineConfig({
             { text: 'Live Reload & Dev Loop', link: '/guide/live-reload' },
             { text: 'Apple TV Setup', link: '/guide/apple-tv-setup' },
             { text: 'Gamepads & Phone Controllers', link: '/guide/controllers' },
+            { text: 'Secure Transports', link: '/guide/secure-transports' },
             { text: 'Audio & Foley', link: '/guide/audio-and-foley' },
             { text: 'Rendering & Performance', link: '/guide/rendering-and-perf' },
             { text: 'Saves, Profiles & Game Center', link: '/guide/saves-and-game-center' },

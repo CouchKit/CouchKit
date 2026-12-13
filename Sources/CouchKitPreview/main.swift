@@ -136,6 +136,7 @@ final class PreviewHost {
         let gameSrc: String
         var state: StagedState = .staging
         var stagedStorage: [String: String]
+        var stagedTransport: CouchPadTransport = .lan
         var pendingPadUpdate: PendingPadUpdate?
         var pendingActions: [() -> Void] = []
 
@@ -236,6 +237,7 @@ final class PreviewHost {
         }
         storage = staged.stagedStorage
         applyTargetFrameRate(60)
+        remoteServer.setTransport(staged.stagedTransport)
         if let padUpdate = staged.pendingPadUpdate {
             switch padUpdate {
             case let .customHTML(html):
@@ -597,6 +599,31 @@ final class PreviewHost {
         }
         jsCtx.setObject(padSetHtmlFn, forKeyedSubscript: "__CK_PAD_SET_HTML" as NSString)
         jsCtx.setObject(padSetLayoutFn, forKeyedSubscript: "__CK_PAD_SET_LAYOUT" as NSString)
+
+        let getTransport: () -> CouchPadTransport = { [weak self, weak staged] in
+            guard let self = self, let staged = staged else { return .lan }
+            switch staged.state {
+            case .staging: return staged.stagedTransport
+            case .committed: return self.remoteServer.transport
+            case .superseded: return .lan
+            }
+        }
+        CouchJSBridge.installTransportConfig(
+            into: jsCtx,
+            get: getTransport,
+            set: { [weak self, weak staged] transport in
+                guard let self = self, let staged = staged else { return }
+                switch staged.state {
+                case .staging:
+                    staged.stagedTransport = transport
+                case .committed:
+                    self.remoteServer.setTransport(transport)
+                case .superseded:
+                    break
+                }
+            }
+        )
+        CouchJSBridge.installLayoutValidator(into: jsCtx, transport: getTransport)
 
         let padSendFn: @convention(block) (Int, String) -> Void = { [weak self] slot, json in
             performOrBuffer { self?.remoteServer.sendCustom(slot: slot, jsonPayload: json) }

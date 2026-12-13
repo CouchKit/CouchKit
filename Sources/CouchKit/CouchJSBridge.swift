@@ -72,6 +72,44 @@ public enum CouchJSBridge {
         jsCtx.setObject(occupantFn, forKeyedSubscript: "__CK_PAD_OCCUPANT" as NSString)
     }
 
+    /// Installs `__CK_CONFIGURE(json)` and `__CK_GET_CONFIG()`, parsing untrusted JS config into
+    /// `CouchPadTransport` at the Swift boundary.
+    public static func installTransportConfig(
+        into jsCtx: JSContext,
+        get: @escaping () -> CouchPadTransport,
+        set: @escaping (CouchPadTransport) -> Void
+    ) {
+        let configureFn: @convention(block) (String) -> [String: Any] = { json in
+            do {
+                let parsed = try CouchPadTransport.parse(json: json)
+                set(parsed)
+                return ["ok": true, "config": parsed.toDictionary()]
+            } catch {
+                return ["ok": false, "error": error.localizedDescription]
+            }
+        }
+        let getConfigFn: @convention(block) () -> [String: Any] = {
+            get().toDictionary()
+        }
+        jsCtx.setObject(configureFn, forKeyedSubscript: "__CK_CONFIGURE" as NSString)
+        jsCtx.setObject(getConfigFn, forKeyedSubscript: "__CK_GET_CONFIG" as NSString)
+    }
+
+    /// Installs `__CK_VALIDATE_LAYOUT(json, source)` which checks a `CouchPadLayoutSpec` JSON string against
+    /// the active transport via `CouchPadLayoutValidator`, returning an array of issue dictionaries.
+    public static func installLayoutValidator(
+        into jsCtx: JSContext,
+        transport: @escaping () -> CouchPadTransport,
+        onIssues: @escaping (String, [CouchPadLayoutIssue]) -> Void = { _, _ in }
+    ) {
+        let validateFn: @convention(block) (String, String) -> [[String: Any]] = { json, source in
+            let issues = CouchPadLayoutValidator.validate(layoutJSON: json, transport: transport())
+            onIssues(source, issues)
+            return issues.map { $0.toDictionary() }
+        }
+        jsCtx.setObject(validateFn, forKeyedSubscript: "__CK_VALIDATE_LAYOUT" as NSString)
+    }
+
     /// Routes `server`'s seat events and custom messages to `__CK_DISPATCH` in the context `target` returns.
     /// `target` is asked per event so a host can swap contexts (live reload) without re-routing.
     public static func routePadEvents(from server: CouchPadServer, to target: @escaping () -> JSContext?) {

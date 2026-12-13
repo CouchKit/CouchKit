@@ -173,6 +173,33 @@ type CouchPadOrientation = 'auto' | 'landscape' | 'portrait';
 /** Named button palette for phone-pad widgets. */
 type CouchPadWidgetColor = 'green' | 'gold' | 'blue' | 'red' | 'purple' | 'dark';
 
+/** Pad transport mode. Default `'lan'` stays LAN-only; opt into `'relay'` or `'localTls'` for a browser Secure Context. */
+type CouchPadTransportMode = 'lan' | 'relay' | 'localTls';
+
+/** Capabilities a phone widget can require from the pad transport. */
+type CouchPadCapability = 'secureContext';
+
+/** Relay options for `CouchKit.configure({ transport: 'relay', relay })`. */
+interface CouchPadRelayOptions {
+  /** Custom HTTPS relay origin. Defaults to the official CouchKit relay (`https://relay.couchkit.dev`) when omitted. */
+  url?: string;
+}
+
+/** Input accepted by `CouchKit.configure(...)`. */
+interface CouchKitConfig {
+  /** Pad transport mode (default `'lan'`). */
+  transport?: CouchPadTransportMode;
+  /** Relay host configuration; only valid when `transport` is `'relay'`. */
+  relay?: CouchPadRelayOptions;
+}
+
+/** Validated, frozen transport configuration returned by `CouchKit.configure(...)` and `CouchKit.config()`. */
+interface CouchKitResolvedConfig {
+  readonly transport: CouchPadTransportMode;
+  readonly secureContext: boolean;
+  readonly relay: { readonly url: string } | null;
+}
+
 /** Region a widget occupies: landscape lays out `left | center | right`; portrait stacks them. */
 type CouchPadZone = 'left' | 'center' | 'right';
 
@@ -183,6 +210,13 @@ interface CouchPadWidgetBase {
   zone?: CouchPadZone;
   /** Optional CSS `flex` value on the widget element. */
   flex?: number | string;
+  /** Transport capabilities required by this widget (built-in widgets like `tilt` declare theirs automatically). */
+  requires?: CouchPadCapability[];
+  /**
+   * Explicit non-secure fallback mode when a required capability is unavailable (e.g. `'drag'` on `tilt`,
+   * or `'flick'` on a motion widget). Omit this to fail loudly instead of silently degrading.
+   */
+  fallback?: string;
 }
 
 /** Analog stick feeding `mx/my` (`axis: 'left'`) or `rx/ry` (`axis: 'right'`). */
@@ -220,10 +254,15 @@ interface CouchPadTiltWidget extends CouchPadWidgetBase {
   /** Label shown on the wheel (default `'TILT TO STEER'`). */
   label?: string;
   permissionLabel?: string;
-  /** Label shown when motion APIs require HTTPS (default `'DRAG WHEEL TO STEER (TILT NEEDS HTTPS)'`). */
+  /** Label shown when motion APIs require HTTPS (default `'DRAG WHEEL TO STEER (TILT FALLBACK)'`). */
   httpFallbackLabel?: string;
   noDataLabel?: string;
   deniedLabel?: string;
+  /**
+   * Explicit non-secure fallback when running under `transport: 'lan'`.
+   * Set `fallback: 'drag'` to allow the touch-draggable wheel on HTTP; omit it to fail loudly until a secure transport is configured.
+   */
+  fallback?: 'drag';
 }
 
 /** One button. Set `bit` (standard gamepad button index) or `action` (sends `{ a: action }`). */
@@ -569,6 +608,15 @@ interface CouchLobby {
 interface CouchKitAPI {
   /** The main 1280x720 canvas (also returned by `document.getElementById('game')`). */
   readonly canvas: HTMLCanvasElement;
+
+  /**
+   * Configure pad transport settings (defaults to `{ transport: 'lan' }`, LAN-only).
+   * Opt into `'relay'` (defaulting to the official relay or a custom `relay.url`) or `'localTls'` for widgets
+   * that require a browser Secure Context. Throws on invalid transport modes, invalid relay URLs, or unexpected `relay` options.
+   */
+  configure(config: CouchKitConfig): CouchKitResolvedConfig;
+  /** Active validated pad transport configuration. */
+  config(): CouchKitResolvedConfig;
 
   /** URL phones open to join as a controller, or `''` when the pad server is not running. */
   padUrl(): string;

@@ -219,6 +219,34 @@ final class CouchControllerFamilyTests: XCTestCase {
             expected: .generic
         ),
         ClassificationVector(
+            label: "Non-Sony vendor with DualSense PID must stay generic",
+            id: "Generic Pad (STANDARD GAMEPAD Vendor: 0079 Product: 0ce6)",
+            isMicroGamepad: false,
+            isRemote: false,
+            expected: .generic
+        ),
+        ClassificationVector(
+            label: "Non-Microsoft vendor with Xbox VID digits in Product field must stay generic",
+            id: "Generic Pad (STANDARD GAMEPAD Vendor: 0079 Product: 045e)",
+            isMicroGamepad: false,
+            isRemote: false,
+            expected: .generic
+        ),
+        ClassificationVector(
+            label: "Non-Sony hyphenated VID with DualSense PID must stay generic",
+            id: "0079-0ce6-Generic Pad",
+            isMicroGamepad: false,
+            isRemote: false,
+            expected: .generic
+        ),
+        ClassificationVector(
+            label: "Non-Microsoft hyphenated VID with Xbox VID digits in PID must stay generic",
+            id: "0079-045e-Generic Pad",
+            isMicroGamepad: false,
+            isRemote: false,
+            expected: .generic
+        ),
+        ClassificationVector(
             label: "Empty id fallback",
             id: "",
             isMicroGamepad: false,
@@ -267,6 +295,15 @@ final class CouchControllerFamilyTests: XCTestCase {
         XCTAssertEqual(
             CouchControllerFamily.classify(vendorName: nil, productCategory: "MFi", profile: .xbox),
             .xbox
+        )
+        // Remote and micro-gamepad flags remain authoritative even if a profile hint is also supplied.
+        XCTAssertEqual(
+            CouchControllerFamily.classify(vendorName: "Xbox", profile: .xbox, isMicroGamepad: true, isRemote: false),
+            .siriRemote
+        )
+        XCTAssertEqual(
+            CouchControllerFamily.classify(vendorName: "DualSense", profile: .dualsense, isMicroGamepad: false, isRemote: true),
+            .generic
         )
 
         // Separate vendorName + productCategory classification (matching tvOS GCController fields).
@@ -370,6 +407,29 @@ final class CouchControllerFamilyTests: XCTestCase {
             "generic",
             "generic",
         ])
+
+        // Conflicting explicit family in shim metadata must never override remote or isMicroGamepad flags.
+        currentMeta[0] = [
+            "id": "Phone (Xbox)",
+            "mapping": "standard",
+            "remote": true,
+            "isMicroGamepad": false,
+            "style": "phone",
+            "family": "xbox",
+        ]
+        currentMeta[1] = [
+            "id": "Xbox Remote",
+            "mapping": "standard",
+            "remote": false,
+            "isMicroGamepad": true,
+            "style": "siri",
+            "family": "xbox",
+        ]
+        metaVersion += 1
+        XCTAssertEqual(ctx.evaluateScript("navigator.getGamepads()[0].family")?.toString(), "generic")
+        XCTAssertEqual(ctx.evaluateScript("CouchKit.gamepadFamily(0)")?.toString(), "generic")
+        XCTAssertEqual(ctx.evaluateScript("navigator.getGamepads()[1].family")?.toString(), "siri_remote")
+        XCTAssertEqual(ctx.evaluateScript("CouchKit.gamepadFamily(1)")?.toString(), "siri_remote")
 
         // Prototype-property names in meta.family must never bypass VALID_FAMILIES validation.
         currentMeta[0] = [
@@ -505,6 +565,14 @@ final class CouchControllerFamilyTests: XCTestCase {
         CouchKitHarness.setPadMeta(2, { connected: true, index: 6, id: 'Custom Pad', remote: false, isMicroGamepad: false, family: 'switch' });
         if (CouchKit.gamepadFamily(2) !== 'switch') {
           throw new Error('expected explicit setPadMeta family switch, got ' + CouchKit.gamepadFamily(2));
+        }
+        CouchKitHarness.setPadMeta(3, { connected: true, index: 3, id: 'Phone (Xbox)', remote: true, isMicroGamepad: false, style: 'phone', family: 'xbox' });
+        if (CouchKit.gamepadFamily(3) !== 'generic') {
+          throw new Error('expected remote:true to override explicit family xbox, got ' + CouchKit.gamepadFamily(3));
+        }
+        CouchKitHarness.setPadMeta(3, { connected: true, index: 3, id: 'Xbox Remote', remote: false, isMicroGamepad: true, style: 'siri', family: 'xbox' });
+        if (CouchKit.gamepadFamily(3) !== 'siri_remote') {
+          throw new Error('expected isMicroGamepad:true to override explicit family xbox, got ' + CouchKit.gamepadFamily(3));
         }
         if (!CouchKitHarness.budget('family-default', 2, 500, 500)) {
           throw new Error('budget failed');
@@ -709,7 +777,50 @@ final class CouchControllerFamilyTests: XCTestCase {
           seenFamilies.add(out[0].family);
         }
 
-        // 3. Verify all 7 canonical families were exercised and matched.
+        // 3. Conflicting explicit family and reused browser Gamepad object flag flips.
+        const conflictingPhone = {
+          index: 0,
+          id: 'Xbox Wireless Controller',
+          connected: true,
+          mapping: 'standard',
+          remote: true,
+          isMicroGamepad: false,
+          family: 'xbox',
+          axes: [0, 0, 0, 0],
+          buttons: [],
+        };
+        const reusedPad = {
+          index: 1,
+          id: 'Xbox Wireless Controller',
+          connected: true,
+          mapping: 'standard',
+          remote: false,
+          isMicroGamepad: false,
+          axes: [0, 0, 0, 0],
+          buttons: [],
+        };
+        mockRawPads = [conflictingPhone, reusedPad];
+        let flipOut = ctx.navigator.getGamepads();
+        assert.strictEqual(flipOut[0].family, 'generic', 'remote:true must override explicit family');
+        assert.strictEqual(flipOut[1].family, 'xbox', 'initial reusedPad should classify as xbox');
+
+        reusedPad.remote = true;
+        flipOut = ctx.navigator.getGamepads();
+        assert.strictEqual(flipOut[1].family, 'generic', 'reusedPad flipping remote=true must become generic');
+        assert.strictEqual(ctx.CouchKit.gamepadFamily(1), 'generic');
+
+        reusedPad.remote = false;
+        reusedPad.isMicroGamepad = true;
+        flipOut = ctx.navigator.getGamepads();
+        assert.strictEqual(flipOut[1].family, 'siri_remote', 'reusedPad flipping isMicroGamepad=true must become siri_remote');
+        assert.strictEqual(ctx.CouchKit.gamepadFamily(1), 'siri_remote');
+
+        reusedPad.isMicroGamepad = false;
+        flipOut = ctx.navigator.getGamepads();
+        assert.strictEqual(flipOut[1].family, 'xbox', 'reusedPad clearing flags must reclassify to xbox');
+        assert.strictEqual(ctx.CouchKit.gamepadFamily(1), 'xbox');
+
+        // 4. Verify all 7 canonical families were exercised and matched.
         const canonical = ['dualsense', 'dualshock', 'xbox', 'switch', 'siri_remote', 'keyboard', 'generic'];
         for (const fam of canonical) {
           assert.ok(seenFamilies.has(fam), 'missing canonical family coverage in web-play.html parity test: ' + fam);

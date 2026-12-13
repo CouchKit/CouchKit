@@ -29,12 +29,42 @@ final class CanvasPattern {
     }
 }
 
+public struct CanvasFrameTiming: Equatable, Sendable {
+    public var rasterMs: Double
+    public var avgRasterMs: Double
+    public var surfaceWaitMs: Double
+    public var avgSurfaceWaitMs: Double
+    public var surfaceWaitCount: Int
+    public var surfaceFallbackCount: Int
+
+    public init(
+        rasterMs: Double = 0,
+        avgRasterMs: Double = 0,
+        surfaceWaitMs: Double = 0,
+        avgSurfaceWaitMs: Double = 0,
+        surfaceWaitCount: Int = 0,
+        surfaceFallbackCount: Int = 0
+    ) {
+        self.rasterMs = rasterMs
+        self.avgRasterMs = avgRasterMs
+        self.surfaceWaitMs = surfaceWaitMs
+        self.avgSurfaceWaitMs = avgSurfaceWaitMs
+        self.surfaceWaitCount = surfaceWaitCount
+        self.surfaceFallbackCount = surfaceFallbackCount
+    }
+}
+
 public final class CouchCanvasEngine {
     var canvases: [CouchBitmapCanvas?] = [nil, nil]
     var freeIds: [Int] = []
     var nextId: Int = 2
     public let mainCanvasId: Int = 1
     let prefersIOSurface: Bool
+    public var frameTimingEnabled: Bool = false
+    var rasterTicks: UInt64 = 0
+    private var presentedFrameCount: Int = 0
+    private var windowStartRasterTicks: UInt64 = 0
+    private var windowStartSurfaceWaitTicks: UInt64 = 0
     var offscreenLiveCount: Int = 0
     var offscreenPeakCount: Int = 0
     var offscreenByteTotal: Int = 0
@@ -46,6 +76,17 @@ public final class CouchCanvasEngine {
         self.prefersIOSurface = prefersIOSurface
     }
 
+    @inline(__always)
+    func measureRaster(_ body: () -> Void) {
+        guard frameTimingEnabled else {
+            body()
+            return
+        }
+        let t0 = mach_absolute_time()
+        body()
+        rasterTicks &+= mach_absolute_time() &- t0
+    }
+
     public func metrics() -> CanvasMetrics {
         let main = canvas(for: mainCanvasId)
         return CanvasMetrics(
@@ -55,6 +96,48 @@ public final class CouchCanvasEngine {
             offscreenBytes: offscreenByteTotal,
             usesIOSurface: main?.usesIOSurface ?? false
         )
+    }
+
+    public func frameTiming() -> CanvasFrameTiming {
+        let main = canvas(for: mainCanvasId)
+        let totalRasterMs = CouchMachClock.ticksToMs(rasterTicks)
+        let totalWaitMs = CouchMachClock.ticksToMs(main?.surfaceWaitTicks ?? 0)
+        let denom = Double(max(1, presentedFrameCount))
+        return CanvasFrameTiming(
+            rasterMs: totalRasterMs,
+            avgRasterMs: totalRasterMs / denom,
+            surfaceWaitMs: totalWaitMs,
+            avgSurfaceWaitMs: totalWaitMs / denom,
+            surfaceWaitCount: main?.surfaceWaitCount ?? 0,
+            surfaceFallbackCount: main?.surfaceFallbackCount ?? 0
+        )
+    }
+
+    public func consumeFrameTimingWindow(frames: Int) -> CanvasFrameTiming {
+        let main = canvas(for: mainCanvasId)
+        let curRaster = rasterTicks
+        let curWait = main?.surfaceWaitTicks ?? 0
+        let deltaRaster = curRaster >= windowStartRasterTicks ? (curRaster - windowStartRasterTicks) : curRaster
+        let deltaWait = curWait >= windowStartSurfaceWaitTicks ? (curWait - windowStartSurfaceWaitTicks) : curWait
+        windowStartRasterTicks = curRaster
+        windowStartSurfaceWaitTicks = curWait
+        let denom = Double(max(1, frames))
+        return CanvasFrameTiming(
+            rasterMs: CouchMachClock.ticksToMs(curRaster),
+            avgRasterMs: CouchMachClock.ticksToMs(deltaRaster) / denom,
+            surfaceWaitMs: CouchMachClock.ticksToMs(curWait),
+            avgSurfaceWaitMs: CouchMachClock.ticksToMs(deltaWait) / denom,
+            surfaceWaitCount: main?.surfaceWaitCount ?? 0,
+            surfaceFallbackCount: main?.surfaceFallbackCount ?? 0
+        )
+    }
+
+    public func resetFrameTiming() {
+        rasterTicks = 0
+        presentedFrameCount = 0
+        windowStartRasterTicks = 0
+        windowStartSurfaceWaitTicks = 0
+        canvas(for: mainCanvasId)?.resetSurfaceTelemetry()
     }
 
     // Runs a mutation of the canvas at `id` and folds its allocation delta into the O(1) offscreen counters.
@@ -379,6 +462,7 @@ public final class CouchCanvasEngine {
     }
 
     public func presentMainImage() -> CGImage? {
+        presentedFrameCount += 1
         return canvas(for: mainCanvasId)?.presentImage()
     }
 
@@ -389,12 +473,15 @@ public final class CouchCanvasEngine {
     @discardableResult
     public func withMainOverlayFrame(preferSurface: Bool = false, _ body: (CouchOverlayFrame) -> Bool) -> Bool? {
         guard let cv = canvas(for: mainCanvasId), cv.width > 0, cv.height > 0 else { return nil }
-        return cv.withOverlayFrame(preferSurface: preferSurface, body)
+        let consumed = cv.withOverlayFrame(preferSurface: preferSurface, body)
+        if consumed { presentedFrameCount += 1 }
+        return consumed
     }
 
     // Returns an IOSurface (zero-copy CALayer.contents) when the main canvas is IOSurface-backed, else a CGImage;
     // nil when nothing changed since the previous presentation.
     public func presentMainDrawable() -> Any? {
+        presentedFrameCount += 1
         return canvas(for: mainCanvasId)?.presentDrawable()
     }
 

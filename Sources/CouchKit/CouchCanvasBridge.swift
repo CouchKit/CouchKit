@@ -470,32 +470,34 @@ extension CouchCanvasEngine {
         // Path-building calls queued by the shim in one Float64Array, replayed in order through the bindings
         // above so validation and the pending-rect bookkeeping stay identical. Each record is
         // [opcode, canvasId, args...]; opcodes and arities must match PATH_OPS in couchkit-shim.js.
-        let pathBatchFn: @convention(block) (JSValue, Int) -> Void = { [weak jsCtx] arrVal, count in
-            guard count > 0, let ctxRef = jsCtx?.jsGlobalContextRef,
+        let pathBatchFn: @convention(block) (JSValue, Int) -> Void = { [weak self, weak jsCtx] arrVal, count in
+            guard let self = self, count > 0, let ctxRef = jsCtx?.jsGlobalContextRef,
                   let objRef = JSValueToObject(ctxRef, arrVal.jsValueRef, nil) else { return }
-            let byteOffset = JSObjectGetTypedArrayByteOffset(ctxRef, objRef, nil)
-            let available = (JSObjectGetTypedArrayByteLength(ctxRef, objRef, nil)) / MemoryLayout<Double>.size
-            guard let raw = JSObjectGetTypedArrayBytesPtr(ctxRef, objRef, nil) else { return }
-            let q = (raw + byteOffset).assumingMemoryBound(to: Double.self)
-            let end = min(count, available)
-            var i = 0
-            while i + 1 < end {
-                let id = Int(q[i + 1])
-                let a = i + 2
-                switch Int(q[i]) {
-                case 1: beginPathFn(id); i = a
-                case 2: moveToFn(id, q[a], q[a + 1]); i = a + 2
-                case 3: lineToFn(id, q[a], q[a + 1]); i = a + 2
-                case 4: closePathFn(id); i = a
-                case 5: quadToFn(id, q[a], q[a + 1], q[a + 2], q[a + 3]); i = a + 4
-                case 6: bezierToFn(id, q[a], q[a + 1], q[a + 2], q[a + 3], q[a + 4], q[a + 5]); i = a + 6
-                case 7: arcToFn(id, q[a], q[a + 1], q[a + 2], q[a + 3], q[a + 4]); i = a + 5
-                case 8: rectFn(id, q[a], q[a + 1], q[a + 2], q[a + 3]); i = a + 4
-                case 9: arcFn(id, q[a], q[a + 1], q[a + 2], q[a + 3], q[a + 4], q[a + 5] != 0); i = a + 6
-                case 10: ellipseFn(id, q[a], q[a + 1], q[a + 2], q[a + 3], q[a + 4], q[a + 5], q[a + 6], q[a + 7] != 0); i = a + 8
-                case 11: roundRectFn(id, q[a], q[a + 1], q[a + 2], q[a + 3], q[a + 4]); i = a + 5
-                case 12: roundRect4Fn(id, q[a], q[a + 1], q[a + 2], q[a + 3], q[a + 4], q[a + 5], q[a + 6], q[a + 7]); i = a + 8
-                default: return
+            self.measureRaster {
+                let byteOffset = JSObjectGetTypedArrayByteOffset(ctxRef, objRef, nil)
+                let available = (JSObjectGetTypedArrayByteLength(ctxRef, objRef, nil)) / MemoryLayout<Double>.size
+                guard let raw = JSObjectGetTypedArrayBytesPtr(ctxRef, objRef, nil) else { return }
+                let q = (raw + byteOffset).assumingMemoryBound(to: Double.self)
+                let end = min(count, available)
+                var i = 0
+                while i + 1 < end {
+                    let id = Int(q[i + 1])
+                    let a = i + 2
+                    switch Int(q[i]) {
+                    case 1: beginPathFn(id); i = a
+                    case 2: moveToFn(id, q[a], q[a + 1]); i = a + 2
+                    case 3: lineToFn(id, q[a], q[a + 1]); i = a + 2
+                    case 4: closePathFn(id); i = a
+                    case 5: quadToFn(id, q[a], q[a + 1], q[a + 2], q[a + 3]); i = a + 4
+                    case 6: bezierToFn(id, q[a], q[a + 1], q[a + 2], q[a + 3], q[a + 4], q[a + 5]); i = a + 6
+                    case 7: arcToFn(id, q[a], q[a + 1], q[a + 2], q[a + 3], q[a + 4]); i = a + 5
+                    case 8: rectFn(id, q[a], q[a + 1], q[a + 2], q[a + 3]); i = a + 4
+                    case 9: arcFn(id, q[a], q[a + 1], q[a + 2], q[a + 3], q[a + 4], q[a + 5] != 0); i = a + 6
+                    case 10: ellipseFn(id, q[a], q[a + 1], q[a + 2], q[a + 3], q[a + 4], q[a + 5], q[a + 6], q[a + 7] != 0); i = a + 8
+                    case 11: roundRectFn(id, q[a], q[a + 1], q[a + 2], q[a + 3], q[a + 4]); i = a + 5
+                    case 12: roundRect4Fn(id, q[a], q[a + 1], q[a + 2], q[a + 3], q[a + 4], q[a + 5], q[a + 6], q[a + 7]); i = a + 8
+                    default: return
+                    }
                 }
             }
         }
@@ -504,13 +506,19 @@ extension CouchCanvasEngine {
         }
 
         CouchFastFunction.define(jsCtx, "__CK_C_FILL") { [weak self] args in
-            guard let id = args.int(0), let rule = args.int(1) else { return }
-            self?.canvas(for: id)?.fillCurrentPath(rule: rule == 1 ? .evenOdd : .winding)
+            guard let self = self, let id = args.int(0), let rule = args.int(1),
+                  let cv = self.canvas(for: id) else { return }
+            self.measureRaster {
+                cv.fillCurrentPath(rule: rule == 1 ? .evenOdd : .winding)
+            }
         }
 
         CouchFastFunction.define(jsCtx, "__CK_C_STROKE") { [weak self] args in
-            guard let id = args.int(0) else { return }
-            self?.canvas(for: id)?.strokeCurrentPath()
+            guard let self = self, let id = args.int(0),
+                  let cv = self.canvas(for: id) else { return }
+            self.measureRaster {
+                cv.strokeCurrentPath()
+            }
         }
 
         // isPointInPath / isPointInStroke take canvas-pixel coordinates (unaffected by the CTM); CoreGraphics
@@ -553,22 +561,29 @@ extension CouchCanvasEngine {
         }
 
         CouchFastFunction.define(jsCtx, "__CK_C_CLEAR_RECT") { [weak self] args in
-            guard let id = args.int(0), let x = args.double(1), let y = args.double(2), let w = args.double(3), let h = args.double(4) else { return }
-            guard let cv = self?.canvas(for: id) else { return }
-            if cv.clearRectFast(x: x, y: y, w: w, h: h) { return }
-            cv.clearRectSlow(x: x, y: y, w: w, h: h)
+            guard let self = self, let id = args.int(0), let x = args.double(1), let y = args.double(2), let w = args.double(3), let h = args.double(4),
+                  let cv = self.canvas(for: id) else { return }
+            self.measureRaster {
+                if cv.clearRectFast(x: x, y: y, w: w, h: h) { return }
+                cv.clearRectSlow(x: x, y: y, w: w, h: h)
+            }
         }
 
         CouchFastFunction.define(jsCtx, "__CK_C_FILL_RECT") { [weak self] args in
-            guard let id = args.int(0), let x = args.double(1), let y = args.double(2), let w = args.double(3), let h = args.double(4) else { return }
-            guard let cv = self?.canvas(for: id) else { return }
-            if cv.fillRectFast(x: x, y: y, w: w, h: h) { return }
-            cv.fillRectSlow(x: x, y: y, w: w, h: h)
+            guard let self = self, let id = args.int(0), let x = args.double(1), let y = args.double(2), let w = args.double(3), let h = args.double(4),
+                  let cv = self.canvas(for: id) else { return }
+            self.measureRaster {
+                if cv.fillRectFast(x: x, y: y, w: w, h: h) { return }
+                cv.fillRectSlow(x: x, y: y, w: w, h: h)
+            }
         }
 
         CouchFastFunction.define(jsCtx, "__CK_C_STROKE_RECT") { [weak self] args in
-            guard let id = args.int(0), let x = args.double(1), let y = args.double(2), let w = args.double(3), let h = args.double(4) else { return }
-            self?.canvas(for: id)?.strokeRect(x: x, y: y, w: w, h: h)
+            guard let self = self, let id = args.int(0), let x = args.double(1), let y = args.double(2), let w = args.double(3), let h = args.double(4),
+                  let cv = self.canvas(for: id) else { return }
+            self.measureRaster {
+                cv.strokeRect(x: x, y: y, w: w, h: h)
+            }
         }
     }
 
@@ -828,15 +843,19 @@ extension CouchCanvasEngine {
         }
 
         CouchFastFunction.define(jsCtx, "__CK_C_FILL_TEXT") { [weak self] args in
-            guard let id = args.int(0), let text = args.string(1), let x = args.double(2), let y = args.double(3), let maxWidth = args.double(4) else { return }
-            guard let cv = self?.canvas(for: id) else { return }
-            drawTextImpl(cv, text, x, y, maxWidth.isNaN ? -1 : maxWidth, false)
+            guard let self = self, let id = args.int(0), let text = args.string(1), let x = args.double(2), let y = args.double(3), let maxWidth = args.double(4),
+                  let cv = self.canvas(for: id) else { return }
+            self.measureRaster {
+                drawTextImpl(cv, text, x, y, maxWidth.isNaN ? -1 : maxWidth, false)
+            }
         }
 
         CouchFastFunction.define(jsCtx, "__CK_C_STROKE_TEXT") { [weak self] args in
-            guard let id = args.int(0), let text = args.string(1), let x = args.double(2), let y = args.double(3), let maxWidth = args.double(4) else { return }
-            guard let cv = self?.canvas(for: id) else { return }
-            drawTextImpl(cv, text, x, y, maxWidth.isNaN ? -1 : maxWidth, true)
+            guard let self = self, let id = args.int(0), let text = args.string(1), let x = args.double(2), let y = args.double(3), let maxWidth = args.double(4),
+                  let cv = self.canvas(for: id) else { return }
+            self.measureRaster {
+                drawTextImpl(cv, text, x, y, maxWidth.isNaN ? -1 : maxWidth, true)
+            }
         }
     }
 
@@ -848,19 +867,21 @@ extension CouchCanvasEngine {
             guard let self = self,
                   let dst = self.canvas(for: dstId),
                   let src = self.canvas(for: srcId) else { return }
-            if dst.drawImageFast(src: src, sx: sx, sy: sy, sw: sw, sh: sh, dx: dx, dy: dy, dw: dw, dh: dh) { return }
-            // Snapshot before a filtered draw swaps dst.ctx, so drawing a canvas onto itself still reads its pixels.
-            guard dst.ctx != nil, !dst.state.singular,
-                  let baseImg = src.snapshotImage(),
-                  sw > 0, sh > 0, dw != 0, dh != 0 else { return }
-            if let filter = dst.state.filter {
-                dst.drawFiltered(filter, bounds: dst.deviceBounds(CGRect(x: dx, y: dy, width: dw, height: dh), outset: 1)) {
+            self.measureRaster {
+                if dst.drawImageFast(src: src, sx: sx, sy: sy, sw: sw, sh: sh, dx: dx, dy: dy, dw: dw, dh: dh) { return }
+                // Snapshot before a filtered draw swaps dst.ctx, so drawing a canvas onto itself still reads its pixels.
+                guard dst.ctx != nil, !dst.state.singular,
+                      let baseImg = src.snapshotImage(),
+                      sw > 0, sh > 0, dw != 0, dh != 0 else { return }
+                if let filter = dst.state.filter {
+                    dst.drawFiltered(filter, bounds: dst.deviceBounds(CGRect(x: dx, y: dy, width: dw, height: dh), outset: 1)) {
+                        Self.drawImageSlow(dst: dst, src: src, baseImg: baseImg, sx: sx, sy: sy, sw: sw, sh: sh,
+                                           dx: dx, dy: dy, dw: dw, dh: dh)
+                    }
+                } else {
                     Self.drawImageSlow(dst: dst, src: src, baseImg: baseImg, sx: sx, sy: sy, sw: sw, sh: sh,
                                        dx: dx, dy: dy, dw: dw, dh: dh)
                 }
-            } else {
-                Self.drawImageSlow(dst: dst, src: src, baseImg: baseImg, sx: sx, sy: sy, sw: sw, sh: sh,
-                                   dx: dx, dy: dy, dw: dw, dh: dh)
             }
         }
 

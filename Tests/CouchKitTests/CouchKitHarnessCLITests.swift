@@ -992,6 +992,31 @@ final class CouchKitHarnessCLITests: XCTestCase {
             """).write(to: staleGuardedURL, atomically: true, encoding: .utf8)
         let r4 = try runHarness(["--bundle", staleGuardedURL.path, "--frames", "1", "--measure", "1", "--json"])
         XCTAssertEqual(r4.status, 0, "Dropped guarded sendToPad must not trigger a layout error; stderr: \(r4.stderr)")
+
+        // Case 5: Unknown phase name (and Object.prototype keys like 'constructor') MUST NOT clear inline errors
+        let unknownPhaseURL = dir.appendingPathComponent("unknown-phase-keeps-error.ts")
+        try minimalDrawingTS(extraBody: """
+            CouchKit.setPadLayout({
+              initialPhase: 'play',
+              phases: {
+                play: { center: { type: 'button', label: 'GO', bit: 0 } },
+              },
+            });
+            CouchKit.sendToPad(-1, { couchLayout: { center: { type: 'tilt', id: 'allTilt' } } });
+            CouchKit.sendToPad(-1, { couchLayout: 'doesNotExist' });
+            CouchKit.sendToPad(-1, { couchLayout: 'constructor' });
+            """).write(to: unknownPhaseURL, atomically: true, encoding: .utf8)
+        let r5 = try runHarness(["--bundle", unknownPhaseURL.path, "--frames", "1", "--measure", "1", "--json"])
+        XCTAssertEqual(r5.status, 10, "Unknown phase string must not clear broadcast inline tilt error")
+
+        // Case 6: Per-seat unknown phase string MUST NOT clear seat 1 inline tilt error
+        let seatUnknownPhaseURL = dir.appendingPathComponent("seat-unknown-phase.ts")
+        try minimalDrawingTS(extraBody: """
+            CouchKit.sendToPad(1, { couchLayout: { center: { type: 'tilt', id: 's1Tilt' } } });
+            CouchKit.sendToPad(1, { couchLayout: 'nonexistent' });
+            """).write(to: seatUnknownPhaseURL, atomically: true, encoding: .utf8)
+        let r6 = try runHarness(["--bundle", seatUnknownPhaseURL.path, "--frames", "1", "--measure", "1", "--json"])
+        XCTAssertEqual(r6.status, 10, "Unknown phase string without declared phases must not clear seat inline error")
     }
 
     func testDeveloperOverlaySurvivesPersistentClipClearsCleanlyAndPreservesOpenPath() throws {

@@ -79,6 +79,7 @@ public final class CouchCanvasEngine {
     var canvasGenerations: [UInt64] = [0, 0]
     // Dedicated unclipped developer-error overlay canvas composited at present time without touching mainCanvas.
     var devOverlayCanvasId: Int = 0
+    public var hasDevOverlay: Bool { devOverlayCanvasId > 0 }
     private var devOverlayDirty: Bool = false
     private var devOverlayComposite: CouchBitmapCanvas?
 
@@ -556,14 +557,11 @@ public final class CouchCanvasEngine {
     /// Overlay presentation for a render surface that composites the main canvas itself (see
     /// `CouchRenderSurface.compositesOverlay`). Calls `body` once with the main canvas's pixels and returns
     /// whether it consumed them (false: present the canvas as a layer this frame); nil, without calling it,
-    /// when there is no main canvas yet.
+    /// when there is no main canvas yet or a dedicated developer-error overlay is active.
     @discardableResult
     public func withMainOverlayFrame(preferSurface: Bool = false, _ body: (CouchOverlayFrame) -> Bool) -> Bool? {
         guard let cv = canvas(for: mainCanvasId), cv.width > 0, cv.height > 0 else { return nil }
-        if devOverlayCanvasId > 0 {
-            // Fall back to presentMainDrawable() so the developer error composites cleanly above 3D.
-            return false
-        }
+        guard devOverlayCanvasId == 0 else { return nil }
         let consumed = cv.withOverlayFrame(preferSurface: preferSurface, body)
         if consumed { presentedFrameCount += 1 }
         return consumed

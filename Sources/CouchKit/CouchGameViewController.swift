@@ -459,7 +459,7 @@ public final class CouchGameViewController: GCEventViewController {
         inputManager.beginFrame()
         tickFn?.call(withArguments: [nowMs])
         let t1 = CACurrentMediaTime()
-        if let surface, surface.compositesOverlay {
+        if let surface, surface.compositesOverlay, !canvasEngine.hasDevOverlay {
             let composited = canvasEngine.withMainOverlayFrame(preferSurface: surface.overlayAcceptsSurfaces) {
                 surface.present(overlay: $0)
             }

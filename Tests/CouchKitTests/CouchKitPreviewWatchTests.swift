@@ -517,5 +517,44 @@ final class CouchKitPreviewWatchTests: XCTestCase {
         XCTAssertEqual(host.remoteServer.transport, .lan)
         XCTAssertGreaterThan(host.canvasEngine.devOverlayCanvasId, 0, "Retained tilt layout must trigger TV developer error after reload resets transport to lan")
     }
+
+    func testReloadRetainedLayoutSyncPreservesInlineLayoutErrorSentDuringBoot() throws {
+        let dir = try makeTempDir()
+        let scriptURL = dir.appendingPathComponent("game.ts")
+        // Initial script sets a valid LAN button layout
+        try """
+        CouchKit.setPadLayout({
+          initialPhase: 'play',
+          phases: {
+            play: { center: { type: 'button', label: 'OK', bit: 0 } },
+          },
+        });
+        const ctx = document.getElementById('game')!.getContext('2d')!;
+        ctx.fillStyle = '#00aa55';
+        ctx.fillRect(0, 0, 1280, 720);
+        """.write(to: scriptURL, atomically: true, encoding: .utf8)
+
+        let host = try PreviewHost(
+            scriptPath: scriptURL.path,
+            title: "Retained Sync Inline",
+            port: 0,
+            maxSeats: 4,
+            headless: true
+        )
+        XCTAssertFalse(host.canvasEngine.hasDevOverlay)
+
+        // Reload omits setPadLayout/setPadHTML (retaining the valid button layout) AND sends an invalid
+        // inline tilt layout during boot. Syncing the retained base layout must NOT wipe the inline error.
+        try """
+        CouchKit.sendToPad(-1, { couchLayout: { center: { type: 'tilt', id: 'bootTilt' } } });
+        const ctx = document.getElementById('game')!.getContext('2d')!;
+        ctx.fillStyle = '#00aa55';
+        ctx.fillRect(0, 0, 1280, 720);
+        """.write(to: scriptURL, atomically: true, encoding: .utf8)
+
+        XCTAssertTrue(host.reload())
+        XCTAssertTrue(host.canvasEngine.hasDevOverlay, "Retained layout sync must preserve inline tilt error sent during boot")
+        XCTAssertGreaterThan(host.canvasEngine.devOverlayCanvasId, 0)
+    }
     #endif
 }

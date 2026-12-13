@@ -7,6 +7,9 @@
 /** Controller family, used to pick button glyphs and colors. */
 type CouchPadStyle = 'ps' | 'xbox' | 'nintendo' | 'siri' | 'phone';
 
+/** Canonical hardware controller family for platform-native button glyphs. */
+type CouchControllerFamily = 'dualsense' | 'dualshock' | 'xbox' | 'switch' | 'siri_remote' | 'keyboard' | 'generic';
+
 /** Oscillator for `CouchKit.playTone`: 0 = sine, 1 = square, 2 = triangle, 3 = sawtooth. */
 type CouchWave = 0 | 1 | 2 | 3;
 
@@ -149,6 +152,8 @@ interface CouchGamepadExtras {
   /** True for a Siri Remote / micro gamepad profile. */
   readonly isMicroGamepad: boolean;
   readonly style: CouchPadStyle;
+  /** Canonical hardware controller family (`'dualsense'`, `'dualshock'`, `'xbox'`, `'switch'`, `'siri_remote'`, `'keyboard'`, or `'generic'`). */
+  readonly family: CouchControllerFamily;
   /** True when the pad is a phone connected through the CouchKit pad server. */
   readonly remote: boolean;
 }
@@ -563,6 +568,11 @@ interface CouchKitAPI {
 
   /** URL phones open to join as a controller, or `''` when the pad server is not running. */
   padUrl(): string;
+  /**
+   * Canonical controller family for the connected gamepad at 0-based `navigator.getGamepads()` index `slot` (default `0`),
+   * or `'generic'` when the slot is disconnected, out of range, invalid, or a Wi-Fi phone pad.
+   */
+  gamepadFamily(slot?: number): CouchControllerFamily;
   /**
    * Rumble pads and/or connected phones: a preset name, or a duration in milliseconds.
    * Omit `slot` (or pass `-1`) to broadcast to all seats; pass a player's `pad.index` (`>= 0`) to target only that seat.

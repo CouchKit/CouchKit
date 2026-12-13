@@ -1578,6 +1578,83 @@
   };
 
   // ---- Gamepads (MAX_PADS x 23 Float64Array) ----
+  const VALID_FAMILIES = Object.create(null);
+  ['dualsense', 'dualshock', 'xbox', 'switch', 'siri_remote', 'keyboard', 'generic'].forEach((f) => {
+    VALID_FAMILIES[f] = true;
+  });
+
+  function classifyControllerFamily(id, isMicroGamepad, remote) {
+    if (remote) return 'generic';
+    const s = typeof id === 'string' ? id.trim().toLowerCase() : '';
+    if (
+      s.indexOf('dualsense') >= 0 ||
+      s.indexOf('dual sense') >= 0 ||
+      s.indexOf('ps5') >= 0 ||
+      s.indexOf('playstation 5') >= 0 ||
+      s.indexOf('playstation(r)5') >= 0 ||
+      s.indexOf('0ce6') >= 0 ||
+      s.indexOf('0df2') >= 0 ||
+      s.indexOf('54c-ce6') >= 0 ||
+      s.indexOf('54c-df2') >= 0
+    ) {
+      return 'dualsense';
+    }
+    if (
+      s.indexOf('dualshock') >= 0 ||
+      s.indexOf('dual shock') >= 0 ||
+      s.indexOf('ps4') >= 0 ||
+      s.indexOf('ps3') >= 0 ||
+      s.indexOf('playstation') >= 0 ||
+      s.indexOf('sony') >= 0 ||
+      s.indexOf('05c4') >= 0 ||
+      s.indexOf('09cc') >= 0 ||
+      s.indexOf('054c') >= 0 ||
+      s.indexOf('54c-5c4') >= 0 ||
+      s.indexOf('54c-9cc') >= 0 ||
+      s.indexOf('54c-') === 0 ||
+      s.indexOf(' 54c-') >= 0
+    ) {
+      return 'dualshock';
+    }
+    if (
+      s.indexOf('xbox') >= 0 ||
+      s.indexOf('x-box') >= 0 ||
+      s.indexOf('xinput') >= 0 ||
+      s.indexOf('045e') >= 0 ||
+      s.indexOf('45e-') === 0 ||
+      s.indexOf(' 45e-') >= 0
+    ) {
+      return 'xbox';
+    }
+    if (
+      s.indexOf('nintendo') >= 0 ||
+      s.indexOf('switch') >= 0 ||
+      s.indexOf('joy-con') >= 0 ||
+      s.indexOf('joycon') >= 0 ||
+      s.indexOf('pro controller') >= 0 ||
+      s.indexOf('057e') >= 0 ||
+      s.indexOf('57e-') === 0 ||
+      s.indexOf(' 57e-') >= 0
+    ) {
+      return 'switch';
+    }
+    if (
+      s.indexOf('siri') >= 0 ||
+      s.indexOf('apple tv remote') >= 0 ||
+      s.indexOf('apple remote') >= 0 ||
+      s.indexOf('tv remote') >= 0 ||
+      s.indexOf('control center remote') >= 0 ||
+      s.indexOf('microgamepad') >= 0 ||
+      isMicroGamepad
+    ) {
+      return 'siri_remote';
+    }
+    if (s.indexOf('keyboard') >= 0) {
+      return 'keyboard';
+    }
+    return 'generic';
+  }
+
   const MAX_PADS = Math.max(1, Math.min(16, (typeof global.__CK_MAX_PADS === 'function' ? (global.__CK_MAX_PADS() | 0) : 4) || 4));
   const PAD_STRIDE = 23;
   const padBuf = new Float64Array(MAX_PADS * PAD_STRIDE);
@@ -1593,6 +1670,7 @@
     remote: false,
     isMicroGamepad: false,
     style: 'xbox',
+    family: 'generic',
     axes: [0, 0, 0, 0],
     buttons: Array.from({ length: 17 }, () => ({ pressed: false, value: 0 })),
   }));
@@ -1619,6 +1697,9 @@
           gp.remote = !!meta.remote;
           gp.isMicroGamepad = !!meta.isMicroGamepad;
           gp.style = meta.style || (gp.remote ? 'phone' : gp.isMicroGamepad ? 'siri' : 'xbox');
+          gp.family = (typeof meta.family === 'string' && VALID_FAMILIES[meta.family])
+            ? meta.family
+            : classifyControllerFamily(meta.id, gp.isMicroGamepad, gp.remote);
           gp.axes[0] = padBuf[base + 2];
           gp.axes[1] = padBuf[base + 3];
           gp.axes[2] = padBuf[base + 4];
@@ -1634,6 +1715,7 @@
           if (gp.connected) {
             gp.connected = false;
             gp.index = -1;
+            gp.family = 'generic';
             gp.axes[0] = 0;
             gp.axes[1] = 0;
             gp.axes[2] = 0;
@@ -1801,6 +1883,19 @@
     canvas: mainCanvas,
     padUrl() {
       return typeof global.__CK_PAD_URL === 'function' ? global.__CK_PAD_URL() : '';
+    },
+    gamepadFamily(slot) {
+      const idx = (slot === undefined || slot === null) ? 0 : slot;
+      if (typeof idx !== 'number' || !Number.isInteger(idx) || idx < 0) return 'generic';
+      const pads = global.navigator && typeof global.navigator.getGamepads === 'function'
+        ? global.navigator.getGamepads()
+        : null;
+      if (!pads || idx >= pads.length) return 'generic';
+      const gp = pads[idx];
+      if (!gp || !gp.connected) return 'generic';
+      return (typeof gp.family === 'string' && VALID_FAMILIES[gp.family])
+        ? gp.family
+        : classifyControllerFamily(gp.id, !!gp.isMicroGamepad, !!gp.remote);
     },
     haptic(kindOrMs, slot) {
       let targetSlot = -1;

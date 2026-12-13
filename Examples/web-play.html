@@ -799,6 +799,113 @@
   window.addEventListener('blur', clearHeldCodes);
   canvas.addEventListener('blur', clearHeldCodes);
 
+  const VALID_FAMILIES = Object.create(null);
+  ['dualsense', 'dualshock', 'xbox', 'switch', 'siri_remote', 'keyboard', 'generic'].forEach((f) => {
+    VALID_FAMILIES[f] = true;
+  });
+
+  function classifyControllerFamily(id, isMicroGamepad, remote) {
+    if (remote) return 'generic';
+    const s = typeof id === 'string' ? id.trim().toLowerCase() : '';
+    if (
+      s.indexOf('dualsense') >= 0 ||
+      s.indexOf('dual sense') >= 0 ||
+      s.indexOf('ps5') >= 0 ||
+      s.indexOf('playstation 5') >= 0 ||
+      s.indexOf('playstation(r)5') >= 0 ||
+      s.indexOf('0ce6') >= 0 ||
+      s.indexOf('0df2') >= 0 ||
+      s.indexOf('54c-ce6') >= 0 ||
+      s.indexOf('54c-df2') >= 0
+    ) {
+      return 'dualsense';
+    }
+    if (
+      s.indexOf('dualshock') >= 0 ||
+      s.indexOf('dual shock') >= 0 ||
+      s.indexOf('ps4') >= 0 ||
+      s.indexOf('ps3') >= 0 ||
+      s.indexOf('playstation') >= 0 ||
+      s.indexOf('sony') >= 0 ||
+      s.indexOf('05c4') >= 0 ||
+      s.indexOf('09cc') >= 0 ||
+      s.indexOf('054c') >= 0 ||
+      s.indexOf('54c-5c4') >= 0 ||
+      s.indexOf('54c-9cc') >= 0 ||
+      s.indexOf('54c-') === 0 ||
+      s.indexOf(' 54c-') >= 0
+    ) {
+      return 'dualshock';
+    }
+    if (
+      s.indexOf('xbox') >= 0 ||
+      s.indexOf('x-box') >= 0 ||
+      s.indexOf('xinput') >= 0 ||
+      s.indexOf('045e') >= 0 ||
+      s.indexOf('45e-') === 0 ||
+      s.indexOf(' 45e-') >= 0
+    ) {
+      return 'xbox';
+    }
+    if (
+      s.indexOf('nintendo') >= 0 ||
+      s.indexOf('switch') >= 0 ||
+      s.indexOf('joy-con') >= 0 ||
+      s.indexOf('joycon') >= 0 ||
+      s.indexOf('pro controller') >= 0 ||
+      s.indexOf('057e') >= 0 ||
+      s.indexOf('57e-') === 0 ||
+      s.indexOf(' 57e-') >= 0
+    ) {
+      return 'switch';
+    }
+    if (
+      s.indexOf('siri') >= 0 ||
+      s.indexOf('apple tv remote') >= 0 ||
+      s.indexOf('apple remote') >= 0 ||
+      s.indexOf('tv remote') >= 0 ||
+      s.indexOf('control center remote') >= 0 ||
+      s.indexOf('microgamepad') >= 0 ||
+      isMicroGamepad
+    ) {
+      return 'siri_remote';
+    }
+    if (s.indexOf('keyboard') >= 0) {
+      return 'keyboard';
+    }
+    return 'generic';
+  }
+
+  function decorateBrowserGamepad(gp) {
+    const hasExplicitValidFamily = typeof gp.family === 'string' && VALID_FAMILIES[gp.family] &&
+      (gp.__ckClassifiedId === undefined || gp.__ckClassifiedId === gp.id);
+    const family = hasExplicitValidFamily
+      ? gp.family
+      : classifyControllerFamily(gp.id, !!gp.isMicroGamepad, !!gp.remote);
+    if (gp.family !== family || gp.__ckClassifiedId !== gp.id) {
+      try {
+        gp.family = family;
+        Object.defineProperty(gp, '__ckClassifiedId', { value: gp.id, configurable: true, writable: true, enumerable: false });
+      } catch (_) {}
+    }
+    if (gp.family === family) return gp;
+    return {
+      index: gp.index,
+      id: gp.id,
+      connected: gp.connected,
+      mapping: gp.mapping,
+      timestamp: gp.timestamp,
+      axes: gp.axes,
+      buttons: gp.buttons,
+      vibrationActuator: gp.vibrationActuator,
+      haptics: gp.haptics,
+      remote: !!gp.remote,
+      isMicroGamepad: !!gp.isMicroGamepad,
+      style: gp.style,
+      family,
+    };
+  }
+
   const origGetGamepads = navigator.getGamepads ? navigator.getGamepads.bind(navigator) : () => [];
   function makeButton(pressed) {
     return { pressed: !!pressed, touched: !!pressed, value: pressed ? 1 : 0 };
@@ -831,6 +938,7 @@
       remote: false,
       isMicroGamepad: false,
       style: 'xbox',
+      family: 'keyboard',
       timestamp: performance.now(),
       axes: [(right ? 1 : 0) - (left ? 1 : 0), (down ? 1 : 0) - (up ? 1 : 0), 0, 0],
       buttons: btns,
@@ -1262,7 +1370,7 @@
       configurable: true,
       writable: true,
       value: function getGamepads() {
-        const virtualPads = virtualPadServer.getGamepads();
+        const virtualPads = virtualPadServer.getGamepads().map(decorateBrowserGamepad);
         const useVirtualOffset = companionActive || virtualPads.length > 0;
         const physicalPads = [];
         try {
@@ -1270,11 +1378,11 @@
           let physSlot = 0;
           for (let i = 0; i < raw.length; i++) {
             if (raw[i] && raw[i].connected) {
-              physicalPads.push(
+              physicalPads.push(decorateBrowserGamepad(
                 useVirtualOffset
                   ? remapPhysicalPad(raw[i], VIRTUAL_MAX_SEATS + physSlot)
                   : raw[i]
-              );
+              ));
               physSlot++;
             }
           }
@@ -1489,6 +1597,17 @@
   window.CouchKit = {
     canvas,
     padUrl() { return ''; },
+    gamepadFamily(slot) {
+      const idx = (slot === undefined || slot === null) ? 0 : slot;
+      if (typeof idx !== 'number' || !Number.isInteger(idx) || idx < 0) return 'generic';
+      const pads = navigator.getGamepads ? navigator.getGamepads() : null;
+      if (!pads || idx >= pads.length) return 'generic';
+      const gp = pads[idx];
+      if (!gp || !gp.connected) return 'generic';
+      return (typeof gp.family === 'string' && VALID_FAMILIES[gp.family])
+        ? gp.family
+        : classifyControllerFamily(gp.id, !!gp.isMicroGamepad, !!gp.remote);
+    },
     haptic(kindOrMs, slot) {
       let targetSlot = -1;
       if (slot !== undefined && slot !== null) {

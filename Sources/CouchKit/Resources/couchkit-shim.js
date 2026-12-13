@@ -1584,15 +1584,15 @@
   });
 
   function parseUsbIds(s) {
-    const vm = /(?:^|[\s(])vendor:\s*(?:0x)?([0-9a-f]{1,4})(?![0-9a-f])/.exec(s);
-    const pm = /(?:^|[\s(])product:\s*(?:0x)?([0-9a-f]{1,4})(?![0-9a-f])/.exec(s);
+    const vm = /(?:^|[ \t\r\n(])vendor:[ \t\r\n]*(?:0x)?([0-9a-f]{1,4})(?=$|[ \t\r\n),;-])/.exec(s);
+    const pm = /(?:^|[ \t\r\n(])product:[ \t\r\n]*(?:0x)?([0-9a-f]{1,4})(?=$|[ \t\r\n),;-])/.exec(s);
     if (vm || pm) {
       return {
         vid: vm ? parseInt(vm[1], 16) : -1,
         pid: pm ? parseInt(pm[1], 16) : -1,
       };
     }
-    const hm = /(?:^|[\s(])([0-9a-f]{3,4})-([0-9a-f]{3,4})(?:[-)\s]|$)/.exec(s);
+    const hm = /(?:^|[ \t\r\n(])([0-9a-f]{3,4})-([0-9a-f]{3,4})(?=$|[ \t\r\n)-])/.exec(s);
     if (hm) {
       return {
         vid: parseInt(hm[1], 16),

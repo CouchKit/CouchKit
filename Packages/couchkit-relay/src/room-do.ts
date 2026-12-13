@@ -29,6 +29,8 @@ export const DEFAULT_MAX_PHONES_PER_ROOM = 16;
 export const DEFAULT_ASSET_TIMEOUT_MS = 5_000; // 5 seconds
 
 const MAX_CONCURRENT_ASSET_REQUESTS = 32;
+const MAX_UNAUTHED_TV_SOCKETS = 4;
+const UNAUTHED_TV_HANDSHAKE_TTL_MS = 15_000;
 // Outer frame safety ceiling before JSON parsing on an authenticated TV socket
 // (accommodates 512 KiB asset body + JSON string escaping overhead while bounding memory).
 const HARD_TV_FRAME_CEILING_BYTES = 2 * 1024 * 1024;
@@ -49,10 +51,16 @@ export const DEFAULT_WS_MESSAGE_PER_IP_RATE_LIMIT: RateLimitConfig = {
   refillPerSecond: 600,
 };
 
+export const DEFAULT_ASSET_PROXY_RATE_LIMIT: RateLimitConfig = {
+  capacity: 30,
+  refillPerSecond: 3,
+};
+
 export interface RoomRateLimits {
   wsUpgradePerIp: RateLimitConfig;
   wsMessagePerConnection: RateLimitConfig;
   wsMessagePerIp: RateLimitConfig;
+  assetProxyPerIp?: RateLimitConfig;
 }
 
 export interface RoomInitPayload {
@@ -151,6 +159,7 @@ export class RoomDurableObject extends DurableObject<RelayEnv> {
   private upgradeIpLimiter: TokenBucketLimiter | null = null;
   private msgConnLimiter: TokenBucketLimiter | null = null;
   private msgIpLimiter: TokenBucketLimiter | null = null;
+  private assetIpLimiter: TokenBucketLimiter | null = null;
 
   constructor(ctx: DurableObjectState, env: RelayEnv) {
     super(ctx, env);
@@ -218,7 +227,9 @@ export class RoomDurableObject extends DurableObject<RelayEnv> {
           RELAY_CLOSE_CODES.RATE_LIMITED,
           "Rate limit exceeded",
         );
-        this.handleTvDeparture();
+        if (att.authed) {
+          this.handleTvDeparture();
+        }
       }
       return;
     }
@@ -256,13 +267,13 @@ export class RoomDurableObject extends DurableObject<RelayEnv> {
     }
 
     const now = Date.now();
-    const openCount = this.getOpenSockets().length;
+    const activeAuthedCount = this.getOpenAuthedSockets().length;
 
-    // If an idle grace alarm fired right after a client reconnected while TTL is still valid,
+    // If an idle grace alarm fired right after an authenticated client reconnected while TTL is still valid,
     // restore the room's main TTL alarm instead of tearing down active sockets.
     if (
       meta.alarmReason === "idle" &&
-      openCount > 0 &&
+      activeAuthedCount > 0 &&
       now < meta.ttlExpiresAt
     ) {
       meta.alarmReason = "ttl";
@@ -347,6 +358,7 @@ export class RoomDurableObject extends DurableObject<RelayEnv> {
     this.upgradeIpLimiter = null;
     this.msgConnLimiter = null;
     this.msgIpLimiter = null;
+    this.assetIpLimiter = null;
 
     const initialAlarmAt = Math.min(meta.ttlExpiresAt, now + meta.idleGraceMs);
     await this.ctx.storage.put(META_STORAGE_KEY, meta);
@@ -379,6 +391,27 @@ export class RoomDurableObject extends DurableObject<RelayEnv> {
       });
     }
 
+    // Evict stale unauthenticated TV handshakes and cap concurrent unauthed /tv sockets.
+    const now = Date.now();
+    let unauthedTvCount = 0;
+    for (const existing of this.ctx.getWebSockets("role:tv")) {
+      if (existing.readyState !== 1) continue;
+      const existingAtt = this.readAttachment(existing);
+      if (!existingAtt || existingAtt.closed || existingAtt.authed) continue;
+      if (now - existingAtt.connectedAt >= UNAUTHED_TV_HANDSHAKE_TTL_MS) {
+        this.markClosed(existing, existingAtt);
+        this.safeClose(existing, RELAY_CLOSE_CODES.AUTH_FAILED, "Handshake timeout");
+      } else {
+        unauthedTvCount++;
+      }
+    }
+    if (unauthedTvCount >= MAX_UNAUTHED_TV_SOCKETS) {
+      return jsonResponse(429, {
+        error: "too_many_pending_handshakes",
+        message: "Too many unauthenticated TV handshakes in progress.",
+      });
+    }
+
     const publicOrigin =
       request.headers.get("X-CouchKit-Public-Origin") ?? "https://localhost";
     const joinUrl = `${publicOrigin}/r/${meta.room}/pad`;
@@ -395,14 +428,12 @@ export class RoomDurableObject extends DurableObject<RelayEnv> {
       proto: null,
       ip: clientIp,
       joinUrl,
-      connectedAt: Date.now(),
+      connectedAt: now,
       closed: false,
     };
 
     this.ctx.acceptWebSocket(server, ["role:tv", `id:${sessionId}`]);
     server.serializeAttachment(attachment);
-
-    await this.ensureTtlAlarm(meta);
 
     return new Response(null, { status: 101, webSocket: client });
   }
@@ -484,6 +515,11 @@ export class RoomDurableObject extends DurableObject<RelayEnv> {
     const meta = await this.loadActiveMeta();
     if (!meta) {
       return emptyProxyErrorResponse(404, "Room not found");
+    }
+
+    const clientIp = request.headers.get("X-CouchKit-Client-IP") ?? "unknown";
+    if (!this.getAssetIpLimiter(meta).consume(clientIp)) {
+      return emptyProxyErrorResponse(429, "Too Many Asset Requests");
     }
 
     let body: { path?: unknown };
@@ -915,7 +951,7 @@ export class RoomDurableObject extends DurableObject<RelayEnv> {
       return;
     }
 
-    if (this.getOpenSockets().length === 0) {
+    if (this.getOpenAuthedSockets().length === 0) {
       meta.alarmReason = "idle";
       this.cachedMeta = meta;
       const idleAt = Math.min(meta.ttlExpiresAt, Date.now() + meta.idleGraceMs);
@@ -1011,6 +1047,7 @@ export class RoomDurableObject extends DurableObject<RelayEnv> {
     this.upgradeIpLimiter?.clear();
     this.msgConnLimiter?.clear();
     this.msgIpLimiter?.clear();
+    this.assetIpLimiter?.clear();
 
     await this.ctx.storage.deleteAll();
   }
@@ -1098,6 +1135,17 @@ export class RoomDurableObject extends DurableObject<RelayEnv> {
     return open;
   }
 
+  private getOpenAuthedSockets(): WebSocket[] {
+    const open: WebSocket[] = [];
+    for (const ws of this.ctx.getWebSockets()) {
+      if (ws.readyState !== 1) continue;
+      const att = this.readAttachment(ws);
+      if (!att || att.closed || !att.authed) continue;
+      open.push(ws);
+    }
+    return open;
+  }
+
   private getAuthedTvSocket(): WebSocket | null {
     for (const ws of this.ctx.getWebSockets("role:tv")) {
       if (ws.readyState !== 1) continue;
@@ -1165,5 +1213,14 @@ export class RoomDurableObject extends DurableObject<RelayEnv> {
       this.msgIpLimiter = new TokenBucketLimiter(meta.rateLimits.wsMessagePerIp);
     }
     return this.msgIpLimiter;
+  }
+
+  private getAssetIpLimiter(meta: RoomMeta): TokenBucketLimiter {
+    if (!this.assetIpLimiter) {
+      this.assetIpLimiter = new TokenBucketLimiter(
+        meta.rateLimits.assetProxyPerIp ?? DEFAULT_ASSET_PROXY_RATE_LIMIT,
+      );
+    }
+    return this.assetIpLimiter;
   }
 }

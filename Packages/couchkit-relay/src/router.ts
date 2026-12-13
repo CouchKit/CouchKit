@@ -5,6 +5,7 @@ import {
   MIN_PROTOCOL_VERSION,
 } from "./protocol.js";
 import {
+  DEFAULT_ASSET_PROXY_RATE_LIMIT,
   DEFAULT_ASSET_TIMEOUT_MS,
   DEFAULT_IDLE_GRACE_MS,
   DEFAULT_MAX_PHONES_PER_ROOM,
@@ -60,6 +61,7 @@ export interface RelayOptions {
     wsUpgradePerIp?: RateLimitConfig;
     wsMessagePerConnection?: RateLimitConfig;
     wsMessagePerIp?: RateLimitConfig;
+    assetProxyPerIp?: RateLimitConfig;
   };
 }
 
@@ -137,6 +139,8 @@ export function createRelayHandler(
       DEFAULT_WS_MESSAGE_PER_CONN_RATE_LIMIT,
     wsMessagePerIp:
       options.rateLimits?.wsMessagePerIp ?? DEFAULT_WS_MESSAGE_PER_IP_RATE_LIMIT,
+    assetProxyPerIp:
+      options.rateLimits?.assetProxyPerIp ?? DEFAULT_ASSET_PROXY_RATE_LIMIT,
   };
 
   return {
@@ -348,7 +352,10 @@ export function createRelayHandler(
         const stub = env.ROOM.get(env.ROOM.idFromName(code));
         return stub.fetch("https://do.internal/internal/asset", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: {
+            "Content-Type": "application/json",
+            "X-CouchKit-Client-IP": extractClientIp(request),
+          },
           body: JSON.stringify({ path: assetCheck.path }),
         });
       }

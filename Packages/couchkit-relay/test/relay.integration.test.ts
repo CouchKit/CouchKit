@@ -793,4 +793,126 @@ describe("@couchkit/relay workerd integration", () => {
       RELAY_CLOSE_CODES.MESSAGE_TOO_LARGE,
     );
   });
+
+  it("prevents unauthenticated /tv rate-limit floods from disrupting active rooms and caps concurrent unauthed /tv sockets", async () => {
+    const tightHandler = createRelayHandler({
+      rateLimits: {
+        wsMessagePerConnection: { capacity: 10, refillPerSecond: 10 },
+        wsMessagePerIp: { capacity: 1, refillPerSecond: 0 },
+        wsUpgradePerIp: { capacity: 100, refillPerSecond: 100 },
+      },
+    });
+    const fetcher = {
+      fetch: (input: RequestInfo | URL, init?: RequestInit) =>
+        tightHandler.fetch(new Request(input, init), env),
+    };
+
+    const createRes = await fetcher.fetch(`${BASE_URL}/room`, {
+      method: "POST",
+      headers: { "CF-Connecting-IP": "198.51.100.70" },
+    });
+    expect(createRes.status).toBe(200);
+    const roomInfo = (await createRes.json()) as CreateRoomResponse;
+
+    const { tv } = await connectAuthedTv(roomInfo, fetcher);
+    const { client: phone } = await upgradeWs(
+      roomInfo.phoneWsPath,
+      { Origin: BASE_URL, "CF-Connecting-IP": "198.51.100.71" },
+      fetcher,
+    );
+    const openMsg = await tv.nextJson<RelayPhoneOpenMessage>();
+
+    // Attacker IP consumes its 1 message token on an unauthed /tv socket (bad_request 4000),
+    // then opens a second unauthed /tv socket that deterministically hits RATE_LIMITED (4008).
+    // Because neither attacker socket is authenticated, handleTvDeparture() must NOT fire!
+    const { client: attacker1 } = await upgradeWs(
+      roomInfo.tvWsPath,
+      { "CF-Connecting-IP": "198.51.100.99" },
+      fetcher,
+    );
+    attacker1.sendRaw("bad1");
+    expect((await attacker1.waitForClose()).code).toBe(
+      RELAY_CLOSE_CODES.BAD_REQUEST,
+    );
+
+    const { client: attacker2 } = await upgradeWs(
+      roomInfo.tvWsPath,
+      { "CF-Connecting-IP": "198.51.100.99" },
+      fetcher,
+    );
+    attacker2.sendRaw("bad2");
+    expect((await attacker2.waitForClose()).code).toBe(
+      RELAY_CLOSE_CODES.RATE_LIMITED,
+    );
+
+    // Phone and TV remain connected and can still exchange frames.
+    phone.sendRaw(JSON.stringify({ t: "ping" }));
+    const forwarded = await tv.nextJson<RelayPhoneDataMessage>();
+    expect(forwarded.id).toBe(openMsg.id);
+    expect(forwarded.msg).toBe(JSON.stringify({ t: "ping" }));
+
+    // Concurrent unauthed /tv sockets are capped at 4; the 5th returns HTTP 429.
+    const unauthedSockets: TestWsClient[] = [];
+    for (let i = 0; i < 4; i++) {
+      const { client } = await upgradeWs(
+        roomInfo.tvWsPath,
+        { "CF-Connecting-IP": `198.51.100.${10 + i}` },
+        fetcher,
+      );
+      unauthedSockets.push(client);
+    }
+    const fifthRes = await fetcher.fetch(`${BASE_URL}${roomInfo.tvWsPath}`, {
+      headers: {
+        Upgrade: "websocket",
+        "CF-Connecting-IP": "198.51.100.20",
+      },
+    });
+    expect(fifthRes.status).toBe(429);
+
+    for (const s of unauthedSockets) s.close();
+    phone.close();
+    tv.close();
+  });
+
+  it("rate-limits per-IP asset proxy requests (429) without stalling the TV", async () => {
+    const tightHandler = createRelayHandler({
+      rateLimits: {
+        assetProxyPerIp: { capacity: 2, refillPerSecond: 0 },
+      },
+    });
+    const fetcher = {
+      fetch: (input: RequestInfo | URL, init?: RequestInit) =>
+        tightHandler.fetch(new Request(input, init), env),
+    };
+
+    const createRes = await fetcher.fetch(`${BASE_URL}/room`, {
+      method: "POST",
+      headers: { "CF-Connecting-IP": "198.51.100.80" },
+    });
+    expect(createRes.status).toBe(200);
+    const roomInfo = (await createRes.json()) as CreateRoomResponse;
+    const { tv } = await connectAuthedTv(roomInfo, fetcher);
+
+    for (let i = 0; i < 2; i++) {
+      const p = fetcher.fetch(`${BASE_URL}${roomInfo.joinPath}`, {
+        headers: { "CF-Connecting-IP": "198.51.100.81" },
+      });
+      const req = await tv.nextJson<RelayAssetRequestMessage>();
+      tv.sendJson({
+        t: "relay:asset",
+        id: req.id,
+        status: 200,
+        contentType: "text/html; charset=utf-8",
+        body: "<html>ok</html>",
+      });
+      const res = await p;
+      expect(res.status).toBe(200);
+    }
+
+    const throttled = await fetcher.fetch(`${BASE_URL}${roomInfo.joinPath}`, {
+      headers: { "CF-Connecting-IP": "198.51.100.81" },
+    });
+    expect(throttled.status).toBe(429);
+    tv.close();
+  });
 });

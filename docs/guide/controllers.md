@@ -126,6 +126,9 @@ CouchKit.setPadLayout({
 Tilt steers on `axes[0]`. The two big pedals map to the triggers.
 
 ```js
+// Opt into a secure transport for real phone tilt:
+CouchKit.configure({ transport: 'relay' });
+
 CouchKit.setPadLayout({
   title: 'Coast GP',
   orientation: 'landscape',
@@ -141,8 +144,9 @@ const gas   = gp.buttons[7].value; // 0 | 1
 const brake = gp.buttons[6].value;
 ```
 
-- Over trusted `https://`, iOS shows **TAP TO ENABLE TILT** until the player grants motion access (`DeviceOrientationEvent.requestPermission`).
-- Over plain LAN `http://` (where iOS restricts `DeviceOrientationEvent` to secure contexts) — or on devices without motion sensors — the wheel automatically becomes **touch-draggable** (`DRAG WHEEL TO STEER`) so tilt layouts stay playable with zero extra setup.
+- `tilt` declares `requires: ['secureContext']`. Under default `'lan'` transport, omitting `fallback` fails loudly in `couchkit-harness`, on the TV screen/console, and on the phone widget — see [Secure Transports](/guide/secure-transports).
+- Over trusted `https://` (`transport: 'relay'` or `'localTls'`), iOS shows **TAP TO ENABLE TILT** until the player grants motion access (`DeviceOrientationEvent.requestPermission`).
+- To keep a tilt layout LAN-only on plain `http://`, pass `fallback: 'drag'` on the `tilt` widget so players explicitly get the touch-draggable steering wheel instead of a missing-capability error.
 - `recenterButton: true` adds a **RECENTER** chip that zeroes the current angle.
 - Steering follows screen rotation (0°, 90°, 180°, 270°).
 - `invert: true` flips the direction.

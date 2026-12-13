@@ -35,6 +35,7 @@ const llmsIndex = `# CouchKit
 - [Live Reload & Dev Loop](${SITE_URL}guide/live-reload): couchkit-preview --watch, rollback on syntax errors, phone reconnects
 - [Apple TV Setup](${SITE_URL}guide/apple-tv-setup): Wireless Xcode 15+ pairing, free Personal Team (Apple Account) signing, LAN troubleshooting
 - [Gamepads & Phone Controllers](${SITE_URL}guide/controllers): Bluetooth gamepads, Siri Remote, custom phone UIs (setPadLayout, setPadHTML), lobbies, private hands, guarded occupant sends
+- [Secure Transports](${SITE_URL}guide/secure-transports): Opt-in relay and localTls transports via CouchKit.configure(), widget secureContext requirements, loud failures, and explicit fallbacks
 - [Audio & Foley](${SITE_URL}guide/audio-and-foley): Procedural foley presets, tones, auto-ducking, lounge loop
 - [Rendering & Performance](${SITE_URL}guide/rendering-and-perf): 1280x720 Canvas2D, sprite caching, 60 fps frame budgets
 - [Saves, Profiles & Game Center](${SITE_URL}guide/saves-and-game-center): localStorage, iCloud KVS, selfies, leaderboards
@@ -62,6 +63,7 @@ const sections = [
   ['Skill: couchkit-phone-ui', stripFrontmatter(readOrEmpty(resolve(repoRoot, 'skills/couchkit-phone-ui/SKILL.md')))],
   ['Quickstart Guide', stripFrontmatter(readOrEmpty(resolve(docsDir, 'guide/quickstart.md')))],
   ['Gamepads & Phone Controllers Guide', stripFrontmatter(readOrEmpty(resolve(docsDir, 'guide/controllers.md')))],
+  ['Secure Transports Guide', stripFrontmatter(readOrEmpty(resolve(docsDir, 'guide/secure-transports.md')))],
   ['Audio & Foley Guide', stripFrontmatter(readOrEmpty(resolve(docsDir, 'guide/audio-and-foley.md')))],
   ['Rendering & Performance Guide', stripFrontmatter(readOrEmpty(resolve(docsDir, 'guide/rendering-and-perf.md')))],
   ['CLI & CI Reference', stripFrontmatter(readOrEmpty(resolve(docsDir, 'reference/cli-and-ci.md')))],

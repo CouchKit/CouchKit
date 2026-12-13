@@ -606,6 +606,14 @@
   var STATE_INTERVAL_MS = 16;
   var RING_R = 44, RING_C = 2 * Math.PI * RING_R;
   var widgetTypes = {};
+  var widgetMeta = {
+    tilt: { requires: ['secureContext'] },
+    swing: { requires: ['secureContext'] },
+    motion: { requires: ['secureContext'] }
+  };
+  var widgetBuiltInFallbacks = {
+    tilt: ['drag']
+  };
   var tiltState = { permission: 'unknown', offset: {} };
 
   var UI_CSS = [
@@ -735,6 +743,11 @@
     '.cpu-lobby-start{min-height:60px}',
     '.cpu-lobby-status{text-align:center;font-size:12px;letter-spacing:.1em;opacity:.7}',
     // Rotate overlay (locked orientation)
+    '.cpu-cap-error{flex:1 1 auto;display:flex;flex-direction:column;justify-content:center;align-items:center;gap:10px;padding:18px;border-radius:20px;background:rgba(217,44,67,.14);border:2px solid rgba(255,77,94,.72);text-align:center}',
+    '.cpu-cap-badge{padding:4px 10px;border-radius:999px;background:#d92c43;color:#fff;font-size:10px;font-weight:800;letter-spacing:.14em;text-transform:uppercase}',
+    '.cpu-cap-title{font-size:16px;font-weight:800;color:#fff;letter-spacing:.02em}',
+    '.cpu-cap-detail{font-size:12px;line-height:1.4;color:rgba(242,244,248,.82);max-width:340px}',
+    '.cpu-cap-hint{font-size:11px;line-height:1.35;color:#9be8ff;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;background:rgba(0,0,0,.35);padding:8px 10px;border-radius:10px;max-width:340px;word-break:break-word}',
     '.cpu-rotate{position:absolute;top:0;right:0;bottom:0;left:0;z-index:50;display:none;flex-direction:column;align-items:center;justify-content:center;gap:22px;background:#0b0d12;font-size:14px;font-weight:800;letter-spacing:.16em;text-align:center}',
     '.cpu-rotate-on .cpu-rotate{display:flex}',
     '.cpu-rotate-on .cpu-stage{visibility:hidden}',
@@ -1201,13 +1214,13 @@
       if (listening) return;
       listening = true;
       permBtn.classList.add('cpu-none');
+      if (!isSecureContext()) {
+        showNote(cfg.httpFallbackLabel || 'DRAG WHEEL TO STEER (TILT FALLBACK)');
+        return;
+      }
       global.addEventListener('deviceorientation', onOrient);
       clearTimeout(silenceTimer);
-      if (global.isSecureContext === false) {
-        showNote(cfg.httpFallbackLabel || 'DRAG WHEEL TO STEER (TILT NEEDS HTTPS)');
-      } else {
-        silenceTimer = setTimeout(function () { if (!gotData) showNote(cfg.noDataLabel || 'DRAG WHEEL TO STEER'); }, 2500);
-      }
+      silenceTimer = setTimeout(function () { if (!gotData) showNote(cfg.noDataLabel || 'DRAG WHEEL TO STEER'); }, 2500);
     }
     onTap(permBtn, function () {
       requestTiltPermission().then(function (state) {
@@ -1215,7 +1228,7 @@
         else showNote(cfg.deniedLabel || 'DRAG WHEEL TO STEER (TILT DENIED)');
       });
     });
-    if (global.isSecureContext === false) start();
+    if (!isSecureContext()) start();
     else if (tiltNeedsPermission()) permBtn.classList.remove('cpu-none');
     else start();
     render();
@@ -1827,9 +1840,72 @@
     };
   };
 
-  function defineWidget(type, factory) {
+  function isSecureContext() {
+    if (typeof global.isSecureContext === 'boolean') return global.isSecureContext;
+    return !!(global.location && global.location.protocol === 'https:');
+  }
+
+  function normalizeCapabilities(req) {
+    if (!req) return [];
+    var arr = Array.isArray(req) ? req : [req];
+    var out = [];
+    for (var i = 0; i < arr.length; i++) {
+      var cap = typeof arr[i] === 'string' ? arr[i].trim() : '';
+      if (cap && out.indexOf(cap) < 0) out.push(cap);
+    }
+    return out;
+  }
+
+  function widgetRequirements(type, cfg) {
+    var out = has(widgetMeta, type) ? widgetMeta[type].requires.slice() : [];
+    var extra = cfg && cfg.requires ? normalizeCapabilities(cfg.requires) : [];
+    for (var i = 0; i < extra.length; i++) if (out.indexOf(extra[i]) < 0) out.push(extra[i]);
+    return out;
+  }
+
+  function hasValidFallback(type, cfg) {
+    var fb = cfg && typeof cfg.fallback === 'string' ? cfg.fallback.trim() : '';
+    if (!fb) return false;
+    if (has(widgetBuiltInFallbacks, type)) return widgetBuiltInFallbacks[type].indexOf(fb) >= 0;
+    return true;
+  }
+
+  function missingCapabilities(type, cfg) {
+    var reqs = widgetRequirements(type, cfg);
+    if (!reqs.length || hasValidFallback(type, cfg)) return [];
+    var missing = [];
+    for (var i = 0; i < reqs.length; i++) {
+      if (reqs[i] === 'secureContext' && !isSecureContext()) missing.push('secureContext');
+    }
+    return missing;
+  }
+
+  function makeCapabilityErrorWidget(type, missing) {
+    var fallbackHint = type === 'tilt' ? "fallback: 'drag'" : "fallback: 'flick'";
+    var msg = 'CouchPhone: widget "' + type + '" requires ' + missing.join(', ') +
+      ' (HTTPS), which is unavailable on this page. Enable CouchKit.configure({ transport: \'relay\' }) or { transport: \'localTls\' }, or set ' +
+      fallbackHint + ' on the widget.';
+    if (global.console && typeof global.console.error === 'function') console.error(msg);
+
+    var wrap = h('div', 'cpu-cap-error cpu-grow');
+    wrap.setAttribute('role', 'alert');
+    wrap.setAttribute('data-cpu-error', 'missing-capability');
+    wrap.setAttribute('data-cpu-missing', missing.join(','));
+    wrap.appendChild(h('div', 'cpu-cap-badge', 'SECURE CONTEXT REQUIRED'));
+    wrap.appendChild(h('div', 'cpu-cap-title', 'Widget "' + type + '" needs HTTPS'));
+    wrap.appendChild(h('div', 'cpu-cap-detail',
+      'Missing capability: ' + missing.join(', ') + '. This pad page is served over plain HTTP, so browser motion and orientation APIs are blocked.'));
+    wrap.appendChild(h('div', 'cpu-cap-hint',
+      "CouchKit.configure({ transport: 'relay' }) or { transport: 'localTls' }, or set " + fallbackHint));
+    return { el: wrap };
+  }
+
+  function defineWidget(type, factory, meta) {
     if (typeof type !== 'string' || !type || typeof factory !== 'function') throw new TypeError('CouchPhone.defineWidget(type, factory)');
     widgetTypes[type] = factory;
+    var reqs = normalizeCapabilities((meta && meta.requires) || factory.requires);
+    if (reqs.length) widgetMeta[type] = { requires: reqs };
+    else delete widgetMeta[type];
   }
 
   var browserLocked = false;
@@ -1980,7 +2056,8 @@
       // The lobby widget's patches always arrive as couchPatch.lobby, so an unnamed lobby
       // defaults to the 'lobby' target instead of the zone fallback (lobby@center0, ...).
       var id = cfg.id != null ? String(cfg.id) : (type === 'lobby' ? 'lobby' : fallbackId);
-      var inst = widgetTypes[type](cfg, makeCtx(id)) || {};
+      var missing = missingCapabilities(type, cfg);
+      var inst = missing.length ? makeCapabilityErrorWidget(type, missing) : (widgetTypes[type](cfg, makeCtx(id)) || {});
       inst.id = id;
       inst.type = type;
       if (inst.el) {
@@ -2284,6 +2361,8 @@
     connect: connect,
     mount: mount,
     defineWidget: defineWidget,
+    isSecureContext: isSecureContext,
+    widgetRequirements: function (type) { return widgetRequirements(String(type || ''), null); },
     requestTiltPermission: requestTiltPermission,
     GRIP_KEY: GRIP_KEY
   };

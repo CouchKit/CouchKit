@@ -41,6 +41,7 @@ final class CouchKitHarnessCLITests: XCTestCase {
         let shim: String
         let passed: Bool
         let exceptions: [String]
+        let layoutErrors: [String]?
         let probes: [ProbeReport]
     }
 
@@ -915,6 +916,112 @@ final class CouchKitHarnessCLITests: XCTestCase {
         XCTAssertTrue(putReport.passed, "Probe errors: \(putReport.probes.compactMap(\.error))")
         let putProbe = try XCTUnwrap(putReport.probes.first)
         XCTAssertGreaterThan(try XCTUnwrap(putProbe.avgRasterMs), 0)
+    }
+
+    func testSecureOnlyWidgetUnderLanFailsHarnessWithClearMessageAndErrorScreenshot() throws {
+        let dir = try makeTempDir()
+        let gameURL = dir.appendingPathComponent("tilt-lan.ts")
+        let outDir = dir.appendingPathComponent("snaps")
+        let gameSrc = minimalDrawingTS(extraBody: """
+            CouchKit.setPadLayout({
+              title: 'Tilt Racer',
+              orientation: 'landscape',
+              widgets: [
+                { type: 'button', zone: 'left', label: 'BRAKE', color: 'red', bit: 6 },
+                { type: 'tilt', id: 'steer', zone: 'center', maxAngle: 35, recenterButton: true },
+                { type: 'button', zone: 'right', label: 'GAS', color: 'green', bit: 7 },
+              ],
+            });
+            """)
+        try gameSrc.write(to: gameURL, atomically: true, encoding: .utf8)
+
+        let res = try runHarness([
+            "--bundle", gameURL.path,
+            "--out-dir", outDir.path,
+            "--frames", "2",
+            "--measure", "2",
+            "--json",
+        ])
+        XCTAssertEqual(res.status, 10, "Expected exit 10 when secure-only widget is used under lan; stderr: \(res.stderr)")
+        XCTAssertTrue(res.stderr.contains("tilt"), "stderr should name offending widget: \(res.stderr)")
+        XCTAssertTrue(res.stderr.contains("secureContext"), "stderr should name missing capability: \(res.stderr)")
+
+        let report = try JSONDecoder().decode(HarnessReport.self, from: Data(res.stdout.utf8))
+        XCTAssertFalse(report.passed)
+        XCTAssertTrue(report.exceptions.isEmpty)
+        let layoutErrors = try XCTUnwrap(report.layoutErrors)
+        XCTAssertEqual(layoutErrors.count, 1)
+        XCTAssertTrue(layoutErrors[0].contains("tilt"))
+        XCTAssertTrue(layoutErrors[0].contains("secureContext"))
+        XCTAssertTrue(layoutErrors[0].contains("lan"))
+        XCTAssertTrue(layoutErrors[0].contains("CouchKit.configure"))
+
+        let probe = try XCTUnwrap(report.probes.first)
+        XCTAssertFalse(probe.passed)
+        XCTAssertTrue(probe.error?.contains("secureContext") == true)
+        let snapPath = try XCTUnwrap(probe.snapshotPath)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: snapPath), "TV developer error screenshot must be saved")
+        let pngData = try Data(contentsOf: URL(fileURLWithPath: snapPath))
+        XCTAssertTrue(pngData.starts(with: [0x89, 0x50, 0x4E, 0x47]), "Snapshot should be a valid PNG")
+    }
+
+    func testSecureTransportAndExplicitFallbackPassHarnessAndInvalidConfigFails() throws {
+        let dir = try makeTempDir()
+
+        // 1. Opt-in relay transport (default official relay) passes with tilt
+        let relayURL = dir.appendingPathComponent("relay-ok.ts")
+        try minimalDrawingTS(extraBody: """
+            const cfg = CouchKit.configure({ transport: 'relay' });
+            if (!cfg.secureContext || !cfg.relay || !cfg.relay.url.startsWith('https://')) {
+              throw new Error('expected official https relay config');
+            }
+            CouchKit.setPadLayout({
+              center: { type: 'tilt', id: 'steer' },
+            });
+            """).write(to: relayURL, atomically: true, encoding: .utf8)
+        let relayRes = try runHarness(["--bundle", relayURL.path, "--frames", "1", "--measure", "2", "--json"])
+        XCTAssertEqual(relayRes.status, 0, "stderr: \(relayRes.stderr)\nstdout: \(relayRes.stdout)")
+        let relayReport = try JSONDecoder().decode(HarnessReport.self, from: Data(relayRes.stdout.utf8))
+        XCTAssertTrue(relayReport.passed)
+        XCTAssertEqual(relayReport.layoutErrors ?? [], [])
+
+        // 2. Opt-in localTls transport passes with custom secureContext widget
+        let tlsURL = dir.appendingPathComponent("tls-ok.ts")
+        try minimalDrawingTS(extraBody: """
+            const cfg = CouchKit.configure({ transport: 'localTls' });
+            if (cfg.transport !== 'localTls' || !cfg.secureContext || cfg.relay !== null) {
+              throw new Error('expected localTls resolved config');
+            }
+            CouchKit.setPadLayout({
+              center: { type: 'button', label: 'SWING', action: 'swing', requires: ['secureContext'] },
+            });
+            """).write(to: tlsURL, atomically: true, encoding: .utf8)
+        let tlsRes = try runHarness(["--bundle", tlsURL.path, "--frames", "1", "--measure", "2", "--json"])
+        XCTAssertEqual(tlsRes.status, 0, "stderr: \(tlsRes.stderr)\nstdout: \(tlsRes.stdout)")
+
+        // 3. Explicit fallback on LAN passes without requiring a secure transport
+        let fallbackURL = dir.appendingPathComponent("lan-fallback-ok.ts")
+        try minimalDrawingTS(extraBody: """
+            CouchKit.setPadLayout({
+              widgets: [
+                { type: 'tilt', zone: 'center', fallback: 'drag' },
+                { type: 'button', zone: 'right', label: 'SWING', action: 'swing', requires: ['secureContext'], fallback: 'flick' },
+              ],
+            });
+            """).write(to: fallbackURL, atomically: true, encoding: .utf8)
+        let fbRes = try runHarness(["--bundle", fallbackURL.path, "--frames", "1", "--measure", "2", "--json"])
+        XCTAssertEqual(fbRes.status, 0, "stderr: \(fbRes.stderr)\nstdout: \(fbRes.stdout)")
+
+        // 4. Invalid transport config throws at boundary -> exit 1
+        let badCfgURL = dir.appendingPathComponent("bad-config.ts")
+        try minimalDrawingTS(extraBody: """
+            CouchKit.configure({ transport: 'bogus' as any });
+            """).write(to: badCfgURL, atomically: true, encoding: .utf8)
+        let badRes = try runHarness(["--bundle", badCfgURL.path, "--frames", "1", "--measure", "1", "--json"])
+        XCTAssertEqual(badRes.status, 1)
+        let badReport = try JSONDecoder().decode(HarnessReport.self, from: Data(badRes.stdout.utf8))
+        XCTAssertFalse(badReport.passed)
+        XCTAssertTrue(badReport.exceptions.contains { $0.contains("Unknown pad transport") })
     }
 }
 #endif

@@ -95,7 +95,7 @@ A measured frame is one tick plus one `presentMainImage()`. Frame time is wall-c
 | `0` | All probes passed |
 | `1` | A JS exception was thrown (at load or during any probe), or a fatal error such as unreadable probes JSON |
 | `2` | Usage error: missing or invalid flag, bundle not found, shim not found |
-| `10` | A probe failed for a non-budget reason: blank frame, failed `assert`, PNG write error |
+| `10` | A probe failed for a non-budget reason: blank frame, failed `assert`, unmet pad widget capability requirement (e.g. a `secureContext` widget under `'lan'` without an explicit `fallback`), or PNG write error |
 | `11` | The first failing probe exceeded its average budget |
 | `12` | The first failing probe exceeded its max budget |
 

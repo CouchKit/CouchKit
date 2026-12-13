@@ -11,7 +11,7 @@ CouchKit is currently in `0.x` pre-1.0 development. Security fixes are applied t
 
 ## Trust Model & Threat Boundaries
 
-CouchKit is designed for **local living-room play on trusted home Wi-Fi** (1–16 players; 4 phone seats by default). It is **not** designed for untrusted networks, internet-facing deployments, accounts, or payments.
+CouchKit is designed for **local living-room play on trusted home Wi-Fi** (1–16 players; 4 phone seats by default) and is **LAN-only unless you enable the relay transport** (`CouchKit.configure({ transport: 'relay' })`). It is **not** designed for untrusted networks, internet-facing deployments, accounts, or payments.
 
 ### LAN Pad Server (`CouchPadServer`, TCP port `:7742`)
 

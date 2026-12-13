@@ -46,6 +46,7 @@ private struct HarnessReport: Encodable {
     let shim: String
     let passed: Bool
     let exceptions: [String]
+    let layoutErrors: [String]
     let probes: [ProbeReport]
 }
 
@@ -147,7 +148,22 @@ private final class HarnessHost {
     var targetFramesPerSecond: Int = 60
     var stepIntervalMs: Double { 1000.0 / Double(targetFramesPerSecond) }
     var exceptions: [String] = []
+    var transport: CouchPadTransport = .lan
+    var activeLayoutIssues: [CouchPadLayoutIssue] = []
+    var inlineLayoutIssues: [CouchPadLayoutIssue] = []
     var storage: [String: String] = [:]
+
+    var layoutErrors: [String] {
+        var seen: Set<String> = []
+        var out: [String] = []
+        for issue in activeLayoutIssues + inlineLayoutIssues {
+            let line = "\(issue.message) \(issue.fixHint)"
+            if seen.insert(line).inserted {
+                out.append(line)
+            }
+        }
+        return out
+    }
     static let maxPads = CouchPadConfig.defaultMaxSeats
     var padButtons: [[Double]] = Array(repeating: Array(repeating: 0.0, count: 17), count: maxPads)
     var padAxes: [[Double]] = Array(repeating: Array(repeating: 0.0, count: 4), count: maxPads)
@@ -398,6 +414,26 @@ private final class HarnessHost {
         CouchJSBridge.installPadURL(into: ctx) { configuredPadURL }
         ctx.setObject(noop1S, forKeyedSubscript: "__CK_PAD_SET_HTML" as NSString)
         ctx.setObject(noop1S, forKeyedSubscript: "__CK_PAD_SET_LAYOUT" as NSString)
+        CouchJSBridge.installTransportConfig(
+            into: ctx,
+            get: { [weak self] in self?.transport ?? .lan },
+            set: { [weak self] transport in self?.transport = transport }
+        )
+        CouchJSBridge.installLayoutValidator(
+            into: ctx,
+            transport: { [weak self] in self?.transport ?? .lan },
+            onIssues: { [weak self] source, issues in
+                guard let self = self else { return }
+                if source == "inline" {
+                    self.inlineLayoutIssues = issues
+                } else {
+                    self.activeLayoutIssues = issues
+                }
+                for issue in issues {
+                    fputs("[couchkit-harness LAYOUT ERROR] \(issue.message) \(issue.fixHint)\n", stderr)
+                }
+            }
+        )
         ctx.setObject(noopPadSend, forKeyedSubscript: "__CK_PAD_SEND" as NSString)
         ctx.setObject(padSendToFn, forKeyedSubscript: "__CK_PAD_SEND_TO" as NSString)
         ctx.setObject(padOccupantFn, forKeyedSubscript: "__CK_PAD_OCCUPANT" as NSString)
@@ -619,6 +655,10 @@ private final class HarnessHost {
 
         if !allowBlank && !nonBlank {
             errs.append("Rendered frame appears blank")
+        }
+        let currentLayoutErrors = self.layoutErrors
+        if !currentLayoutErrors.isEmpty {
+            errs.append(contentsOf: currentLayoutErrors)
         }
         if let expr = assertExpr, !expr.isEmpty {
             let ok = ctx.evaluateScript(expr)?.toBool() ?? false
@@ -885,12 +925,13 @@ do {
         host.reports.append(rep)
     }
 
-    let allPassed = host.exceptions.isEmpty && host.reports.allSatisfy(\.passed)
+    let allPassed = host.exceptions.isEmpty && host.layoutErrors.isEmpty && host.reports.allSatisfy(\.passed)
     let summary = HarnessReport(
         bundle: bundleURL.path,
         shim: shimURL.path,
         passed: allPassed,
         exceptions: host.exceptions,
+        layoutErrors: host.layoutErrors,
         probes: host.reports
     )
 
@@ -912,6 +953,7 @@ do {
         if let bMax = failed.budgetMaxMs, failed.maxMs > bMax { exit(12) }
         exit(10)
     }
+    if !host.layoutErrors.isEmpty { exit(10) }
 } catch {
     if emitJSON {
         printJSON(HarnessReport(
@@ -919,6 +961,7 @@ do {
             shim: shimURL.path,
             passed: false,
             exceptions: [error.localizedDescription],
+            layoutErrors: [],
             probes: []
         ))
     } else {

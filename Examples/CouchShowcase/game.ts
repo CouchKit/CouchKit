@@ -1567,7 +1567,7 @@ const PRESETS: readonly PadPreset[] = [
     orientation: 'landscape',
     widgets: [
       { type: 'button', zone: 'left', id: 'brake', label: 'BRAKE', color: 'red', bit: 6 },
-      { type: 'tilt', zone: 'center', maxAngle: 35, deadzone: 4, recenterButton: true },
+      { type: 'tilt', zone: 'center', maxAngle: 35, deadzone: 4, recenterButton: true, fallback: 'drag' },
       { type: 'button', zone: 'right', id: 'gas', label: 'GAS', color: 'green', bit: 7 },
     ],
   },

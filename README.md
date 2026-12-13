@@ -1,6 +1,6 @@
 # <img src="docs/public/logo.svg" width="36" height="36" align="absmiddle" alt="" /> CouchKit
 
-Build multiplayer Apple TV games in TypeScript or JavaScript with zero third-party dependencies in the core runtime. Write one game for the big screen — friends scan an on-screen QR code and play from their phone browser over local Wi-Fi with no app install.
+Build multiplayer Apple TV games in TypeScript or JavaScript with zero third-party dependencies in the core runtime. Write one game for the big screen — friends scan an on-screen QR code and play from their phone browser over local Wi-Fi with no app install (LAN-only unless you enable the [relay transport](docs/guide/secure-transports.md) for motion sensors).
 
 **[Play 5 demos in your browser →](https://couchkit.github.io/showcase/)** · **[Documentation](https://couchkit.github.io/)** · **[Quickstart](docs/guide/quickstart.md)**
 
@@ -100,6 +100,7 @@ Browse the full VitePress site at **[couchkit.github.io](https://couchkit.github
 | [Live Reload & Dev Loop](docs/guide/live-reload.md) | `couchkit-preview --watch`: what survives a reload, crash-safe rollback, phone playtesting |
 | [Apple TV Setup & Troubleshooting](docs/guide/apple-tv-setup.md) | Wireless Xcode pairing, signing/provisioning, CLI installs, Wi-Fi & firewall fixes |
 | [Gamepads & Phone Controllers](docs/guide/controllers.md) | Bluetooth gamepads, Siri Remote, `CouchKit.setPadLayout`, `setPadHTML`, phases, `createLobby`, profiles |
+| [Secure Transports](docs/guide/secure-transports.md) | Opt-in `relay` and `localTls` transports via `CouchKit.configure()`, widget capability checks, loud failures, explicit fallbacks |
 | [Audio & Foley](docs/guide/audio-and-foley.md) | `CouchAudioEngine`, foley presets, ducking, built-in jazz loop, route recovery |
 | [Rendering & Performance](docs/guide/rendering-and-perf.md) | `CouchCanvasEngine`, Canvas2D subset, typography, sprite caching, `IOSurface`, `CouchKit.perf()` |
 | [Saves, Profiles & Game Center](docs/guide/saves-and-game-center.md) | `localStorage` + iCloud sync, phone profiles, leaderboards & achievements |

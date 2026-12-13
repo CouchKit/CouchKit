@@ -9,7 +9,7 @@ CouchKit is an MIT-licensed Swift package that runs single-file erasable TypeScr
 | **Players** | 1–16 players; 4 phone seats by default (phones, iPads, Siri Remote, DualSense/Xbox/MFi), expandable up to 16 seats for party and card games | More than 16 seats (`maxSeats` is clamped to `1...16`), or more than ~4 simultaneous Bluetooth gamepads on Apple TV hardware |
 | **Visuals** | 2D card, board, party, trivia, puzzle, and stylized arcade games | Heavy 3D scenes in core CouchKit (experimental opt-in [CouchKit3D](/guide/3d) adds WebGL 1/2 via a clone-based binary dependency) or full-screen CPU particle shaders |
 | **Rendering** | 1280×720 Canvas2D with cached offscreen sprites (~4–10 ms/frame), CSS `ctx.filter`, SVG `Path2D`, CoreText fonts, and `DOMMatrix` | Many uncached `ctx.filter` or `shadowBlur` draws every frame at 60 fps (cache filtered sprites, or set `preferredFramesPerSecond: 30`) |
-| **Networking** | Zero-install local Wi-Fi phone controllers (`HTTP` + `WebSocket` on LAN) | Internet multiplayer, cloud matchmaking, or untrusted public networks (see [Security & App Store Review](/guide/security-and-fit)) |
+| **Networking** | Zero-install local Wi-Fi phone controllers (`HTTP` + `WebSocket` on LAN; LAN-only unless you enable the [relay transport](/guide/secure-transports) for motion sensors) | Internet multiplayer, cloud matchmaking, or untrusted public networks (see [Security & App Store Review](/guide/security-and-fit)) |
 | **Game code** | Zero-build single-file erasable TypeScript (`game.ts`, stripped natively by `CouchTypeScriptStripper.swift`) or plain `game.js` with `// @ts-check` against bundled `couchkit.d.ts` — plus optional `esbuild` bundling for multi-file projects | Multi-gigabyte asset packs or native C++/Unity plugins |
 
 ::: tip Scaling from 4 to 16 players
@@ -27,7 +27,7 @@ Apple TV has no system `WKWebView`, so CouchKit splits the two screens cleanly:
 | `navigator.getGamepads()` merging Wi-Fi phones, Siri Remote, DualSense, Xbox, and MFi pads | `setTimeout` / `setInterval` (drive game timing from `requestAnimationFrame(nowMs)`) |
 | `CouchKit.*` — QR drawing, JSON phone layouts, live phone patches, procedural audio/foley, lobby, haptics, Game Center | Browser `AudioContext` (use `CouchKit.playFoley`, `playTone`, `playNoise`, `playSound`, `playMusic`) |
 
-Connected **phones and iPads** load `http://<tv-ip>:7742/pad` in real Safari or Chrome, so custom phone controller UIs (`setPadHTML` or `CouchPhone.defineWidget`) have full HTML, CSS, and Web Audio support — plus `navigator.vibrate` on Android, iPhone Taptic Engine ticks (`<input type="checkbox" switch>` in Safari 17.4+ / iOS 18+) on local taps with an automatic Web Audio + accent-ring fallback for async TV pulses, and Screen Wake Lock / gyro tilt when served over HTTPS.
+Connected **phones and iPads** load `http://<tv-ip>:7742/pad` in real Safari or Chrome by default (LAN-only unless you enable the [relay transport](/guide/secure-transports)), so custom phone controller UIs (`setPadHTML` or `CouchPhone.defineWidget`) have full HTML, CSS, and Web Audio support — plus `navigator.vibrate` on Android, iPhone Taptic Engine ticks (`<input type="checkbox" switch>` in Safari 17.4+ / iOS 18+) on local taps with an automatic Web Audio + accent-ring fallback for async TV pulses, and Screen Wake Lock or motion/tilt sensors when you opt into a secure transport (`relay` or `localTls`).
 
 ## Next steps
 

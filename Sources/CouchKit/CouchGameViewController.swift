@@ -409,6 +409,7 @@ public final class CouchGameViewController: GCEventViewController {
         )
         CouchJSBridge.installPadSend(into: jsCtx, server: remoteServer)
         CouchJSBridge.routePadEvents(from: remoteServer) { [weak self] in self?.jsCtx }
+        CouchJSBridge.routeTransportState(from: remoteServer) { [weak self] in self?.jsCtx }
 
         let shimUrl = Bundle.main.url(forResource: config.shimResource, withExtension: "js")
             ?? Bundle.module.url(forResource: "couchkit-shim", withExtension: "js")

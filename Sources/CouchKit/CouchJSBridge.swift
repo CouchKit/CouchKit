@@ -133,6 +133,22 @@ public enum CouchJSBridge {
         }
     }
 
+    /// Routes `server`'s asynchronous secure-transport state changes (such as relay `welcome` readiness or
+    /// terminal `protocol_mismatch` / `auth_failed` errors) to `__CK_NOTIFY_TRANSPORT_STATE` in `target`.
+    public static func routeTransportState(from server: CouchPadServer, to target: @escaping () -> JSContext?) {
+        server.onTransportStateChange = { [weak server] in
+            guard let server,
+                  let notify = target()?.objectForKeyedSubscript("__CK_NOTIFY_TRANSPORT_STATE"),
+                  !notify.isUndefined else {
+                return
+            }
+            let terminalError: Any = server.hasTerminalTransportError
+                ? (server.lastTransportError ?? "Relay transport handshake failed.")
+                : NSNull()
+            notify.call(withArguments: [terminalError])
+        }
+    }
+
     /// The `padconnect` / `paddisconnect` / `padreplaced` / `padmessage` shim events for one server event.
     /// `padreplaced` precedes `padconnect` when a different phone than the seat's last occupant sits down.
     static func shimEvents(for event: CouchPadEvent) -> [(name: String, payload: [String: Any])] {

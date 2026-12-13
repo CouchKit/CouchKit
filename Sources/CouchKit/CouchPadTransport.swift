@@ -134,6 +134,50 @@ public struct CouchPadRelayConfig: Equatable, Hashable, Sendable {
         let asciiWS = CharacterSet(charactersIn: " \t\r\n")
         return s.trimmingCharacters(in: asciiWS)
     }
+
+    var isInsecureLoopback: Bool {
+        url.scheme?.lowercased() == "http"
+    }
+
+    /// Internal test/dev-only constructor allowing `http://127.0.0.1`, `http://localhost`, or `http://[::1]`
+    /// (in addition to normal `https://` URLs) for in-process loopback tests and local `wrangler dev`,
+    /// while public `CouchPadRelayConfig` initializers strictly enforce `https://`.
+    static func insecureLoopbackForTesting(url: URL) throws -> CouchPadRelayConfig {
+        let raw = url.absoluteString
+        if raw.lowercased().hasPrefix("https://") {
+            return try CouchPadRelayConfig(url: url)
+        }
+        guard raw.lowercased().hasPrefix("http://"),
+              let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let scheme = components.scheme?.lowercased(), scheme == "http",
+              let host = components.host?.lowercased(),
+              host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "[::1]",
+              components.user == nil,
+              components.password == nil,
+              components.query == nil,
+              components.fragment == nil,
+              !raw.contains("?"),
+              !raw.contains("#") else {
+            throw CouchPadTransportError.invalidRelayURL(raw)
+        }
+        let afterScheme = raw.dropFirst("http://".count)
+        let authority = String(afterScheme.prefix { $0 != "/" })
+        guard Self.isValidAuthority(authority) else {
+            throw CouchPadTransportError.invalidRelayURL(raw)
+        }
+        if let port = components.port, !(1...65535).contains(port) {
+            throw CouchPadTransportError.invalidRelayURL(raw)
+        }
+        return CouchPadRelayConfig(validatedURL: url)
+    }
+
+    static func insecureLoopbackForTesting(urlString: String) throws -> CouchPadRelayConfig {
+        let trimmed = Self.trimASCIIWhitespace(urlString)
+        guard !trimmed.isEmpty, let parsed = URL(string: trimmed) else {
+            throw CouchPadTransportError.invalidRelayURL(urlString)
+        }
+        return try insecureLoopbackForTesting(url: parsed)
+    }
 }
 
 /// Pad controller transport mode. Defaults to `.lan` so CouchKit stays LAN-only unless a game opts in.

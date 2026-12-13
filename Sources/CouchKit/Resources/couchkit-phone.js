@@ -352,6 +352,11 @@
   // ---- Connection ----
 
   function socketURL() {
+    var override = global.__CK_SOCKET_URL;
+    if (typeof override === 'string') {
+      override = override.trim();
+      if (override) return override;
+    }
     return (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws';
   }
 

@@ -2160,6 +2160,7 @@
   let inlineBroadcastLayoutJSON = null;
   let inlineLayoutsBySlot = Object.create(null); // slot -> jsonString
   let layoutIssuesBySource = Object.create(null); // source -> issue[]
+  let activeTransportBackendError = null;
   let activeDevErrors = [];
   let devErrorCanvas = null;
 
@@ -2320,6 +2321,15 @@
   function rebuildDevErrors() {
     const merged = [];
     const seen = Object.create(null);
+    if (typeof activeTransportBackendError === 'string' && activeTransportBackendError.length > 0) {
+      seen[activeTransportBackendError] = true;
+      merged.push({
+        isTransportBackendError: true,
+        transport: currentTransportConfig().transport || 'relay',
+        message: activeTransportBackendError,
+        fixHint: 'Update your @couchkit/relay deployment or verify relay.url in CouchKit.configure(...).',
+      });
+    }
     const keys = Object.keys(layoutIssuesBySource).sort();
     for (let k = 0; k < keys.length; k++) {
       const list = layoutIssuesBySource[keys[k]];
@@ -2334,6 +2344,20 @@
     }
     activeDevErrors = merged;
     syncDeveloperErrorOverlay();
+  }
+
+  function revalidateAllLayouts() {
+    if (lastPadLayoutJSON !== null) {
+      validatePadLayout(lastPadLayoutJSON, 'layout');
+    }
+    if (inlineBroadcastLayoutJSON !== null) {
+      validatePadLayout(inlineBroadcastLayoutJSON, 'inline:broadcast');
+    }
+    const inlineSlots = Object.keys(inlineLayoutsBySlot);
+    for (let i = 0; i < inlineSlots.length; i++) {
+      const s = inlineSlots[i];
+      validatePadLayout(inlineLayoutsBySlot[s], 'inline:slot:' + s);
+    }
   }
 
   function validatePadLayout(jsonStr, source) {
@@ -2377,6 +2401,26 @@
     validatePadLayout(json, 'layout');
   };
 
+  // Called by native hosts when an async secure transport backend (e.g. CouchPadRelayBackend) becomes
+  // ready, disconnects, or stops with a terminal handshake error (such as protocol_mismatch).
+  global.__CK_NOTIFY_TRANSPORT_STATE = function (terminalError) {
+    currentTransportConfig();
+    const nextErr = (typeof terminalError === 'string' && terminalError.length > 0) ? terminalError : null;
+    const errChanged = nextErr !== activeTransportBackendError;
+    activeTransportBackendError = nextErr;
+    if (nextErr && errChanged) {
+      const errLine = '[CouchKit] Relay transport error: ' + nextErr;
+      if (global.console && typeof global.console.error === 'function') {
+        global.console.error(errLine);
+      }
+      if (typeof global.__CK_LOG === 'function' && (!global.console || !global.console.__ckShimmed)) {
+        __log('ERROR: ' + errLine);
+      }
+    }
+    revalidateAllLayouts();
+    rebuildDevErrors();
+  };
+
   function drawRoundedCard(ctx, x, y, w, h, r) {
     const rr = Math.min(r, w / 2, h / 2);
     ctx.beginPath();
@@ -2410,6 +2454,7 @@
     const H = height || mainCanvas.height || 720;
     const scale = Math.min(W / 1280, H / 720);
     const first = issues[0];
+    const isBackendFailure = !!(first && first.isTransportBackendError);
     const transportName = (first && first.transport) || currentTransportConfig().transport || 'lan';
     const transportWantsSecure = transportName === 'relay' || transportName === 'localTls';
     const firstType = (first && first.widgetType) || 'tilt';
@@ -2474,7 +2519,9 @@
     ctx.fillText('COUCHKIT DEVELOPER ERROR', padX + 124, cardY + 47);
 
     // Transport pill on the right
-    const transportPill = transportWantsSecure
+    const transportPill = isBackendFailure
+      ? 'TRANSPORT: ' + String(transportName).toUpperCase() + ' (ERROR)'
+      : transportWantsSecure
       ? 'TRANSPORT: ' + String(transportName).toUpperCase() + ' (NO BACKEND)'
       : 'TRANSPORT: ' + String(transportName).toUpperCase() + ' (HTTP)';
     drawRoundedCard(ctx, cardX + cardW - 44 - 264, cardY + 32, 264, 30, 8);
@@ -2493,14 +2540,22 @@
     ctx.textBaseline = 'top';
     ctx.fillStyle = '#f8fafc';
     ctx.font = '800 34px system-ui, sans-serif';
-    ctx.fillText(transportWantsSecure ? 'Secure transport backend not active' : 'Secure pad transport required', padX, cardY + 78);
+    ctx.fillText(
+      isBackendFailure
+        ? 'Relay transport handshake failed'
+        : (transportWantsSecure ? 'Secure transport backend not active' : 'Secure pad transport required'),
+      padX,
+      cardY + 78
+    );
 
     ctx.fillStyle = 'rgba(242, 244, 248, 0.78)';
     ctx.font = '500 18px system-ui, sans-serif';
     ctx.fillText(
-      transportWantsSecure
-        ? 'Transport "' + transportName + '" is configured, but no active HTTPS/WSS backend is attached to CouchPadServer on this host.'
-        : 'This pad layout uses widgets that require a browser Secure Context (HTTPS), unavailable under transport "' + transportName + '".',
+      isBackendFailure
+        ? clipText(ctx, first.message, innerW)
+        : (transportWantsSecure
+            ? 'Transport "' + transportName + '" is configured, but no active HTTPS/WSS backend is attached to CouchPadServer on this host.'
+            : 'This pad layout uses widgets that require a browser Secure Context (HTTPS), unavailable under transport "' + transportName + '".'),
       padX,
       cardY + 124
     );
@@ -2516,7 +2571,7 @@
 
     ctx.fillStyle = '#ff7a86';
     ctx.font = '800 12px system-ui, sans-serif';
-    ctx.fillText('UNMET WIDGET REQUIREMENTS', padX + 20, listY + 14);
+    ctx.fillText(isBackendFailure ? 'RELAY TRANSPORT DIAGNOSTICS' : 'UNMET WIDGET REQUIREMENTS', padX + 20, listY + 14);
 
     for (let i = 0; i < shown; i++) {
       const it = issues[i];
@@ -2528,7 +2583,9 @@
       ctx.fillStyle = '#f8fafc';
       ctx.font = '600 15px ui-monospace, monospace';
       const idPart = it.widgetId ? ' (#' + it.widgetId + ')' : '';
-      const line = (it.widgetType || 'widget') + idPart + ' at ' + (it.location || 'layout') + ' — requires ' + (it.missingCapability || 'secureContext');
+      const line = it.isTransportBackendError
+        ? String(it.message || '')
+        : (it.widgetType || 'widget') + idPart + ' at ' + (it.location || 'layout') + ' — requires ' + (it.missingCapability || 'secureContext');
       ctx.fillText(clipText(ctx, line, innerW - 56), padX + 40, rowY);
     }
     if (extraCount > 0) {
@@ -2550,19 +2607,35 @@
     ctx.font = '800 12px system-ui, sans-serif';
     ctx.fillText('HOW TO FIX (CHOOSE ONE)', padX + 20, fixY + 14);
 
-    ctx.fillStyle = 'rgba(242, 244, 248, 0.78)';
-    ctx.font = '600 15px system-ui, sans-serif';
-    ctx.fillText('1. Opt into a secure transport in your game script:', padX + 20, fixY + 38);
-    ctx.fillStyle = '#9be8ff';
-    ctx.font = '600 15px ui-monospace, monospace';
-    ctx.fillText("CouchKit.configure({ transport: 'relay' });   // or { transport: 'localTls' }", padX + 42, fixY + 62);
+    if (isBackendFailure) {
+      ctx.fillStyle = 'rgba(242, 244, 248, 0.78)';
+      ctx.font = '600 15px system-ui, sans-serif';
+      ctx.fillText('1. Update and redeploy your @couchkit/relay Worker + Durable Object:', padX + 20, fixY + 38);
+      ctx.fillStyle = '#9be8ff';
+      ctx.font = '600 15px ui-monospace, monospace';
+      ctx.fillText('npm update @couchkit/relay && npx wrangler deploy', padX + 42, fixY + 62);
 
-    ctx.fillStyle = 'rgba(242, 244, 248, 0.78)';
-    ctx.font = '600 15px system-ui, sans-serif';
-    ctx.fillText('2. Or opt into an explicit non-secure fallback on the widget:', padX + 20, fixY + 96);
-    ctx.fillStyle = '#8ef0b2';
-    ctx.font = '600 15px ui-monospace, monospace';
-    ctx.fillText("{ type: '" + firstType + "', fallback: '" + fallbackVal + "' }", padX + 42, fixY + 120);
+      ctx.fillStyle = 'rgba(242, 244, 248, 0.78)';
+      ctx.font = '600 15px system-ui, sans-serif';
+      ctx.fillText('2. Or switch to the official relay / LAN transport:', padX + 20, fixY + 96);
+      ctx.fillStyle = '#8ef0b2';
+      ctx.font = '600 15px ui-monospace, monospace';
+      ctx.fillText("CouchKit.configure({ transport: 'relay' });   // or { transport: 'lan' }", padX + 42, fixY + 120);
+    } else {
+      ctx.fillStyle = 'rgba(242, 244, 248, 0.78)';
+      ctx.font = '600 15px system-ui, sans-serif';
+      ctx.fillText('1. Opt into a secure transport in your game script:', padX + 20, fixY + 38);
+      ctx.fillStyle = '#9be8ff';
+      ctx.font = '600 15px ui-monospace, monospace';
+      ctx.fillText("CouchKit.configure({ transport: 'relay' });   // or { transport: 'localTls' }", padX + 42, fixY + 62);
+
+      ctx.fillStyle = 'rgba(242, 244, 248, 0.78)';
+      ctx.font = '600 15px system-ui, sans-serif';
+      ctx.fillText('2. Or opt into an explicit non-secure fallback on the widget:', padX + 20, fixY + 96);
+      ctx.fillStyle = '#8ef0b2';
+      ctx.font = '600 15px ui-monospace, monospace';
+      ctx.fillText("{ type: '" + firstType + "', fallback: '" + fallbackVal + "' }", padX + 42, fixY + 120);
+    }
 
     // Footer
     ctx.fillStyle = 'rgba(242, 244, 248, 0.56)';
@@ -2588,17 +2661,9 @@
       } else {
         activeTransportConfig = parseTransportConfigJS(cfg);
       }
-      if (lastPadLayoutJSON !== null) {
-        validatePadLayout(lastPadLayoutJSON, 'layout');
-      }
-      if (inlineBroadcastLayoutJSON !== null) {
-        validatePadLayout(inlineBroadcastLayoutJSON, 'inline:broadcast');
-      }
-      const inlineSlots = Object.keys(inlineLayoutsBySlot);
-      for (let i = 0; i < inlineSlots.length; i++) {
-        const s = inlineSlots[i];
-        validatePadLayout(inlineLayoutsBySlot[s], 'inline:slot:' + s);
-      }
+      activeTransportBackendError = null;
+      revalidateAllLayouts();
+      rebuildDevErrors();
       return activeTransportConfig;
     },
     config() {

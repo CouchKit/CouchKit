@@ -144,9 +144,34 @@ public enum CouchPadEvent: Equatable, Sendable {
     case message(slot: Int, occupant: Int, raw: String)
 }
 
+struct CouchPadRelayAssetResponse: Equatable, Sendable {
+    let status: Int
+    let contentType: String
+    let body: String
+}
+
 public final class CouchPadServer: @unchecked Sendable {
     private struct CallbackBox<T>: @unchecked Sendable {
         let value: T
+    }
+
+    enum CouchPadPeerKey: Hashable, Sendable {
+        case lan(ObjectIdentifier)
+        case relay(backendId: ObjectIdentifier, generation: UInt64, sessionId: String)
+    }
+
+    enum CouchPadPeerChannel {
+        case lan(NWConnection)
+        case relay(backend: CouchPadRelayBackend, generation: UInt64, sessionId: String)
+
+        var key: CouchPadPeerKey {
+            switch self {
+            case let .lan(conn):
+                return .lan(ObjectIdentifier(conn))
+            case let .relay(backend, generation, sessionId):
+                return .relay(backendId: ObjectIdentifier(backend), generation: generation, sessionId: sessionId)
+            }
+        }
     }
 
     struct WSConnectionBuffer {
@@ -165,7 +190,16 @@ public final class CouchPadServer: @unchecked Sendable {
     public let config: CouchPadConfig
     public let maxSeats: Int
     private var _transport: CouchPadTransport
-    private var _transportBackend: CouchPadTransportBackend?
+    private var _customTransportBackend: CouchPadTransportBackend?
+    private var _managedRelayBackend: CouchPadRelayBackend?
+    private var _onTransportStateChange: CallbackBox<@Sendable () -> Void>?
+    var relayReconnectDelaysForTesting: (initial: TimeInterval, max: TimeInterval)?
+    var relayURLSessionForTesting: URLSession?
+
+    private var activeTransportBackendLocked: CouchPadTransportBackend? {
+        _customTransportBackend ?? _managedRelayBackend
+    }
+
     /// Active pad transport mode. Defaults to `config.transport` (`.lan`) and may be updated via `setTransport(_:)`
     /// or `CouchKit.configure(...)`.
     public var transport: CouchPadTransport {
@@ -173,10 +207,43 @@ public final class CouchPadServer: @unchecked Sendable {
         defer { lock.unlock() }
         return _transport
     }
+    /// Active relay transport backend (either managed automatically for `.relay(...)` or explicitly injected), if any.
+    public var relayBackend: CouchPadRelayBackend? {
+        lock.lock()
+        defer { lock.unlock() }
+        return activeTransportBackendLocked as? CouchPadRelayBackend
+    }
+    /// Most recent transport error reported by the active relay backend (such as a terminal `protocol_mismatch`), if any.
+    public var lastTransportError: String? {
+        lock.lock()
+        let rb = activeTransportBackendLocked as? CouchPadRelayBackend
+        lock.unlock()
+        return rb?.lastError
+    }
+    /// True when the active relay backend stopped due to a terminal handshake error (`protocol_mismatch` or `auth_failed`).
+    public var hasTerminalTransportError: Bool {
+        lock.lock()
+        let rb = activeTransportBackendLocked as? CouchPadRelayBackend
+        lock.unlock()
+        return rb?.isTerminalError ?? false
+    }
+    /// Invoked on the main queue whenever the active secure transport backend connects, drops, or reports a terminal error.
+    public var onTransportStateChange: (@Sendable () -> Void)? {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return _onTransportStateChange?.value
+        }
+        set {
+            lock.lock()
+            _onTransportStateChange = newValue.map(CallbackBox.init)
+            lock.unlock()
+        }
+    }
     /// True when an attached `CouchPadTransportBackend` is actively providing a browser Secure Context.
     public var hasActiveSecureBackend: Bool {
         lock.lock()
-        let backend = _transportBackend
+        let backend = activeTransportBackendLocked
         lock.unlock()
         return backend?.providesSecureContext ?? false
     }
@@ -186,7 +253,7 @@ public final class CouchPadServer: @unchecked Sendable {
     public var providesActiveSecureContext: Bool {
         lock.lock()
         let t = _transport
-        let backend = _transportBackend
+        let backend = activeTransportBackendLocked
         lock.unlock()
         guard t.providesSecureContext else { return false }
         return backend?.providesSecureContext ?? false
@@ -226,7 +293,7 @@ public final class CouchPadServer: @unchecked Sendable {
     private let queue: DispatchQueue
     private let lock = NSLock()
     private var slots: [CouchPadState]
-    private var slotConns: [NWConnection?]
+    private var slotPeers: [CouchPadPeerChannel?]
     /// Token of each seat's holder: the connected phone, or the phone the empty seat is reserved for.
     private var slotTokens: [String]
     /// Occupant id of each seat's current or most recent holder (`0` = never held).
@@ -234,9 +301,9 @@ public final class CouchPadServer: @unchecked Sendable {
     private var nextOccupant = 0
     /// Seat each token holds; `lastSeen` is when its phone was seated or dropped.
     private var tokenToSlot: [String: (slot: Int, lastSeen: CFAbsoluteTime)] = [:]
-    private var connToSlot: [ObjectIdentifier: Int] = [:]
-    /// Unseated TCP/WS connections awaiting HTTP completion or `hi`; bounded and evicted after `pendingTimeoutSeconds`.
-    private var pendingConns: [ObjectIdentifier: (conn: NWConnection, openedAt: CFAbsoluteTime, receivedData: Bool)] = [:]
+    private var peerToSlot: [CouchPadPeerKey: Int] = [:]
+    /// Unseated LAN TCP/WS sockets or relay sessions awaiting HTTP completion or `hi`; bounded and evicted after `pendingTimeoutSeconds`.
+    private var pendingPeers: [CouchPadPeerKey: (peer: CouchPadPeerChannel, openedAt: CFAbsoluteTime, receivedData: Bool)] = [:]
     private var pendingSweepTimer: DispatchSourceTimer?
     private var maxPendingConnections: Int
     private var pendingTimeoutSeconds: CFAbsoluteTime = CouchPadServer.defaultPendingTimeoutSeconds
@@ -276,7 +343,7 @@ public final class CouchPadServer: @unchecked Sendable {
         self.maxSeats = seats
         self._transport = config.transport
         self.slots = Array(repeating: CouchPadState(), count: seats)
-        self.slotConns = Array(repeating: nil, count: seats)
+        self.slotPeers = Array(repeating: nil, count: seats)
         self.slotTokens = Array(repeating: "", count: seats)
         self.slotOccupants = Array(repeating: 0, count: seats)
         self.maxPendingConnections = max(Self.defaultMaxPendingConnections, seats * 4)
@@ -287,8 +354,13 @@ public final class CouchPadServer: @unchecked Sendable {
     deinit {
         pendingSweepTimer?.cancel()
         httpListener?.cancel()
-        for c in slotConns { c?.cancel() }
-        for entry in pendingConns.values { entry.conn.cancel() }
+        _managedRelayBackend?.stop()
+        for p in slotPeers {
+            if case let .lan(c) = p { c.cancel() }
+        }
+        for entry in pendingPeers.values {
+            if case let .lan(c) = entry.peer { c.cancel() }
+        }
     }
 
     func setPendingLimitsForTesting(maxCount: Int, timeout: CFAbsoluteTime) {
@@ -301,7 +373,7 @@ public final class CouchPadServer: @unchecked Sendable {
     var pendingConnectionCountForTesting: Int {
         lock.lock()
         defer { lock.unlock() }
-        return pendingConns.count
+        return pendingPeers.count
     }
 
     var wsBufferCountForTesting: Int {
@@ -323,16 +395,132 @@ public final class CouchPadServer: @unchecked Sendable {
     }
 
     public func setTransport(_ transport: CouchPadTransport) {
+        var relayToStop: CouchPadRelayBackend?
+        var customRelayToStop: CouchPadRelayBackend?
+        var relayToStart: CouchPadRelayBackend?
+        var peersToClose: [CouchPadPeerChannel] = []
+        var didChange = false
+
         lock.lock()
+        let oldTransport = _transport
         _transport = transport
+        if oldTransport != transport {
+            didChange = true
+        }
+        let result = reconcileManagedRelayLocked(now: CFAbsoluteTimeGetCurrent())
+        relayToStop = result.toStop
+        relayToStart = result.toStart
+        peersToClose = result.peersToClose
+        if result.didChange {
+            didChange = true
+        }
+        if !transport.providesSecureContext, let customRelay = _customTransportBackend as? CouchPadRelayBackend {
+            customRelayToStop = customRelay
+        }
         lock.unlock()
+
+        relayToStop?.stop()
+        customRelayToStop?.stop()
+        for peer in peersToClose {
+            closePeer(peer, notifyRelay: false)
+        }
+        relayToStart?.start()
+        if didChange {
+            notifyTransportBackendStateChanged()
+        }
     }
 
-    /// Attaches or clears the live secure-transport backend (used by `.relay` / `.localTls` modes).
+    /// Attaches or clears an explicit secure-transport backend override (used by tests or custom `.localTls` / `.relay` hosts).
     public func setTransportBackend(_ backend: CouchPadTransportBackend?) {
+        if let rb = backend as? CouchPadRelayBackend {
+            rb.attachServer(self)
+        }
+        var relayToStop: CouchPadRelayBackend?
+        var relayToStart: CouchPadRelayBackend?
+        var peersToClose: [CouchPadPeerChannel] = []
+
         lock.lock()
-        _transportBackend = backend
+        _customTransportBackend = backend
+        let result = reconcileManagedRelayLocked(now: CFAbsoluteTimeGetCurrent())
+        relayToStop = result.toStop
+        relayToStart = result.toStart
+        peersToClose = result.peersToClose
         lock.unlock()
+
+        relayToStop?.stop()
+        for peer in peersToClose {
+            closePeer(peer, notifyRelay: false)
+        }
+        relayToStart?.start()
+        notifyTransportBackendStateChanged()
+    }
+
+    func notifyTransportBackendStateChanged() {
+        lock.lock()
+        let box = _onTransportStateChange
+        lock.unlock()
+        guard let box else { return }
+        DispatchQueue.main.async {
+            box.value()
+        }
+    }
+
+    private func makeManagedRelayBackendLocked(config relayConfig: CouchPadRelayConfig) -> CouchPadRelayBackend {
+        let delays = relayReconnectDelaysForTesting ?? (initial: 0.5, max: 15.0)
+        return CouchPadRelayBackend(
+            config: relayConfig,
+            server: self,
+            urlSession: relayURLSessionForTesting,
+            initialReconnectDelay: delays.initial,
+            maxReconnectDelay: delays.max,
+            logTag: config.logTag
+        )
+    }
+
+    private func vacateAllPeersForBackendLocked(_ backendId: ObjectIdentifier, now: CFAbsoluteTime) -> [CouchPadPeerChannel] {
+        var vacated: [CouchPadPeerChannel] = []
+        for i in 0..<slotPeers.count {
+            if case let .relay(b, _, _) = slotPeers[i], ObjectIdentifier(b) == backendId {
+                if let old = vacateSeatLocked(i, now: now) {
+                    vacated.append(old)
+                }
+            }
+        }
+        for (key, entry) in pendingPeers {
+            if case let .relay(bId, _, _) = key, bId == backendId {
+                pendingPeers.removeValue(forKey: key)
+                vacated.append(entry.peer)
+            }
+        }
+        return vacated
+    }
+
+    private func reconcileManagedRelayLocked(
+        now: CFAbsoluteTime
+    ) -> (toStop: CouchPadRelayBackend?, toStart: CouchPadRelayBackend?, peersToClose: [CouchPadPeerChannel], didChange: Bool) {
+        guard isRunning, _customTransportBackend == nil, case let .relay(relayCfg) = _transport else {
+            if let old = _managedRelayBackend {
+                _managedRelayBackend = nil
+                let peers = vacateAllPeersForBackendLocked(ObjectIdentifier(old), now: now)
+                return (old, nil, peers, true)
+            }
+            return (nil, nil, [], false)
+        }
+
+        if let existing = _managedRelayBackend {
+            if existing.config == relayCfg && !existing.isTerminalError {
+                return (nil, nil, [], false)
+            }
+            _managedRelayBackend = nil
+            let peers = vacateAllPeersForBackendLocked(ObjectIdentifier(existing), now: now)
+            let created = makeManagedRelayBackendLocked(config: relayCfg)
+            _managedRelayBackend = created
+            return (existing, created, peers, true)
+        }
+
+        let created = makeManagedRelayBackendLocked(config: relayCfg)
+        _managedRelayBackend = created
+        return (nil, created, [], true)
     }
 
     /// Parses a `CouchKit.configure(...)` JSON object into a strong `CouchPadTransport` and applies it.
@@ -370,7 +558,7 @@ public final class CouchPadServer: @unchecked Sendable {
 
     /// Encodes `value` as a JSON string literal safe to embed inside an inline `<script>` tag.
     static func jsStringLiteral(_ value: String) -> String {
-        guard let data = try? JSONSerialization.data(withJSONObject: [value]),
+        guard let data = try? JSONSerialization.data(withJSONObject: [value], options: [.withoutEscapingSlashes]),
               let arrayJSON = String(data: data, encoding: .utf8),
               arrayJSON.count >= 2 else {
             return "\"\""
@@ -423,6 +611,116 @@ public final class CouchPadServer: @unchecked Sendable {
         return data
     }
 
+    func renderPadHTMLForRelay(roomBasePath: String, socketURL: String) -> String {
+        let normalizedBase = Self.normalizeRelayRoomBasePath(roomBasePath)
+        let rawHTML = String(decoding: currentPadHTML(), as: UTF8.self)
+        return Self.rewritePadHTMLForRelay(html: rawHTML, roomBasePath: normalizedBase, socketURL: socketURL)
+    }
+
+    func assetResponseForRelay(
+        path: String,
+        roomBasePath: String,
+        socketURL: String
+    ) -> CouchPadRelayAssetResponse {
+        let normalizedBase = Self.normalizeRelayRoomBasePath(roomBasePath)
+        let effectivePath: String
+        if !normalizedBase.isEmpty {
+            if path == normalizedBase {
+                effectivePath = "/"
+            } else if path.hasPrefix(normalizedBase + "/") {
+                effectivePath = String(path.dropFirst(normalizedBase.count))
+            } else if path.hasPrefix(normalizedBase + "?") {
+                effectivePath = "/" + String(path.dropFirst(normalizedBase.count))
+            } else {
+                effectivePath = path
+            }
+        } else {
+            effectivePath = path
+        }
+
+        switch Self.httpRoute(forPath: effectivePath) {
+        case .pad:
+            let body = renderPadHTMLForRelay(roomBasePath: normalizedBase, socketURL: socketURL)
+            return CouchPadRelayAssetResponse(
+                status: 200,
+                contentType: "text/html; charset=utf-8",
+                body: body
+            )
+        case .phoneSDK:
+            if let data = Self.phoneSDKScript(), let script = String(data: data, encoding: .utf8) {
+                return CouchPadRelayAssetResponse(
+                    status: 200,
+                    contentType: "application/javascript; charset=utf-8",
+                    body: script
+                )
+            }
+            return CouchPadRelayAssetResponse(
+                status: 404,
+                contentType: "text/plain; charset=utf-8",
+                body: "Not Found"
+            )
+        case .notFound:
+            return CouchPadRelayAssetResponse(
+                status: 404,
+                contentType: "text/plain; charset=utf-8",
+                body: "Not Found"
+            )
+        }
+    }
+
+    private static func normalizeRelayRoomBasePath(_ roomBasePath: String) -> String {
+        var base = roomBasePath.trimmingCharacters(in: .whitespacesAndNewlines)
+        while base.hasSuffix("/") {
+            base.removeLast()
+        }
+        if !base.isEmpty && !base.hasPrefix("/") {
+            base = "/" + base
+        }
+        return base
+    }
+
+    static func rewritePadHTMLForRelay(html: String, roomBasePath: String, socketURL: String) -> String {
+        var rewritten = html
+        if !roomBasePath.isEmpty {
+            let scopedSDKPath = roomBasePath + phoneSDKPath
+            rewritten = rewritten
+                .replacingOccurrences(of: "src=\"\(phoneSDKPath)\"", with: "src=\"\(scopedSDKPath)\"")
+                .replacingOccurrences(of: "src=\"\(phoneSDKPath)?", with: "src=\"\(scopedSDKPath)?")
+                .replacingOccurrences(of: "src='\(phoneSDKPath)'", with: "src='\(scopedSDKPath)'")
+                .replacingOccurrences(of: "src='\(phoneSDKPath)?", with: "src='\(scopedSDKPath)?")
+        }
+
+        let bootstrapTag = "<script>window.__CK_SOCKET_URL=\(jsStringLiteral(socketURL));</script>"
+        if let scriptIdx = firstScriptTagIndex(in: rewritten) {
+            rewritten.insert(contentsOf: bootstrapTag + "\n", at: scriptIdx)
+            return rewritten
+        }
+        if let headClose = rewritten.range(of: "</head>", options: .caseInsensitive) {
+            rewritten.insert(contentsOf: bootstrapTag + "\n", at: headClose.lowerBound)
+            return rewritten
+        }
+        if let bodyClose = rewritten.range(of: "</body>", options: .caseInsensitive) {
+            rewritten.insert(contentsOf: bootstrapTag + "\n", at: bodyClose.lowerBound)
+            return rewritten
+        }
+        return bootstrapTag + "\n" + rewritten
+    }
+
+    private static func firstScriptTagIndex(in html: String) -> String.Index? {
+        var searchStart = html.startIndex
+        while let match = html.range(of: "<script", options: .caseInsensitive, range: searchStart..<html.endIndex) {
+            if match.upperBound == html.endIndex {
+                return match.lowerBound
+            }
+            let nextChar = html[match.upperBound]
+            if nextChar == ">" || nextChar == "/" || nextChar == " " || nextChar == "\t" || nextChar == "\n" || nextChar == "\r" {
+                return match.lowerBound
+            }
+            searchStart = match.upperBound
+        }
+        return nil
+    }
+
     public func sendCustom(slot: Int, jsonPayload: String) {
         lock.lock()
         if activeCount == 0 {
@@ -431,18 +729,18 @@ public final class CouchPadServer: @unchecked Sendable {
         }
         let now = CFAbsoluteTimeGetCurrent()
         let stale = evictStaleLocked(now: now)
-        var targets: [NWConnection] = []
-        for i in 0..<slotConns.count {
+        var targets: [CouchPadPeerChannel] = []
+        for i in 0..<slotPeers.count {
             if slot >= 0 && i != slot { continue }
-            if slots[i].connected, let c = slotConns[i] {
-                targets.append(c)
+            if slots[i].connected, let peer = slotPeers[i] {
+                targets.append(peer)
             }
         }
         lock.unlock()
-        for c in stale { c.cancel() }
+        for peer in stale { closePeer(peer) }
         let frameText = "{\"t\":\"m\",\"d\":\(jsonPayload)}"
-        for c in targets {
-            sendWSText(frameText, to: c)
+        for peer in targets {
+            sendPeerText(frameText, to: peer)
         }
     }
 
@@ -451,15 +749,15 @@ public final class CouchPadServer: @unchecked Sendable {
     public func sendCustom(slot: Int, jsonPayload: String, occupant: Int) -> Bool {
         lock.lock()
         let stale = evictStaleLocked(now: CFAbsoluteTimeGetCurrent())
-        var target: NWConnection? = nil
+        var target: CouchPadPeerChannel? = nil
         if occupant > 0, slot >= 0, slot < slots.count,
            slots[slot].connected, slotOccupants[slot] == occupant {
-            target = slotConns[slot]
+            target = slotPeers[slot]
         }
         lock.unlock()
-        for c in stale { c.cancel() }
-        guard let conn = target else { return false }
-        sendWSText("{\"t\":\"m\",\"d\":\(jsonPayload)}", to: conn)
+        for peer in stale { closePeer(peer) }
+        guard let peer = target else { return false }
+        sendPeerText("{\"t\":\"m\",\"d\":\(jsonPayload)}", to: peer)
         return true
     }
 
@@ -472,6 +770,11 @@ public final class CouchPadServer: @unchecked Sendable {
     }
 
     public func start() {
+        var relayToStop: CouchPadRelayBackend?
+        var relayToStart: CouchPadRelayBackend?
+        var customRelayToStart: CouchPadRelayBackend?
+        var peersToClose: [CouchPadPeerChannel] = []
+
         lock.lock()
         if isRunning {
             lock.unlock()
@@ -480,8 +783,20 @@ public final class CouchPadServer: @unchecked Sendable {
         isRunning = true
         listenerGeneration &+= 1
         let gen = listenerGeneration
+        let result = reconcileManagedRelayLocked(now: CFAbsoluteTimeGetCurrent())
+        relayToStop = result.toStop
+        relayToStart = result.toStart
+        peersToClose = result.peersToClose
+        if _transport.providesSecureContext, let customRelay = _customTransportBackend as? CouchPadRelayBackend {
+            customRelayToStart = customRelay
+        }
         lock.unlock()
+
+        relayToStop?.stop()
+        for peer in peersToClose { closePeer(peer, notifyRelay: false) }
         startHTTP(port: config.httpPort, generation: gen)
+        relayToStart?.start()
+        customRelayToStart?.start()
     }
 
     private func startHTTP(port: UInt16?, generation: UInt64) {
@@ -512,7 +827,10 @@ public final class CouchPadServer: @unchecked Sendable {
                     }
                     self.lock.unlock()
                     if isCurrent {
-                        NSLog("[%@] QR Phone Pad ready at %@", self.config.logTag, self.joinURL())
+                        let url = self.joinURL()
+                        if !url.isEmpty {
+                            NSLog("[%@] QR Phone Pad ready at %@", self.config.logTag, url)
+                        }
                     }
                 case .failed:
                     var toCancel: NWListener?
@@ -575,7 +893,9 @@ public final class CouchPadServer: @unchecked Sendable {
     public func stop() {
         var listenerToCancel: NWListener?
         var timerToCancel: DispatchSourceTimer?
-        var toCancel: [NWConnection] = []
+        var relayToStop: CouchPadRelayBackend?
+        var customRelayToStop: CouchPadRelayBackend?
+        var toClose: [CouchPadPeerChannel] = []
         lock.lock()
         isRunning = false
         listenerGeneration &+= 1
@@ -583,6 +903,9 @@ public final class CouchPadServer: @unchecked Sendable {
         httpListener = nil
         timerToCancel = pendingSweepTimer
         pendingSweepTimer = nil
+        relayToStop = _managedRelayBackend
+        _managedRelayBackend = nil
+        customRelayToStop = _customTransportBackend as? CouchPadRelayBackend
         activeHttpPort = 0
         cachedJoinURL = ""
         cachedJoinURLPort = 0
@@ -591,20 +914,22 @@ public final class CouchPadServer: @unchecked Sendable {
         for i in 0..<slots.count {
             // No reservation survives a stop. `slotOccupants` is kept so whoever sits here next is reported as a replacement.
             slotTokens[i] = ""
-            if let c = vacateSeatLocked(i, now: now) { toCancel.append(c) }
+            if let peer = vacateSeatLocked(i, now: now) { toClose.append(peer) }
         }
-        for entry in pendingConns.values {
-            toCancel.append(entry.conn)
+        for entry in pendingPeers.values {
+            toClose.append(entry.peer)
         }
-        pendingConns.removeAll()
+        pendingPeers.removeAll()
         activeCount = 0
         tokenToSlot.removeAll()
-        connToSlot.removeAll()
+        peerToSlot.removeAll()
         wsBuffers.removeAll()
         lock.unlock()
         timerToCancel?.cancel()
         listenerToCancel?.cancel()
-        for c in toCancel { c.cancel() }
+        relayToStop?.stop()
+        customRelayToStop?.stop()
+        for peer in toClose { closePeer(peer, notifyRelay: false) }
     }
 
     var boundHTTPPort: UInt16 {
@@ -617,7 +942,7 @@ public final class CouchPadServer: @unchecked Sendable {
         let now = CFAbsoluteTimeGetCurrent()
         lock.lock()
         let activeTransport = _transport
-        let backend = _transportBackend
+        let backend = activeTransportBackendLocked
         if activeTransport.providesSecureContext {
             lock.unlock()
             // Never advertise a plain LAN http:// join URL when a secure transport is configured.
@@ -688,22 +1013,22 @@ public final class CouchPadServer: @unchecked Sendable {
         DispatchQueue.main.async { box.value(event) }
     }
 
-    /// Empties a connected seat and returns its connection. The seat stays reserved for its token, if it has one.
-    private func vacateSeatLocked(_ i: Int, now: CFAbsoluteTime) -> NWConnection? {
+    /// Empties a connected seat and returns its peer channel. The seat stays reserved for its token, if it has one.
+    private func vacateSeatLocked(_ i: Int, now: CFAbsoluteTime) -> CouchPadPeerChannel? {
         guard slots[i].connected else { return nil }
-        let conn = slotConns[i]
-        if let c = conn { connToSlot.removeValue(forKey: ObjectIdentifier(c)) }
-        slotConns[i] = nil
+        let peer = slotPeers[i]
+        if let p = peer { peerToSlot.removeValue(forKey: p.key) }
+        slotPeers[i] = nil
         slots[i] = CouchPadState()
         activeCount = max(0, activeCount - 1)
         let tok = slotTokens[i]
         if !tok.isEmpty { tokenToSlot[tok] = (i, now) }
         emitLocked(.disconnect(slot: i, occupant: slotOccupants[i], reserved: !tok.isEmpty))
-        return conn
+        return peer
     }
 
-    /// Seats `conn` at the empty seat `i`. Anyone but the token the seat is reserved for starts a new occupancy.
-    private func seatLocked(_ i: Int, conn: NWConnection, name: String, token: String, now: CFAbsoluteTime) {
+    /// Seats `peer` at the empty seat `i`. Anyone but the token the seat is reserved for starts a new occupancy.
+    private func seatLocked(_ i: Int, peer: CouchPadPeerChannel, name: String, token: String, now: CFAbsoluteTime) {
         let previous = slotOccupants[i]
         if token.isEmpty || slotTokens[i] != token {
             releaseReservationLocked(i)
@@ -711,12 +1036,12 @@ public final class CouchPadServer: @unchecked Sendable {
             slotOccupants[i] = nextOccupant
         }
         slots[i] = CouchPadState(slot: i, connected: true, name: name, lastSeen: now)
-        slotConns[i] = conn
+        slotPeers[i] = peer
         slotTokens[i] = token
         if !token.isEmpty { tokenToSlot[token] = (i, now) }
-        let key = ObjectIdentifier(conn)
-        pendingConns.removeValue(forKey: key)
-        connToSlot[key] = i
+        let key = peer.key
+        pendingPeers.removeValue(forKey: key)
+        peerToSlot[key] = i
         activeCount += 1
         emitLocked(.connect(slot: i, occupant: slotOccupants[i], previousOccupant: previous))
     }
@@ -760,20 +1085,22 @@ public final class CouchPadServer: @unchecked Sendable {
         return release.slot
     }
 
-    private func evictStalePendingLocked(now: CFAbsoluteTime) -> [NWConnection] {
-        guard !pendingConns.isEmpty else { return [] }
-        var toCancel: [NWConnection] = []
+    private func evictStalePendingLocked(now: CFAbsoluteTime) -> [CouchPadPeerChannel] {
+        guard !pendingPeers.isEmpty else { return [] }
+        var toClose: [CouchPadPeerChannel] = []
         let timeout = pendingTimeoutSeconds
-        for (key, entry) in pendingConns where now - entry.openedAt >= timeout {
-            pendingConns.removeValue(forKey: key)
-            wsBuffers.removeValue(forKey: key)
-            toCancel.append(entry.conn)
+        for (key, entry) in pendingPeers where now - entry.openedAt >= timeout {
+            pendingPeers.removeValue(forKey: key)
+            if case let .lan(connId) = key {
+                wsBuffers.removeValue(forKey: connId)
+            }
+            toClose.append(entry.peer)
         }
-        return toCancel
+        return toClose
     }
 
     private func armPendingSweepTimerLocked() {
-        guard isRunning, !pendingConns.isEmpty, pendingSweepTimer == nil else { return }
+        guard isRunning, !pendingPeers.isEmpty, pendingSweepTimer == nil else { return }
         let interval = max(0.05, min(1.0, pendingTimeoutSeconds / 2.0))
         let timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(deadline: .now() + interval, repeating: interval, leeway: .milliseconds(25))
@@ -788,37 +1115,39 @@ public final class CouchPadServer: @unchecked Sendable {
         var timerToCancel: DispatchSourceTimer?
         lock.lock()
         let stale = evictStalePendingLocked(now: CFAbsoluteTimeGetCurrent())
-        if pendingConns.isEmpty || !isRunning {
+        if pendingPeers.isEmpty || !isRunning {
             timerToCancel = pendingSweepTimer
             pendingSweepTimer = nil
         }
         lock.unlock()
         timerToCancel?.cancel()
-        for c in stale { c.cancel() }
+        for peer in stale { closePeer(peer) }
     }
 
-    private func evictStaleLocked(now: CFAbsoluteTime) -> [NWConnection] {
-        var toCancel = evictStalePendingLocked(now: now)
+    private func evictStaleLocked(now: CFAbsoluteTime) -> [CouchPadPeerChannel] {
+        var toClose = evictStalePendingLocked(now: now)
         for i in 0..<slots.count where slots[i].connected && (now - slots[i].lastSeen) > 5.0 {
             if let old = vacateSeatLocked(i, now: now) {
-                wsBuffers.removeValue(forKey: ObjectIdentifier(old))
-                toCancel.append(old)
+                if case let .lan(connId) = old.key {
+                    wsBuffers.removeValue(forKey: connId)
+                }
+                toClose.append(old)
             }
         }
-        return toCancel
+        return toClose
     }
 
-    private func assignSlot(for conn: NWConnection, name: String, token: String? = nil) -> Int? {
-        let key = ObjectIdentifier(conn)
+    private func assignSlot(for peer: CouchPadPeerChannel, name: String, token: String? = nil) -> Int? {
+        let key = peer.key
         let now = CFAbsoluteTimeGetCurrent()
         let tok = token ?? ""
         lock.lock()
-        if let seat = connToSlot[key] { slots[seat].lastSeen = now }
+        if let seat = peerToSlot[key] { slots[seat].lastSeen = now }
         var stale = evictStaleLocked(now: now)
         pruneReservationsLocked(now: now)
 
         var assigned: Int? = nil
-        if let seat = connToSlot[key] {
+        if let seat = peerToSlot[key] {
             let holder = slotTokens[seat]
             if tok.isEmpty || tok == holder {
                 assigned = seat
@@ -838,7 +1167,9 @@ public final class CouchPadServer: @unchecked Sendable {
             if !tok.isEmpty, let held = tokenToSlot[tok] {
                 // The token's own seat: resume it, taking over from an older connection that is still attached.
                 if let old = vacateSeatLocked(held.slot, now: now) {
-                    wsBuffers.removeValue(forKey: ObjectIdentifier(old))
+                    if case let .lan(connId) = old.key {
+                        wsBuffers.removeValue(forKey: connId)
+                    }
                     stale.append(old)
                 }
                 assigned = held.slot
@@ -846,22 +1177,106 @@ public final class CouchPadServer: @unchecked Sendable {
                 assigned = claimOpenSeatLocked(now: now)
             }
             if let seat = assigned {
-                seatLocked(seat, conn: conn, name: name, token: tok, now: now)
+                seatLocked(seat, peer: peer, name: name, token: tok, now: now)
             }
         }
         lock.unlock()
-        for c in stale { c.cancel() }
+        for p in stale { closePeer(p) }
         return assigned
     }
 
     private func releaseConnection(_ conn: NWConnection) {
-        let key = ObjectIdentifier(conn)
+        releasePeerKey(.lan(ObjectIdentifier(conn)))
+    }
+
+    private func releasePeerKey(_ key: CouchPadPeerKey) {
         var timerToCancel: DispatchSourceTimer?
         lock.lock()
-        pendingConns.removeValue(forKey: key)
-        wsBuffers.removeValue(forKey: key)
-        if let seat = connToSlot[key] { _ = vacateSeatLocked(seat, now: CFAbsoluteTimeGetCurrent()) }
-        if pendingConns.isEmpty {
+        pendingPeers.removeValue(forKey: key)
+        if case let .lan(connId) = key {
+            wsBuffers.removeValue(forKey: connId)
+        }
+        if let seat = peerToSlot[key] { _ = vacateSeatLocked(seat, now: CFAbsoluteTimeGetCurrent()) }
+        if pendingPeers.isEmpty {
+            timerToCancel = pendingSweepTimer
+            pendingSweepTimer = nil
+        }
+        lock.unlock()
+        timerToCancel?.cancel()
+    }
+
+    // ---- Multiplexed Relay phone sessions ----
+
+    func handleRelayPhoneOpen(sessionId: String, backend: CouchPadRelayBackend, generation: UInt64) {
+        let now = CFAbsoluteTimeGetCurrent()
+        let peer = CouchPadPeerChannel.relay(backend: backend, generation: generation, sessionId: sessionId)
+        let key = peer.key
+        var accepted = false
+        var stale: [CouchPadPeerChannel] = []
+
+        lock.lock()
+        stale = evictStalePendingLocked(now: now)
+        if peerToSlot[key] != nil {
+            accepted = true
+        } else {
+            if pendingPeers.count >= maxPendingConnections {
+                if let silent = pendingPeers
+                    .filter({ !$0.value.receivedData })
+                    .min(by: { $0.value.openedAt < $1.value.openedAt }) {
+                    pendingPeers.removeValue(forKey: silent.key)
+                    if case let .lan(connId) = silent.key {
+                        wsBuffers.removeValue(forKey: connId)
+                    }
+                    stale.append(silent.value.peer)
+                }
+            }
+            if pendingPeers.count < maxPendingConnections {
+                pendingPeers[key] = (peer, now, false)
+                armPendingSweepTimerLocked()
+                accepted = true
+            }
+        }
+        lock.unlock()
+
+        for p in stale { closePeer(p) }
+        if !accepted {
+            backend.closePhone(sessionId: sessionId, generation: generation, code: 1013, reason: "busy")
+        }
+    }
+
+    func handleRelayPhoneData(sessionId: String, message: String, backend: CouchPadRelayBackend, generation: UInt64) {
+        let peer = CouchPadPeerChannel.relay(backend: backend, generation: generation, sessionId: sessionId)
+        let key = peer.key
+        lock.lock()
+        if var entry = pendingPeers[key], !entry.receivedData {
+            entry.receivedData = true
+            pendingPeers[key] = entry
+        }
+        lock.unlock()
+        _ = processJSONPacket(Data(message.utf8), from: peer)
+    }
+
+    func handleRelayPhoneClose(sessionId: String, backend: CouchPadRelayBackend, generation: UInt64) {
+        let key = CouchPadPeerKey.relay(backendId: ObjectIdentifier(backend), generation: generation, sessionId: sessionId)
+        releasePeerKey(key)
+    }
+
+    func releaseRelayPeers(for backend: CouchPadRelayBackend, generation: UInt64) {
+        let targetBackendId = ObjectIdentifier(backend)
+        var timerToCancel: DispatchSourceTimer?
+        lock.lock()
+        let now = CFAbsoluteTimeGetCurrent()
+        for i in 0..<slotPeers.count {
+            if case let .relay(b, gen, _) = slotPeers[i], ObjectIdentifier(b) == targetBackendId, gen == generation {
+                _ = vacateSeatLocked(i, now: now)
+            }
+        }
+        for (key, _) in pendingPeers {
+            if case let .relay(bId, gen, _) = key, bId == targetBackendId, gen == generation {
+                pendingPeers.removeValue(forKey: key)
+            }
+        }
+        if pendingPeers.isEmpty {
             timerToCancel = pendingSweepTimer
             pendingSweepTimer = nil
         }
@@ -918,30 +1333,33 @@ public final class CouchPadServer: @unchecked Sendable {
     // ---- HTTP + RFC 6455 WebSocket transport (QR code phone browser) ----
     private func handleNewHTTPConnection(_ conn: NWConnection, generation: UInt64) {
         let now = CFAbsoluteTimeGetCurrent()
-        let key = ObjectIdentifier(conn)
+        let peer = CouchPadPeerChannel.lan(conn)
+        let key = peer.key
         var accepted = false
-        var stale: [NWConnection] = []
+        var stale: [CouchPadPeerChannel] = []
         lock.lock()
         if isRunning && listenerGeneration == generation {
             stale = evictStalePendingLocked(now: now)
-            if pendingConns.count >= maxPendingConnections {
+            if pendingPeers.count >= maxPendingConnections {
                 // Evict the oldest silent socket (e.g. Safari speculative preconnect) so idle sockets never starve joins.
-                if let silent = pendingConns
+                if let silent = pendingPeers
                     .filter({ !$0.value.receivedData })
                     .min(by: { $0.value.openedAt < $1.value.openedAt }) {
-                    pendingConns.removeValue(forKey: silent.key)
-                    wsBuffers.removeValue(forKey: silent.key)
-                    stale.append(silent.value.conn)
+                    pendingPeers.removeValue(forKey: silent.key)
+                    if case let .lan(connId) = silent.key {
+                        wsBuffers.removeValue(forKey: connId)
+                    }
+                    stale.append(silent.value.peer)
                 }
             }
-            if pendingConns.count < maxPendingConnections {
-                pendingConns[key] = (conn, now, false)
+            if pendingPeers.count < maxPendingConnections {
+                pendingPeers[key] = (peer, now, false)
                 armPendingSweepTimerLocked()
                 accepted = true
             }
         }
         lock.unlock()
-        for c in stale { c.cancel() }
+        for p in stale { closePeer(p) }
         guard accepted else {
             conn.cancel()
             return
@@ -968,11 +1386,11 @@ public final class CouchPadServer: @unchecked Sendable {
             var buf = buffer
             if let data = data, !data.isEmpty {
                 if buf.isEmpty {
-                    let key = ObjectIdentifier(conn)
+                    let key = CouchPadPeerKey.lan(ObjectIdentifier(conn))
                     self.lock.lock()
-                    if var entry = self.pendingConns[key] {
+                    if var entry = self.pendingPeers[key] {
                         entry.receivedData = true
-                        self.pendingConns[key] = entry
+                        self.pendingPeers[key] = entry
                     }
                     self.lock.unlock()
                 }
@@ -1102,7 +1520,7 @@ public final class CouchPadServer: @unchecked Sendable {
             }
             if opcode == 0x9 { sendWSFrame(opcode: 0xA, payload: payload, to: conn); continue }
             if opcode == 0x1 && !payload.isEmpty {
-                if !processJSONPacket(payload, from: conn) { return false }
+                if !processJSONPacket(payload, from: .lan(conn)) { return false }
             }
         }
         return true
@@ -1233,46 +1651,78 @@ public final class CouchPadServer: @unchecked Sendable {
         sendWSFrame(opcode: 0x1, payload: Data(text.utf8), to: conn)
     }
 
-    private func sendFullAndClose(_ conn: NWConnection) {
-        releaseConnection(conn)
-        var out = Self.encodeWSFrame(opcode: 0x1, payload: Data("{\"t\":\"full\"}".utf8))
-        // RFC 6455 close code 1013 ("Try Again Later").
-        out.append(Self.encodeWSFrame(opcode: 0x8, payload: Data([0x03, 0xF5])))
-        let q = queue
-        conn.send(content: out, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { err in
-            if err != nil { conn.cancel(); return }
-            // Drain peer close/FIN briefly before cancelling so in-flight client frames don't trigger a TCP RST.
-            conn.receive(minimumIncompleteLength: 1, maximumLength: 256) { _, _, _, _ in
-                conn.cancel()
+    private func sendPeerText(_ text: String, to peer: CouchPadPeerChannel) {
+        switch peer {
+        case let .lan(conn):
+            sendWSText(text, to: conn)
+        case let .relay(backend, generation, sessionId):
+            backend.sendToPhone(sessionId: sessionId, generation: generation, message: text)
+        }
+    }
+
+    private func closePeer(
+        _ peer: CouchPadPeerChannel,
+        code: Int = 1000,
+        reason: String = "closed",
+        notifyRelay: Bool = true
+    ) {
+        switch peer {
+        case let .lan(conn):
+            conn.cancel()
+        case let .relay(backend, generation, sessionId):
+            if notifyRelay {
+                backend.closePhone(sessionId: sessionId, generation: generation, code: code, reason: reason)
             }
-            q.asyncAfter(deadline: .now() + 0.25) {
-                conn.cancel()
-            }
-        })
+        }
+    }
+
+    private func sendFullAndClose(_ peer: CouchPadPeerChannel) {
+        releasePeerKey(peer.key)
+        switch peer {
+        case let .lan(conn):
+            var out = Self.encodeWSFrame(opcode: 0x1, payload: Data("{\"t\":\"full\"}".utf8))
+            // RFC 6455 close code 1013 ("Try Again Later").
+            out.append(Self.encodeWSFrame(opcode: 0x8, payload: Data([0x03, 0xF5])))
+            let q = queue
+            conn.send(content: out, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { err in
+                if err != nil { conn.cancel(); return }
+                // Drain peer close/FIN briefly before cancelling so in-flight client frames don't trigger a TCP RST.
+                conn.receive(minimumIncompleteLength: 1, maximumLength: 256) { _, _, _, _ in
+                    conn.cancel()
+                }
+                q.asyncAfter(deadline: .now() + 0.25) {
+                    conn.cancel()
+                }
+            })
+        case let .relay(backend, generation, sessionId):
+            backend.sendToPhone(sessionId: sessionId, generation: generation, message: "{\"t\":\"full\"}")
+            backend.closePhone(sessionId: sessionId, generation: generation, code: 1013, reason: "full")
+        }
     }
 
     @discardableResult
-    private func processJSONPacket(_ data: Data, from conn: NWConnection) -> Bool {
+    private func processJSONPacket(_ data: Data, from peer: CouchPadPeerChannel) -> Bool {
         guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let kind = obj["t"] as? String else { return true }
+        let peerKey = peer.key
         if kind == "bye" {
-            releaseConnection(conn)
-            conn.cancel()
+            releasePeerKey(peerKey)
+            closePeer(peer, code: 1000, reason: "bye")
             return false
         }
         if kind == "ping" {
             let now = CFAbsoluteTimeGetCurrent()
             lock.lock()
-            if let s = connToSlot[ObjectIdentifier(conn)] { slots[s].lastSeen = now }
+            if let s = peerToSlot[peerKey] { slots[s].lastSeen = now }
             lock.unlock()
-            sendWSText("{\"t\":\"pong\"}", to: conn)
+            sendPeerText("{\"t\":\"pong\"}", to: peer)
             return true
         }
         if kind == "m" {
             let now = CFAbsoluteTimeGetCurrent()
             let raw = String(data: data, encoding: .utf8)
             lock.lock()
-            if let s = connToSlot[ObjectIdentifier(conn)] {
+            if let s = peerToSlot[peerKey] {
                 slots[s].lastSeen = now
                 if let raw = raw {
                     // Queued under the lock so messages and seat events reach the game in order.
@@ -1287,8 +1737,8 @@ public final class CouchPadServer: @unchecked Sendable {
         guard isHello || kind == "s" else { return true }
         let name = (obj["n"] as? String) ?? "Phone"
         let token = obj["tok"] as? String
-        if isHello && assignSlot(for: conn, name: name, token: token) == nil {
-            sendFullAndClose(conn)
+        if isHello && assignSlot(for: peer, name: name, token: token) == nil {
+            sendFullAndClose(peer)
             return false
         }
         let now = CFAbsoluteTimeGetCurrent()
@@ -1299,14 +1749,14 @@ public final class CouchPadServer: @unchecked Sendable {
         let b = (obj["b"] as? Int) ?? 0
 
         lock.lock()
-        guard let slotIdx = connToSlot[ObjectIdentifier(conn)] else {
+        guard let slotIdx = peerToSlot[peerKey] else {
             lock.unlock()
             return true
         }
         if isHello {
             slots[slotIdx].lastSeen = now
             lock.unlock()
-            sendWSText("{\"t\":\"ok\",\"slot\":\(slotIdx + 1)}", to: conn)
+            sendPeerText("{\"t\":\"ok\",\"slot\":\(slotIdx + 1)}", to: peer)
             return true
         }
         slots[slotIdx].name = name
@@ -1328,17 +1778,17 @@ public final class CouchPadServer: @unchecked Sendable {
         }
         let now = CFAbsoluteTimeGetCurrent()
         let stale = evictStaleLocked(now: now)
-        var targets: [NWConnection] = []
-        for i in 0..<slotConns.count {
+        var targets: [CouchPadPeerChannel] = []
+        for i in 0..<slotPeers.count {
             if let target = slot, i != target { continue }
-            if slots[i].connected, let c = slotConns[i] { targets.append(c) }
+            if slots[i].connected, let peer = slotPeers[i] { targets.append(peer) }
         }
         lock.unlock()
-        for c in stale { c.cancel() }
+        for peer in stale { closePeer(peer) }
         guard !targets.isEmpty else { return }
         let jsonStr = "{\"t\":\"h\",\"ms\":\(ms)}"
-        for c in targets {
-            sendWSText(jsonStr, to: c)
+        for peer in targets {
+            sendPeerText(jsonStr, to: peer)
         }
     }
 
@@ -1357,7 +1807,7 @@ public final class CouchPadServer: @unchecked Sendable {
             }
         }
         lock.unlock()
-        for c in stale { c.cancel() }
+        for peer in stale { closePeer(peer) }
         return active
     }
 
@@ -1526,7 +1976,8 @@ public final class CouchPadServer: @unchecked Sendable {
     if (superseded || isHidden()) return;
     if (claimChannel) { try { claimChannel.postMessage({ type: 'claim', tok, id: connId }); } catch (e) {} }
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    ws = new WebSocket(`${proto}//${location.host}/ws`);
+    const overrideUrl = typeof window.__CK_SOCKET_URL === 'string' ? window.__CK_SOCKET_URL.trim() : '';
+    ws = new WebSocket(overrideUrl || `${proto}//${location.host}/ws`);
     const socket = ws;
     let gotFull = false;
     const hello = () => { if (ws === socket && socket.readyState === 1 && !seat) socket.send(JSON.stringify({ t: 'hi', n: 'Phone', tok })); };

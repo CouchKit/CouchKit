@@ -92,6 +92,7 @@ final class PreviewHost {
         self.jsCtx = staged.ctx
         self.canvasEngine = staged.engine
         CouchJSBridge.routePadEvents(from: remoteServer) { [weak self] in self?.jsCtx }
+        CouchJSBridge.routeTransportState(from: remoteServer) { [weak self] in self?.jsCtx }
         installHostHooks(into: staged)
         if !headless {
             remoteServer.start()

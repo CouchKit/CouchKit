@@ -62,7 +62,7 @@ final class CouchPhoneUITests: XCTestCase {
         XCTAssertTrue(result.output.contains("ALL PASS"), result.output)
         let passed = result.output.split(separator: "\n").filter { $0.hasPrefix("PASS ") }
         for scenario in ["mount injects CSS", "joystick", "twin-stick", "tilt:", "hold-to-confirm", "bettingBar stepper",
-                         "locked orientation", "auto orientation", "couchLayout", "button haptic:false"] {
+                         "locked orientation", "auto orientation", "couchLayout", "button haptic:false", "__CK_SOCKET_URL"] {
             XCTAssertTrue(passed.contains { $0.contains(scenario) }, "harness did not pass a \(scenario) scenario")
         }
     }
@@ -290,6 +290,9 @@ function makeEnv(opts = {}) {
     console: { log: console.log, error: (...a) => { errors.push(a.join(' ')); }, warn: (...a) => { warnings.push(a.join(' ')); } },
     Math, JSON, Promise, Object, Array, String, Number, Date, Uint8Array, Error, TypeError, isFinite, parseFloat, parseInt
   };
+  if (opts.socketUrlOverride !== undefined) {
+    win.__CK_SOCKET_URL = opts.socketUrlOverride;
+  }
   if (opts.tiltPermission) {
     win.DeviceOrientationEvent = { requestPermission: () => Promise.resolve(opts.tiltPermission) };
   }
@@ -1111,6 +1114,41 @@ async function test(name, fn) {
     assert.strictEqual(ranSecure, true);
     assert.strictEqual(byClass(ui4.el, 'cpu-cap-error').length, 0);
     ui4.destroy();
+  });
+
+  await test('__CK_SOCKET_URL override: honors non-empty global override, lets opts.url win, and preserves LAN default', () => {
+    // 1. Default LAN HTTP & HTTPS behavior when __CK_SOCKET_URL is absent
+    const envLan = makeEnv({ isSecureContext: false });
+    const cLan = envLan.CouchPhone.connect();
+    assert.strictEqual(envLan.sockets.length, 1);
+    assert.strictEqual(envLan.sockets[0].url, 'ws://tv.local:8080/ws');
+    cLan.close();
+
+    const envHttpsLan = makeEnv({ isSecureContext: true });
+    const cHttpsLan = envHttpsLan.CouchPhone.connect();
+    assert.strictEqual(envHttpsLan.sockets[0].url, 'wss://tv.local:8080/ws');
+    cHttpsLan.close();
+
+    // 2. Non-empty window.__CK_SOCKET_URL overrides default /ws URL for both connect() and mount()
+    const relayWs = 'wss://relay.couchkit.dev/r/ABCDEF1234/ws';
+    const envRelay = makeEnv({ isSecureContext: true, socketUrlOverride: relayWs });
+    const uiRelay = envRelay.CouchPhone.mount(envRelay.doc.body, {
+      center: { type: 'button', label: 'GO', bit: 0 }
+    });
+    assert.strictEqual(envRelay.sockets.length, 1);
+    assert.strictEqual(envRelay.sockets[0].url, relayWs);
+    uiRelay.destroy();
+
+    // 3. Explicit opts.url passed to connect() still wins over window.__CK_SOCKET_URL
+    const cExplicit = envRelay.CouchPhone.connect({ url: 'wss://explicit.example.com/custom-ws' });
+    assert.strictEqual(envRelay.sockets[1].url, 'wss://explicit.example.com/custom-ws');
+    cExplicit.close();
+
+    // 4. Empty or whitespace-only __CK_SOCKET_URL falls back cleanly to LAN host/ws
+    const envBlank = makeEnv({ isSecureContext: false, socketUrlOverride: '   ' });
+    const cBlank = envBlank.CouchPhone.connect();
+    assert.strictEqual(envBlank.sockets[0].url, 'ws://tv.local:8080/ws');
+    cBlank.close();
   });
 
   const failed = results.filter((r) => !r.ok);

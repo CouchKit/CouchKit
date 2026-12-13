@@ -149,17 +149,18 @@ private final class HarnessHost {
     var stepIntervalMs: Double { 1000.0 / Double(targetFramesPerSecond) }
     var exceptions: [String] = []
     var transport: CouchPadTransport = .lan
-    var activeLayoutIssues: [CouchPadLayoutIssue] = []
-    var inlineLayoutIssues: [CouchPadLayoutIssue] = []
+    var layoutIssuesBySource: [String: [CouchPadLayoutIssue]] = [:]
     var storage: [String: String] = [:]
 
     var layoutErrors: [String] {
         var seen: Set<String> = []
         var out: [String] = []
-        for issue in activeLayoutIssues + inlineLayoutIssues {
-            let line = "\(issue.message) \(issue.fixHint)"
-            if seen.insert(line).inserted {
-                out.append(line)
+        for key in layoutIssuesBySource.keys.sorted() {
+            for issue in layoutIssuesBySource[key] ?? [] {
+                let line = "\(issue.message) \(issue.fixHint)"
+                if seen.insert(line).inserted {
+                    out.append(line)
+                }
             }
         }
         return out
@@ -423,10 +424,15 @@ private final class HarnessHost {
             transport: { [weak self] in self?.transport ?? .lan },
             onIssues: { [weak self] source, issues in
                 guard let self = self else { return }
-                if source == "inline" {
-                    self.inlineLayoutIssues = issues
+                if source == "layout" || source == "inline:broadcast" {
+                    for key in self.layoutIssuesBySource.keys where key.hasPrefix("inline:") {
+                        self.layoutIssuesBySource.removeValue(forKey: key)
+                    }
+                }
+                if issues.isEmpty {
+                    self.layoutIssuesBySource.removeValue(forKey: source)
                 } else {
-                    self.activeLayoutIssues = issues
+                    self.layoutIssuesBySource[source] = issues
                 }
                 for issue in issues {
                     fputs("[couchkit-harness LAYOUT ERROR] \(issue.message) \(issue.fixHint)\n", stderr)
@@ -544,7 +550,7 @@ private final class HarnessHost {
         let snapshotJS: @convention(block) (String) -> String = { [weak self] name in
             guard let self = self, let dir = self.outDir else { return "" }
             self.step(1)
-            guard let img = self.engine.presentMainImage() else { return "" }
+            guard let img = self.engine.presentMainImage() ?? self.engine.mainImage() else { return "" }
             let url = dir.appendingPathComponent(name)
             try? savePNG(img, to: url)
             return url.path
@@ -637,7 +643,7 @@ private final class HarnessHost {
         var frameHash = "0000000000000000"
         var nonBlank = false
         var errs: [String] = []
-        if let img = lastImg ?? engine.presentMainImage() {
+        if let img = lastImg ?? engine.mainImage() {
             let check = hashAndCheckImage(img)
             frameHash = check.hash
             nonBlank = check.nonBlank

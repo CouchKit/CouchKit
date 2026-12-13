@@ -48,6 +48,7 @@ final class PreviewHost {
     private var metaVersion: Int = 1
     private var padLayout: CouchLocalPadLayout
     private var storage: [String: String] = [:]
+    private var committedPadLayoutJSON: String?
     private var activeStaged: StagedContext?
     private let onStopMusic: (() -> Void)?
     let headless: Bool
@@ -137,6 +138,7 @@ final class PreviewHost {
         var stagedStorage: [String: String]
         var stagedTransport: CouchPadTransport = .lan
         var pendingPadUpdate: PendingPadUpdate?
+        var hadPadModeChange = false
         var pendingActions: [() -> Void] = []
 
         init(
@@ -240,8 +242,10 @@ final class PreviewHost {
         if let padUpdate = staged.pendingPadUpdate {
             switch padUpdate {
             case let .customHTML(html):
+                committedPadLayoutJSON = nil
                 remoteServer.setCustomPadHTML(html)
             case let .layoutJSON(json):
+                committedPadLayoutJSON = json
                 remoteServer.setPadLayoutJSON(json)
             }
             staged.pendingPadUpdate = nil
@@ -257,6 +261,11 @@ final class PreviewHost {
         jsCtx = staged.ctx
         canvasEngine = staged.engine
         tickFn = staged.ctx.objectForKeyedSubscript("__CK_TICK")
+        // If a reload omitted setPadLayout/setPadHTML, the server retains the prior layout page;
+        // re-validate it in the new context against the new transport so regressions surface loudly.
+        if !staged.hadPadModeChange, let retainedLayout = committedPadLayoutJSON {
+            staged.ctx.objectForKeyedSubscript("__CK_SYNC_RETAINED_LAYOUT")?.call(withArguments: [retainedLayout])
+        }
     }
 
     /// Host-side hooks bound to this PreviewHost; re-run per context. Never restarts `remoteServer`.
@@ -578,8 +587,10 @@ final class PreviewHost {
             guard let self = self, let staged = staged else { return }
             switch staged.state {
             case .staging:
+                staged.hadPadModeChange = true
                 staged.pendingPadUpdate = .customHTML(html)
             case .committed:
+                self.committedPadLayoutJSON = nil
                 self.remoteServer.setCustomPadHTML(html)
             case .superseded:
                 break
@@ -589,8 +600,10 @@ final class PreviewHost {
             guard let self = self, let staged = staged else { return }
             switch staged.state {
             case .staging:
+                staged.hadPadModeChange = true
                 staged.pendingPadUpdate = .layoutJSON(json)
             case .committed:
+                self.committedPadLayoutJSON = json
                 self.remoteServer.setPadLayoutJSON(json)
             case .superseded:
                 break
@@ -607,6 +620,17 @@ final class PreviewHost {
             case .superseded: return .lan
             }
         }
+        let getProvidesSecure: () -> Bool = { [weak self, weak staged] in
+            guard let self = self, let staged = staged else { return false }
+            switch staged.state {
+            case .staging:
+                return staged.stagedTransport.providesSecureContext && self.remoteServer.hasActiveSecureBackend
+            case .committed:
+                return self.remoteServer.providesActiveSecureContext
+            case .superseded:
+                return false
+            }
+        }
         CouchJSBridge.installTransportConfig(
             into: jsCtx,
             get: getTransport,
@@ -620,9 +644,14 @@ final class PreviewHost {
                 case .superseded:
                     break
                 }
-            }
+            },
+            providesSecureContext: getProvidesSecure
         )
-        CouchJSBridge.installLayoutValidator(into: jsCtx, transport: getTransport)
+        CouchJSBridge.installLayoutValidator(
+            into: jsCtx,
+            transport: getTransport,
+            providesSecureContext: getProvidesSecure
+        )
 
         let padSendFn: @convention(block) (Int, String) -> Void = { [weak self] slot, json in
             performOrBuffer { self?.remoteServer.sendCustom(slot: slot, jsonPayload: json) }

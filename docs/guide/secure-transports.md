@@ -30,10 +30,15 @@ CouchKit.configure({ transport: 'localTls' });
 | Transport | Secure Context (`https://`) | Network path | When to use it |
 |---|---|---|---|
 | `'lan'` *(default)* | No (`http://`) | Direct local Wi-Fi (`TCP :7742`) | Standard CouchKit games without motion sensors, or layouts with explicit widget fallbacks |
-| `'relay'` | Yes (`https://`) | Proxied over HTTPS/WSS through the configured relay host | Motion and orientation games that need warning-free HTTPS on any phone without installing local certificates |
-| `'localTls'` | Yes (`https://`) | Direct local Wi-Fi over local HTTPS/WSS | Controlled LAN setups where phones trust a local TLS certificate |
+| `'relay'` | Yes, once a relay backend is active | Proxied over HTTPS/WSS through the configured relay host | Motion and orientation games that need warning-free HTTPS on any phone without installing local certificates |
+| `'localTls'` | Yes, once a local TLS backend is active | Direct local Wi-Fi over local HTTPS/WSS | Controlled LAN setups where phones trust a local TLS certificate |
 
 Read the active validated configuration at any time with `CouchKit.config()`, which returns a frozen `{ transport, secureContext, relay }` object.
+
+### Active host backends vs. headless CI
+
+- In **`couchkit-harness`** (headless CI with no live network server), `CouchKit.configure({ transport: 'relay' | 'localTls' })` declares the game's transport opt-in so CI verifies that every secure-only widget is paired with a secure transport or an explicit fallback.
+- On a live **`CouchPadServer`** (tvOS or `couchkit-preview`), `'relay'` and `'localTls'` require an active `CouchPadTransportBackend` attached to `CouchPadServer` (such as the `@couchkit/relay` client). If no secure backend is attached yet, `CouchPadServer.joinURL()` returns `''` instead of advertising a plain `http://` LAN URL, `CouchKit.config().secureContext` stays `false`, and the TV runtime displays a developer error rather than silently downgrading to HTTP.
 
 ### Boundary validation
 
@@ -41,16 +46,16 @@ Read the active validated configuration at any time with `CouchKit.config()`, wh
 
 - `transport` must be `'lan'`, `'relay'`, or `'localTls'` (omitting it defaults to `'lan'`).
 - `relay` is only allowed when `transport` is `'relay'`.
-- `relay.url` must be an `https://` URL with a non-empty host and no embedded credentials, query string, or fragment. Omitting `relay` or `relay.url` under `'relay'` defaults to the official relay (`https://relay.couchkit.dev`).
+- `relay.url` must be an `https://` URL with a non-empty host, a valid port (`1–65535` if specified), and no embedded credentials, query string, or fragment. Omitting `relay` or `relay.url` under `'relay'` defaults to the official relay (`https://relay.couchkit.dev`).
 
 ## Widget capability requirements
 
-Phone widgets declare the capabilities they need instead of failing silently when loaded over plain HTTP. Built-in motion and orientation widgets (`tilt`, `swing`, `motion`) declare `requires: ['secureContext']`.
+Phone widgets declare the capabilities they need instead of failing silently when loaded over plain HTTP. Built-in motion and orientation widget types (`tilt`, `swing`, `motion`) require `secureContext`.
 
-When a layout uses a `secureContext` widget while `transport` is `'lan'` (and no explicit fallback is set), CouchKit fails loudly in three places:
+When a layout uses a `secureContext` widget while `secureContext` is unavailable (and no explicit fallback is set), CouchKit fails loudly in three places:
 
 1. **`couchkit-harness` fails the run (exit `10`).** CI catches the mismatch before you ever ship to Apple TV, reporting the widget type, its location in the layout, and both ways to fix it.
-2. **The TV runtime displays a developer error on screen and logs to the console.** A high-contrast overlay names the blocked widgets and shows the exact `CouchKit.configure(...)` or `fallback` change needed.
+2. **The TV runtime displays a developer error on screen and logs to the console.** A high-contrast overlay composites cleanly above the game canvas without mutating game pixels, paths, or clips, naming the blocked widgets and how to fix them.
 3. **The phone widget shows what is missing.** Instead of silently turning into a different control, the phone renders an alert card explaining that HTTPS (`secureContext`) is required and how to enable it.
 
 ## Explicit non-secure fallbacks
@@ -70,29 +75,43 @@ CouchKit.setPadLayout({
 ```
 
 - On `tilt`, set `fallback: 'drag'` to allow the touch-draggable steering wheel over LAN HTTP.
-- On motion or custom widgets that require `secureContext`, set an explicit fallback such as `fallback: 'flick'` (handled by that widget's implementation).
+- On custom or motion widgets that require `secureContext`, set an explicit fallback such as `fallback: 'flick'` (handled by that widget's implementation).
 - Leaving `fallback` unset keeps loud failure enforcement active so you never ship a broken motion control by accident.
 
 ## Declaring requirements on custom widgets
 
-Custom phone widgets registered with `CouchPhone.defineWidget` can participate in the same capability gate by passing `{ requires: ['secureContext'] }` as the third argument:
+Because `CouchKit.setPadLayout(...)` serves a generated page that loads only `couchkit-phone.js`, custom widgets are registered inside a `CouchKit.setPadHTML(...)` page with `CouchPhone.defineWidget(type, factory, { requires: ['secureContext'] })` and mounted with `CouchPhone.mount(...)`:
 
 ```js
+// Inside a setPadHTML() page that loads /couchkit-phone.js:
 CouchPhone.defineWidget('swing', (cfg, ctx) => {
   // Runs over HTTPS, or over HTTP when cfg.fallback is explicitly set
-  // ...
+  const el = document.createElement('div');
+  el.textContent = cfg.fallback === 'flick' ? 'FLICK TO THROW' : 'SWING PHONE';
+  return { el };
 }, { requires: ['secureContext'] });
+
+CouchPhone.mount('#app', {
+  title: 'Bowling',
+  center: {
+    type: 'swing',
+    id: 'bowl',
+    // Omit fallback to fail loudly over HTTP, or add fallback: 'flick' to allow LAN play
+  },
+});
 ```
 
-On the TV layout side, include `requires: ['secureContext']` on the widget entry so `couchkit-harness` and the TV runtime enforce the requirement before a phone ever connects:
+For built-in declarative `CouchKit.setPadLayout(...)` widgets that gate a secure-only feature on the TV side too, add `requires: ['secureContext']` directly on the widget entry so `couchkit-harness` and the TV runtime enforce it before a phone connects:
 
 ```ts
 CouchKit.setPadLayout({
   center: {
-    type: 'swing',
-    id: 'bowl',
+    type: 'button',
+    id: 'throw',
+    label: 'SWING',
+    action: 'swing',
     requires: ['secureContext'],
-    // Omit fallback to require 'relay' / 'localTls', or add fallback: 'flick' to allow LAN play
+    // Omit fallback to require 'relay' / 'localTls', or add fallback: 'flick' for LAN play
   },
 });
 ```

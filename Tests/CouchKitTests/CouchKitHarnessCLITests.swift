@@ -947,5 +947,136 @@ final class CouchKitHarnessCLITests: XCTestCase {
         XCTAssertFalse(badReport.passed)
         XCTAssertTrue(badReport.exceptions.contains { $0.contains("Unknown pad transport") })
     }
+
+    func testInlineCouchLayoutErrorsStayScopedPerSeatAndRespectGuardedSends() throws {
+        let dir = try makeTempDir()
+
+        // Case 1: Broadcast tilt + seat 1 button override must STILL fail (other seats still have tilt)
+        let broadcastThenSeatURL = dir.appendingPathComponent("broadcast-then-seat.ts")
+        try minimalDrawingTS(extraBody: """
+            CouchKit.sendToPad(-1, { couchLayout: { center: { type: 'tilt', id: 'allTilt' } } });
+            CouchKit.sendToPad(1, { couchLayout: { center: { type: 'button', label: 'OK', bit: 0 } } });
+            """).write(to: broadcastThenSeatURL, atomically: true, encoding: .utf8)
+        let r1 = try runHarness(["--bundle", broadcastThenSeatURL.path, "--frames", "1", "--measure", "1", "--json"])
+        XCTAssertEqual(r1.status, 10, "Per-seat valid override must not hide broadcast tilt error")
+
+        // Case 2: Seat 1 tilt + seat 2 button must STILL fail (seat 1 still has tilt)
+        let seat1ThenSeat2URL = dir.appendingPathComponent("seat1-then-seat2.ts")
+        try minimalDrawingTS(extraBody: """
+            CouchKit.sendToPad(1, { couchLayout: { center: { type: 'tilt', id: 's1Tilt' } } });
+            CouchKit.sendToPad(2, { couchLayout: { center: { type: 'button', label: 'OK', bit: 0 } } });
+            """).write(to: seat1ThenSeat2URL, atomically: true, encoding: .utf8)
+        let r2 = try runHarness(["--bundle", seat1ThenSeat2URL.path, "--frames", "1", "--measure", "1", "--json"])
+        XCTAssertEqual(r2.status, 10, "Seat 2 valid layout must not clear seat 1 tilt error")
+
+        // Case 3: Seat 1 tilt cleared by switching seat 1 to a valid named phase must PASS
+        let namedPhaseClearURL = dir.appendingPathComponent("named-phase-clear.ts")
+        try minimalDrawingTS(extraBody: """
+            CouchKit.setPadLayout({
+              initialPhase: 'play',
+              phases: {
+                play: { center: { type: 'button', label: 'GO', bit: 0 } },
+              },
+            });
+            CouchKit.sendToPad(1, { couchLayout: { center: { type: 'tilt', id: 's1Tilt' } } });
+            CouchKit.sendToPad(1, { couchLayout: 'play' });
+            """).write(to: namedPhaseClearURL, atomically: true, encoding: .utf8)
+        let r3 = try runHarness(["--bundle", namedPhaseClearURL.path, "--frames", "1", "--measure", "1", "--json"])
+        XCTAssertEqual(r3.status, 0, "Switching seat 1 back to named phase should clear its inline error; stderr: \(r3.stderr)")
+
+        // Case 4: Guarded sendToPad with stale occupant (returns false) must NOT raise a layout error
+        let staleGuardedURL = dir.appendingPathComponent("stale-guarded.ts")
+        try minimalDrawingTS(extraBody: """
+            const ok = CouchKit.sendToPad(0, { couchLayout: { center: { type: 'tilt' } } }, { occupant: 9999 });
+            if (ok !== false) throw new Error('expected stale guarded sendToPad to return false');
+            """).write(to: staleGuardedURL, atomically: true, encoding: .utf8)
+        let r4 = try runHarness(["--bundle", staleGuardedURL.path, "--frames", "1", "--measure", "1", "--json"])
+        XCTAssertEqual(r4.status, 0, "Dropped guarded sendToPad must not trigger a layout error; stderr: \(r4.stderr)")
+    }
+
+    func testDeveloperOverlaySurvivesPersistentClipClearsCleanlyAndPreservesOpenPath() throws {
+        let dir = try makeTempDir()
+
+        // Case 1: Persistent 16x16 clip + static frame (no rAF) still captures the full unclipped overlay PNG
+        let clippedURL = dir.appendingPathComponent("clipped.ts")
+        let clippedOut = dir.appendingPathComponent("clipped-out")
+        try """
+        const canvas = document.getElementById('game') as HTMLCanvasElement;
+        const ctx = canvas.getContext('2d')!;
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(0, 0, 16, 16);
+        ctx.clip();
+        ctx.fillStyle = '#0e1726';
+        ctx.fillRect(0, 0, 1280, 720);
+        CouchKit.setPadLayout({
+          center: { type: 'tilt', id: 'steer', label: 'Steer' },
+        });
+        """.write(to: clippedURL, atomically: true, encoding: .utf8)
+
+        let clipRes = try runHarness([
+            "--bundle", clippedURL.path,
+            "--out-dir", clippedOut.path,
+            "--frames", "2",
+            "--measure", "2",
+            "--json",
+        ])
+        XCTAssertEqual(clipRes.status, 10)
+        let clipReport = try JSONDecoder().decode(HarnessReport.self, from: Data(clipRes.stdout.utf8))
+        XCTAssertEqual(clipReport.probes.count, 1)
+        XCTAssertNotEqual(clipReport.probes[0].frameHash, "0000000000000000")
+        XCTAssertFalse(clipReport.probes[0].error?.contains("blank") ?? false, "Overlay should render non-blank even with 16x16 clip")
+        let clipSnap = try XCTUnwrap(clipReport.probes[0].snapshotPath)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: clipSnap))
+
+        // Case 2: Baseline clean canvas (with open path preserved across setPadLayout) vs restored after invalid layout
+        let baselineURL = dir.appendingPathComponent("baseline.ts")
+        let restoredURL = dir.appendingPathComponent("restored.ts")
+        try """
+        const canvas = document.getElementById('game') as HTMLCanvasElement;
+        const ctx = canvas.getContext('2d')!;
+        ctx.fillStyle = '#102040';
+        ctx.fillRect(0, 0, 1280, 720);
+        ctx.beginPath();
+        ctx.rect(200, 150, 320, 180);
+        CouchKit.setPadLayout({ center: { type: 'button', label: 'OK', bit: 0 } });
+        ctx.fillStyle = '#38bdf8';
+        ctx.fill();
+        """.write(to: baselineURL, atomically: true, encoding: .utf8)
+
+        try """
+        const canvas = document.getElementById('game') as HTMLCanvasElement;
+        const ctx = canvas.getContext('2d')!;
+        ctx.fillStyle = '#102040';
+        ctx.fillRect(0, 0, 1280, 720);
+        ctx.beginPath();
+        ctx.rect(200, 150, 320, 180);
+        CouchKit.setPadLayout({ center: { type: 'tilt', id: 'steer' } });
+        ctx.fillStyle = '#38bdf8';
+        ctx.fill();
+        let frame = 0;
+        function tick(): void {
+          frame++;
+          if (frame === 1) {
+            // Clear invalid layout without repainting the game canvas
+            CouchKit.setPadLayout({ center: { type: 'button', label: 'OK', bit: 0 } });
+          }
+          requestAnimationFrame(tick);
+        }
+        requestAnimationFrame(tick);
+        """.write(to: restoredURL, atomically: true, encoding: .utf8)
+
+        let baseRes = try runHarness(["--bundle", baselineURL.path, "--frames", "2", "--measure", "2", "--json"])
+        let restRes = try runHarness(["--bundle", restoredURL.path, "--frames", "2", "--measure", "2", "--json"])
+        XCTAssertEqual(baseRes.status, 0, "stderr: \(baseRes.stderr)")
+        XCTAssertEqual(restRes.status, 0, "stderr: \(restRes.stderr)")
+        let baseReport = try JSONDecoder().decode(HarnessReport.self, from: Data(baseRes.stdout.utf8))
+        let restReport = try JSONDecoder().decode(HarnessReport.self, from: Data(restRes.stdout.utf8))
+        XCTAssertEqual(
+            restReport.probes[0].frameHash,
+            baseReport.probes[0].frameHash,
+            "Clearing the invalid layout must restore the exact underlying game canvas pixels and preserve the open path"
+        )
+    }
 }
 #endif

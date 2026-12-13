@@ -836,12 +836,19 @@ final class CouchDrawListTests: XCTestCase {
         const vm = require('vm');
         const ops = [];
         class Path2D {
-          constructor(src) { this.cmds = src ? src.cmds.slice() : []; }
+          constructor(src) { this.cmds = src ? src.cmds.map((c) => c.slice()) : []; }
           rect(x, y, w, h) { this.cmds.push(['rect', x, y, w, h]); }
           moveTo(x, y) { this.cmds.push(['moveTo', x, y]); }
           lineTo(x, y) { this.cmds.push(['lineTo', x, y]); }
           closePath() { this.cmds.push(['closePath']); }
           roundRect(x, y, w, h, r) { this.cmds.push(['roundRect', x, y, w, h, JSON.parse(JSON.stringify(r))]); }
+          addPath(other, m) {
+            const tx = m ? (m.e || 0) : 0, ty = m ? (m.f || 0) : 0;
+            for (const c of other.cmds) {
+              if (c[0] === 'rect') this.cmds.push(['rect', c[1] + tx, c[2] + ty, c[3], c[4]]);
+              else this.cmds.push(c.slice());
+            }
+          }
         }
         class DOMMatrix {
           constructor(init) {
@@ -910,8 +917,8 @@ final class CouchDrawListTests: XCTestCase {
           closePath() {}
           roundRect() {}
           fillRect(x, y, w, h) { ops.push(['fillRect', x, y, w, h, this._fillStyle, this._mat[4]]); }
-          fill(p, rule) { ops.push(['fill', p ? p.cmds.slice() : null, rule || 'nonzero', this._fillStyle]); }
-          stroke(p) { ops.push(['stroke', p ? p.cmds.slice() : null]); }
+          fill(p, rule) { ops.push(['fill', p ? p.cmds.slice() : null, rule || 'nonzero', this._fillStyle, this._mat[4]]); }
+          stroke(p) { ops.push(['stroke', p ? p.cmds.slice() : null, this._mat[4]]); }
           drawImage(img, x, y) { ops.push(['drawImage', img.width, img.height, x, y]); }
           measureText(txt) { return { width: (this._font.includes('32px') ? 20 : 10) * txt.length }; }
           isPointInPath() { return true; }
@@ -964,6 +971,45 @@ final class CouchDrawListTests: XCTestCase {
         if (!fillP2d || fillP2d[1].length !== 1) throw new Error('Path2D was not cloned at record time');
         const drawImgs = ops.filter((o) => o[0] === 'drawImage');
         if (drawImgs.length !== 1 || drawImgs[0][1] !== 16) throw new Error('Zero-sized image was not skipped');
+
+        // Verify construction-time transforms inside an implicit path (Astra R2 regression):
+        // rect(0,0,10,10) + save(); translate(20,0); rect(0,0,10,10); restore(); fill() at dx=10 -> x=10 and x=30.
+        ctx.beginDrawList();
+        ctx.beginPath();
+        ctx.rect(0, 0, 10, 10);
+        ctx.save();
+        ctx.translate(20, 0);
+        ctx.rect(0, 0, 10, 10);
+        ctx.restore();
+        ctx.fill();
+        const midTransformPathList = ctx.endDrawList();
+
+        // Also verify zeroed-and-revived HTMLCanvasElement source is skipped via generation counter.
+        const revivedSrc = new HTMLCanvasElement();
+        revivedSrc.width = 16; revivedSrc.height = 16;
+        ctx.beginDrawList();
+        ctx.drawImage(revivedSrc, 3, 4);
+        const revivedSrcList = ctx.endDrawList();
+        revivedSrc.width = 0;
+        revivedSrc.width = 16;
+
+        ops.length = 0;
+        const callsBeforeMid = ctx.liveBeginPathCalls;
+        ctx.drawList(midTransformPathList, 10, 0);
+        if (ctx.liveBeginPathCalls !== callsBeforeMid) throw new Error('midTransformPathList called live beginPath');
+        const midFill = ops.find((o) => o[0] === 'fill');
+        const worldXs = midFill && midFill[1] ? midFill[1].map((c) => c[1] + midFill[4]) : [];
+        if (worldXs.length !== 2 || worldXs[0] !== 10 || worldXs[1] !== 30) {
+          throw new Error('Implicit path lost construction-time transform: ' + JSON.stringify({ midFill, worldXs }));
+        }
+
+        ops.length = 0;
+        ctx.drawList(revivedSrcList);
+        if (ops.some((o) => o[0] === 'drawImage')) {
+          throw new Error('Zeroed-and-revived browser source canvas was not skipped');
+        }
+        midTransformPathList.dispose();
+        revivedSrcList.dispose();
 
         // Resize must abort active recording.
         ctx.beginDrawList();

@@ -249,6 +249,65 @@
       return { a: m[0], b: m[1], c: m[2], d: m[3], e: m[4], f: m[5], m11: m[0], m12: m[1], m21: m[2], m22: m[3], m41: m[4], m42: m[5] };
     }
 
+    function invertMat(m) {
+      const det = m[0] * m[3] - m[1] * m[2];
+      if (!Number.isFinite(det) || det === 0) return null;
+      return [
+        m[3] / det,
+        -m[1] / det,
+        -m[2] / det,
+        m[0] / det,
+        (m[2] * m[5] - m[3] * m[4]) / det,
+        (m[1] * m[4] - m[0] * m[5]) / det,
+      ];
+    }
+
+    function isIdentityMat(m) {
+      return m[0] === 1 && m[1] === 0 && m[2] === 0 && m[3] === 1 && m[4] === 0 && m[5] === 0;
+    }
+
+    function matEquals(a, b) {
+      return a[0] === b[0] && a[1] === b[1] && a[2] === b[2] && a[3] === b[3] && a[4] === b[4] && a[5] === b[5];
+    }
+
+    function flushSubpath(rt) {
+      if (!rt.subpathDirty || !rt.path || !rt.subpath) return;
+      if (typeof rt.path.addPath === 'function') {
+        rt.path.addPath(rt.subpath, toDOMMatrix(rt.subpathMat));
+      }
+      rt.pathHasOps = true;
+      rt.subpath = new Path2D();
+      rt.subpathDirty = false;
+      rt.subpathMat = rt.rel.slice();
+    }
+
+    function resetImplicitPath(rt) {
+      if (typeof Path2D !== 'function') return;
+      rt.path = new Path2D();
+      rt.pathHasOps = false;
+      rt.subpath = new Path2D();
+      rt.subpathDirty = false;
+      rt.subpathMat = rt.rel.slice();
+    }
+
+    function resolveImplicitPathForCurrentCTM(rt) {
+      if (!rt.path || !rt.subpath) return null;
+      if (!rt.pathHasOps) {
+        if (!rt.subpathDirty) return null;
+        if (matEquals(rt.subpathMat, rt.rel)) return rt.subpath;
+      }
+      flushSubpath(rt);
+      if (isIdentityMat(rt.rel)) return rt.path;
+      const inv = invertMat(rt.rel);
+      if (!inv) return null;
+      if (typeof Path2D === 'function' && typeof rt.path.addPath === 'function') {
+        const mapped = new Path2D();
+        mapped.addPath(rt.path, toDOMMatrix(inv));
+        return mapped;
+      }
+      return rt.path;
+    }
+
     function cloneRadii(radii) {
       if (radii === undefined) return undefined;
       if (typeof radii === 'number') return radii;
@@ -352,9 +411,10 @@
 
     wrapMethod('drawImage', (rec, orig, args) => {
       const snap = args.slice();
+      const srcGen = (snap[0] && snap[0].__ckGen) || 0;
       pushCmd(rec, (c) => {
         const src = snap[0];
-        if (!src) return;
+        if (!src || ((src.__ckGen || 0) !== srcGen)) return;
         const sw = src.naturalWidth !== undefined ? src.naturalWidth : src.width;
         const sh = src.naturalHeight !== undefined ? src.naturalHeight : src.height;
         if (!(sw > 0 && sh > 0)) return;
@@ -363,9 +423,7 @@
     });
 
     wrapMethod('beginPath', (rec) => {
-      pushCmd(rec, (_c, rt) => {
-        if (typeof Path2D === 'function') rt.path = new Path2D();
-      });
+      pushCmd(rec, (_c, rt) => { resetImplicitPath(rt); });
     });
 
     for (let i = 0; i < PATH_METHODS.length; i++) {
@@ -375,9 +433,13 @@
           ? [args[0], args[1], args[2], args[3], cloneRadii(args[4])]
           : args.slice();
         pushCmd(rec, (_c, rt) => {
-          if (rt.path && typeof rt.path[name] === 'function') {
-            rt.path[name].apply(rt.path, snap);
-          }
+          if (!rt.subpath || typeof rt.subpath[name] !== 'function') return;
+          const det = rt.rel[0] * rt.rel[3] - rt.rel[1] * rt.rel[2];
+          if (det === 0) return;
+          if (!rt.subpathDirty) rt.subpathMat = rt.rel.slice();
+          else if (!matEquals(rt.subpathMat, rt.rel)) flushSubpath(rt);
+          rt.subpath[name].apply(rt.subpath, snap);
+          rt.subpathDirty = true;
         });
       });
     }
@@ -386,7 +448,7 @@
       const explicit = clonePath2D(args[0]);
       const rule = explicit ? args[1] : args[0];
       pushCmd(rec, (c, rt) => {
-        const p = explicit || rt.path;
+        const p = explicit || resolveImplicitPathForCurrentCTM(rt);
         if (p) {
           if (rule !== undefined) orig.call(c, p, rule);
           else orig.call(c, p);
@@ -397,7 +459,7 @@
     wrapMethod('stroke', (rec, orig, args) => {
       const explicit = clonePath2D(args[0]);
       pushCmd(rec, (c, rt) => {
-        const p = explicit || rt.path;
+        const p = explicit || resolveImplicitPathForCurrentCTM(rt);
         if (p) orig.call(c, p);
       });
     });
@@ -409,7 +471,11 @@
         state: Object.assign({}, rec.state, { lineDash: rec.state.lineDash.slice() }),
         matrix: rec.matrix.slice(),
       });
-      pushCmd(rec, (c, rt) => { orig.call(c); rt.depth++; });
+      pushCmd(rec, (c, rt) => {
+        orig.call(c);
+        rt.relStack.push(rt.rel.slice());
+        rt.depth++;
+      });
     });
 
     wrapMethod('restore', (rec, orig) => {
@@ -420,21 +486,39 @@
         rec.state = prev.state;
         rec.matrix = prev.matrix;
       }
-      pushCmd(rec, (c, rt) => { if (rt.depth > 0) { orig.call(c); rt.depth--; } });
+      pushCmd(rec, (c, rt) => {
+        if (rt.depth > 0) {
+          flushSubpath(rt);
+          orig.call(c);
+          rt.rel = rt.relStack.pop() || [1, 0, 0, 1, 0, 0];
+          rt.subpathMat = rt.rel.slice();
+          rt.depth--;
+        }
+      });
     });
 
     wrapMethod('translate', (rec, orig, args) => {
       const x = +args[0], y = +args[1];
       if (!Number.isFinite(x) || !Number.isFinite(y)) return;
       rec.matrix = mulMat(rec.matrix, 1, 0, 0, 1, x, y);
-      pushCmd(rec, (c) => { orig.call(c, x, y); });
+      pushCmd(rec, (c, rt) => {
+        flushSubpath(rt);
+        orig.call(c, x, y);
+        rt.rel = mulMat(rt.rel, 1, 0, 0, 1, x, y);
+        rt.subpathMat = rt.rel.slice();
+      });
     });
 
     wrapMethod('scale', (rec, orig, args) => {
       const x = +args[0], y = +args[1];
       if (!Number.isFinite(x) || !Number.isFinite(y)) return;
       rec.matrix = mulMat(rec.matrix, x, 0, 0, y, 0, 0);
-      pushCmd(rec, (c) => { orig.call(c, x, y); });
+      pushCmd(rec, (c, rt) => {
+        flushSubpath(rt);
+        orig.call(c, x, y);
+        rt.rel = mulMat(rt.rel, x, 0, 0, y, 0, 0);
+        rt.subpathMat = rt.rel.slice();
+      });
     });
 
     wrapMethod('rotate', (rec, orig, args) => {
@@ -442,7 +526,12 @@
       if (!Number.isFinite(a)) return;
       const cs = Math.cos(a), sn = Math.sin(a);
       rec.matrix = mulMat(rec.matrix, cs, sn, -sn, cs, 0, 0);
-      pushCmd(rec, (c) => { orig.call(c, a); });
+      pushCmd(rec, (c, rt) => {
+        flushSubpath(rt);
+        orig.call(c, a);
+        rt.rel = mulMat(rt.rel, cs, sn, -sn, cs, 0, 0);
+        rt.subpathMat = rt.rel.slice();
+      });
     });
 
     wrapMethod('transform', (rec, orig, args) => {
@@ -450,7 +539,12 @@
       if (!Number.isFinite(a) || !Number.isFinite(b) || !Number.isFinite(cc) ||
           !Number.isFinite(d) || !Number.isFinite(e) || !Number.isFinite(f)) return;
       rec.matrix = mulMat(rec.matrix, a, b, cc, d, e, f);
-      pushCmd(rec, (c) => { orig.call(c, a, b, cc, d, e, f); });
+      pushCmd(rec, (c, rt) => {
+        flushSubpath(rt);
+        orig.call(c, a, b, cc, d, e, f);
+        rt.rel = mulMat(rt.rel, a, b, cc, d, e, f);
+        rt.subpathMat = rt.rel.slice();
+      });
     });
 
     wrapMethod('setTransform', (rec, orig, args) => {
@@ -471,15 +565,23 @@
       rec.matrix = [a, b, cc, d, e, f];
       const origTransform = origMethods.transform || proto.transform;
       pushCmd(rec, (c, rt) => {
+        flushSubpath(rt);
         orig.call(c, rt.baseTransform);
         origTransform.call(c, a, b, cc, d, e, f);
+        rt.rel = [a, b, cc, d, e, f];
+        rt.subpathMat = rt.rel.slice();
       });
     });
 
     wrapMethod('resetTransform', (rec) => {
       rec.matrix = [1, 0, 0, 1, 0, 0];
       const origSet = origMethods.setTransform || proto.setTransform;
-      pushCmd(rec, (c, rt) => { origSet.call(c, rt.baseTransform); });
+      pushCmd(rec, (c, rt) => {
+        flushSubpath(rt);
+        origSet.call(c, rt.baseTransform);
+        rt.rel = [1, 0, 0, 1, 0, 0];
+        rt.subpathMat = rt.rel.slice();
+      });
     });
 
     wrapMethod('getTransform', (rec) => toDOMMatrix(rec.matrix));
@@ -523,6 +625,9 @@
               delete this.__ck2dCtx.__ckDrawListRec;
             }
             desc.set.call(this, v);
+            if (!(this.width > 0 && this.height > 0)) {
+              this.__ckGen = (this.__ckGen || 0) + 1;
+            }
           },
         });
       }
@@ -572,7 +677,13 @@
         depth: 0,
         baseAlpha: readProp(this, 'globalAlpha'),
         baseTransform: null,
+        rel: [1, 0, 0, 1, 0, 0],
+        relStack: [],
         path: typeof Path2D === 'function' ? new Path2D() : null,
+        pathHasOps: false,
+        subpath: typeof Path2D === 'function' ? new Path2D() : null,
+        subpathDirty: false,
+        subpathMat: [1, 0, 0, 1, 0, 0],
       };
       try {
         if (typeof readProp(this, 'fillStyle') !== 'string') writeProp(this, 'fillStyle', '#000000');

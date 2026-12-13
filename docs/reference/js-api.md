@@ -20,7 +20,7 @@ Signatures and defaults below are taken from those files.
 | [Haptics & input](#haptics-input) | [`haptic`](#haptic-kindorms-slot), [`setMenuExitsApp`](#setmenuexitsapp-exits) |
 | [Audio](#audio) | [`playFoley`](#playfoley-name), [`playTone`](#playtone-freq-durationms-wave-volume-endfreq-opts), [`playNoise`](#playnoise-durationms-volume-cutoffhz-opts), [`audioTime`](#audiotime), [`audioEpoch`](#audioepoch), [`cancelVoices`](#cancelvoices-bus), [`playSound`](#playsound-name-volume), [`setSfxVolume`](#setsfxvolume-volume), [`playMusic`](#playmusic-name-volume), [`setMusicVolume`](#setmusicvolume-volume), [`stopMusic`](#stopmusic), [`duckMusic`](#duckmusic-factor-durationms) |
 | [Drawing & assets](#drawing-helpers) | [`drawQR`](#drawqr-ctx-text-x-y-size-darkcolor-lightcolor), [`drawPadBadge`](#drawpadbadge-ctx-x-y-r-button-style), [`loadImage`](#loadimage-dataurl), [`loadText`](#loadtext-filename) |
-| [Lobby & telemetry](#multiplayer-lobby) | [`createLobby`](#createlobby-opts), [`perf`](#perf) |
+| [Lobby & telemetry](#multiplayer-lobby) | [`createLobby`](#createlobby-opts), [`perf`](#perf), [`setFrameRate`](#setframerate-fps) |
 | [3D surface (`CouchKit3D`)](/guide/3d#the-javascript-side) | `CouchKit.gl`, `CouchKit.canvas3d`, `loadBinary`, `decodeImage`, `loadImageData`, `memoryInfo`, `collectGarbage`, `poseCompose`, `posePalette`, `poseEvalClip`, `poseBlend`, `poseRenormRot` (experimental opt-in companion package) |
 | [Layout spec](#couchpadlayoutspec) | [`CouchPadLayoutSpec`](#couchpadlayoutspec) widgets (`joystick`, `tilt`, `buttons`, `dpad`, `cardTray`, `bettingBar`, `choices`, `buzzer`, `prompt`, `text`, `lobby`), [extra options](#extra-layout-widget-options) |
 | [Phone SDK (`CouchPhone`)](#couchphone) | [`connect`](#couchphone-connect-opts), [`mount`](#couchphone-mount-root-spec), [`defineWidget`](#couchphone-definewidget-type-factory), [`loadProfile`](#couchphone-loadprofile), [`saveProfile`](#couchphone-saveprofile-partial), [`compressAvatar`](#couchphone-compressavatar-fileordataurl-opts), [`haptic`](#couchphone-haptic-msorkind-opts), [`setSoundMode`](#couchphone-setsoundmode-mode), [`unlockAudio`](#couchphone-unlockaudio), [`requestWakeLock`](#couchphone-requestwakelock-releasewakelock), [`requestTiltPermission`](#couchphone-requesttiltpermission) |
@@ -565,6 +565,18 @@ interface CouchPerfMetrics {
 ```
 
 Field meanings are in [Rendering & Performance](/guide/rendering-and-perf#telemetry-couchkit-perf).
+
+#### `setFrameRate(fps)`
+
+```ts
+setFrameRate(fps: number): void
+```
+
+Sets the target frame rate at runtime (`fps` is rounded to the nearest integer; negative, non-finite, or `> 1000` values are ignored). Passing `0` restores the display's native refresh rate (`60` fps default in `couchkit-preview` and `couchkit-harness`):
+
+- **tvOS:** updates `CADisplayLink.preferredFramesPerSecond` on the main thread.
+- **`couchkit-preview`:** updates the tick timer interval (clamped to `1–120` fps, or `60` fps when `0`) and resets to `60` fps across live reloads unless the reloaded script calls `setFrameRate` again.
+- **`couchkit-harness`:** updates the synthetic `requestAnimationFrame` / `performance.now()` step interval (`1000 / fps` ms, clamped to `1–120` fps, or `1000 / 60` ms when `0`).
 
 ## `CouchPadLayoutSpec`
 

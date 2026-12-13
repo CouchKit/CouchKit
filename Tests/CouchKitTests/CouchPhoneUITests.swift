@@ -248,6 +248,7 @@ function makeEnv(opts = {}) {
   const vibes = [];
   const tones = [];
   const warnings = [];
+  const errors = [];
   const nav = opts.noVibrate
     ? { userAgent: opts.userAgent || '', maxTouchPoints: opts.maxTouchPoints || 0 }
     : { vibrate: (p) => { vibes.push(p); return true; }, userAgent: opts.userAgent || '' };
@@ -271,7 +272,8 @@ function makeEnv(opts = {}) {
     removeEventListener(tp, fn) { const l = this._listeners[tp] || []; const i = l.indexOf(fn); if (i >= 0) l.splice(i, 1); },
     fire(tp, ev = {}) { (this._listeners[tp] || []).slice().forEach((fn) => fn(Object.assign({ type: tp }, ev))); },
     document: doc,
-    location: { protocol: 'http:', host: 'tv.local:8080' },
+    location: { protocol: opts.protocol || (opts.isSecureContext ? 'https:' : 'http:'), host: 'tv.local:8080' },
+    isSecureContext: opts.isSecureContext !== undefined ? !!opts.isSecureContext : false,
     navigator: nav,
     AudioContext: FakeAudioContext,
     localStorage: { getItem: (k) => (k in store ? store[k] : null), setItem: (k, v) => { store[k] = String(v); }, removeItem: (k) => { delete store[k]; } },
@@ -285,7 +287,7 @@ function makeEnv(opts = {}) {
     WebSocket: FakeWebSocket,
     screen: { width: opts.screenW || 390, height: opts.screenH || 844, orientation: { angle: 0 } },
     crypto: require('crypto').webcrypto,
-    console: { log: console.log, error: console.error, warn: (...a) => { warnings.push(a.join(' ')); } },
+    console: { log: console.log, error: (...a) => { errors.push(a.join(' ')); }, warn: (...a) => { warnings.push(a.join(' ')); } },
     Math, JSON, Promise, Object, Array, String, Number, Date, Uint8Array, Error, TypeError, isFinite, parseFloat, parseInt
   };
   if (opts.tiltPermission) {
@@ -294,7 +296,7 @@ function makeEnv(opts = {}) {
   win.window = win;
   vm.createContext(win);
   vm.runInContext(SRC, win, { filename: 'couchkit-phone.js' });
-  return { win, doc, clock, sockets, store, vibes, tones, warnings, CouchPhone: win.CouchPhone };
+  return { win, doc, clock, sockets, store, vibes, tones, warnings, errors, CouchPhone: win.CouchPhone };
 }
 
 // ---- helpers ----
@@ -432,7 +434,7 @@ async function test(name, fn) {
   });
 
   await test('tilt: iOS permission prompt, landscape-aware mapping, deadzone, recenter, gauge', async () => {
-    const env = makeEnv({ tiltPermission: 'granted', width: 390, height: 844 });
+    const env = makeEnv({ isSecureContext: true, tiltPermission: 'granted', width: 390, height: 844 });
     const ui = env.CouchPhone.mount(env.doc.body, { center: { type: 'tilt', id: 'wheel', axis: 'right', recenterButton: true } });
     const ws = seated(env);
     const w = widget(ui.el, 'wheel');
@@ -473,7 +475,7 @@ async function test(name, fn) {
   });
 
   await test('tilt: denied permission shows note and never steers', async () => {
-    const env = makeEnv({ tiltPermission: 'denied' });
+    const env = makeEnv({ isSecureContext: true, tiltPermission: 'denied' });
     const ui = env.CouchPhone.mount(env.doc.body, { center: { type: 'tilt', id: 't' } });
     click(one(ui.el, 'cpu-perm'));
     await flushMicro();
@@ -1015,6 +1017,84 @@ async function test(name, fn) {
     ptr(area, 'pointermove', 150 + 90, 150, 23); // mag 1.0 -> (1 - 0.9) / (1 - 0.9) = 1
     near(ui.state().mx, 1, 'deadzone clamps to 0.9 so full deflection still reaches 1');
     ptr(area, 'pointerup', 150 + 90, 150, 23);
+  });
+
+  await test('capabilities: tilt fails loudly on HTTP without fallback and opts into drag with fallback:"drag"', () => {
+    // 1. Plain HTTP without fallback -> loud missing-capability card, no silent drag wheel
+    const envHttp = makeEnv({ isSecureContext: false });
+    assert.strictEqual(envHttp.CouchPhone.isSecureContext(), false);
+    assert.deepStrictEqual(Array.from(envHttp.CouchPhone.widgetRequirements('tilt')), ['secureContext']);
+    const uiErr = envHttp.CouchPhone.mount(envHttp.doc.body, { center: { type: 'tilt', id: 'steer' } });
+    const errEl = one(widget(uiErr.el, 'steer'), 'cpu-cap-error');
+    assert.strictEqual(errEl.getAttribute('role'), 'alert');
+    assert.strictEqual(errEl.getAttribute('data-cpu-error'), 'missing-capability');
+    assert.strictEqual(errEl.getAttribute('data-cpu-missing'), 'secureContext');
+    assert.ok(errEl.textContent.includes('tilt') && errEl.textContent.includes('HTTPS'), 'phone error states what is missing');
+    assert.strictEqual(byClass(uiErr.el, 'cpu-wheel').length, 0, 'must not silently degrade to wheel');
+    assert.ok(envHttp.errors.some((m) => m.includes('tilt') && m.includes('secureContext')), 'console.error logged');
+    uiErr.destroy();
+
+    // 2. Plain HTTP with explicit fallback: 'drag' -> drag wheel works
+    const envFallback = makeEnv({ isSecureContext: false });
+    const uiDrag = envFallback.CouchPhone.mount(envFallback.doc.body, { center: { type: 'tilt', id: 'steer', fallback: 'drag' } });
+    assert.strictEqual(byClass(uiDrag.el, 'cpu-cap-error').length, 0, 'no error card with explicit fallback');
+    const wheel = one(widget(uiDrag.el, 'steer'), 'cpu-wheel');
+    const note = one(widget(uiDrag.el, 'steer'), 'cpu-tilt-note');
+    assert.ok(!note.classList.contains('cpu-none') && note.textContent.includes('DRAG WHEEL'));
+    const wEl = widget(uiDrag.el, 'steer');
+    ptr(wEl, 'pointerdown', 100, 100, 31);
+    ptr(wEl, 'pointermove', 210, 100, 31);
+    assert.ok(uiDrag.state().mx > 0.5, 'explicit drag fallback steers on pointer drag');
+    ptr(wEl, 'pointerup', 210, 100, 31);
+    assert.strictEqual(uiDrag.state().mx, 0);
+    assert.ok(wheel);
+    uiDrag.destroy();
+  });
+
+  await test('capabilities: defineWidget meta.requires and per-widget requires gate HTTP unless fallback is set', () => {
+    const envHttp = makeEnv({ isSecureContext: false });
+    let mountedFallbacks = [];
+    envHttp.CouchPhone.defineWidget('swing', (cfg) => {
+      mountedFallbacks.push(cfg.fallback || null);
+      const el = envHttp.doc.createElement('div');
+      el.className = 'custom-swing';
+      el.textContent = cfg.fallback ? 'FLICK' : 'SWING';
+      return { el };
+    }, { requires: ['secureContext'] });
+    assert.deepStrictEqual(Array.from(envHttp.CouchPhone.widgetRequirements('swing')), ['secureContext']);
+
+    // Without fallback -> fails loudly, factory not invoked
+    const ui1 = envHttp.CouchPhone.mount(envHttp.doc.body, { center: { type: 'swing', id: 'sw1' } });
+    assert.strictEqual(mountedFallbacks.length, 0, 'factory must not run when secureContext is missing without fallback');
+    const err1 = one(widget(ui1.el, 'sw1'), 'cpu-cap-error');
+    assert.ok(err1.textContent.includes('swing') && err1.textContent.includes("fallback: 'flick'"));
+    ui1.destroy();
+
+    // With explicit fallback: 'flick' -> factory runs
+    const ui2 = envHttp.CouchPhone.mount(envHttp.doc.body, { center: { type: 'swing', id: 'sw2', fallback: 'flick' } });
+    assert.deepStrictEqual(mountedFallbacks, ['flick']);
+    assert.strictEqual(byClass(ui2.el, 'cpu-cap-error').length, 0);
+    ui2.destroy();
+
+    // Per-widget requires: ['secureContext'] on built-in button -> fails loudly on HTTP
+    const ui3 = envHttp.CouchPhone.mount(envHttp.doc.body, { center: { type: 'button', id: 'secBtn', label: 'GO', action: 'go', requires: ['secureContext'] } });
+    assert.strictEqual(byClass(widget(ui3.el, 'secBtn'), 'cpu-cap-error').length, 1);
+    ui3.destroy();
+
+    // Under secure context -> factory runs without fallback
+    const envHttps = makeEnv({ isSecureContext: true });
+    assert.strictEqual(envHttps.CouchPhone.isSecureContext(), true);
+    let ranSecure = false;
+    envHttps.CouchPhone.defineWidget('swing', () => {
+      ranSecure = true;
+      const el = envHttps.doc.createElement('div');
+      el.className = 'custom-swing';
+      return { el };
+    }, { requires: ['secureContext'] });
+    const ui4 = envHttps.CouchPhone.mount(envHttps.doc.body, { center: { type: 'swing', id: 'sw4' } });
+    assert.strictEqual(ranSecure, true);
+    assert.strictEqual(byClass(ui4.el, 'cpu-cap-error').length, 0);
+    ui4.destroy();
   });
 
   const failed = results.filter((r) => !r.ok);

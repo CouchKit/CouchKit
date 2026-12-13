@@ -396,6 +396,15 @@ public final class CouchGameViewController: GCEventViewController {
         }
         jsCtx.setObject(padSetHtmlFn, forKeyedSubscript: "__CK_PAD_SET_HTML" as NSString)
         jsCtx.setObject(padSetLayoutFn, forKeyedSubscript: "__CK_PAD_SET_LAYOUT" as NSString)
+        CouchJSBridge.installTransportConfig(
+            into: jsCtx,
+            get: { [weak self] in self?.remoteServer.transport ?? .lan },
+            set: { [weak self] transport in self?.remoteServer.setTransport(transport) }
+        )
+        CouchJSBridge.installLayoutValidator(
+            into: jsCtx,
+            transport: { [weak self] in self?.remoteServer.transport ?? .lan }
+        )
         CouchJSBridge.installPadSend(into: jsCtx, server: remoteServer)
         CouchJSBridge.routePadEvents(from: remoteServer) { [weak self] in self?.jsCtx }
 

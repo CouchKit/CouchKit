@@ -8,6 +8,7 @@
   // ---- Console & Performance ----
   if (!global.console) {
     global.console = {
+      __ckShimmed: true,
       log: (...a) => __log(a.map(String).join(' ')),
       warn: (...a) => __log('WARN: ' + a.map(String).join(' ')),
       error: (...a) => __log('ERROR: ' + a.map(String).join(' ')),
@@ -1734,6 +1735,9 @@
     for (let i = 0; i < current.length; i++) {
       current[i].cb(nowMs);
     }
+    if (activeDevErrors.length > 0) {
+      drawDeveloperErrorOverlay(mainCanvas.getContext('2d'), activeDevErrors);
+    }
   };
 
   // ---- Storage ----
@@ -2072,9 +2076,438 @@
     return n < 0 ? -1 : Math.trunc(n);
   }
 
+  // ---- Opt-in Secure Pad Transport & Layout Capability Validation ----
+  const OFFICIAL_RELAY_URL = 'https://relay.couchkit.dev';
+  const BUILTIN_WIDGET_REQS = {
+    tilt: ['secureContext'],
+    swing: ['secureContext'],
+    motion: ['secureContext'],
+  };
+  const BUILTIN_WIDGET_FALLBACKS = {
+    tilt: ['drag'],
+  };
+
+  function freezeTransportConfig(raw) {
+    const mode = raw && (raw.transport === 'relay' || raw.transport === 'localTls') ? raw.transport : 'lan';
+    const secureContext = mode === 'relay' || mode === 'localTls';
+    const relay = mode === 'relay'
+      ? Object.freeze({ url: (raw && raw.relay && typeof raw.relay.url === 'string' && raw.relay.url) || OFFICIAL_RELAY_URL })
+      : null;
+    return Object.freeze({ transport: mode, secureContext, relay });
+  }
+
+  function isValidHttpsRelayUrl(urlStr) {
+    if (typeof urlStr !== 'string') return false;
+    const s = urlStr.trim();
+    const m = /^https:\/\/([^\/?#\s]+)(\/[^?#\s]*)?$/i.exec(s);
+    if (!m) return false;
+    const authority = m[1];
+    if (!authority || authority.indexOf('@') >= 0) return false;
+    // Reject empty host or malformed port
+    const hostPort = /^(\[[0-9a-fA-F:]+\]|[^:\[\]]+)(?::(\d+))?$/.exec(authority);
+    if (!hostPort || !hostPort[1]) return false;
+    if (hostPort[2] !== undefined) {
+      const port = Number(hostPort[2]);
+      if (!(port >= 1 && port <= 65535)) return false;
+    }
+    return true;
+  }
+
+  function parseTransportConfigJS(cfg) {
+    if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) {
+      throw new TypeError('Invalid CouchKit transport config: Configuration must be an object.');
+    }
+    const mode = cfg.transport === undefined || cfg.transport === null ? 'lan' : cfg.transport;
+    if (typeof mode !== 'string') {
+      throw new TypeError("Invalid CouchKit transport config: 'transport' must be a string ('lan', 'relay', or 'localTls').");
+    }
+    if (mode !== 'lan' && mode !== 'relay' && mode !== 'localTls') {
+      throw new Error("Unknown pad transport '" + mode + "'. Expected 'lan', 'relay', or 'localTls'.");
+    }
+    const hasRelay = cfg.relay !== undefined && cfg.relay !== null;
+    if (mode !== 'relay') {
+      if (hasRelay) {
+        throw new Error("relay options are only valid when transport is 'relay' (got '" + mode + "').");
+      }
+      return freezeTransportConfig({ transport: mode });
+    }
+    if (!hasRelay) {
+      return freezeTransportConfig({ transport: 'relay', relay: { url: OFFICIAL_RELAY_URL } });
+    }
+    if (typeof cfg.relay !== 'object' || Array.isArray(cfg.relay)) {
+      throw new TypeError("Invalid CouchKit transport config: 'relay' must be an object with an optional 'url' string.");
+    }
+    if (cfg.relay.url !== undefined && cfg.relay.url !== null) {
+      if (typeof cfg.relay.url !== 'string' || !isValidHttpsRelayUrl(cfg.relay.url)) {
+        throw new Error("Invalid relay.url '" + String(cfg.relay.url) + "'. Expected an https:// URL with a host and no credentials, query, or fragment.");
+      }
+      return freezeTransportConfig({ transport: 'relay', relay: { url: cfg.relay.url.trim() } });
+    }
+    return freezeTransportConfig({ transport: 'relay', relay: { url: OFFICIAL_RELAY_URL } });
+  }
+
+  let activeTransportConfig = typeof global.__CK_GET_CONFIG === 'function'
+    ? freezeTransportConfig(global.__CK_GET_CONFIG())
+    : freezeTransportConfig({ transport: 'lan' });
+  let lastPadLayoutJSON = null;
+  let lastInlineLayoutJSON = null;
+  const layoutIssuesBySource = { layout: [], inline: [] };
+  let activeDevErrors = [];
+
+  function currentTransportConfig() {
+    if (typeof global.__CK_GET_CONFIG === 'function') {
+      activeTransportConfig = freezeTransportConfig(global.__CK_GET_CONFIG());
+    }
+    return activeTransportConfig;
+  }
+
+  function validatePadLayoutJS(jsonStr, resolvedCfg) {
+    let spec;
+    try { spec = JSON.parse(jsonStr); } catch (_) { return []; }
+    if (!spec || typeof spec !== 'object' || Array.isArray(spec)) return [];
+    const issues = [];
+    const providedSecure = !!(resolvedCfg && resolvedCfg.secureContext);
+    const transportName = (resolvedCfg && resolvedCfg.transport) || 'lan';
+
+    function parseReqs(raw) {
+      if (!raw) return [];
+      const arr = Array.isArray(raw) ? raw : [raw];
+      const out = [];
+      for (let i = 0; i < arr.length; i++) {
+        const s = typeof arr[i] === 'string' ? arr[i].trim() : '';
+        if (s === 'secureContext' && out.indexOf(s) < 0) out.push(s);
+      }
+      return out;
+    }
+
+    function hasValidFallback(typeName, rawFallback) {
+      if (typeof rawFallback !== 'string') return false;
+      const trimmed = rawFallback.trim();
+      if (!trimmed) return false;
+      const allowed = BUILTIN_WIDGET_FALLBACKS[typeName];
+      return allowed ? allowed.indexOf(trimmed) >= 0 : true;
+    }
+
+    function checkWidget(w, loc) {
+      if (!w || typeof w !== 'object' || Array.isArray(w)) return;
+      const typeName = typeof w.type === 'string' ? w.type : '';
+      const widgetId = typeof w.id === 'string' ? w.id : undefined;
+      const reqs = (BUILTIN_WIDGET_REQS[typeName] || []).slice();
+      const extra = parseReqs(w.requires);
+      for (let i = 0; i < extra.length; i++) if (reqs.indexOf(extra[i]) < 0) reqs.push(extra[i]);
+
+      if (reqs.length > 0 && !hasValidFallback(typeName, w.fallback)) {
+        for (let i = 0; i < reqs.length; i++) {
+          const cap = reqs[i];
+          if (cap === 'secureContext' && !providedSecure) {
+            const label = typeName || 'widget';
+            const idSuffix = widgetId ? ' id="' + widgetId + '"' : '';
+            const fb = typeName === 'tilt' ? "fallback: 'drag'" : "fallback: 'flick'";
+            const msg = 'Widget "' + label + '"' + idSuffix + ' at ' + loc + ' requires ' + cap + ', which is unavailable under transport "' + transportName + '".';
+            const hint = "Opt into a secure transport with CouchKit.configure({ transport: 'relay' }) or { transport: 'localTls' }, or set " + fb + ' on the widget.';
+            const entry = { widgetType: label, location: loc, missingCapability: cap, transport: transportName, message: msg, fixHint: hint };
+            if (widgetId) entry.widgetId = widgetId;
+            issues.push(entry);
+          }
+        }
+      }
+      if (w.shoulder && typeof w.shoulder === 'object') {
+        checkWidget(w.shoulder, loc + '.shoulder');
+      }
+    }
+
+    function checkBody(body, prefix) {
+      if (!body || typeof body !== 'object') return;
+      const keys = ['widgets', 'left', 'center', 'right'];
+      for (let k = 0; k < keys.length; k++) {
+        const key = keys[k];
+        const raw = body[key];
+        if (!raw) continue;
+        const basePath = prefix ? prefix + '.' + key : key;
+        if (Array.isArray(raw)) {
+          for (let i = 0; i < raw.length; i++) checkWidget(raw[i], basePath + '[' + i + ']');
+        } else if (typeof raw === 'object') {
+          checkWidget(raw, basePath);
+        }
+      }
+    }
+
+    checkBody(spec, '');
+    if (spec.landscape) checkBody(spec.landscape, 'landscape');
+    if (spec.portrait) checkBody(spec.portrait, 'portrait');
+    if (spec.phases && typeof spec.phases === 'object' && !Array.isArray(spec.phases)) {
+      const names = Object.keys(spec.phases).sort();
+      for (let i = 0; i < names.length; i++) {
+        const name = names[i];
+        const ps = spec.phases[name];
+        if (ps && typeof ps === 'object') {
+          const p = 'phases.' + name;
+          checkBody(ps, p);
+          if (ps.landscape) checkBody(ps.landscape, p + '.landscape');
+          if (ps.portrait) checkBody(ps.portrait, p + '.portrait');
+        }
+      }
+    }
+    return issues;
+  }
+
+  function rebuildDevErrors() {
+    const merged = [];
+    const seen = Object.create(null);
+    const all = layoutIssuesBySource.layout.concat(layoutIssuesBySource.inline);
+    for (let i = 0; i < all.length; i++) {
+      const item = all[i];
+      if (!item || !item.message) continue;
+      if (seen[item.message]) continue;
+      seen[item.message] = true;
+      merged.push(item);
+    }
+    activeDevErrors = merged;
+  }
+
+  function validatePadLayout(jsonStr, source) {
+    let issues;
+    if (typeof global.__CK_VALIDATE_LAYOUT === 'function') {
+      const raw = global.__CK_VALIDATE_LAYOUT(jsonStr, source);
+      issues = Array.isArray(raw) ? raw : [];
+    } else {
+      issues = validatePadLayoutJS(jsonStr, currentTransportConfig());
+    }
+    layoutIssuesBySource[source] = issues;
+    rebuildDevErrors();
+    for (let i = 0; i < issues.length; i++) {
+      const it = issues[i];
+      const errLine = '[CouchKit] ' + it.message + (it.fixHint ? ' ' + it.fixHint : '');
+      if (global.console && typeof global.console.error === 'function') {
+        global.console.error(errLine);
+      }
+      if (typeof global.__CK_LOG === 'function' && (!global.console || !global.console.__ckShimmed)) {
+        __log('ERROR: ' + errLine);
+      }
+    }
+    if (activeDevErrors.length > 0) {
+      drawDeveloperErrorOverlay(mainCanvas.getContext('2d'), activeDevErrors);
+    }
+    return issues;
+  }
+
+  function drawRoundedCard(ctx, x, y, w, h, r) {
+    const rr = Math.min(r, w / 2, h / 2);
+    ctx.beginPath();
+    ctx.moveTo(x + rr, y);
+    ctx.lineTo(x + w - rr, y);
+    ctx.arcTo(x + w, y, x + w, y + rr, rr);
+    ctx.lineTo(x + w, y + h - rr);
+    ctx.arcTo(x + w, y + h, x + w - rr, y + h, rr);
+    ctx.lineTo(x + rr, y + h);
+    ctx.arcTo(x, y + h, x, y + h - rr, rr);
+    ctx.lineTo(x, y + rr);
+    ctx.arcTo(x, y, x + rr, y, rr);
+    ctx.closePath();
+  }
+
+  function clipText(ctx, text, maxWidth) {
+    const s = String(text || '');
+    if (ctx.measureText(s).width <= maxWidth) return s;
+    let lo = 0, hi = s.length;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (ctx.measureText(s.slice(0, mid) + '…').width <= maxWidth) lo = mid;
+      else hi = mid - 1;
+    }
+    return s.slice(0, Math.max(0, lo)) + '…';
+  }
+
+  function drawDeveloperErrorOverlay(ctx, issues) {
+    if (!ctx || !issues || !issues.length) return;
+    const W = mainCanvas.width || 1280;
+    const H = mainCanvas.height || 720;
+    const scale = Math.min(W / 1280, H / 720);
+    const first = issues[0];
+    const transportName = (first && first.transport) || currentTransportConfig().transport || 'lan';
+    const firstType = (first && first.widgetType) || 'tilt';
+    const fallbackVal = firstType === 'tilt' ? 'drag' : 'flick';
+
+    ctx.save();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.globalAlpha = 1;
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.filter = 'none';
+    ctx.shadowColor = 'transparent';
+    ctx.shadowBlur = 0;
+    ctx.shadowOffsetX = 0;
+    ctx.shadowOffsetY = 0;
+    ctx.letterSpacing = '0px';
+
+    // Dim backdrop over the TV canvas
+    ctx.fillStyle = 'rgba(8, 10, 16, 0.88)';
+    ctx.fillRect(0, 0, W, H);
+
+    // Center logical 1280x720 error card
+    ctx.translate((W - 1280 * scale) / 2, (H - 720 * scale) / 2);
+    ctx.scale(scale, scale);
+
+    const shown = Math.min(3, issues.length);
+    const extraCount = issues.length - shown;
+    const listH = 40 + shown * 28 + (extraCount > 0 ? 22 : 0) + 12;
+    const fixH = 158;
+    const cardW = 1088;
+    const cardH = 164 + listH + 18 + fixH + 58;
+    const cardX = (1280 - cardW) / 2;
+    const cardY = Math.round((720 - cardH) / 2);
+
+    drawRoundedCard(ctx, cardX, cardY, cardW, cardH, 20);
+    ctx.fillStyle = '#131722';
+    ctx.fill();
+
+    // Top crimson accent bar clipped to card corners
+    ctx.save();
+    drawRoundedCard(ctx, cardX, cardY, cardW, cardH, 20);
+    ctx.clip();
+    ctx.fillStyle = '#ff4d5e';
+    ctx.fillRect(cardX, cardY, cardW, 7);
+    ctx.restore();
+
+    drawRoundedCard(ctx, cardX, cardY, cardW, cardH, 20);
+    ctx.lineWidth = 2.5;
+    ctx.strokeStyle = 'rgba(255, 77, 94, 0.78)';
+    ctx.stroke();
+
+    const padX = cardX + 44;
+    const innerW = cardW - 88;
+
+    // Header badge pill
+    drawRoundedCard(ctx, padX, cardY + 32, 248, 30, 8);
+    ctx.fillStyle = '#d92c43';
+    ctx.fill();
+    ctx.fillStyle = '#ffffff';
+    ctx.font = '800 13px system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('COUCHKIT DEVELOPER ERROR', padX + 124, cardY + 47);
+
+    // Transport pill on the right
+    const transportPill = 'TRANSPORT: ' + String(transportName).toUpperCase() + ' (HTTP)';
+    drawRoundedCard(ctx, cardX + cardW - 44 - 236, cardY + 32, 236, 30, 8);
+    ctx.fillStyle = 'rgba(255, 77, 94, 0.14)';
+    ctx.fill();
+    ctx.lineWidth = 1;
+    ctx.strokeStyle = 'rgba(255, 77, 94, 0.45)';
+    ctx.stroke();
+    ctx.fillStyle = '#ff9ea7';
+    ctx.font = '700 12px ui-monospace, monospace';
+    ctx.textAlign = 'center';
+    ctx.fillText(transportPill, cardX + cardW - 44 - 118, cardY + 47);
+
+    // Headline + summary
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'top';
+    ctx.fillStyle = '#f8fafc';
+    ctx.font = '800 34px system-ui, sans-serif';
+    ctx.fillText('Secure pad transport required', padX, cardY + 78);
+
+    ctx.fillStyle = 'rgba(242, 244, 248, 0.78)';
+    ctx.font = '500 18px system-ui, sans-serif';
+    ctx.fillText(
+      'This pad layout uses widgets that require a browser Secure Context (HTTPS), unavailable under transport "' + transportName + '".',
+      padX,
+      cardY + 124
+    );
+
+    // Offending widgets panel
+    const listY = cardY + 164;
+    drawRoundedCard(ctx, padX, listY, innerW, listH, 12);
+    ctx.fillStyle = '#0b0e17';
+    ctx.fill();
+    ctx.lineWidth = 1;
+    ctx.strokeStyle = 'rgba(255, 77, 94, 0.30)';
+    ctx.stroke();
+
+    ctx.fillStyle = '#ff7a86';
+    ctx.font = '800 12px system-ui, sans-serif';
+    ctx.fillText('UNMET WIDGET REQUIREMENTS', padX + 20, listY + 14);
+
+    for (let i = 0; i < shown; i++) {
+      const it = issues[i];
+      const rowY = listY + 38 + i * 28;
+      ctx.fillStyle = '#ff4d5e';
+      ctx.font = '800 16px ui-monospace, monospace';
+      ctx.fillText('•', padX + 20, rowY);
+
+      ctx.fillStyle = '#f8fafc';
+      ctx.font = '600 15px ui-monospace, monospace';
+      const idPart = it.widgetId ? ' (#' + it.widgetId + ')' : '';
+      const line = (it.widgetType || 'widget') + idPart + ' at ' + (it.location || 'layout') + ' — requires ' + (it.missingCapability || 'secureContext');
+      ctx.fillText(clipText(ctx, line, innerW - 56), padX + 40, rowY);
+    }
+    if (extraCount > 0) {
+      ctx.fillStyle = 'rgba(242, 244, 248, 0.6)';
+      ctx.font = '600 14px system-ui, sans-serif';
+      ctx.fillText('+ ' + extraCount + ' more widget' + (extraCount === 1 ? '' : 's') + ' require a secure transport', padX + 40, listY + 38 + shown * 28);
+    }
+
+    // Fix panel
+    const fixY = listY + listH + 18;
+    drawRoundedCard(ctx, padX, fixY, innerW, fixH, 12);
+    ctx.fillStyle = '#0b0e17';
+    ctx.fill();
+    ctx.lineWidth = 1;
+    ctx.strokeStyle = 'rgba(92, 225, 255, 0.28)';
+    ctx.stroke();
+
+    ctx.fillStyle = '#5ce1ff';
+    ctx.font = '800 12px system-ui, sans-serif';
+    ctx.fillText('HOW TO FIX (CHOOSE ONE)', padX + 20, fixY + 14);
+
+    ctx.fillStyle = 'rgba(242, 244, 248, 0.78)';
+    ctx.font = '600 15px system-ui, sans-serif';
+    ctx.fillText('1. Opt into a secure transport in your game script:', padX + 20, fixY + 38);
+    ctx.fillStyle = '#9be8ff';
+    ctx.font = '600 15px ui-monospace, monospace';
+    ctx.fillText("CouchKit.configure({ transport: 'relay' });   // or { transport: 'localTls' }", padX + 42, fixY + 62);
+
+    ctx.fillStyle = 'rgba(242, 244, 248, 0.78)';
+    ctx.font = '600 15px system-ui, sans-serif';
+    ctx.fillText('2. Or opt into an explicit non-secure fallback on the widget:', padX + 20, fixY + 96);
+    ctx.fillStyle = '#8ef0b2';
+    ctx.font = '600 15px ui-monospace, monospace';
+    ctx.fillText("{ type: '" + firstType + "', fallback: '" + fallbackVal + "' }", padX + 42, fixY + 120);
+
+    // Footer
+    ctx.fillStyle = 'rgba(242, 244, 248, 0.56)';
+    ctx.font = '500 14px system-ui, sans-serif';
+    ctx.fillText('LAN-only is the default. Widgets never silently degrade unless you declare a fallback.', padX, cardY + cardH - 32);
+
+    ctx.restore();
+  }
+
   // ---- High-level CouchKit Helper Namespace ----
   global.CouchKit = {
     canvas: mainCanvas,
+    configure(cfg) {
+      if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) {
+        throw new TypeError('Invalid CouchKit transport config: Configuration must be an object.');
+      }
+      if (typeof global.__CK_CONFIGURE === 'function') {
+        const res = global.__CK_CONFIGURE(JSON.stringify(cfg));
+        if (!res || !res.ok) {
+          throw new Error((res && res.error) ? String(res.error) : 'Invalid CouchKit transport config.');
+        }
+        activeTransportConfig = freezeTransportConfig(res.config);
+      } else {
+        activeTransportConfig = parseTransportConfigJS(cfg);
+      }
+      if (lastPadLayoutJSON !== null) {
+        validatePadLayout(lastPadLayoutJSON, 'layout');
+      }
+      if (lastInlineLayoutJSON !== null) {
+        validatePadLayout(lastInlineLayoutJSON, 'inline');
+      }
+      return activeTransportConfig;
+    },
+    config() {
+      return currentTransportConfig();
+    },
     padUrl() {
       return typeof global.__CK_PAD_URL === 'function' ? global.__CK_PAD_URL() : '';
     },
@@ -2316,14 +2749,31 @@
       }
     },
     setPadHTML(html) {
+      lastPadLayoutJSON = null;
+      lastInlineLayoutJSON = null;
+      if (typeof global.__CK_VALIDATE_LAYOUT === 'function') {
+        global.__CK_VALIDATE_LAYOUT('{}', 'layout');
+        global.__CK_VALIDATE_LAYOUT('{}', 'inline');
+      }
+      layoutIssuesBySource.layout = [];
+      layoutIssuesBySource.inline = [];
+      rebuildDevErrors();
       if (typeof global.__CK_PAD_SET_HTML === 'function') {
         global.__CK_PAD_SET_HTML(String(html));
       }
       setActivePadMode('html');
     },
     setPadLayout(spec) {
+      const json = typeof spec === 'string' ? spec : JSON.stringify(spec || {});
+      lastPadLayoutJSON = json;
+      lastInlineLayoutJSON = null;
+      if (typeof global.__CK_VALIDATE_LAYOUT === 'function') {
+        global.__CK_VALIDATE_LAYOUT('{}', 'inline');
+      }
+      layoutIssuesBySource.inline = [];
+      validatePadLayout(json, 'layout');
       if (typeof global.__CK_PAD_SET_LAYOUT === 'function') {
-        global.__CK_PAD_SET_LAYOUT(typeof spec === 'string' ? spec : JSON.stringify(spec || {}));
+        global.__CK_PAD_SET_LAYOUT(json);
       }
       setActivePadMode('layout');
     },
@@ -2331,6 +2781,14 @@
       const target = padSendTarget(slot);
       if (target === null) return false;
       const json = typeof payload === 'string' ? payload : JSON.stringify(payload);
+      let parsedPayload = typeof payload === 'object' && payload !== null ? payload : null;
+      if (!parsedPayload && typeof payload === 'string' && payload.indexOf('couchLayout') >= 0) {
+        try { parsedPayload = JSON.parse(payload); } catch (_) {}
+      }
+      if (parsedPayload && parsedPayload.couchLayout && typeof parsedPayload.couchLayout === 'object' && !Array.isArray(parsedPayload.couchLayout)) {
+        lastInlineLayoutJSON = JSON.stringify(parsedPayload.couchLayout);
+        validatePadLayout(lastInlineLayoutJSON, 'inline');
+      }
       if (opts && typeof opts === 'object' && 'occupant' in opts) {
         // Guarded: one seat, and only while that occupant holds it. Fails closed on hosts without the check.
         const occupant = opts.occupant;

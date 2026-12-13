@@ -2160,6 +2160,8 @@
     }))
   );
 
+  let activeTransportConfig = Object.freeze({ transport: 'lan', secureContext: false, relay: null });
+
   window.CouchKit = {
     canvas,
     padUrl() { return ''; },
@@ -2182,6 +2184,46 @@
       virtualPadServer.haptic(kindOrMs, targetSlot);
     },
     setMenuExitsApp() {},
+    configure(cfg) {
+      if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) {
+        throw new TypeError('Invalid CouchKit transport config: Configuration must be an object.');
+      }
+      const mode = cfg.transport === undefined || cfg.transport === null ? 'lan' : cfg.transport;
+      if (mode !== 'lan' && mode !== 'relay' && mode !== 'localTls') {
+        throw new Error(`Unknown pad transport '${mode}'. Expected 'lan', 'relay', or 'localTls'.`);
+      }
+      if (mode !== 'relay' && cfg.relay !== undefined && cfg.relay !== null) {
+        throw new Error(`relay options are only valid when transport is 'relay' (got '${mode}').`);
+      }
+      let relayUrl = null;
+      if (mode === 'relay') {
+        if (cfg.relay !== undefined && cfg.relay !== null) {
+          if (typeof cfg.relay !== 'object' || Array.isArray(cfg.relay)) {
+            throw new TypeError("Invalid CouchKit transport config: 'relay' must be an object with an optional 'url' string.");
+          }
+          if (cfg.relay.url !== undefined && cfg.relay.url !== null) {
+            const rawUrl = String(cfg.relay.url).trim();
+            let parsedUrl;
+            try { parsedUrl = new URL(rawUrl); } catch (_) { parsedUrl = null; }
+            const authority = rawUrl.slice('https://'.length).split('/')[0];
+            if (!parsedUrl || parsedUrl.protocol !== 'https:' || !parsedUrl.hostname || parsedUrl.username || parsedUrl.password || parsedUrl.search || parsedUrl.hash || /:$/.test(authority)) {
+              throw new Error(`Invalid relay.url '${cfg.relay.url}'. Expected an https:// URL with a host and no credentials, query, or fragment.`);
+            }
+            relayUrl = rawUrl;
+          }
+        }
+        if (!relayUrl) relayUrl = 'https://relay.couchkit.dev';
+      }
+      activeTransportConfig = Object.freeze({
+        transport: mode,
+        secureContext: mode === 'relay' || mode === 'localTls',
+        relay: relayUrl ? Object.freeze({ url: relayUrl }) : null,
+      });
+      return activeTransportConfig;
+    },
+    config() {
+      return activeTransportConfig;
+    },
     setPadHTML(html) {
       activePadConfig = { kind: 'html', html: String(html || '') };
       setActivePadMode('html');

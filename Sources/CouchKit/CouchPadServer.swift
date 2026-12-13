@@ -41,6 +41,9 @@ public struct CouchPadConfig: Sendable {
     /// Seconds a dropped phone's seat is kept for its token even when every other seat is taken. After that the
     /// seat still goes back to that phone if nobody took it, but a newcomer with no other seat may claim it.
     public var seatHoldSeconds: TimeInterval
+    /// Pad transport mode. Defaults to `.lan` (LAN-only HTTP/WebSocket). Opt into `.relay(...)` or `.localTls`
+    /// when a layout uses widgets that require a browser Secure Context.
+    public var transport: CouchPadTransport
 
     public static let defaultMaxSeats = 4
     public static let seatRange = 1...16
@@ -74,7 +77,8 @@ public struct CouchPadConfig: Sendable {
             CouchPadFaceButton(cssClass: "b-bottom-right", label: "B", sublabel: "FIRE", bit: 1),
         ],
         maxSeats: Int = CouchPadConfig.defaultMaxSeats,
-        seatHoldSeconds: TimeInterval = CouchPadConfig.defaultSeatHoldSeconds
+        seatHoldSeconds: TimeInterval = CouchPadConfig.defaultSeatHoldSeconds,
+        transport: CouchPadTransport = .lan
     ) {
         self.queueLabel = queueLabel
         self.logTag = logTag
@@ -87,6 +91,7 @@ public struct CouchPadConfig: Sendable {
         self.faceButtons = faceButtons
         self.maxSeats = Self.clampSeats(maxSeats)
         self.seatHoldSeconds = max(0, seatHoldSeconds)
+        self.transport = transport
     }
 
     public static let `default` = CouchPadConfig()
@@ -159,6 +164,14 @@ public final class CouchPadServer: @unchecked Sendable {
 
     public let config: CouchPadConfig
     public let maxSeats: Int
+    private var _transport: CouchPadTransport
+    /// Active pad transport mode. Defaults to `config.transport` (`.lan`) and may be updated via `setTransport(_:)`
+    /// or `CouchKit.configure(...)`.
+    public var transport: CouchPadTransport {
+        lock.lock()
+        defer { lock.unlock() }
+        return _transport
+    }
     private var renderedPadHTML: Data
     private var _onCustomMessage: CallbackBox<(Int, String) -> Void>?
     private var _onEvent: CallbackBox<(CouchPadEvent) -> Void>?
@@ -242,6 +255,7 @@ public final class CouchPadServer: @unchecked Sendable {
         config.maxSeats = seats
         self.config = config
         self.maxSeats = seats
+        self._transport = config.transport
         self.slots = Array(repeating: CouchPadState(), count: seats)
         self.slotConns = Array(repeating: nil, count: seats)
         self.slotTokens = Array(repeating: "", count: seats)
@@ -287,6 +301,20 @@ public final class CouchPadServer: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return liveListeners.count
+    }
+
+    public func setTransport(_ transport: CouchPadTransport) {
+        lock.lock()
+        _transport = transport
+        lock.unlock()
+    }
+
+    /// Parses a `CouchKit.configure(...)` JSON object into a strong `CouchPadTransport` and applies it.
+    @discardableResult
+    public func configure(json: String) throws -> CouchPadTransport {
+        let parsed = try CouchPadTransport.parse(json: json)
+        setTransport(parsed)
+        return parsed
     }
 
     public func setCustomPadHTML(_ html: String) {

@@ -14,7 +14,7 @@ Signatures and defaults below are taken from those files.
 | [Environment (TV)](#environment-tv) | `document`, `window` (`1280×720`), `requestAnimationFrame`, `localStorage`, `new Image()`, `Path2D`, `DOMMatrix`, [events](#events) |
 | [Gamepads](#gamepads) | `navigator.getGamepads()` (`family`, `style`, `remote`, `isMicroGamepad`, 4 axes, 17 buttons), `CouchControllerFamily` |
 | [Canvas & Typography](#couchkit-canvas) | [`CouchKit.canvas`](#couchkit-canvas), CoreText weights/families, [`loadFont`](#loadfont-path), [draw lists](#draw-lists) (`beginDrawList`, `endDrawList`, `drawList`, `CouchDrawList`) |
-| [Pad server](#pad-server) | [`padUrl`](#padurl), [`setPadLayout`](#setpadlayout-spec), [`setPadHTML`](#setpadhtml-html), [`sendToPad`](#sendtopad-slot-payload), [`padOccupant`](#padoccupant-slot), [`onPadMessage`](#onpadmessage-cb), [seat events](#seat-occupancy) |
+| [Pad server](#pad-server) | [`configure`](#configure-config), [`config`](#config), [`padUrl`](#padurl), [`setPadLayout`](#setpadlayout-spec), [`setPadHTML`](#setpadhtml-html), [`sendToPad`](#sendtopad-slot-payload), [`padOccupant`](#padoccupant-slot), [`onPadMessage`](#onpadmessage-cb), [seat events](#seat-occupancy) |
 | [Profiles](#profiles) | [`getPadProfile`](#getpadprofile-slot), [`onPadProfile`](#onpadprofile-cb), [`hostProfile`](#hostprofile) |
 | [Game Center](#game-center) | [`submitScore`](#submitscore-leaderboardid-value), [`unlockAchievement`](#unlockachievement-achievementid-percent), [`showGameCenter`](#showgamecenter) |
 | [Haptics & input](#haptics-input) | [`gamepadFamily`](#gamepadfamily-slot), [`haptic`](#haptic-kindorms-slot), [`setMenuExitsApp`](#setmenuexitsapp-exits) |
@@ -23,7 +23,7 @@ Signatures and defaults below are taken from those files.
 | [Lobby & telemetry](#multiplayer-lobby) | [`createLobby`](#createlobby-opts), [`perf`](#perf), [`setFrameRate`](#setframerate-fps) |
 | [3D surface (`CouchKit3D`)](/guide/3d#the-javascript-side) | `CouchKit.gl`, `CouchKit.canvas3d`, `loadBinary`, `decodeImage`, `loadImageData`, `memoryInfo`, `collectGarbage`, `poseCompose`, `posePalette`, `poseEvalClip`, `poseBlend`, `poseRenormRot` (experimental opt-in companion package) |
 | [Layout spec](#couchpadlayoutspec) | [`CouchPadLayoutSpec`](#couchpadlayoutspec) widgets (`joystick`, `tilt`, `buttons`, `dpad`, `cardTray`, `bettingBar`, `choices`, `buzzer`, `prompt`, `text`, `lobby`), [extra options](#extra-layout-widget-options) |
-| [Phone SDK (`CouchPhone`)](#couchphone) | [`connect`](#couchphone-connect-opts), [`mount`](#couchphone-mount-root-spec), [`defineWidget`](#couchphone-definewidget-type-factory), [`loadProfile`](#couchphone-loadprofile), [`saveProfile`](#couchphone-saveprofile-partial), [`compressAvatar`](#couchphone-compressavatar-fileordataurl-opts), [`haptic`](#couchphone-haptic-msorkind-opts), [`setSoundMode`](#couchphone-setsoundmode-mode), [`unlockAudio`](#couchphone-unlockaudio), [`requestWakeLock`](#couchphone-requestwakelock-releasewakelock), [`requestTiltPermission`](#couchphone-requesttiltpermission) |
+| [Phone SDK (`CouchPhone`)](#couchphone) | [`connect`](#couchphone-connect-opts), [`mount`](#couchphone-mount-root-spec), [`defineWidget`](#couchphone-definewidget-type-factory-meta), [`isSecureContext`](#couchphone-issecurecontext), [`widgetRequirements`](#couchphone-widgetrequirements-type), [`loadProfile`](#couchphone-loadprofile), [`saveProfile`](#couchphone-saveprofile-partial), [`compressAvatar`](#couchphone-compressavatar-fileordataurl-opts), [`haptic`](#couchphone-haptic-msorkind-opts), [`setSoundMode`](#couchphone-setsoundmode-mode), [`unlockAudio`](#couchphone-unlockaudio), [`requestWakeLock`](#couchphone-requestwakelock-releasewakelock), [`requestTiltPermission`](#couchphone-requesttiltpermission) |
 
 ## Environment (TV)
 
@@ -150,6 +150,38 @@ Records a sequence of static Canvas2D commands once into a native `CouchDrawList
 - **Caps & lifecycle.** Each list records up to **`8,192`** native commands and **`65,536`** path words (recording stops atomically at the first overflow so dropped paths cannot trigger stale fills or strokes), and up to **`64`** undisposed lists may be live per engine. Call `list.dispose()` (idempotent) before replacing a list so its slot is freed immediately; `FinalizationRegistry` acts as a GC backstop. Replaying a disposed list is a no-op.
 
 ### Pad server
+
+#### `configure(config)`
+
+```ts
+type CouchPadTransportMode = 'lan' | 'relay' | 'localTls';
+
+interface CouchKitConfig {
+  transport?: CouchPadTransportMode;   // default 'lan' (LAN-only)
+  relay?: { url?: string };            // only valid when transport === 'relay'; defaults to https://relay.couchkit.dev
+}
+
+interface CouchKitResolvedConfig {
+  readonly transport: CouchPadTransportMode;
+  readonly secureContext: boolean;
+  readonly relay: { readonly url: string } | null;
+}
+
+configure(config: CouchKitConfig): CouchKitResolvedConfig
+```
+
+Configures the pad transport mode and parses it into a strong native `CouchPadTransport` at the boundary. CouchKit stays LAN-only unless you explicitly opt into `'relay'` or `'localTls'`.
+
+- Throws on non-object input, unknown `transport` values, `relay` options paired with `'lan'` or `'localTls'`, or a `relay.url` that is not a valid `https://` origin (no credentials, query string, or fragment).
+- Re-validates the active pad layout against the new transport and clears or raises any TV developer error overlay accordingly. See [Secure Transports](/guide/secure-transports).
+
+#### `config()`
+
+```ts
+config(): CouchKitResolvedConfig
+```
+
+Returns the active validated, frozen pad transport configuration (`{ transport, secureContext, relay }`).
 
 #### `padUrl()`
 
@@ -689,10 +721,10 @@ All of these options are supported by `couchkit-phone.js` and declared in `couch
 | Where | Option |
 |---|---|
 | Spec | `left` / `center` / `right` (widget or array, instead of `widgets`), `haptics` (`true`), `gripToggle` (`true`), `className`, `name` (fallback display name) |
-| Any widget | `flex` (CSS `flex` on the widget element) |
+| Any widget | `flex` (CSS `flex` on the widget element), `requires` (`CouchPadCapability[]`, e.g. `['secureContext']`), `fallback` (explicit non-secure fallback string, e.g. `'drag'` on `tilt` or `'flick'` on motion widgets) |
 | Button item | `payload` (object merged into the action message), `haptic` (press haptic kind or ms, default `'light'`, or `false` to mute), `amt` (boolean on `bettingBar` actions: `true` forces attaching the stepper amount, `false` suppresses it; omitted auto-attaches for `'raise'`/`'bet'`) |
 | `joystick` | `label`, `edgeHaptic` (`true`) |
-| `tilt` | `invert`, `label` (`'TILT TO STEER'`), `permissionLabel`, `httpFallbackLabel`, `noDataLabel`, `deniedLabel` |
+| `tilt` | `invert`, `label` (`'TILT TO STEER'`), `permissionLabel`, `httpFallbackLabel`, `noDataLabel`, `deniedLabel`, `fallback: 'drag'` (required on `'lan'` transport to opt into drag-wheel steering instead of failing loudly) |
 | `button` | `size: 'sm'` |
 | `dpad` | `ways: 8` or `diagonals: true` (same as `'8way'`), `deadzone` (`0.2`) |
 | `cardTray` | `label`, `peek` (boolean), `peekMode: 'hold' \| 'toggle'` (default `'hold'`), `emptyLabel` (`'NO CARDS'`); cards may be objects `{ rank, suit, back }` |
@@ -713,7 +745,8 @@ window.CouchPhone: {
   loadProfile(); saveProfile(partial); compressAvatar(fileOrDataUrl, opts?);
   haptic(msOrKind, opts?); setSoundMode(mode); unlockAudio();
   requestWakeLock(); releaseWakeLock();
-  connect(opts?); mount(root, spec); defineWidget(type, factory);
+  connect(opts?); mount(root, spec); defineWidget(type, factory, meta?);
+  isSecureContext(); widgetRequirements(type);
   requestTiltPermission();
 }
 ```
@@ -781,9 +814,11 @@ Builds the declarative controller into `root` (an element, CSS selector string, 
 | `widget(id)` | Widget instance or `null` |
 | `destroy()` | Release all inputs on the TV, remove the DOM, and close the connection if `mount` owns it |
 
-### `CouchPhone.defineWidget(type, factory)`
+### `CouchPhone.defineWidget(type, factory, meta?)` {#couchphone-definewidget-type-factory-meta}
 
 Registers a widget type for `mount`. It throws `TypeError` for a non-string `type` or a non-function `factory`. Built-in names can be overridden.
+
+Pass optional `meta` (`{ requires?: CouchPadCapability[] }`, e.g. `{ requires: ['secureContext'] }`) to declare transport capability requirements. When a required capability is missing on the phone and the widget spec does not set an explicit `fallback`, `mount` renders a loud missing-capability alert card and logs to `console.error` instead of invoking `factory`.
 
 ```ts
 type WidgetFactory = (cfg: object, ctx: WidgetCtx) => {
@@ -853,3 +888,11 @@ Acquires or releases a browser Screen Wake Lock (`requestWakeLock()` returns `Pr
 #### `CouchPhone.requestTiltPermission()`
 
 Returns `Promise<'granted' | 'denied'>` for `DeviceOrientationEvent` motion access (resolves `'granted'` immediately on browsers without a permission gate).
+
+#### `CouchPhone.isSecureContext()`
+
+Returns `true` when the phone pad page is running in a browser Secure Context (`window.isSecureContext`, falling back to `location.protocol === 'https:'`).
+
+#### `CouchPhone.widgetRequirements(type)`
+
+Returns a fresh array of capability requirements (`CouchPadCapability[]`) declared for widget `type` (e.g. `['secureContext']` for `'tilt'`).

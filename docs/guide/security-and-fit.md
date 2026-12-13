@@ -6,9 +6,9 @@ This page covers the LAN trust model, built-in payload bounds, and what to check
 
 ## Security & LAN trust model
 
-**Trust boundary: trusted home Wi-Fi.**
+**Trust boundary: trusted home Wi-Fi (LAN-only unless you enable the relay transport).**
 
-`CouchPadServer` listens on your local network (`TCP :7742` for HTTP + WebSocket) with **no TLS and no authentication**. This is by design: there is no login, PIN, or pairing step, so joining is instant for guests on the couch. Design for three consequences:
+By default (`transport: 'lan'`), `CouchPadServer` listens on your local network (`TCP :7742` for HTTP + WebSocket) with **no TLS and no authentication**. This is by design: there is no login, PIN, or pairing step, so joining is instant for guests on the couch. If your game needs motion or orientation sensors (`secureContext`), you can opt into a secure transport explicitly (`transport: 'relay'` or `transport: 'localTls'`) — see [Secure Transports](/guide/secure-transports). Design for three consequences:
 
 1. **Treat all phone messages as untrusted input.** Any device that can reach the TV over the network can open `/ws`, say `hi`, take a free seat, and send `{ t: 'm', ... }` frames to `CouchKit.onPadMessage`. Always validate seat ownership, legal turn state, action whitelists, and numeric ranges on the TV side — never trust a phone payload to mutate chips, scores, or game state directly.
 2. **Never interpolate untrusted text into `CouchKit.setPadHTML`.** `CouchKit.setPadLayout` escapes JSON safely (`<` → `\u003c`, `U+2028`/`U+2029`) and `couchkit-phone.js` renders all labels with `textContent` (zero `innerHTML` or `eval`). If you use the raw `setPadHTML` escape hatch, escape any player-supplied strings yourself.
@@ -29,4 +29,4 @@ When you're ready to submit a CouchKit tvOS app to the App Store:
 - [ ] **Works without a phone (§2.4.3):** App Review requires Apple TV apps to work with the **Siri Remote**, unless an extended or MFi game controller requirement is configured and disclosed in App Store Connect metadata. CouchKit's default is to support the Siri Remote for both menu navigation and gameplay, and keep menus Siri-Remote-navigable even in controller-required games. Only pass `ignoreMicroGamepads: true` in `CouchKit.createLobby` for titles that require a full controller. See [Default Siri Remote support](/guide/controllers#default-siri-remote-support) and `CouchMicroNavTuning` in [Gamepads & Phone Controllers](/guide/controllers).
 - [ ] **Bundled JS only (Guideline 2.5.2):** Ship your game script inside the signed tvOS app bundle — never fetch or execute remote JavaScript in production App Store builds (keep any dev live-reload module out of your release target).
 - [ ] **Release archive & frame budget:** Verify `couchkit-harness` passes (`--budget-avg 12 --budget-max 45`) and test a **Release** build on physical Apple TV hardware before uploading to App Store Connect.
-- [ ] **Review notes:** Briefly tell App Review that the app starts a local-only HTTP/WebSocket server on the user's Wi-Fi for optional phone controllers, and that no external server or account is required.
+- [ ] **Review notes:** Briefly tell App Review that the app is LAN-only by default (starting a local HTTP/WebSocket server on the user's Wi-Fi for optional phone controllers, with no external server or account required) — or, if you enabled `transport: 'relay'`, disclose the relay host you configured.

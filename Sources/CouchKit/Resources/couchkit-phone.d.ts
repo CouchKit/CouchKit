@@ -126,6 +126,12 @@ type CouchPhoneWidgetFactory = (
   ctx: CouchPhoneWidgetContext,
 ) => CouchPhoneWidgetInstance;
 
+/** Optional capability metadata passed to `CouchPhone.defineWidget`. */
+interface CouchPhoneWidgetMeta {
+  /** Capabilities required by this widget (e.g. `['secureContext']`). */
+  requires?: CouchPadCapability[];
+}
+
 interface CouchPhoneMountSpec extends CouchPadLayoutSpec {
   connect?: CouchPhoneConnectOptions;
   conn?: CouchPhoneConnection;
@@ -168,7 +174,11 @@ interface CouchPhoneAPI {
   requestTiltPermission(): Promise<'granted' | 'denied'>;
   connect(opts?: CouchPhoneConnectOptions): CouchPhoneConnection;
   mount(root: HTMLElement | string | null | undefined, spec?: CouchPhoneMountSpec): CouchPhoneMountHandle;
-  defineWidget(type: string, factory: CouchPhoneWidgetFactory): void;
+  defineWidget(type: string, factory: CouchPhoneWidgetFactory, meta?: CouchPhoneWidgetMeta): void;
+  /** True when the phone pad page is running in a browser Secure Context (`https://` or localhost). */
+  isSecureContext(): boolean;
+  /** Declared capability requirements for a registered widget `type`. */
+  widgetRequirements(type: string): CouchPadCapability[];
 }
 
 declare var CouchPhone: CouchPhoneAPI;

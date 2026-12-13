@@ -49,6 +49,31 @@ const _buttonHapticVariants: CouchPadButtonItem[] = [
   { label: 'MS', bit: 0, haptic: 20 },
 ];
 
+const _transportConfigCheck: CouchKitConfig[] = [
+  { transport: 'lan' },
+  { transport: 'relay' },
+  { transport: 'relay', relay: { url: 'https://relay.example.com' } },
+  { transport: 'localTls' },
+];
+const _resolvedConfigCheck: CouchKitResolvedConfig = CouchKit.configure(_transportConfigCheck[1]);
+const _currentConfigCheck: CouchKitResolvedConfig = CouchKit.config();
+
+const _secureWidgetFallbackCheck: CouchPadLayoutSpec = {
+  orientation: 'landscape',
+  center: {
+    type: 'tilt',
+    maxAngle: 35,
+    fallback: 'drag',
+  },
+  right: {
+    type: 'button',
+    label: 'SWING',
+    action: 'swing',
+    requires: ['secureContext'],
+    fallback: 'flick',
+  },
+};
+
 const _lobbyAutoReadyCheck: CouchLobbyOptions = {
   title: 'Card Night',
   autoReadyPhones: true,
@@ -58,5 +83,9 @@ void _padLayoutCheck;
 void _buzzerDefaultsCheck;
 void _buttonHapticVariants;
 void _lobbyAutoReadyCheck;
+void _transportConfigCheck;
+void _resolvedConfigCheck;
+void _currentConfigCheck;
+void _secureWidgetFallbackCheck;
 
 export {};

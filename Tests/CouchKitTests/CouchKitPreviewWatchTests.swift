@@ -59,9 +59,10 @@ final class CouchKitPreviewWatchTests: XCTestCase {
     func testDeclaresGamepadAndEventAugmentations() throws {
         let dts = try bundledDeclarations()
         XCTAssertTrue(dts.contains("type CouchPadStyle = 'ps' | 'xbox' | 'nintendo' | 'siri' | 'phone';"))
+        XCTAssertTrue(dts.contains("type CouchControllerFamily = 'dualsense' | 'dualshock' | 'xbox' | 'switch' | 'siri_remote' | 'keyboard' | 'generic';"))
 
         let extras = try block(named: "interface CouchGamepadExtras", in: dts)
-        for member in ["isMicroGamepad", "style", "remote"] {
+        for member in ["isMicroGamepad", "style", "family", "remote"] {
             XCTAssertTrue(declares(member, in: extras), "Gamepad extras missing \(member)")
         }
         XCTAssertTrue(dts.contains("interface Gamepad extends CouchGamepadExtras {}"))

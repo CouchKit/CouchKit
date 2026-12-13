@@ -129,6 +129,7 @@ private struct HarnessPadMeta {
     var remote: Bool
     var isMicroGamepad: Bool
     var style: String
+    var family: String
 }
 
 private final class HarnessHost {
@@ -175,11 +176,32 @@ private final class HarnessHost {
         self.padMeta = (0..<Self.maxPads).map { i in
             if i == 0 {
                 if simulateSiriRemote {
-                    return HarnessPadMeta(id: "Siri Remote", index: 0, remote: false, isMicroGamepad: true, style: "siri")
+                    return HarnessPadMeta(
+                        id: "Siri Remote",
+                        index: 0,
+                        remote: false,
+                        isMicroGamepad: true,
+                        style: "siri",
+                        family: CouchControllerFamily.siriRemote.rawValue
+                    )
                 }
-                return HarnessPadMeta(id: "DualSense Wireless Controller", index: Self.maxPads, remote: false, isMicroGamepad: false, style: "ps")
+                return HarnessPadMeta(
+                    id: "DualSense Wireless Controller",
+                    index: Self.maxPads,
+                    remote: false,
+                    isMicroGamepad: false,
+                    style: "ps",
+                    family: CouchControllerFamily.generic.rawValue
+                )
             }
-            return HarnessPadMeta(id: "Phone \(i)", index: i, remote: true, isMicroGamepad: false, style: "phone")
+            return HarnessPadMeta(
+                id: "Phone \(i)",
+                index: i,
+                remote: true,
+                isMicroGamepad: false,
+                style: "phone",
+                family: CouchControllerFamily.generic.rawValue
+            )
         }
         installBindings()
         let shimSrc = try String(contentsOf: shimURL, encoding: .utf8)
@@ -232,7 +254,8 @@ private final class HarnessHost {
                     "mapping": "standard",
                     "remote": connected && meta.remote,
                     "isMicroGamepad": connected && meta.isMicroGamepad,
-                    "style": connected ? meta.style : "xbox"
+                    "style": connected ? meta.style : "xbox",
+                    "family": connected ? meta.family : CouchControllerFamily.generic.rawValue
                 ]
                 out.append(entry)
             }
@@ -272,6 +295,7 @@ private final class HarnessHost {
                     "remote": meta.remote,
                     "isMicroGamepad": meta.isMicroGamepad,
                     "style": meta.style,
+                    "family": meta.family,
                     "axes": self.padAxes[slot],
                     "buttons": self.padButtons[slot]
                 ]
@@ -385,20 +409,33 @@ private final class HarnessHost {
         let setPadMetaJS: @convention(block) (Int, JSValue) -> Void = { [weak self] slot, opts in
             guard let self = self, slot >= 0, slot < Self.maxPads, opts.isObject else { return }
             var meta = self.padMeta[slot]
+            var needsReclassify = false
             if let v = opts.objectForKeyedSubscript("id"), v.isString, let s = v.toString() {
                 meta.id = s
+                needsReclassify = true
             }
             if let v = opts.objectForKeyedSubscript("index"), v.isNumber {
                 meta.index = Int(v.toInt32())
             }
             if let v = opts.objectForKeyedSubscript("remote"), v.isBoolean {
                 meta.remote = v.toBool()
+                needsReclassify = true
             }
             if let v = opts.objectForKeyedSubscript("isMicroGamepad"), v.isBoolean {
                 meta.isMicroGamepad = v.toBool()
+                needsReclassify = true
             }
             if let v = opts.objectForKeyedSubscript("style"), v.isString, let s = v.toString() {
                 meta.style = s
+            }
+            if let v = opts.objectForKeyedSubscript("family"), v.isString, let s = v.toString() {
+                meta.family = CouchControllerFamily(rawValue: s)?.rawValue ?? CouchControllerFamily.generic.rawValue
+            } else if needsReclassify {
+                meta.family = CouchControllerFamily.classify(
+                    id: meta.id,
+                    isMicroGamepad: meta.isMicroGamepad,
+                    isRemote: meta.remote
+                ).rawValue
             }
             self.padMeta[slot] = meta
             if let v = opts.objectForKeyedSubscript("connected"), v.isBoolean {

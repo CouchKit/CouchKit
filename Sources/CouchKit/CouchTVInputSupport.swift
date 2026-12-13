@@ -1,5 +1,119 @@
 import Foundation
 
+/// Canonical hardware controller family exposed as `Gamepad.family` and `CouchKit.gamepadFamily(slot?)`.
+public enum CouchControllerFamily: String, CaseIterable, Sendable, Equatable {
+    case dualsense = "dualsense"
+    case dualshock = "dualshock"
+    case xbox = "xbox"
+    case `switch` = "switch"
+    case siriRemote = "siri_remote"
+    case keyboard = "keyboard"
+    case generic = "generic"
+
+    /// Typed `GCController` extended-gamepad profile hint (`GCDualSenseGamepad`, `GCDualShockGamepad`, `GCXboxGamepad`).
+    public enum HardwareProfile: Sendable, Equatable {
+        case dualsense
+        case dualshock
+        case xbox
+    }
+
+    /// Pure deterministic controller family classifier shared across tvOS `CouchInputManager`, desktop hosts, and tests.
+    public static func classify(
+        id: String? = nil,
+        vendorName: String? = nil,
+        productCategory: String? = nil,
+        profile: HardwareProfile? = nil,
+        isMicroGamepad: Bool = false,
+        isRemote: Bool = false
+    ) -> CouchControllerFamily {
+        if isRemote {
+            return .generic
+        }
+        if let profile {
+            switch profile {
+            case .dualsense: return .dualsense
+            case .dualshock: return .dualshock
+            case .xbox: return .xbox
+            }
+        }
+
+        let parts = [id, vendorName, productCategory]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let s = parts.joined(separator: " ").lowercased()
+
+        // DualSense must precede DualShock / PlayStation / Sony / 054c so PS5 controllers never misclassify as DualShock.
+        if s.contains("dualsense")
+            || s.contains("dual sense")
+            || s.contains("ps5")
+            || s.contains("playstation 5")
+            || s.contains("playstation(r)5")
+            || s.contains("0ce6")
+            || s.contains("0df2")
+            || s.contains("54c-ce6")
+            || s.contains("54c-df2")
+        {
+            return .dualsense
+        }
+
+        if s.contains("dualshock")
+            || s.contains("dual shock")
+            || s.contains("ps4")
+            || s.contains("ps3")
+            || s.contains("playstation")
+            || s.contains("sony")
+            || s.contains("05c4")
+            || s.contains("09cc")
+            || s.contains("054c")
+            || s.contains("54c-5c4")
+            || s.contains("54c-9cc")
+            || s.hasPrefix("54c-")
+            || s.contains(" 54c-")
+        {
+            return .dualshock
+        }
+
+        if s.contains("xbox")
+            || s.contains("x-box")
+            || s.contains("xinput")
+            || s.contains("045e")
+            || s.hasPrefix("45e-")
+            || s.contains(" 45e-")
+        {
+            return .xbox
+        }
+
+        if s.contains("nintendo")
+            || s.contains("switch")
+            || s.contains("joy-con")
+            || s.contains("joycon")
+            || s.contains("pro controller")
+            || s.contains("057e")
+            || s.hasPrefix("57e-")
+            || s.contains(" 57e-")
+        {
+            return .switch
+        }
+
+        if s.contains("siri")
+            || s.contains("apple tv remote")
+            || s.contains("apple remote")
+            || s.contains("tv remote")
+            || s.contains("control center remote")
+            || s.contains("microgamepad")
+            || isMicroGamepad
+        {
+            return .siriRemote
+        }
+
+        if s.contains("keyboard") {
+            return .keyboard
+        }
+
+        return .generic
+    }
+}
+
 /// Pure seat-priority router shared by tvOS `CouchInputManager` and cross-platform tests.
 ///
 /// Priority matches the tvOS contract:

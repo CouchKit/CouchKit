@@ -12,12 +12,12 @@ Signatures and defaults below are taken from those files.
 | Area | Members |
 |---|---|
 | [Environment (TV)](#environment-tv) | `document`, `window` (`1280×720`), `requestAnimationFrame`, `localStorage`, `new Image()`, `Path2D`, `DOMMatrix`, [events](#events) |
-| [Gamepads](#gamepads) | `navigator.getGamepads()` (`style`, `remote`, `isMicroGamepad`, 4 axes, 17 buttons) |
+| [Gamepads](#gamepads) | `navigator.getGamepads()` (`family`, `style`, `remote`, `isMicroGamepad`, 4 axes, 17 buttons), `CouchControllerFamily` |
 | [Canvas & Typography](#couchkit-canvas) | [`CouchKit.canvas`](#couchkit-canvas), CoreText weights/families, [`loadFont`](#loadfont-path) |
 | [Pad server](#pad-server) | [`padUrl`](#padurl), [`setPadLayout`](#setpadlayout-spec), [`setPadHTML`](#setpadhtml-html), [`sendToPad`](#sendtopad-slot-payload), [`padOccupant`](#padoccupant-slot), [`onPadMessage`](#onpadmessage-cb), [seat events](#seat-occupancy) |
 | [Profiles](#profiles) | [`getPadProfile`](#getpadprofile-slot), [`onPadProfile`](#onpadprofile-cb), [`hostProfile`](#hostprofile) |
 | [Game Center](#game-center) | [`submitScore`](#submitscore-leaderboardid-value), [`unlockAchievement`](#unlockachievement-achievementid-percent), [`showGameCenter`](#showgamecenter) |
-| [Haptics & input](#haptics-input) | [`haptic`](#haptic-kindorms-slot), [`setMenuExitsApp`](#setmenuexitsapp-exits) |
+| [Haptics & input](#haptics-input) | [`gamepadFamily`](#gamepadfamily-slot), [`haptic`](#haptic-kindorms-slot), [`setMenuExitsApp`](#setmenuexitsapp-exits) |
 | [Audio](#audio) | [`playFoley`](#playfoley-name), [`playTone`](#playtone-freq-durationms-wave-volume-endfreq-opts), [`playNoise`](#playnoise-durationms-volume-cutoffhz-opts), [`audioTime`](#audiotime), [`audioEpoch`](#audioepoch), [`cancelVoices`](#cancelvoices-bus), [`playSound`](#playsound-name-volume), [`stopSound`](#stopsound-name), [`setSfxVolume`](#setsfxvolume-volume), [`playMusic`](#playmusic-name-volume), [`setMusicVolume`](#setmusicvolume-volume), [`stopMusic`](#stopmusic), [`duckMusic`](#duckmusic-factor-durationms) |
 | [Drawing & assets](#drawing-helpers) | [`drawQR`](#drawqr-ctx-text-x-y-size-darkcolor-lightcolor), [`drawPadBadge`](#drawpadbadge-ctx-x-y-r-button-style), [`loadImage`](#loadimage-dataurl), [`loadText`](#loadtext-filename) |
 | [Lobby & telemetry](#multiplayer-lobby) | [`createLobby`](#createlobby-opts), [`perf`](#perf), [`setFrameRate`](#setframerate-fps) |
@@ -66,6 +66,15 @@ Not provided on the TV runtime: HTML/CSS DOM layout (`document.body.appendChild`
 ## Gamepads
 
 ```ts
+type CouchControllerFamily =
+  | 'dualsense'
+  | 'dualshock'
+  | 'xbox'
+  | 'switch'
+  | 'siri_remote'
+  | 'keyboard'
+  | 'generic';
+
 navigator.getGamepads(): (CouchGamepad | null)[]   // length = CouchPadConfig.maxSeats (default 4, up to 16)
 ```
 
@@ -78,7 +87,8 @@ Each connected entry uses the standard mapping: 4 axes and 17 buttons (`{ presse
 | `mapping` | `'standard'` | |
 | `axes` | `[lx, ly, rx, ry]` | −1…1, y down |
 | `buttons` | 17 × `{ pressed, value }` | Bit layout in [Controllers](/guide/controllers#how-input-maps-to-the-gamepad) |
-| `style` | `'ps' \| 'xbox' \| 'nintendo' \| 'siri' \| 'phone'` | CouchKit extension |
+| `family` | `CouchControllerFamily` | Canonical hardware controller family for platform-native button glyphs (Wi-Fi phone pads report `'generic'`) |
+| `style` | `'ps' \| 'xbox' \| 'nintendo' \| 'siri' \| 'phone'` | Badge palette style used by [`drawPadBadge`](#drawpadbadge-ctx-x-y-r-button-style) (preserved for backwards compatibility) |
 | `remote` | `boolean` | `true` for phones |
 | `isMicroGamepad` | `boolean` | `true` for Siri Remote |
 
@@ -274,6 +284,14 @@ showGameCenter(): void
 Presents the tvOS Game Center leaderboards and achievements dashboard.
 
 ### Haptics & input
+
+#### `gamepadFamily(slot?)`
+
+```ts
+gamepadFamily(slot?: number): CouchControllerFamily
+```
+
+Returns the canonical `CouchControllerFamily` (`'dualsense' | 'dualshock' | 'xbox' | 'switch' | 'siri_remote' | 'keyboard' | 'generic'`) for the connected entry at 0-based `navigator.getGamepads()` index `slot` (default `0`), or `'generic'` when the slot is disconnected, out of range, invalid, or a Wi-Fi phone pad.
 
 #### `haptic(kindOrMs, slot?)`
 

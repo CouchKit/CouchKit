@@ -660,6 +660,8 @@ interface CouchKitAPI {
   ): void;
   /** tvOS: whether the Menu button exits the app (true) or is delivered to the game (false). */
   setMenuExitsApp(exits: boolean): void;
+  /** tvOS: set the display link's preferredFramesPerSecond on the main thread (0 uses the display's native rate). */
+  setFrameRate(fps: number): void;
 
   /** Replace the phone pad page with custom HTML. */
   setPadHTML(html: string): void;

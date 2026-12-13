@@ -61,7 +61,7 @@ swift run couchkit-harness --strip-ts <game.ts> [--out <game.js>]
 swift run couchkit-harness --print-types [tv|phone]
 ```
 
-Runs the bundle in a fresh `JSContext` against `CouchCanvasEngine` with a deterministic clock. The clock starts at 1000 ms. Each frame in `step(n)` advances it by `1000 / targetFps` ms (60 fps by default, about 33.33 ms per frame after `CouchKit.setFrameRate(30)`). Audio, haptics, and pad-page bindings are no-ops. Gamepad slot 0 is a simulated connected DualSense (`style: 'ps'`, `index: 4`). `CouchKit.perf().fps` reports the effective target (30 in this example). Canvas memory counters are real. Other timing fields use fixed placeholders.
+Runs the bundle in a fresh `JSContext` against `CouchCanvasEngine` with a deterministic clock. The clock starts at 1000 ms. Each frame in `step(n)` advances it by `1000 / targetFps` ms (60 fps by default, about 33.33 ms per frame after `CouchKit.setFrameRate(30)`). Audio, haptics, and pad-page bindings are no-ops. Gamepad slot 0 is a simulated connected DualSense (`style: 'ps'`, `index: 4`). `CouchKit.perf().fps` reports the effective target (30 in this example). `perf()` also returns real canvas memory counters, native raster and `IOSurface` telemetry (`avgRasterMs`, `avgSurfaceWaitMs`, `surfaceWaitCount`, `surfaceFallbackCount`), and fixed placeholders for wall-clock `avgTickMs` / `maxTickMs` / `avgPresentMs` / `hitches`.
 
 | Flag | Default | Description |
 |---|---|---|
@@ -175,6 +175,8 @@ Text mode prints one line per probe:
     {
       "avgMs" : 1.12,
       "avgPresentMs" : 0.14,
+      "avgRasterMs" : 0.41,
+      "avgSurfaceWaitMs" : 0,
       "avgTickMs" : 0.98,
       "budgetAvgMs" : 8,
       "budgetMaxMs" : 30,
@@ -184,6 +186,8 @@ Text mode prints one line per probe:
       "name" : "title",
       "passed" : true,
       "snapshotPath" : "/tmp/snaps/title.png",
+      "surfaceFallbackCount" : 0,
+      "surfaceWaitCount" : 0,
       "warmupFrames" : 90
     }
   ],
@@ -191,7 +195,7 @@ Text mode prints one line per probe:
 }
 ```
 
-`avgTickMs` is the mean JS tick duration, `avgPresentMs` is the mean present duration, and `frameHash` is a sampled FNV-1a-style hash of the last measured frame (use it to spot unintended visual changes between runs). `nil` fields are omitted from the JSON.
+`avgTickMs` is the mean JS tick duration (including native Canvas2D calls), `avgRasterMs` is the mean native Canvas2D raster time inside those ticks, `avgPresentMs` is the mean present duration, and `frameHash` is a sampled FNV-1a-style hash of the last measured frame (use it to spot unintended visual changes between runs). When `--iosurface` is set, `avgSurfaceWaitMs` reports the mean `IOSurface` slot-selection, swap, and CPU lock time on the present path, `surfaceWaitCount` counts swaps that had to skip a compositor-held (`IOSurfaceIsInUse`) slot, and `surfaceFallbackCount` counts presentations that fell back off the zero-copy swap path (all three are `0` on the default plain-memory buffer). `nil` fields are omitted from the JSON.
 
 With `--check-ts <game.ts> --json`, the output is `{ "file": "/path/game.ts", "ok": true }` (or `"ok": false` with `"error": "..."` on failure).
 

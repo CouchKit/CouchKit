@@ -247,11 +247,13 @@ The main canvas is double-buffered, with a pool of up to four slots. When the en
 
 ```swift
 public init(prefersIOSurface: Bool = true)
+public var frameTimingEnabled: Bool         // default false; enabled by CouchGameViewController & measured harness probes
 
 public func presentMainDrawable() -> Any?   // IOSurface (zero-copy) | CGImage | nil
 public func presentMainImage() -> CGImage?  // always a CGImage, or nil if unchanged
 public func mainImage() -> CGImage?         // snapshot, ignores dirty state
 public func metrics() -> CanvasMetrics
+public func frameTiming() -> CanvasFrameTiming
 public func install(into jsCtx: JSContext)
 ```
 
@@ -278,16 +280,20 @@ if (p) {
 | Field | Meaning |
 |---|---|
 | `fps` | Frames per second over the last 30-frame window on tvOS (or the effective synthetic target rate from `setFrameRate`, default `60`, in `couchkit-harness`) |
-| `avgTickMs` / `maxTickMs` | Average and max JS tick time in that window |
+| `avgTickMs` / `maxTickMs` | Average and max JS tick time in that window (includes native Canvas2D calls invoked from JS) |
+| `avgRasterMs` | Average native Canvas2D raster time per frame in that window (rects, paths, text, images, and batched path building inside `CouchCanvasEngine`) |
 | `avgPresentMs` | Average present time in that window |
+| `avgSurfaceWaitMs` | Average time per frame spent in `IOSurface` back-slot selection, buffer swap, and CPU read/write lock management on the present path (`0` on plain-memory buffers) |
 | `hitches` | Frames over 50 ms (tick + present) since launch |
 | `offscreenCount` | Offscreen canvases currently holding a pixel buffer, including `loadImage` results |
 | `peakOffscreenCount` | High-water mark of `offscreenCount` |
 | `totalCanvasMB` | Main canvas (all pooled slots) + offscreen buffers, in MiB |
+| `surfaceWaitCount` | Cumulative swaps that skipped at least one compositor-held (`IOSurfaceIsInUse`) back slot (`CouchCanvasEngine` never spins waiting on the compositor; it allocates up to 4 pooled slots or detaches a busy slot instead) |
+| `surfaceFallbackCount` | Cumulative presentations on an `IOSurface`-preferred main canvas that fell back off the zero-copy swap path (for example, ending a frame inside an unclosed `save()` or active `clip()`) |
 
-The counters are maintained incrementally, so `perf()` is O(1) and safe to call every frame. Natively, `CouchCanvasEngine.metrics()` returns `CanvasMetrics`, which also has `mainCanvasBytes`, `offscreenBytes`, `totalCanvasBytes`, and `usesIOSurface`.
+The counters are maintained incrementally, so `perf()` is O(1) and safe to call every frame. Natively, `CouchCanvasEngine.metrics()` returns `CanvasMetrics` (`mainCanvasBytes`, `offscreenBytes`, `totalCanvasBytes`, `usesIOSurface`), and `CouchCanvasEngine.frameTiming()` returns `CanvasFrameTiming` (`rasterMs`, `avgRasterMs`, `surfaceWaitMs`, `avgSurfaceWaitMs`, `surfaceWaitCount`, `surfaceFallbackCount`). Per-draw `mach_absolute_time()` accumulation is gated by `engine.frameTimingEnabled` (default `false` on bare `CouchCanvasEngine()` instances, `true` in `CouchGameViewController` and during measured `couchkit-harness` probes).
 
-`perf()` returns `null` when the host doesn't provide `__CK_PERF`. Hosts that do: `CouchGameViewController` and `couchkit-harness`. In the harness, `fps` reports the effective synthetic target frame rate (`setFrameRate`, default `60`) immediately, the remaining timing fields (`avgTickMs`, `maxTickMs`, `avgPresentMs`, `hitches`) are fixed placeholders, and the canvas fields are real.
+`perf()` returns `null` when the host doesn't provide `__CK_PERF`. Hosts that do: `CouchGameViewController` and `couchkit-harness`. In the harness, `fps` reports the effective synthetic target frame rate (`setFrameRate`, default `60`) immediately, wall-clock `avgTickMs` / `maxTickMs` / `avgPresentMs` / `hitches` remain fixed placeholders in `perf()`, and canvas memory plus `avgRasterMs` (and `avgSurfaceWaitMs`, `surfaceWaitCount`, `surfaceFallbackCount` when `--iosurface` is passed) are real.
 
 ## Release-only rules for tvOS
 

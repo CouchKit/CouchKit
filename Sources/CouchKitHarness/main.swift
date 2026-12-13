@@ -27,7 +27,11 @@ private struct ProbeReport: Encodable {
     let measuredFrames: Int
     let avgMs: Double
     let avgTickMs: Double
+    let avgRasterMs: Double?
     let avgPresentMs: Double
+    let avgSurfaceWaitMs: Double?
+    let surfaceWaitCount: Int?
+    let surfaceFallbackCount: Int?
     let maxMs: Double
     let budgetAvgMs: Double?
     let budgetMaxMs: Double?
@@ -154,6 +158,11 @@ private final class HarnessHost {
     var padMetaVersion: Int32 = 1
     var reports: [ProbeReport] = []
     var tickFn: JSValue?
+    var hasMeasuredProbe = false
+    var lastAvgRasterMs = 0.0
+    var lastAvgSurfaceWaitMs = 0.0
+    var activeProbeStartTiming: CanvasFrameTiming?
+    var activeProbeFramesCompleted = 0
 
     init(
         bundleURL: URL,
@@ -342,13 +351,36 @@ private final class HarnessHost {
             return applied
         }
         let perfFn: @convention(block) () -> [String: Double] = { [weak self] in
-            let m = self?.engine.metrics()
-            let fps = Double(self?.targetFramesPerSecond ?? 60)
+            guard let self = self else { return [:] }
+            let m = self.engine.metrics()
+            let t = self.engine.frameTiming()
+            let fps = Double(self.targetFramesPerSecond)
+            let avgRasterMs: Double
+            let avgSurfaceWaitMs: Double
+            if let start = self.activeProbeStartTiming {
+                let denom = Double(max(1, self.activeProbeFramesCompleted))
+                avgRasterMs = max(0.0, t.rasterMs - start.rasterMs) / denom
+                avgSurfaceWaitMs = max(0.0, t.surfaceWaitMs - start.surfaceWaitMs) / denom
+            } else if self.hasMeasuredProbe {
+                avgRasterMs = self.lastAvgRasterMs
+                avgSurfaceWaitMs = self.lastAvgSurfaceWaitMs
+            } else {
+                avgRasterMs = t.avgRasterMs
+                avgSurfaceWaitMs = t.avgSurfaceWaitMs
+            }
             return [
-                "fps": fps, "avgTickMs": 1, "maxTickMs": 2, "avgPresentMs": 0.5, "hitches": 0,
-                "offscreenCount": Double(m?.offscreenCount ?? 0),
-                "peakOffscreenCount": Double(m?.peakOffscreenCount ?? 0),
-                "totalCanvasMB": m?.totalCanvasMB ?? 0,
+                "fps": fps,
+                "avgTickMs": 1,
+                "maxTickMs": 2,
+                "avgPresentMs": 0.5,
+                "avgRasterMs": avgRasterMs,
+                "avgSurfaceWaitMs": avgSurfaceWaitMs,
+                "hitches": 0,
+                "offscreenCount": Double(m.offscreenCount),
+                "peakOffscreenCount": Double(m.peakOffscreenCount),
+                "totalCanvasMB": m.totalCanvasMB,
+                "surfaceWaitCount": Double(t.surfaceWaitCount),
+                "surfaceFallbackCount": Double(t.surfaceFallbackCount),
             ]
         }
 
@@ -513,6 +545,11 @@ private final class HarnessHost {
         let excStart = exceptions.count
         step(warmup)
         let n = max(1, measure)
+        let wasTimingEnabled = engine.frameTimingEnabled
+        engine.frameTimingEnabled = true
+        let startTiming = engine.frameTiming()
+        activeProbeStartTiming = startTiming
+        activeProbeFramesCompleted = 0
         var maxMs = 0.0
         var tickSumMs = 0.0
         var presentSumMs = 0.0
@@ -534,11 +571,23 @@ private final class HarnessHost {
                 presentSumMs += (f2 - f1) * 1000.0
                 let dt = (f2 - f0) * 1000.0
                 if dt > maxMs { maxMs = dt }
+                activeProbeFramesCompleted = i + 1
             }
         }
-        let avgMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0 / Double(n)
+        let elapsedMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+        let endTiming = engine.frameTiming()
+        activeProbeStartTiming = nil
+        engine.frameTimingEnabled = wasTimingEnabled
+        let avgMs = elapsedMs / Double(n)
         let avgTickMs = tickSumMs / Double(n)
         let avgPresentMs = presentSumMs / Double(n)
+        let avgRasterMs = max(0.0, endTiming.rasterMs - startTiming.rasterMs) / Double(n)
+        let avgSurfaceWaitMs = max(0.0, endTiming.surfaceWaitMs - startTiming.surfaceWaitMs) / Double(n)
+        let probeSurfaceWaitCount = max(0, endTiming.surfaceWaitCount - startTiming.surfaceWaitCount)
+        let probeSurfaceFallbackCount = max(0, endTiming.surfaceFallbackCount - startTiming.surfaceFallbackCount)
+        hasMeasuredProbe = true
+        lastAvgRasterMs = avgRasterMs
+        lastAvgSurfaceWaitMs = avgSurfaceWaitMs
 
         var snapPath: String? = nil
         var frameHash = "0000000000000000"
@@ -581,7 +630,11 @@ private final class HarnessHost {
             measuredFrames: n,
             avgMs: avgMs,
             avgTickMs: avgTickMs,
+            avgRasterMs: avgRasterMs,
             avgPresentMs: avgPresentMs,
+            avgSurfaceWaitMs: avgSurfaceWaitMs,
+            surfaceWaitCount: probeSurfaceWaitCount,
+            surfaceFallbackCount: probeSurfaceFallbackCount,
             maxMs: maxMs,
             budgetAvgMs: budgetAvg,
             budgetMaxMs: budgetMax,

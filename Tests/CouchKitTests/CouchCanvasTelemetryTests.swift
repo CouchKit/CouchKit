@@ -834,4 +834,170 @@ final class CouchCanvasTelemetryTests: XCTestCase {
             withExtendedLifetime((held1, held2)) {}
         }
     }
+
+    func testFreshEngineReportsZeroCanvasFrameTimingDefaults() throws {
+        let bareEngine = CouchCanvasEngine()
+        XCTAssertFalse(bareEngine.frameTimingEnabled)
+        XCTAssertEqual(bareEngine.frameTiming(), CanvasFrameTiming())
+
+        let (_, engine) = try makeContext()
+        XCTAssertFalse(engine.frameTimingEnabled)
+        XCTAssertEqual(engine.frameTiming(), CanvasFrameTiming())
+    }
+
+    func testSurfaceWaitCountIncrementsWhenCompositorHeldSurfaceIsSkipped() throws {
+        let (ctx, engine) = try makeContext(prefersIOSurface: true)
+        try withExtendedLifetime(engine) {
+            ctx.evaluateScript("""
+                const c = CouchKit.canvas; c.width = 64; c.height = 64;
+                const g = c.getContext('2d');
+                g.fillStyle = '#112233'; g.fillRect(0, 0, 64, 64);
+            """)
+            let first = try XCTUnwrap(engine.presentMainDrawable())
+            XCTAssertEqual(CFGetTypeID(first as CFTypeRef), IOSurfaceGetTypeID())
+            let heldSurface = first as! IOSurfaceRef
+            XCTAssertEqual(engine.frameTiming().surfaceWaitCount, 0)
+            XCTAssertEqual(engine.frameTiming().surfaceFallbackCount, 0)
+            XCTAssertGreaterThan(engine.frameTiming().surfaceWaitMs, 0)
+
+            IOSurfaceIncrementUseCount(heldSurface)
+            var released = false
+            defer {
+                if !released {
+                    IOSurfaceDecrementUseCount(heldSurface)
+                }
+            }
+
+            // Next present publishes slot 1 and must skip compositor-held slot 0, growing the pool to 3 slots.
+            ctx.evaluateScript("g.fillStyle = '#445566'; g.fillRect(0, 0, 64, 64);")
+            let second = try XCTUnwrap(engine.presentMainDrawable())
+            XCTAssertEqual(CFGetTypeID(second as CFTypeRef), IOSurfaceGetTypeID())
+            let tAfterHeld = engine.frameTiming()
+            XCTAssertEqual(tAfterHeld.surfaceWaitCount, 1)
+            XCTAssertEqual(tAfterHeld.surfaceFallbackCount, 0)
+            XCTAssertGreaterThan(tAfterHeld.surfaceWaitMs, 0)
+            XCTAssertGreaterThan(tAfterHeld.avgSurfaceWaitMs, 0)
+
+            // Release the simulated compositor hold so subsequent swaps reuse free pooled slots cleanly.
+            IOSurfaceDecrementUseCount(heldSurface)
+            released = true
+            ctx.evaluateScript("g.fillStyle = '#778899'; g.fillRect(0, 0, 64, 64);")
+            XCTAssertNotNil(engine.presentMainDrawable())
+            XCTAssertEqual(engine.frameTiming().surfaceWaitCount, 1)
+        }
+    }
+
+    func testSurfaceFallbackCountIncrementsInsideSaveAndStaysZeroOnCleanSwap() throws {
+        let (ctx, engine) = try makeContext(prefersIOSurface: true)
+        try withExtendedLifetime(engine) {
+            ctx.evaluateScript("""
+                const c = CouchKit.canvas; c.width = 64; c.height = 64;
+                const g = c.getContext('2d');
+                g.fillStyle = '#223344'; g.fillRect(0, 0, 64, 64);
+            """)
+            let cleanDrawable = try XCTUnwrap(engine.presentMainDrawable())
+            XCTAssertEqual(CFGetTypeID(cleanDrawable as CFTypeRef), IOSurfaceGetTypeID())
+            XCTAssertEqual(engine.frameTiming().surfaceFallbackCount, 0)
+
+            ctx.evaluateScript("g.fillStyle = '#334455'; g.fillRect(4, 4, 32, 32);")
+            XCTAssertNotNil(engine.presentMainImage())
+            XCTAssertEqual(engine.frameTiming().surfaceFallbackCount, 0, "Zero-copy presentMainImage swap is not a fallback")
+
+            // Ending a frame inside save() blocks zero-copy context swap and forces snapshot fallback once.
+            ctx.evaluateScript("g.save(); g.translate(4, 4); g.fillStyle = '#ff0000'; g.fillRect(0, 0, 16, 16);")
+            let fallbackDrawable = try XCTUnwrap(engine.presentMainDrawable())
+            XCTAssertEqual(CFGetTypeID(fallbackDrawable as CFTypeRef), CGImage.typeID)
+            XCTAssertEqual(engine.frameTiming().surfaceFallbackCount, 1)
+
+            // Restoring clean GState returns to zero-copy IOSurface swaps without incrementing fallback count.
+            ctx.evaluateScript("g.restore(); g.fillStyle = '#00ff00'; g.fillRect(0, 0, 16, 16);")
+            let recovered = try XCTUnwrap(engine.presentMainDrawable())
+            XCTAssertEqual(CFGetTypeID(recovered as CFTypeRef), IOSurfaceGetTypeID())
+            XCTAssertEqual(engine.frameTiming().surfaceFallbackCount, 1)
+
+            // Overlay surface path also records a fallback when save() forces upload fallback.
+            ctx.evaluateScript("g.save(); g.fillStyle = '#0000ff'; g.fillRect(8, 8, 16, 16);")
+            XCTAssertEqual(engine.withMainOverlayFrame(preferSurface: true) { frame in
+                XCTAssertNil(frame.surface)
+                return true
+            }, true)
+            XCTAssertEqual(engine.frameTiming().surfaceFallbackCount, 2)
+            ctx.evaluateScript("g.restore();")
+        }
+
+        // Plain-memory buffers report 0 IOSurface wait/fallback metrics.
+        let (heapCtx, heapEngine) = try makeContext(prefersIOSurface: false)
+        withExtendedLifetime(heapEngine) {
+            heapCtx.evaluateScript("const g = CouchKit.canvas.getContext('2d'); g.save(); g.fillRect(0, 0, 32, 32);")
+            XCTAssertNotNil(heapEngine.presentMainDrawable())
+            let ht = heapEngine.frameTiming()
+            XCTAssertEqual(ht.surfaceWaitCount, 0)
+            XCTAssertEqual(ht.surfaceFallbackCount, 0)
+            XCTAssertEqual(ht.surfaceWaitMs, 0)
+            XCTAssertEqual(ht.avgSurfaceWaitMs, 0)
+        }
+    }
+
+    func testRasterTimingGatedByFrameTimingEnabledAndPreservesCanvasMetrics() throws {
+        let (ctx, engine) = try makeContext(prefersIOSurface: true)
+        try withExtendedLifetime(engine) {
+            let drawScene = """
+                (function() {
+                    const g = CouchKit.canvas.getContext('2d');
+                    g.clearRect(0, 0, 1280, 720);
+                    g.fillStyle = '#1e293b';
+                    g.fillRect(0, 0, 1280, 720);
+                    g.strokeStyle = '#38bdf8';
+                    g.lineWidth = 4;
+                    g.strokeRect(40, 40, 400, 220);
+                    g.beginPath();
+                    g.roundRect(80, 80, 320, 140, 16);
+                    g.arc(640, 360, 120, 0, Math.PI * 2);
+                    g.fillStyle = '#f59e0b';
+                    g.fill();
+                    g.stroke();
+                    g.font = '700 42px sans-serif';
+                    g.fillStyle = '#ffffff';
+                    g.fillText('Frame Timing Telemetry', 120, 160);
+                    g.strokeText('Frame Timing Telemetry', 120, 220);
+                    g.drawImage(off, 0, 0, 64, 64, 900, 120, 128, 128);
+                })();
+            """
+            ctx.evaluateScript("""
+                var off = document.createElement('canvas');
+                off.width = 64; off.height = 64;
+                off.getContext('2d').fillRect(0, 0, 64, 64);
+            """)
+            let expectedMetrics = engine.metrics()
+
+            // Disabled by default: raster timing stays strictly 0.
+            ctx.evaluateScript(drawScene)
+            XCTAssertNotNil(engine.presentMainDrawable())
+            XCTAssertEqual(engine.frameTiming().rasterMs, 0)
+            XCTAssertEqual(engine.frameTiming().avgRasterMs, 0)
+            XCTAssertEqual(engine.metrics(), expectedMetrics)
+
+            // Enabled: accumulates native raster time across draw calls and leaves CanvasMetrics untouched.
+            engine.resetFrameTiming()
+            engine.frameTimingEnabled = true
+            ctx.evaluateScript(drawScene)
+            XCTAssertNotNil(engine.presentMainDrawable())
+            ctx.evaluateScript(drawScene)
+            XCTAssertNotNil(engine.presentMainDrawable())
+
+            let timing = engine.frameTiming()
+            XCTAssertGreaterThan(timing.rasterMs, 0)
+            XCTAssertGreaterThan(timing.avgRasterMs, 0)
+            XCTAssertEqual(timing.avgRasterMs, timing.rasterMs / 2.0, accuracy: 1e-9)
+            XCTAssertEqual(engine.metrics(), expectedMetrics)
+
+            let window = engine.consumeFrameTimingWindow(frames: 2)
+            XCTAssertEqual(window.avgRasterMs, timing.rasterMs / 2.0, accuracy: 1e-9)
+            let idleWindow = engine.consumeFrameTimingWindow(frames: 2)
+            XCTAssertEqual(idleWindow.avgRasterMs, 0)
+
+            engine.resetFrameTiming()
+            XCTAssertEqual(engine.frameTiming(), CanvasFrameTiming())
+        }
+    }
 }

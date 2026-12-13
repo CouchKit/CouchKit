@@ -611,8 +611,8 @@ final class CouchKitHarnessCLITests: XCTestCase {
         let probeSrc = """
         const recordedDeltas: number[] = (globalThis as any).__deltas;
         function approx(actual: number, expected: number, label: string): void {
-          if (Math.abs(actual - expected) > 0.05) {
-            throw new Error(label + ': expected ~' + expected.toFixed(2) + 'ms, got ' + actual.toFixed(4) + 'ms');
+          if (typeof actual !== 'number' || !Number.isFinite(actual) || Math.abs(actual - expected) > 0.05) {
+            throw new Error(label + ': expected ~' + expected.toFixed(2) + 'ms, got ' + String(actual));
           }
         }
 

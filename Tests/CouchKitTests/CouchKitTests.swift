@@ -537,7 +537,9 @@ final class CouchKitTests: XCTestCase {
         try """
         CouchKit.setFrameRate(30);
         const ctx = document.getElementById('game')!.getContext('2d')!;
-        requestAnimationFrame(function loop() {
+        (globalThis as any).__clockSamples = [] as Array<[number, number]>;
+        requestAnimationFrame(function loop(now: number) {
+          (globalThis as any).__clockSamples.push([now, performance.now()]);
           ctx.fillStyle = '#0f172a';
           ctx.fillRect(0, 0, 1280, 720);
           requestAnimationFrame(loop);
@@ -553,6 +555,19 @@ final class CouchKitTests: XCTestCase {
         )
         XCTAssertEqual(host.targetFramesPerSecond, 30)
         XCTAssertEqual(host.tickIntervalSeconds, 1.0 / 30.0, accuracy: 1e-9)
+
+        // Headless performance.now() must track the simulated rAF timestamp across frames.
+        let stepMs = host.tickIntervalSeconds * 1000.0
+        _ = host.tick(nowMs: 0.0)
+        _ = host.tick(nowMs: stepMs)
+        let samples = host.jsCtx.evaluateScript("globalThis.__clockSamples")?.toArray() as? [[Double]]
+        XCTAssertEqual(samples?.count, 2)
+        if let samples = samples, samples.count == 2 {
+            XCTAssertEqual(samples[0][0], 0.0, accuracy: 1e-6)
+            XCTAssertEqual(samples[0][1], 0.0, accuracy: 1e-6)
+            XCTAssertEqual(samples[1][0], 1000.0 / 30.0, accuracy: 1e-6)
+            XCTAssertEqual(samples[1][1], 1000.0 / 30.0, accuracy: 1e-6)
+        }
 
         var observedRates: [Int] = []
         host.onFrameRateChange = { fps in observedRates.append(fps) }

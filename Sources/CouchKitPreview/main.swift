@@ -54,6 +54,7 @@ final class PreviewHost {
     let simulateSiriRemote: Bool
     private(set) var menuExitsApp: Bool = false
     private(set) var targetFramesPerSecond: Int = 60
+    private(set) var headlessNowMs: Double = 0.0
     var onFrameRateChange: ((Int) -> Void)?
 
     static func effectiveFramesPerSecond(_ fps: Int) -> Int {
@@ -232,7 +233,6 @@ final class PreviewHost {
             }
         }
         storage = staged.stagedStorage
-        menuExitsApp = false
         applyTargetFrameRate(60)
         if let padUpdate = staged.pendingPadUpdate {
             switch padUpdate {
@@ -274,6 +274,9 @@ final class PreviewHost {
 
         CouchJSBridge.installNow(into: jsCtx) { [weak self] in
             guard let self = self else { return 0 }
+            if self.headless {
+                return self.headlessNowMs
+            }
             return (CFAbsoluteTimeGetCurrent() - self.startTime) * 1000.0
         }
         CouchJSBridge.installLog(into: jsCtx) { msg in print("[JS] \(msg)") }
@@ -590,6 +593,9 @@ final class PreviewHost {
     }
 
     func tick(nowMs: Double) -> CGImage? {
+        if headless {
+            headlessNowMs = nowMs
+        }
         siriNavFrameSeq &+= 1
         if siriNavFrameSeq == 0 { siriNavFrameSeq = 1 }
         tickFn?.call(withArguments: [nowMs])

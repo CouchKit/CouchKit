@@ -21,12 +21,20 @@ public enum CouchControllerFamily: String, CaseIterable, Sendable, Equatable {
         (u >= 48 && u <= 57) || (u >= 97 && u <= 102)
     }
 
+    private static func isAsciiWhitespace(_ u: UInt8) -> Bool {
+        u == 32 || u == 9 || u == 10 || u == 13
+    }
+
     private static func isBoundaryBefore(_ u: UInt8) -> Bool {
-        u == 32 || u == 9 || u == 10 || u == 13 || u == 40 // space, tab, nl, cr, '('
+        isAsciiWhitespace(u) || u == 40 // '('
     }
 
     private static func isBoundaryAfter(_ u: UInt8) -> Bool {
-        u == 32 || u == 9 || u == 10 || u == 13 || u == 41 || u == 45 // space, tab, nl, cr, ')', '-'
+        isAsciiWhitespace(u) || u == 41 || u == 45 // ')', '-'
+    }
+
+    private static func isLabeledFieldBoundaryAfter(_ u: UInt8) -> Bool {
+        isAsciiWhitespace(u) || u == 41 || u == 44 || u == 59 || u == 45 // ')', ',', ';', '-'
     }
 
     private static func parseHexUInt16(_ bytes: [UInt8], start: Int, count: Int) -> UInt16? {
@@ -61,14 +69,14 @@ public enum CouchControllerFamily: String, CaseIterable, Sendable, Equatable {
                 }
                 if matched {
                     var j = i + m
-                    while j < n && (bytes[j] == 32 || bytes[j] == 9) { j += 1 }
+                    while j < n && isAsciiWhitespace(bytes[j]) { j += 1 }
                     if j + 1 < n && bytes[j] == 48 && bytes[j + 1] == 120 { // "0x"
                         j += 2
                     }
                     let hexStart = j
                     while j < n && isHexDigit(bytes[j]) { j += 1 }
                     let hexLen = j - hexStart
-                    if hexLen >= 1 && hexLen <= 4 {
+                    if hexLen >= 1 && hexLen <= 4 && (j == n || isLabeledFieldBoundaryAfter(bytes[j])) {
                         return parseHexUInt16(bytes, start: hexStart, count: hexLen)
                     }
                 }

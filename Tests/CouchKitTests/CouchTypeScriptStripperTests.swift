@@ -231,6 +231,43 @@ final class CouchTypeScriptStripperTests: XCTestCase {
         }
     }
 
+    func testStripsChainedPostfixTypeOperators() throws {
+        let ts = """
+        type Foo = { a: number };
+
+        const c1 = { a: 1 } as const satisfies Foo;
+        const c2 = {
+          a: 2,
+        } as const satisfies Foo;
+        const c3 = ({ a: 3 } as unknown) as Foo;
+        const c4 = { a: 4 } as unknown as Foo;
+        const c5 = { a: 5 } as Foo satisfies Foo;
+        const src = { a: 6 };
+        const c6 = src! as Foo;
+        const c7 = src!! as Foo;
+        const c8 = src! satisfies Foo;
+        const c9 = src as typeof c3 as Foo;
+        const c10 = src as Foo satisfies Foo as Foo;
+        const member = { as: 1, satisfies: 2 };
+        const as = 9;
+        c1.a + c2.a + c3.a + c4.a + c5.a + c6.a + c7.a + c8.a + c9.a + c10.a
+          + member.as + member.satisfies + as;
+        """
+        let result = try evalStripped(ts)
+        XCTAssertEqual(result.toInt32(), 1 + 2 + 3 + 4 + 5 + 6 + 6 + 6 + 6 + 6 + 1 + 2 + 9)
+    }
+
+    func testStripsAsConstBeforeTypedDeclarationOnNextLine() throws {
+        let ts = """
+        const palette = ['go'] as const
+        const count: number = 2;
+        const label = 'x' as const satisfies { length: number };
+        palette.length + count + label.length;
+        """
+        let result = try evalStripped(ts)
+        XCTAssertEqual(result.toInt32(), 1 + 2 + 1)
+    }
+
     func testStripsSwitchCaseBlocksAndBareCatch() throws {
         let ts = """
         function pick(k: 'a' | 'b', ok: boolean): number {

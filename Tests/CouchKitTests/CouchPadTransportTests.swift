@@ -1,8 +1,66 @@
 import XCTest
+import CoreGraphics
 import JavaScriptCore
 @testable import CouchKit
 
+private final class MockSecureTransportBackend: CouchPadTransportBackend, @unchecked Sendable {
+    let providesSecureContext: Bool
+    let url: String
+
+    init(providesSecureContext: Bool, url: String) {
+        self.providesSecureContext = providesSecureContext
+        self.url = url
+    }
+
+    func joinURL() -> String { url }
+}
+
 final class CouchPadTransportTests: XCTestCase {
+    private func pixelRGBA(_ image: CGImage, x: Int, y: Int) -> [Int] {
+        var rgba = [UInt8](repeating: 0, count: 4)
+        let cs = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: &rgba,
+            width: 1,
+            height: 1,
+            bitsPerComponent: 8,
+            bytesPerRow: 4,
+            space: cs,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return [0, 0, 0, 0]
+        }
+        ctx.draw(image, in: CGRect(x: -x, y: -(image.height - 1 - y), width: image.width, height: image.height))
+        return rgba.map(Int.init)
+    }
+
+    private func countRedAccentPixels(_ image: CGImage, x: Int = 640) -> Int {
+        let w = image.width, h = image.height
+        guard x >= 0, x < w, h > 0 else { return 0 }
+        var buf = [UInt8](repeating: 0, count: w * h * 4)
+        let cs = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: &buf,
+            width: w,
+            height: h,
+            bitsPerComponent: 8,
+            bytesPerRow: w * 4,
+            space: cs,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return 0
+        }
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+        var count = 0
+        for y in 0..<h {
+            let o = (y * w + x) * 4
+            if buf[o] > 220 && buf[o + 1] < 110 && buf[o + 3] == 255 {
+                count += 1
+            }
+        }
+        return count
+    }
+
     // MARK: - Strong boundary parsing
 
     func testParseValidTransports() throws {
@@ -29,7 +87,7 @@ final class CouchPadTransportTests: XCTestCase {
         XCTAssertTrue(CouchPadTransport.localTls.providesSecureContext)
     }
 
-    func testParseRejectsInvalidTransportsAndRelayURLs() {
+    func testParseRejectsInvalidTransportsAndRelayURLsIncludingBadPorts() {
         XCTAssertThrowsError(try CouchPadTransport.parse(json: "[]")) { err in
             XCTAssertEqual(err as? CouchPadTransportError, .invalidConfig("Configuration must be an object."))
         }
@@ -52,6 +110,9 @@ final class CouchPadTransportTests: XCTestCase {
             "http://relay.example.com",
             "ws://relay.example.com",
             "https://",
+            "https://example.com:0",
+            "https://example.com:65536",
+            "https://example.com:999999",
             "https://user:pass@relay.example.com",
             "https://relay.example.com?token=1",
             "https://relay.example.com#frag",
@@ -67,16 +128,42 @@ final class CouchPadTransportTests: XCTestCase {
         }
     }
 
-    func testServerTransportDefaultsToLanAndUpdatesSafely() throws {
-        let server = CouchPadServer(config: .default)
+    func testServerTransportDoesNotAdvertiseHTTPForUnbackedSecureTransport() throws {
+        let server = CouchPadServer(config: CouchPadConfig(httpPort: 0))
+        server.start()
+        defer { server.stop() }
+
+        let deadline = Date().addingTimeInterval(2.0)
+        while server.boundHTTPPort == 0 && Date() < deadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+        }
+        XCTAssertGreaterThan(server.boundHTTPPort, 0)
         XCTAssertEqual(server.transport, .lan)
+        XCTAssertFalse(server.providesActiveSecureContext)
+        // LAN mode advertises http:// (or empty if no non-loopback IPv4 exists)
+        if !server.joinURL().isEmpty {
+            XCTAssertTrue(server.joinURL().hasPrefix("http://"))
+        }
 
-        let configured = try server.configure(json: #"{"transport":"relay","relay":{"url":"https://custom.relay.test"}}"#)
-        XCTAssertEqual(configured.kindName, "relay")
+        // Switching to relay or localTls without an attached backend must NOT advertise http://
+        _ = try server.configure(json: #"{"transport":"relay","relay":{"url":"https://custom.relay.test"}}"#)
         XCTAssertEqual(server.transport.relayConfig?.url.absoluteString, "https://custom.relay.test")
+        XCTAssertFalse(server.providesActiveSecureContext)
+        XCTAssertEqual(server.joinURL(), "")
 
-        XCTAssertThrowsError(try server.configure(json: #"{"transport":"bogus"}"#))
+        _ = try server.configure(json: #"{"transport":"localTls"}"#)
+        XCTAssertFalse(server.providesActiveSecureContext)
+        XCTAssertEqual(server.joinURL(), "")
+
+        // Attaching an active secure transport backend enables HTTPS joinURL and active secureContext
+        let backend = MockSecureTransportBackend(providesSecureContext: true, url: "https://custom.relay.test/r/abc123")
+        server.setTransportBackend(backend)
+        _ = try server.configure(json: #"{"transport":"relay","relay":{"url":"https://custom.relay.test"}}"#)
+        XCTAssertTrue(server.providesActiveSecureContext)
+        XCTAssertEqual(server.joinURL(), "https://custom.relay.test/r/abc123")
+
         // Failed configure must not mutate existing transport
+        XCTAssertThrowsError(try server.configure(json: #"{"transport":"bogus"}"#))
         XCTAssertEqual(server.transport.relayConfig?.url.absoluteString, "https://custom.relay.test")
     }
 
@@ -110,9 +197,14 @@ final class CouchPadTransportTests: XCTestCase {
 
         XCTAssertTrue(CouchPadLayoutValidator.validate(layoutJSON: layout, transport: .relay()).isEmpty)
         XCTAssertTrue(CouchPadLayoutValidator.validate(layoutJSON: layout, transport: .localTls).isEmpty)
+
+        // When activeSecureContext is false on a live host with relay configured, validator surfaces missing backend
+        let unbackedIssues = CouchPadLayoutValidator.validate(layoutJSON: layout, transport: .relay(), activeSecureContext: false)
+        XCTAssertEqual(unbackedIssues.count, 3)
+        XCTAssertTrue(unbackedIssues[0].message.contains("no active secure transport backend"))
     }
 
-    func testValidatorHonorsExplicitFallbacksAndRejectsBogusTiltFallback() {
+    func testValidatorExactNormalizationMatchesJSAndRejectsUnicodeWhitespaceDrift() {
         let withFallbacks = #"""
         {
           "widgets": [
@@ -124,21 +216,28 @@ final class CouchPadTransportTests: XCTestCase {
         """#
         XCTAssertTrue(CouchPadLayoutValidator.validate(layoutJSON: withFallbacks, transport: .lan).isEmpty)
 
-        let badFallbacks = #"""
+        // NEL (\u0085), trailing/leading spaces on fallback, or invalid fallback must NOT silently pass
+        let driftCases = #"""
         {
           "widgets": [
+            { "type": "tilt", "fallback": "\u0085drag" },
+            { "type": "tilt", "fallback": " drag " },
             { "type": "tilt", "fallback": "bogus" },
-            { "type": "swing", "fallback": "   " }
+            { "type": "swing", "fallback": "   " },
+            { "type": "swing", "fallback": " flick " }
           ]
         }
         """#
-        let issues = CouchPadLayoutValidator.validate(layoutJSON: badFallbacks, transport: .lan)
-        XCTAssertEqual(issues.count, 2)
+        XCTAssertEqual(CouchPadLayoutValidator.validate(layoutJSON: driftCases, transport: .lan).count, 5)
+
+        // Strict exact capability name: 'secureContext\n' is ignored identically across Swift and JS
+        let newlineReq = #"{"widgets":[{"type":"button","label":"GO","requires":["secureContext\n"]}]}"#
+        XCTAssertTrue(CouchPadLayoutValidator.validate(layoutJSON: newlineReq, transport: .lan).isEmpty)
     }
 
-    // MARK: - TV Runtime Shim: configure, console error, and on-screen developer overlay
+    // MARK: - TV Runtime Shim: dedicated overlay layer, clip/path isolation, standalone prototype safety
 
-    func testShimConfigureLogsAndDrawsTVDeveloperErrorOverlayUntilFixed() throws {
+    func testOverlayDoesNotMutateGamePixelsClipOrCurrentPathAndRestoresCleanly() throws {
         let ctx = JSContext()!
         var exceptions: [String] = []
         var logs: [String] = []
@@ -148,7 +247,7 @@ final class CouchPadTransportTests: XCTestCase {
         ctx.exceptionHandler = { _, exc in
             exceptions.append(exc?.toString() ?? "unknown")
         }
-        let engine = CouchCanvasEngine()
+        let engine = CouchCanvasEngine(prefersIOSurface: false)
         engine.install(into: ctx)
         CouchJSBridge.installLog(into: ctx) { logs.append($0) }
         CouchJSBridge.installTransportConfig(
@@ -166,96 +265,109 @@ final class CouchPadTransportTests: XCTestCase {
         ctx.evaluateScript(shim)
         XCTAssertTrue(exceptions.isEmpty, "Shim load errors: \(exceptions)")
 
-        let result = withExtendedLifetime(engine) {
-            ctx.evaluateScript("""
-            const defaultCfg = CouchKit.config();
-            const g = CouchKit.canvas.getContext('2d');
-            g.fillStyle = '#00aa55';
-            g.fillRect(0, 0, 1280, 720);
+        // 1. Game draws green static background, sets a persistent 16x16 clip, AND starts building a path.
+        ctx.evaluateScript("""
+        const g = CouchKit.canvas.getContext('2d');
+        g.fillStyle = '#00aa55';
+        g.fillRect(0, 0, 1280, 720);
 
-            // Setting a secure-only layout under default 'lan' triggers console.error + on-screen overlay.
-            CouchKit.setPadLayout({
-              title: 'Tilt Racer',
-              center: { type: 'tilt', id: 'wheel' }
-            });
-            // Even if the game draws its own green frame on rAF, __CK_TICK repaints the developer error on top.
-            requestAnimationFrame(() => {
-              g.fillStyle = '#00aa55';
-              g.fillRect(0, 0, 1280, 720);
-            });
-            __CK_TICK(16);
+        // Persistent 16x16 clip on the game's canvas context
+        g.beginPath();
+        g.rect(0, 0, 16, 16);
+        g.clip();
 
-            // Scan center column for the crimson top accent bar (#ff4d5e) and sample dimmed corner backdrop.
-            const col = g.getImageData(640, 0, 1, 720).data;
-            let redAccentRows = 0;
-            for (let y = 0; y < 720; y++) {
-              const o = y * 4;
-              if (col[o] > 220 && col[o + 1] < 110 && col[o + 3] === 255) redAccentRows++;
-            }
-            const backdropPx = Array.from(g.getImageData(20, 20, 1, 1).data);
+        // Start a path that setPadLayout must NOT clobber
+        g.beginPath();
+        g.rect(2, 2, 10, 10);
 
-            // Opting into relay transport clears the developer error on the next frame.
-            const relayCfg = CouchKit.configure({ transport: 'relay' });
-            requestAnimationFrame(() => {
-              g.fillStyle = '#00aa55';
-              g.fillRect(0, 0, 1280, 720);
-            });
-            __CK_TICK(32);
-            const clearedPx = Array.from(g.getImageData(640, 360, 1, 1).data);
+        // Trigger TV developer error overlay while clipped & mid-path
+        CouchKit.setPadLayout({
+          title: 'Tilt Racer',
+          center: { type: 'tilt', id: 'wheel' }
+        });
 
-            // Invalid config throws at the boundary.
-            let badErr = '';
-            try {
-              CouchKit.configure({ transport: 'relay', relay: { url: 'http://insecure.example' } });
-            } catch (e) {
-              badErr = String(e.message || e);
-            }
-
-            ({
-              defaultTransport: defaultCfg.transport,
-              defaultSecure: defaultCfg.secureContext,
-              relayTransport: relayCfg.transport,
-              relaySecure: relayCfg.secureContext,
-              relayUrl: relayCfg.relay && relayCfg.relay.url,
-              redAccentRows,
-              backdropPx,
-              clearedPx,
-              badErr,
-            });
-            """)?.toDictionary()
-        }
-
+        // Finish filling the game's original path — proves setPadLayout did not call beginPath() on mainCanvas!
+        g.fillStyle = '#0044ff';
+        g.fill();
+        """)
         XCTAssertTrue(exceptions.isEmpty, "Unexpected JS exceptions: \(exceptions)")
-        let dict = try XCTUnwrap(result)
-        XCTAssertEqual(dict["defaultTransport"] as? String, "lan")
-        XCTAssertEqual(dict["defaultSecure"] as? Bool, false)
-        XCTAssertEqual(dict["relayTransport"] as? String, "relay")
-        XCTAssertEqual(dict["relaySecure"] as? Bool, true)
-        XCTAssertEqual(dict["relayUrl"] as? String, CouchPadRelayConfig.defaultURL.absoluteString)
-        XCTAssertEqual(activeTransport, .relay(.official))
-        XCTAssertTrue(reportedIssues.isEmpty, "Issues should clear once relay transport is configured")
+        XCTAssertEqual(reportedIssues.count, 1)
 
-        // Verify console.error was logged when tilt was set under 'lan'
+        // Verify console.error was logged
         XCTAssertTrue(
             logs.contains { $0.contains("ERROR:") && $0.contains("tilt") && $0.contains("secureContext") },
             "Expected loud console.error log, got: \(logs)"
         )
 
-        // Verify crimson accent bar (#ff4d5e) rendered on top of green background
-        let redAccentRows = try XCTUnwrap(dict["redAccentRows"] as? Int)
-        XCTAssertGreaterThanOrEqual(redAccentRows, 5, "Developer error accent bar should render crimson pixels")
+        // Verify game's own path was intact (blue pixel at (6, 6) inside mainCanvas)
+        let blueOnGame = ctx.evaluateScript("Array.from(CouchKit.canvas.getContext('2d').getImageData(6, 6, 1, 1).data)")?.toArray() as? [Int]
+        XCTAssertEqual(blueOnGame, [0, 0x44, 0xff, 255], "setPadLayout must not clobber game's current path")
 
-        // Verify dark scrim dimmed the outer corner
-        let backdrop = try XCTUnwrap(dict["backdropPx"] as? [Int])
-        XCTAssertLessThan(backdrop[1], 45, "Scrim should dim green background, got \(backdrop)")
+        // Verify presented TV frame renders the full UNCLIPPED developer error card (despite game's 16x16 clip!)
+        let errorFrame = try XCTUnwrap(engine.presentMainImage(), "Expected composited developer error frame")
+        XCTAssertGreaterThanOrEqual(countRedAccentPixels(errorFrame, x: 640), 5, "Unclipped crimson accent bar must render on presented TV frame")
+        let dimmedCorner = pixelRGBA(errorFrame, x: 20, y: 20)
+        XCTAssertLessThan(dimmedCorner[1], 45, "Backdrop scrim should dim green background outside 16x16 clip")
 
-        // Verify overlay disappeared after opting into relay transport
-        let cleared = try XCTUnwrap(dict["clearedPx"] as? [Int])
-        XCTAssertLessThan(cleared[0], 20)
-        XCTAssertGreaterThan(cleared[1], 150, "Game green should show cleanly once error clears, got \(cleared)")
+        // 2. Replace invalid layout with valid button layout WITHOUT game repainting mainCanvas.
+        // The old developer error must completely disappear and restore the untouched green pixels!
+        ctx.evaluateScript("""
+        CouchKit.setPadLayout({
+          center: { type: 'button', label: 'GO', bit: 0 }
+        });
+        """)
+        XCTAssertTrue(reportedIssues.isEmpty)
+        let restoredFrame = try XCTUnwrap(engine.presentMainImage(), "Clearing overlay must present restored game frame")
+        XCTAssertEqual(countRedAccentPixels(restoredFrame, x: 640), 0, "Cleared developer error must not linger in pixels")
+        let restoredCenter = pixelRGBA(restoredFrame, x: 640, y: 360)
+        XCTAssertLessThan(restoredCenter[0], 20)
+        XCTAssertGreaterThan(restoredCenter[1], 150, "Original untouched green game pixels must be restored cleanly")
+    }
 
-        // Verify boundary rejection error message
-        let badErr = try XCTUnwrap(dict["badErr"] as? String)
-        XCTAssertTrue(badErr.contains("https://"), "Expected https:// hint in error, got: \(badErr)")
+    func testStandaloneJSValidatorHandlesPrototypeKeysAndRejectsBadPorts() throws {
+        // Bare JSContext without __CK_CONFIGURE or __CK_VALIDATE_LAYOUT tests the standalone JS fallback path.
+        let ctx = JSContext()!
+        var exceptions: [String] = []
+        var logs: [String] = []
+        ctx.exceptionHandler = { _, exc in
+            exceptions.append(exc?.toString() ?? "unknown")
+        }
+        let engine = CouchCanvasEngine(prefersIOSurface: false)
+        engine.install(into: ctx)
+        CouchJSBridge.installLog(into: ctx) { logs.append($0) }
+        let shim = try XCTUnwrap(CouchKitResources.loadBundledShim())
+        ctx.evaluateScript(shim)
+        XCTAssertTrue(exceptions.isEmpty)
+
+        let res = withExtendedLifetime(engine) {
+            ctx.evaluateScript("""
+            // Widget type 'constructor' must NOT crash on Object.prototype lookup
+            CouchKit.setPadLayout({
+              widgets: [
+                { type: 'constructor', requires: ['secureContext'] },
+                { type: 'tilt', fallback: '\\u0085drag' },
+                { type: 'button', label: 'OK', requires: ['secureContext\\n'] }
+              ]
+            });
+
+            let portErr = '';
+            try {
+              CouchKit.configure({ transport: 'relay', relay: { url: 'https://example.com:65536' } });
+            } catch (e) {
+              portErr = String(e.message || e);
+            }
+            ({ portErr });
+            """)?.toDictionary()
+        }
+
+        XCTAssertTrue(exceptions.isEmpty, "Standalone validator threw on prototype key: \(exceptions)")
+        let portErr = try XCTUnwrap(res?["portErr"] as? String)
+        XCTAssertTrue(portErr.contains("https://"), "Expected port validation error, got: \(portErr)")
+        // Both 'constructor' (requires: ['secureContext']) and 'tilt' (NEL fallback) should log errors;
+        // 'secureContext\n' should NOT trigger an error.
+        let errorLogs = logs.filter { $0.contains("ERROR:") }
+        XCTAssertEqual(errorLogs.count, 2, "Expected 2 errors (constructor + NEL tilt), got: \(errorLogs)")
+        XCTAssertTrue(errorLogs.contains { $0.contains("\"constructor\"") })
+        XCTAssertTrue(errorLogs.contains { $0.contains("\"tilt\"") })
     }
 }

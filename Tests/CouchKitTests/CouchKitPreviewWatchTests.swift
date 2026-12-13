@@ -475,5 +475,47 @@ final class CouchKitPreviewWatchTests: XCTestCase {
         XCTAssertEqual(snap2?.objectForKeyedSubscript("right")?.toBool(), false, "held arrow must not keep Siri D-pad button pressed past 1 frame")
         XCTAssertEqual(snap2?.objectForKeyedSubscript("ax")?.toDouble(), 1.0, "continuous touchpad axis remains active while held")
     }
+
+    func testReloadRevalidatesRetainedLayoutWhenNewScriptResetsTransportToLan() throws {
+        final class TestSecureBackend: CouchPadTransportBackend, @unchecked Sendable {
+            let providesSecureContext = true
+            func joinURL() -> String { "https://relay.example.com/r/test" }
+        }
+
+        let dir = try makeTempDir()
+        let scriptURL = dir.appendingPathComponent("game.ts")
+        try """
+        CouchKit.configure({ transport: 'relay' });
+        CouchKit.setPadLayout({ center: { type: 'tilt', id: 'steer' } });
+        const ctx = document.getElementById('game')!.getContext('2d')!;
+        ctx.fillStyle = '#00aa55';
+        ctx.fillRect(0, 0, 1280, 720);
+        """.write(to: scriptURL, atomically: true, encoding: .utf8)
+
+        let host = try PreviewHost(
+            scriptPath: scriptURL.path,
+            title: "Transport Reload",
+            port: 0,
+            maxSeats: 4,
+            headless: true
+        )
+        // Attach a live secure backend and reload once so initial tilt layout is cleanly valid
+        host.remoteServer.setTransportBackend(TestSecureBackend())
+        XCTAssertTrue(host.reload())
+        XCTAssertEqual(host.remoteServer.transport, .relay(.official))
+        XCTAssertEqual(host.canvasEngine.devOverlayCanvasId, 0, "Valid relay + backend should have no dev error overlay")
+
+        // Now reload a script that omits configure() (resetting to .lan) AND omits setPadLayout()
+        // so the server retains the previous tilt pad page. PreviewHost must re-validate and show the TV overlay.
+        try """
+        const ctx = document.getElementById('game')!.getContext('2d')!;
+        ctx.fillStyle = '#00aa55';
+        ctx.fillRect(0, 0, 1280, 720);
+        """.write(to: scriptURL, atomically: true, encoding: .utf8)
+
+        XCTAssertTrue(host.reload())
+        XCTAssertEqual(host.remoteServer.transport, .lan)
+        XCTAssertGreaterThan(host.canvasEngine.devOverlayCanvasId, 0, "Retained tilt layout must trigger TV developer error after reload resets transport to lan")
+    }
     #endif
 }

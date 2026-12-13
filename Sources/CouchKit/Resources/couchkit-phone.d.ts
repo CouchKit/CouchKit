@@ -95,6 +95,37 @@ interface CouchPhoneGamepadState {
   readonly b: number;
 }
 
+/** Custom widget registered via `CouchPhone.defineWidget` and mounted through `CouchPhone.mount`. */
+interface CouchPhoneCustomWidget extends CouchPadWidgetBase {
+  type: string;
+  [key: string]: unknown;
+}
+
+/** Built-in or custom widget accepted by `CouchPhone.mount` and `ctx.child`. */
+type CouchPhoneWidget = CouchPadWidget | CouchPhoneCustomWidget;
+
+/** Widget arrangement for one orientation or phase inside `CouchPhone.mount`. */
+interface CouchPhoneLayoutBody {
+  widgets?: CouchPhoneWidget[];
+  left?: CouchPhoneWidget | CouchPhoneWidget[];
+  center?: CouchPhoneWidget | CouchPhoneWidget[];
+  right?: CouchPhoneWidget | CouchPhoneWidget[];
+}
+
+/** Layout specification for `CouchPhone.mount`, allowing custom widgets registered with `CouchPhone.defineWidget`. */
+interface CouchPhoneLayoutSpec extends CouchPhoneLayoutBody {
+  title?: string;
+  name?: string;
+  orientation?: CouchPadOrientation;
+  haptics?: boolean;
+  gripToggle?: boolean;
+  className?: string;
+  landscape?: CouchPhoneLayoutBody;
+  portrait?: CouchPhoneLayoutBody;
+  phases?: { [name: string]: Omit<CouchPhoneLayoutSpec, 'phases' | 'initialPhase'> };
+  initialPhase?: string;
+}
+
 interface CouchPhoneWidgetContext {
   readonly id: string;
   setAxes(axis: 'left' | 'right', x: number, y: number): void;
@@ -106,7 +137,7 @@ interface CouchPhoneWidgetContext {
   blocked(): boolean;
   orientation(): 'landscape' | 'portrait';
   sub(key: string): CouchPhoneWidgetContext;
-  child(cfg: CouchPadWidget, key: string): CouchPhoneWidgetInstance | null;
+  child(cfg: CouchPhoneWidget, key: string): CouchPhoneWidgetInstance | null;
   register(key: string, fn: (data: any) => void): void;
 }
 
@@ -132,7 +163,7 @@ interface CouchPhoneWidgetMeta {
   requires?: CouchPadCapability[];
 }
 
-interface CouchPhoneMountSpec extends CouchPadLayoutSpec {
+interface CouchPhoneMountSpec extends CouchPhoneLayoutSpec {
   connect?: CouchPhoneConnectOptions;
   conn?: CouchPhoneConnection;
   onMessage?: (data: any, api: CouchPhoneMountHandle) => void;
@@ -143,7 +174,7 @@ interface CouchPhoneMountSpec extends CouchPadLayoutSpec {
 interface CouchPhoneMountHandle {
   readonly conn: CouchPhoneConnection;
   readonly el: HTMLElement;
-  setPhase(nameOrSpec: string | CouchPadLayoutSpec): boolean;
+  setPhase(nameOrSpec: string | CouchPhoneLayoutSpec): boolean;
   /** Apply widget patches from a map (per-widget objects, or scalar/array shorthands wrapped as `{ value }`) or a JSON string. */
   patch(patches: Record<string, unknown> | string): boolean;
   recenter(): boolean;

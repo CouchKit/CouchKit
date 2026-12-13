@@ -605,15 +605,13 @@
   var SUITS = { S: '♠', H: '♥', D: '♦', C: '♣' };
   var STATE_INTERVAL_MS = 16;
   var RING_R = 44, RING_C = 2 * Math.PI * RING_R;
-  var widgetTypes = {};
-  var widgetMeta = {
-    tilt: { requires: ['secureContext'] },
-    swing: { requires: ['secureContext'] },
-    motion: { requires: ['secureContext'] }
-  };
-  var widgetBuiltInFallbacks = {
-    tilt: ['drag']
-  };
+  var widgetTypes = Object.create(null);
+  var widgetMeta = Object.create(null);
+  widgetMeta.tilt = { requires: ['secureContext'] };
+  widgetMeta.swing = { requires: ['secureContext'] };
+  widgetMeta.motion = { requires: ['secureContext'] };
+  var widgetBuiltInFallbacks = Object.create(null);
+  widgetBuiltInFallbacks.tilt = ['drag'];
   var tiltState = { permission: 'unknown', offset: {} };
 
   var UI_CSS = [
@@ -1840,6 +1838,10 @@
     };
   };
 
+  function trimASCII(s) {
+    return s.replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, '');
+  }
+
   function isSecureContext() {
     if (typeof global.isSecureContext === 'boolean') return global.isSecureContext;
     return !!(global.location && global.location.protocol === 'https:');
@@ -1850,8 +1852,7 @@
     var arr = Array.isArray(req) ? req : [req];
     var out = [];
     for (var i = 0; i < arr.length; i++) {
-      var cap = typeof arr[i] === 'string' ? arr[i].trim() : '';
-      if (cap && out.indexOf(cap) < 0) out.push(cap);
+      if (arr[i] === 'secureContext' && out.indexOf('secureContext') < 0) out.push('secureContext');
     }
     return out;
   }
@@ -1864,10 +1865,12 @@
   }
 
   function hasValidFallback(type, cfg) {
-    var fb = cfg && typeof cfg.fallback === 'string' ? cfg.fallback.trim() : '';
+    var fb = cfg && typeof cfg.fallback === 'string' ? cfg.fallback : '';
     if (!fb) return false;
+    var trimmed = trimASCII(fb);
+    if (!trimmed) return false;
     if (has(widgetBuiltInFallbacks, type)) return widgetBuiltInFallbacks[type].indexOf(fb) >= 0;
-    return true;
+    return fb === trimmed;
   }
 
   function missingCapabilities(type, cfg) {
@@ -2049,14 +2052,14 @@
     function createInstance(cfg, fallbackId) {
       if (!cfg || typeof cfg !== 'object') return null;
       var type = String(cfg.type || '');
-      if (!has(widgetTypes, type)) {
-        if (global.console) console.warn('CouchPhone.mount: unknown widget type "' + type + '"');
-        return null;
-      }
       // The lobby widget's patches always arrive as couchPatch.lobby, so an unnamed lobby
       // defaults to the 'lobby' target instead of the zone fallback (lobby@center0, ...).
       var id = cfg.id != null ? String(cfg.id) : (type === 'lobby' ? 'lobby' : fallbackId);
       var missing = missingCapabilities(type, cfg);
+      if (!missing.length && !has(widgetTypes, type)) {
+        if (global.console) console.warn('CouchPhone.mount: unknown widget type "' + type + '"');
+        return null;
+      }
       var inst = missing.length ? makeCapabilityErrorWidget(type, missing) : (widgetTypes[type](cfg, makeCtx(id)) || {});
       inst.id = id;
       inst.type = type;

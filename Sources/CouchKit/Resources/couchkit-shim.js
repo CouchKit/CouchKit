@@ -1555,8 +1555,8 @@
     for (let i = 0; i < current.length; i++) {
       current[i].cb(nowMs);
     }
-    if (activeDevErrors.length > 0) {
-      drawDeveloperErrorOverlay(mainCanvas.getContext('2d'), activeDevErrors);
+    if (activeDevErrors.length > 0 && devErrorCanvas && (devErrorCanvas.width !== (mainCanvas.width || 1280) || devErrorCanvas.height !== (mainCanvas.height || 720))) {
+      syncDeveloperErrorOverlay();
     }
   };
 
@@ -1895,18 +1895,24 @@
 
   // ---- Opt-in Secure Pad Transport & Layout Capability Validation ----
   const OFFICIAL_RELAY_URL = 'https://relay.couchkit.dev';
-  const BUILTIN_WIDGET_REQS = {
+  const BUILTIN_WIDGET_REQS = Object.assign(Object.create(null), {
     tilt: ['secureContext'],
     swing: ['secureContext'],
     motion: ['secureContext'],
-  };
-  const BUILTIN_WIDGET_FALLBACKS = {
+  });
+  const BUILTIN_WIDGET_FALLBACKS = Object.assign(Object.create(null), {
     tilt: ['drag'],
-  };
+  });
+
+  function trimASCII(s) {
+    return s.replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, '');
+  }
 
   function freezeTransportConfig(raw) {
     const mode = raw && (raw.transport === 'relay' || raw.transport === 'localTls') ? raw.transport : 'lan';
-    const secureContext = mode === 'relay' || mode === 'localTls';
+    const secureContext = raw && typeof raw.secureContext === 'boolean'
+      ? raw.secureContext
+      : (mode === 'relay' || mode === 'localTls');
     const relay = mode === 'relay'
       ? Object.freeze({ url: (raw && raw.relay && typeof raw.relay.url === 'string' && raw.relay.url) || OFFICIAL_RELAY_URL })
       : null;
@@ -1915,7 +1921,7 @@
 
   function isValidHttpsRelayUrl(urlStr) {
     if (typeof urlStr !== 'string') return false;
-    const s = urlStr.trim();
+    const s = trimASCII(urlStr);
     const m = /^https:\/\/([^\/?#\s]+)(\/[^?#\s]*)?$/i.exec(s);
     if (!m) return false;
     const authority = m[1];
@@ -1956,9 +1962,9 @@
     }
     if (cfg.relay.url !== undefined && cfg.relay.url !== null) {
       if (typeof cfg.relay.url !== 'string' || !isValidHttpsRelayUrl(cfg.relay.url)) {
-        throw new Error("Invalid relay.url '" + String(cfg.relay.url) + "'. Expected an https:// URL with a host and no credentials, query, or fragment.");
+        throw new Error("Invalid relay.url '" + String(cfg.relay.url) + "'. Expected an https:// URL with a valid host/port (1-65535) and no credentials, query, or fragment.");
       }
-      return freezeTransportConfig({ transport: 'relay', relay: { url: cfg.relay.url.trim() } });
+      return freezeTransportConfig({ transport: 'relay', relay: { url: trimASCII(cfg.relay.url) } });
     }
     return freezeTransportConfig({ transport: 'relay', relay: { url: OFFICIAL_RELAY_URL } });
   }
@@ -1967,9 +1973,11 @@
     ? freezeTransportConfig(global.__CK_GET_CONFIG())
     : freezeTransportConfig({ transport: 'lan' });
   let lastPadLayoutJSON = null;
-  let lastInlineLayoutJSON = null;
-  const layoutIssuesBySource = { layout: [], inline: [] };
+  let inlineBroadcastLayoutJSON = null;
+  let inlineLayoutsBySlot = Object.create(null); // slot -> jsonString
+  let layoutIssuesBySource = Object.create(null); // source -> issue[]
   let activeDevErrors = [];
+  let devErrorCanvas = null;
 
   function currentTransportConfig() {
     if (typeof global.__CK_GET_CONFIG === 'function') {
@@ -1985,31 +1993,33 @@
     const issues = [];
     const providedSecure = !!(resolvedCfg && resolvedCfg.secureContext);
     const transportName = (resolvedCfg && resolvedCfg.transport) || 'lan';
+    const transportWantsSecure = transportName === 'relay' || transportName === 'localTls';
 
     function parseReqs(raw) {
       if (!raw) return [];
       const arr = Array.isArray(raw) ? raw : [raw];
       const out = [];
       for (let i = 0; i < arr.length; i++) {
-        const s = typeof arr[i] === 'string' ? arr[i].trim() : '';
-        if (s === 'secureContext' && out.indexOf(s) < 0) out.push(s);
+        if (arr[i] === 'secureContext' && out.indexOf('secureContext') < 0) out.push('secureContext');
       }
       return out;
     }
 
     function hasValidFallback(typeName, rawFallback) {
-      if (typeof rawFallback !== 'string') return false;
-      const trimmed = rawFallback.trim();
+      if (typeof rawFallback !== 'string' || rawFallback.length === 0) return false;
+      const trimmed = trimASCII(rawFallback);
       if (!trimmed) return false;
       const allowed = BUILTIN_WIDGET_FALLBACKS[typeName];
-      return allowed ? allowed.indexOf(trimmed) >= 0 : true;
+      if (allowed) return allowed.indexOf(rawFallback) >= 0;
+      return rawFallback === trimmed;
     }
 
     function checkWidget(w, loc) {
       if (!w || typeof w !== 'object' || Array.isArray(w)) return;
       const typeName = typeof w.type === 'string' ? w.type : '';
       const widgetId = typeof w.id === 'string' ? w.id : undefined;
-      const reqs = (BUILTIN_WIDGET_REQS[typeName] || []).slice();
+      const builtIn = BUILTIN_WIDGET_REQS[typeName];
+      const reqs = builtIn ? builtIn.slice() : [];
       const extra = parseReqs(w.requires);
       for (let i = 0; i < extra.length; i++) if (reqs.indexOf(extra[i]) < 0) reqs.push(extra[i]);
 
@@ -2020,8 +2030,12 @@
             const label = typeName || 'widget';
             const idSuffix = widgetId ? ' id="' + widgetId + '"' : '';
             const fb = typeName === 'tilt' ? "fallback: 'drag'" : "fallback: 'flick'";
-            const msg = 'Widget "' + label + '"' + idSuffix + ' at ' + loc + ' requires ' + cap + ', which is unavailable under transport "' + transportName + '".';
-            const hint = "Opt into a secure transport with CouchKit.configure({ transport: 'relay' }) or { transport: 'localTls' }, or set " + fb + ' on the widget.';
+            const msg = transportWantsSecure
+              ? 'Widget "' + label + '"' + idSuffix + ' at ' + loc + ' requires ' + cap + ', and transport "' + transportName + '" has no active secure transport backend attached on this host.'
+              : 'Widget "' + label + '"' + idSuffix + ' at ' + loc + ' requires ' + cap + ', which is unavailable under transport "' + transportName + '".';
+            const hint = transportWantsSecure
+              ? 'Attach a ' + transportName + ' transport backend on CouchPadServer, or set ' + fb + ' on the widget.'
+              : "Opt into a secure transport with CouchKit.configure({ transport: 'relay' }) or { transport: 'localTls' }, or set " + fb + ' on the widget.';
             const entry = { widgetType: label, location: loc, missingCapability: cap, transport: transportName, message: msg, fixHint: hint };
             if (widgetId) entry.widgetId = widgetId;
             issues.push(entry);
@@ -2068,18 +2082,60 @@
     return issues;
   }
 
+  function syncDeveloperErrorOverlay() {
+    if (activeDevErrors.length === 0) {
+      if (typeof global.__CK_C_SET_DEV_OVERLAY === 'function') {
+        global.__CK_C_SET_DEV_OVERLAY(0);
+      }
+      if (devErrorCanvas) {
+        devErrorCanvas.width = 0;
+        devErrorCanvas.height = 0;
+      }
+      return;
+    }
+    const W = mainCanvas.width || 1280;
+    const H = mainCanvas.height || 720;
+    if (!devErrorCanvas) {
+      devErrorCanvas = new CanvasElementShim(false);
+    }
+    if (devErrorCanvas.width !== W || devErrorCanvas.height !== H) {
+      devErrorCanvas.width = W;
+      devErrorCanvas.height = H;
+    }
+    const octx = devErrorCanvas.getContext('2d');
+    octx.clearRect(0, 0, W, H);
+    drawDeveloperErrorOverlay(octx, activeDevErrors, W, H);
+    if (typeof global.__CK_C_SET_DEV_OVERLAY === 'function') {
+      global.__CK_C_SET_DEV_OVERLAY(devErrorCanvas._id);
+    }
+  }
+
+  function clearInlineSources() {
+    inlineBroadcastLayoutJSON = null;
+    inlineLayoutsBySlot = Object.create(null);
+    const keys = Object.keys(layoutIssuesBySource);
+    for (let i = 0; i < keys.length; i++) {
+      if (keys[i].indexOf('inline:') === 0) delete layoutIssuesBySource[keys[i]];
+    }
+  }
+
   function rebuildDevErrors() {
     const merged = [];
     const seen = Object.create(null);
-    const all = layoutIssuesBySource.layout.concat(layoutIssuesBySource.inline);
-    for (let i = 0; i < all.length; i++) {
-      const item = all[i];
-      if (!item || !item.message) continue;
-      if (seen[item.message]) continue;
-      seen[item.message] = true;
-      merged.push(item);
+    const keys = Object.keys(layoutIssuesBySource).sort();
+    for (let k = 0; k < keys.length; k++) {
+      const list = layoutIssuesBySource[keys[k]];
+      if (!Array.isArray(list)) continue;
+      for (let i = 0; i < list.length; i++) {
+        const item = list[i];
+        if (!item || !item.message) continue;
+        if (seen[item.message]) continue;
+        seen[item.message] = true;
+        merged.push(item);
+      }
     }
     activeDevErrors = merged;
+    syncDeveloperErrorOverlay();
   }
 
   function validatePadLayout(jsonStr, source) {
@@ -2090,7 +2146,11 @@
     } else {
       issues = validatePadLayoutJS(jsonStr, currentTransportConfig());
     }
-    layoutIssuesBySource[source] = issues;
+    if (issues.length > 0) {
+      layoutIssuesBySource[source] = issues;
+    } else {
+      delete layoutIssuesBySource[source];
+    }
     rebuildDevErrors();
     for (let i = 0; i < issues.length; i++) {
       const it = issues[i];
@@ -2102,11 +2162,17 @@
         __log('ERROR: ' + errLine);
       }
     }
-    if (activeDevErrors.length > 0) {
-      drawDeveloperErrorOverlay(mainCanvas.getContext('2d'), activeDevErrors);
-    }
     return issues;
   }
+
+  // Called by live-reload hosts (e.g. couchkit-preview) when a reloaded script omits setPadLayout/setPadHTML
+  // and retains the previously served declarative layout under the new context's transport config.
+  global.__CK_SYNC_RETAINED_LAYOUT = function (json) {
+    if (typeof json !== 'string' || !json) return;
+    lastPadLayoutJSON = json;
+    clearInlineSources();
+    validatePadLayout(json, 'layout');
+  };
 
   function drawRoundedCard(ctx, x, y, w, h, r) {
     const rr = Math.min(r, w / 2, h / 2);
@@ -2135,13 +2201,14 @@
     return s.slice(0, Math.max(0, lo)) + '…';
   }
 
-  function drawDeveloperErrorOverlay(ctx, issues) {
+  function drawDeveloperErrorOverlay(ctx, issues, width, height) {
     if (!ctx || !issues || !issues.length) return;
-    const W = mainCanvas.width || 1280;
-    const H = mainCanvas.height || 720;
+    const W = width || mainCanvas.width || 1280;
+    const H = height || mainCanvas.height || 720;
     const scale = Math.min(W / 1280, H / 720);
     const first = issues[0];
     const transportName = (first && first.transport) || currentTransportConfig().transport || 'lan';
+    const transportWantsSecure = transportName === 'relay' || transportName === 'localTls';
     const firstType = (first && first.widgetType) || 'tilt';
     const fallbackVal = firstType === 'tilt' ? 'drag' : 'flick';
 
@@ -2204,8 +2271,10 @@
     ctx.fillText('COUCHKIT DEVELOPER ERROR', padX + 124, cardY + 47);
 
     // Transport pill on the right
-    const transportPill = 'TRANSPORT: ' + String(transportName).toUpperCase() + ' (HTTP)';
-    drawRoundedCard(ctx, cardX + cardW - 44 - 236, cardY + 32, 236, 30, 8);
+    const transportPill = transportWantsSecure
+      ? 'TRANSPORT: ' + String(transportName).toUpperCase() + ' (NO BACKEND)'
+      : 'TRANSPORT: ' + String(transportName).toUpperCase() + ' (HTTP)';
+    drawRoundedCard(ctx, cardX + cardW - 44 - 264, cardY + 32, 264, 30, 8);
     ctx.fillStyle = 'rgba(255, 77, 94, 0.14)';
     ctx.fill();
     ctx.lineWidth = 1;
@@ -2214,19 +2283,21 @@
     ctx.fillStyle = '#ff9ea7';
     ctx.font = '700 12px ui-monospace, monospace';
     ctx.textAlign = 'center';
-    ctx.fillText(transportPill, cardX + cardW - 44 - 118, cardY + 47);
+    ctx.fillText(transportPill, cardX + cardW - 44 - 132, cardY + 47);
 
     // Headline + summary
     ctx.textAlign = 'left';
     ctx.textBaseline = 'top';
     ctx.fillStyle = '#f8fafc';
     ctx.font = '800 34px system-ui, sans-serif';
-    ctx.fillText('Secure pad transport required', padX, cardY + 78);
+    ctx.fillText(transportWantsSecure ? 'Secure transport backend not active' : 'Secure pad transport required', padX, cardY + 78);
 
     ctx.fillStyle = 'rgba(242, 244, 248, 0.78)';
     ctx.font = '500 18px system-ui, sans-serif';
     ctx.fillText(
-      'This pad layout uses widgets that require a browser Secure Context (HTTPS), unavailable under transport "' + transportName + '".',
+      transportWantsSecure
+        ? 'Transport "' + transportName + '" is configured, but no active HTTPS/WSS backend is attached to CouchPadServer on this host.'
+        : 'This pad layout uses widgets that require a browser Secure Context (HTTPS), unavailable under transport "' + transportName + '".',
       padX,
       cardY + 124
     );
@@ -2317,8 +2388,13 @@
       if (lastPadLayoutJSON !== null) {
         validatePadLayout(lastPadLayoutJSON, 'layout');
       }
-      if (lastInlineLayoutJSON !== null) {
-        validatePadLayout(lastInlineLayoutJSON, 'inline');
+      if (inlineBroadcastLayoutJSON !== null) {
+        validatePadLayout(inlineBroadcastLayoutJSON, 'inline:broadcast');
+      }
+      const inlineSlots = Object.keys(inlineLayoutsBySlot);
+      for (let i = 0; i < inlineSlots.length; i++) {
+        const s = inlineSlots[i];
+        validatePadLayout(inlineLayoutsBySlot[s], 'inline:slot:' + s);
       }
       return activeTransportConfig;
     },
@@ -2563,13 +2639,11 @@
     },
     setPadHTML(html) {
       lastPadLayoutJSON = null;
-      lastInlineLayoutJSON = null;
+      clearInlineSources();
       if (typeof global.__CK_VALIDATE_LAYOUT === 'function') {
         global.__CK_VALIDATE_LAYOUT('{}', 'layout');
-        global.__CK_VALIDATE_LAYOUT('{}', 'inline');
       }
-      layoutIssuesBySource.layout = [];
-      layoutIssuesBySource.inline = [];
+      delete layoutIssuesBySource.layout;
       rebuildDevErrors();
       if (typeof global.__CK_PAD_SET_HTML === 'function') {
         global.__CK_PAD_SET_HTML(String(html));
@@ -2579,11 +2653,7 @@
     setPadLayout(spec) {
       const json = typeof spec === 'string' ? spec : JSON.stringify(spec || {});
       lastPadLayoutJSON = json;
-      lastInlineLayoutJSON = null;
-      if (typeof global.__CK_VALIDATE_LAYOUT === 'function') {
-        global.__CK_VALIDATE_LAYOUT('{}', 'inline');
-      }
-      layoutIssuesBySource.inline = [];
+      clearInlineSources();
       validatePadLayout(json, 'layout');
       if (typeof global.__CK_PAD_SET_LAYOUT === 'function') {
         global.__CK_PAD_SET_LAYOUT(json);
@@ -2594,23 +2664,56 @@
       const target = padSendTarget(slot);
       if (target === null) return false;
       const json = typeof payload === 'string' ? payload : JSON.stringify(payload);
-      let parsedPayload = typeof payload === 'object' && payload !== null ? payload : null;
-      if (!parsedPayload && typeof payload === 'string' && payload.indexOf('couchLayout') >= 0) {
-        try { parsedPayload = JSON.parse(payload); } catch (_) {}
-      }
-      if (parsedPayload && parsedPayload.couchLayout && typeof parsedPayload.couchLayout === 'object' && !Array.isArray(parsedPayload.couchLayout)) {
-        lastInlineLayoutJSON = JSON.stringify(parsedPayload.couchLayout);
-        validatePadLayout(lastInlineLayoutJSON, 'inline');
-      }
+      let delivered = false;
       if (opts && typeof opts === 'object' && 'occupant' in opts) {
         // Guarded: one seat, and only while that occupant holds it. Fails closed on hosts without the check.
         const occupant = opts.occupant;
         if (target < 0 || typeof occupant !== 'number' || !(occupant > 0)) return false;
         if (typeof global.__CK_PAD_SEND_TO !== 'function') return false;
-        return !!global.__CK_PAD_SEND_TO(target, json, occupant);
+        delivered = !!global.__CK_PAD_SEND_TO(target, json, occupant);
+      } else {
+        if (typeof global.__CK_PAD_SEND !== 'function') return false;
+        global.__CK_PAD_SEND(target, json);
+        delivered = true;
       }
-      if (typeof global.__CK_PAD_SEND !== 'function') return false;
-      global.__CK_PAD_SEND(target, json);
+      if (!delivered) return false;
+
+      let parsedPayload = typeof payload === 'object' && payload !== null ? payload : null;
+      if (!parsedPayload && typeof payload === 'string' && payload.indexOf('couchLayout') >= 0) {
+        try { parsedPayload = JSON.parse(payload); } catch (_) {}
+      }
+      if (parsedPayload && parsedPayload.couchLayout != null) {
+        const cl = parsedPayload.couchLayout;
+        if (typeof cl === 'string') {
+          // Switching to a named phase from setPadLayout clears the inline override for the targeted seat(s).
+          if (target < 0) {
+            clearInlineSources();
+            if (typeof global.__CK_VALIDATE_LAYOUT === 'function') {
+              global.__CK_VALIDATE_LAYOUT('{}', 'inline:broadcast');
+            }
+            rebuildDevErrors();
+          } else {
+            const key = String(target);
+            delete inlineLayoutsBySlot[key];
+            if (typeof global.__CK_VALIDATE_LAYOUT === 'function') {
+              global.__CK_VALIDATE_LAYOUT('{}', 'inline:slot:' + key);
+            }
+            delete layoutIssuesBySource['inline:slot:' + key];
+            rebuildDevErrors();
+          }
+        } else if (typeof cl === 'object' && !Array.isArray(cl)) {
+          const inlineJSON = JSON.stringify(cl);
+          if (target < 0) {
+            clearInlineSources();
+            inlineBroadcastLayoutJSON = inlineJSON;
+            validatePadLayout(inlineJSON, 'inline:broadcast');
+          } else {
+            const key = String(target);
+            inlineLayoutsBySlot[key] = inlineJSON;
+            validatePadLayout(inlineJSON, 'inline:slot:' + key);
+          }
+        }
+      }
       return true;
     },
     padOccupant(slot) {

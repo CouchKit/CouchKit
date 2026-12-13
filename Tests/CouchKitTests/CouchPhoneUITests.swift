@@ -1081,6 +1081,22 @@ async function test(name, fn) {
     assert.strictEqual(byClass(widget(ui3.el, 'secBtn'), 'cpu-cap-error').length, 1);
     ui3.destroy();
 
+    // Built-in secure widget names ('swing', 'motion') still render alert cards on HTTP even before defineWidget
+    const envRaw = makeEnv({ isSecureContext: false });
+    const uiRaw = envRaw.CouchPhone.mount(envRaw.doc.body, {
+      widgets: [
+        { type: 'swing', id: 'rawSwing' },
+        { type: 'motion', id: 'rawMotion' },
+        { type: 'tilt', id: 'nelTilt', fallback: '\u0085drag' },
+        { type: 'button', id: 'nlReq', label: 'OK', action: 'ok', requires: ['secureContext\n'] }
+      ]
+    });
+    assert.strictEqual(byClass(widget(uiRaw.el, 'rawSwing'), 'cpu-cap-error').length, 1, 'unregistered swing still shows secureContext alert on HTTP');
+    assert.strictEqual(byClass(widget(uiRaw.el, 'rawMotion'), 'cpu-cap-error').length, 1, 'unregistered motion still shows secureContext alert on HTTP');
+    assert.strictEqual(byClass(widget(uiRaw.el, 'nelTilt'), 'cpu-cap-error').length, 1, 'NEL-prefixed fallback is rejected consistently with Swift');
+    assert.strictEqual(byClass(widget(uiRaw.el, 'nlReq'), 'cpu-cap-error').length, 0, 'non-exact secureContext\\n requirement is ignored consistently with Swift');
+    uiRaw.destroy();
+
     // Under secure context -> factory runs without fallback
     const envHttps = makeEnv({ isSecureContext: true });
     assert.strictEqual(envHttps.CouchPhone.isSecureContext(), true);

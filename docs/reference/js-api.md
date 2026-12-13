@@ -148,8 +148,9 @@ configure(config: CouchKitConfig): CouchKitResolvedConfig
 
 Configures the pad transport mode and parses it into a strong native `CouchPadTransport` at the boundary. CouchKit stays LAN-only unless you explicitly opt into `'relay'` or `'localTls'`.
 
-- Throws on non-object input, unknown `transport` values, `relay` options paired with `'lan'` or `'localTls'`, or a `relay.url` that is not a valid `https://` origin (no credentials, query string, or fragment).
-- Re-validates the active pad layout against the new transport and clears or raises any TV developer error overlay accordingly. See [Secure Transports](/guide/secure-transports).
+- Throws on non-object input, unknown `transport` values, `relay` options paired with `'lan'` or `'localTls'`, or a `relay.url` that is not a valid `https://` origin (valid port `1–65535`, no credentials, query string, or fragment).
+- In `couchkit-harness`, `secureContext` reflects the declared transport (`true` for `'relay'` and `'localTls'`). On a live `CouchPadServer` (tvOS / `couchkit-preview`), `secureContext` is `true` only when a `CouchPadTransportBackend` is attached and active; otherwise `padUrl()` returns `''` instead of advertising plain HTTP.
+- Re-validates the active pad layout (and any active per-seat inline `couchLayout` overrides) against the new transport and clears or raises any TV developer error overlay accordingly. See [Secure Transports](/guide/secure-transports).
 
 #### `config()`
 

@@ -4,6 +4,9 @@ export interface PadPreset {
   id: string
   label: string
   blurb: string
+  // Phase the designer opens on, when the spec's initialPhase is a waiting screen the TV
+  // later switches away from. The exported spec keeps its own initialPhase.
+  previewPhase?: string
   make: () => DesignerSpec
 }
 
@@ -156,6 +159,7 @@ export const PAD_PRESETS: readonly PadPreset[] = [
     id: 'buzzer-trivia',
     label: 'Buzzer / Trivia',
     blurb: 'Lobby, buzz, and answer phases the TV switches between with couchLayout.',
+    previewPhase: 'buzz',
     make: () => ({
       title: 'Quiz Night',
       orientation: 'portrait',
@@ -212,6 +216,62 @@ export const PAD_PRESETS: readonly PadPreset[] = [
           ],
         },
       },
+    }),
+  },
+  {
+    id: 'dual-stick-fps',
+    label: 'Dual-Stick FPS',
+    blurb: 'Left stick moves, right stick aims; FIRE on RT, ADS on LT, jump/crouch/reload, and pause.',
+    make: () => ({
+      title: 'Frontline',
+      orientation: 'landscape',
+      haptics: true,
+      gripToggle: true,
+      widgets: [
+        {
+          _uid: nextUid(),
+          type: 'joystick',
+          zone: 'left',
+          axis: 'left',
+          mode: 'dynamic',
+          deadzone: 0.12,
+          label: 'MOVE',
+          edgeHaptic: true,
+          shoulder: { label: 'ADS', bit: 6 },
+        },
+        {
+          _uid: nextUid(),
+          type: 'buttons',
+          zone: 'center',
+          layout: 'grid-2x2',
+          items: [
+            { label: 'Y', sublabel: 'SWAP', color: 'gold', bit: 3 },
+            { label: 'B', sublabel: 'CROUCH', color: 'red', bit: 1 },
+            { label: 'X', sublabel: 'RELOAD', color: 'blue', bit: 2 },
+            { label: 'A', sublabel: 'JUMP', color: 'green', bit: 0 },
+          ],
+        },
+        {
+          _uid: nextUid(),
+          type: 'button',
+          zone: 'center',
+          id: 'pause',
+          label: 'PAUSE',
+          color: 'dark',
+          size: 'sm',
+          bit: 9,
+        },
+        {
+          _uid: nextUid(),
+          type: 'joystick',
+          zone: 'right',
+          axis: 'right',
+          mode: 'static',
+          deadzone: 0.08,
+          label: 'AIM',
+          shoulder: { label: 'FIRE', bit: 7 },
+        },
+      ],
     }),
   },
 ]

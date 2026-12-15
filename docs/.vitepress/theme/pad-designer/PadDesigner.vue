@@ -470,15 +470,12 @@ function undoLastReset() {
   bumpSpec()
 }
 
-function adoptSpec(nextSpec: DesignerSpec, opts: { keepUndo: boolean }) {
+function adoptSpec(nextSpec: DesignerSpec, opts: { keepUndo: boolean; previewPhase?: string }) {
   undoSnapshot.value = opts.keepUndo ? cloneSpec(spec.value) : null
   spec.value = nextSpec
   const phases = getPhaseNames(spec.value)
-  if (phases.length > 0 && spec.value.initialPhase && phases.includes(spec.value.initialPhase)) {
-    activePhase.value = spec.value.initialPhase
-  } else {
-    activePhase.value = null
-  }
+  const openPhase = [opts.previewPhase, spec.value.initialPhase].find((p) => p !== undefined && phases.includes(p))
+  activePhase.value = openPhase ?? null
   orientScope.value = 'shared'
   deviceOrientation.value = spec.value.orientation === 'portrait' ? 'portrait' : 'landscape'
   ensureValidSelection()
@@ -489,7 +486,7 @@ function adoptSpec(nextSpec: DesignerSpec, opts: { keepUndo: boolean }) {
 
 function loadPreset(preset: PadPreset) {
   showPresets.value = false
-  adoptSpec(preset.make(), { keepUndo: true })
+  adoptSpec(preset.make(), { keepUndo: true, previewPhase: preset.previewPhase })
 }
 
 function syncHashToUrl() {

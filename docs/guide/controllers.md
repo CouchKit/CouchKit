@@ -260,6 +260,32 @@ const [mx, my, aimX, aimY] = gp.axes;
 if (Math.hypot(aimX, aimY) > 0.3) fire(Math.atan2(aimY, aimX));
 ```
 
+### Dual-stick FPS
+
+Left stick moves, right stick aims. FIRE sits above the aim stick on the right trigger, ADS on the left trigger, and the face buttons cover jump, crouch, reload, and weapon swap.
+
+```js
+CouchKit.setPadLayout({
+  title: 'Frontline',
+  orientation: 'landscape',
+  widgets: [
+    { type: 'joystick', zone: 'left', axis: 'left', label: 'MOVE', shoulder: { label: 'ADS', bit: 6 } },
+    { type: 'buttons', zone: 'center', layout: 'grid-2x2', items: [
+      { label: 'Y', sublabel: 'SWAP',   color: 'gold',  bit: 3 },
+      { label: 'B', sublabel: 'CROUCH', color: 'red',   bit: 1 },
+      { label: 'X', sublabel: 'RELOAD', color: 'blue',  bit: 2 },
+      { label: 'A', sublabel: 'JUMP',   color: 'green', bit: 0 },
+    ] },
+    { type: 'button', zone: 'center', id: 'pause', label: 'PAUSE', color: 'dark', size: 'sm', bit: 9 },
+    { type: 'joystick', zone: 'right', axis: 'right', mode: 'static', deadzone: 0.08, label: 'AIM',
+      shoulder: { label: 'FIRE', bit: 7 } },
+  ],
+});
+
+const [moveX, moveY, lookX, lookY] = gp.axes;
+if (gp.buttons[7].pressed) fire();
+```
+
 ## Orientation and zones
 
 | `orientation` | Behavior |

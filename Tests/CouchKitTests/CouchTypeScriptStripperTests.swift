@@ -291,6 +291,49 @@ final class CouchTypeScriptStripperTests: XCTestCase {
         XCTAssertNoThrow(try CouchTypeScriptStripper.strip("const x = 5;\n(x! as number) < 3;\n"))
     }
 
+    func testControlHeaderParenIsNotAnExpressionEnd() throws {
+        let ts = """
+        let hits = 0;
+        const as = () => ++hits;
+        if (true) !as();
+        let ran = 0;
+        const flag = false;
+        if (true) !flag && (ran = 5);
+        while (false) !flag;
+        hits + ran;
+        """
+        XCTAssertEqual(try evalStripped(ts).toInt32(), 6)
+    }
+
+    func testErasedStatementKeepsTypeScriptStatementBoundary() throws {
+        let ts = """
+        const x = 1 as const
+        type T = number;
+        +2;
+        const y = 10
+        interface I { a: number }
+        -3;
+        const z = 100
+        declare const d: number;
+        [1].length;
+        x + y + z;
+        """
+        XCTAssertEqual(try evalStripped(ts).toInt32(), 111)
+    }
+
+    func testRejectsCastsThatWouldSwallowOrJoinCode() {
+        let sources = [
+            "const x = 2;\nx! as number < 5 && 4 > -3;\n",
+            "const x = 2;\nx as number < 5 && 4 > -3;\n",
+            "const x = [3];\nconst y = x! as number[]\n[0].length;\n",
+            "const x = [3];\nconst y = x as number[]\n[0].length;\n",
+        ]
+        for src in sources {
+            XCTAssertThrowsError(try CouchTypeScriptStripper.strip(src), src)
+        }
+        XCTAssertEqual(try? evalStripped("const m = new Map<string, Array<{ a: 1; b: -2 }>>();\nconst v = m as Map<string, Array<{ a: 1; b: -2 }>>;\nconst t = v as unknown as { -readonly [K in 'a']-?: number };\n[v.size, typeof t].join()").toString(), "0,object")
+    }
+
     func testStripsSwitchCaseBlocksAndBareCatch() throws {
         let ts = """
         function pick(k: 'a' | 'b', ok: boolean): number {

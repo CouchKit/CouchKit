@@ -556,12 +556,28 @@ private struct Stripper {
     var postfixBlankedTokenIdx = Set<Int>()
     /// Set when `skipBalancedAngles` reached `;` or EOF without its `>`.
     var unclosedTypeArguments = false
+    /// Indices of `)` tokens that close an `if`/`while`/`for`/`with` header.
+    /// Such a `)` never ends an expression, so a following `!` or `as` is not postfix.
+    let controlHeaderCloses: Set<Int>
 
     init(bytes: [UInt8], tokens: [Token], filename: String?) {
         self.bytes = bytes
         self.out = bytes
         self.tokens = tokens
         self.filename = filename
+        var closes = Set<Int>()
+        var open: [Int] = []
+        for (i, tok) in tokens.enumerated() where tok.kind == .punct {
+            if tok.text == "(" {
+                open.append(i)
+            } else if tok.text == ")", let o = open.popLast(), o > 0 {
+                var k = o - 1
+                if tokens[k].kind == .ident && tokens[k].text == "await" && k > 0 { k -= 1 }
+                let kw = tokens[k]
+                if kw.kind == .ident && ["if", "while", "for", "with"].contains(kw.text) { closes.insert(i) }
+            }
+        }
+        controlHeaderCloses = closes
     }
 
     var cur: Token { tokens[min(idx, tokens.count - 1)] }
@@ -604,9 +620,29 @@ private struct Stripper {
     /// skipped: a blanked `type`/`interface` statement still ends at its own
     /// tokens, so a following `!x` stays a prefix operator.
     private func lastLiveToken(before idx: Int) -> Token? {
+        lastLiveIndex(before: idx).map { tokens[$0] }
+    }
+
+    private func lastLiveIndex(before idx: Int) -> Int? {
         var i = idx - 1
         while i >= 0 && postfixBlankedTokenIdx.contains(i) { i -= 1 }
-        return i >= 0 ? tokens[i] : nil
+        return i >= 0 ? i : nil
+    }
+
+    /// Whether the live token before `idx` ends an expression (a control
+    /// header's closing `)` does not).
+    private func liveExpressionEnds(before idx: Int) -> Bool {
+        guard let i = lastLiveIndex(before: idx) else { return false }
+        return tokenCanEndExpression(tokens[i]) && !controlHeaderCloses.contains(i)
+    }
+
+    /// An erased statement (`type`, `interface`, `declare`, `import type`) may
+    /// sit between an unterminated expression and a line JavaScript would join
+    /// to it. TypeScript ends the expression there, so write `;` into the
+    /// erased span to keep that boundary.
+    private mutating func terminateExpression(beforeErasedStatementAt start: Int) {
+        guard liveExpressionEnds(before: start) else { return }
+        out[tokens[start].start] = UInt8(ascii: ";")
     }
 
     func unsupported(_ tok: Token, feature: String, hint: String) -> CouchTypeScriptError {
@@ -820,6 +856,7 @@ private struct Stripper {
                     }
                     if cur.text == "{" { skipBalancedBraces() }
                     blankTokens(start, idx)
+                    terminateExpression(beforeErasedStatementAt: start)
                     return true
                 }
             }
@@ -839,6 +876,7 @@ private struct Stripper {
                         skipTypeAliasRHS()
                         if cur.text == ";" { idx += 1 }
                         blankTokens(start, idx)
+                        terminateExpression(beforeErasedStatementAt: start)
                         return true
                     } else {
                         // Roll back if it wasn't actually a type alias
@@ -856,6 +894,7 @@ private struct Stripper {
                 idx += 1
                 skipAmbientDeclaration()
                 blankTokens(start, idx)
+                terminateExpression(beforeErasedStatementAt: start)
                 return true
             }
             return false
@@ -867,6 +906,7 @@ private struct Stripper {
                 idx += 2
                 skipImportExportRest()
                 blankTokens(start, idx)
+                terminateExpression(beforeErasedStatementAt: start)
                 return true
             }
             // Dynamic `import(...)` expression is not a static import statement
@@ -886,6 +926,7 @@ private struct Stripper {
                 idx += 2
                 skipImportExportRest()
                 blankTokens(start, idx)
+                terminateExpression(beforeErasedStatementAt: start)
                 return true
             }
             // `export interface ...` / `export declare ...` -> erase `export` + type declaration
@@ -1460,7 +1501,7 @@ private struct Stripper {
             let before = idx
             try handleExpressionToken(atStatementStart: &atStart)
             if idx == before { idx += 1 }
-            prevEndedExpr = lastLiveToken(before: idx).map { tokenCanEndExpression($0) } ?? false
+            prevEndedExpr = liveExpressionEnds(before: idx)
         }
     }
 
@@ -1544,17 +1585,24 @@ private struct Stripper {
         // Postfix `as Type` / `satisfies Type` — chainable in TS:
         // `x as const satisfies T`, `x as A as B`, `x! as T`
         if tok.kind == .ident && (tok.text == "as" || tok.text == "satisfies") && !tok.precededByNewline {
-            if let prev = lastLiveToken(before: idx),
-               tokenCanEndExpression(prev) && prev.text != "." && prev.text != "?." {
+            if liveExpressionEnds(before: idx), let prev = lastLiveToken(before: idx),
+               prev.text != "." && prev.text != "?." {
                 let s = idx
                 idx += 1
                 unclosedTypeArguments = false
                 skipType(stopAtComma: true, stopAtAssign: true, stopAtCloseAngle: false, stopAtArrow: true, stopAtBrace: false)
-                if unclosedTypeArguments {
+                if unclosedTypeArguments || !spanIsTypeSyntax(s + 1, idx) {
                     throw unsupported(
                         tok,
-                        feature: "a comparison directly after `\(tok.text) Type`",
+                        feature: "a comparison or operator directly after `\(tok.text) Type`",
                         hint: "Parenthesize the cast: `(x \(tok.text) T) < y`."
+                    )
+                }
+                if cur.precededByNewline && (["[", "(", ".", "?."].contains(cur.text) || cur.kind == .templateNoSub || cur.kind == .templateHead) {
+                    throw unsupported(
+                        cur,
+                        feature: "a line starting with `\(cur.text)` after `\(tok.text) Type`",
+                        hint: "TypeScript ends the statement before this line but JavaScript would join them. Add a `;` after the cast."
                     )
                 }
                 blankPostfixOperator(s, idx)
@@ -1565,7 +1613,7 @@ private struct Stripper {
 
         // Postfix non-null assertion `expr!` (not `!=`, not prefix `!expr`, not on new line)
         if tok.text == "!" && !tok.precededByNewline {
-            if let prev = lastLiveToken(before: idx), tokenCanEndExpression(prev) {
+            if liveExpressionEnds(before: idx) {
                 blankPostfixOperator(idx, idx + 1)
                 idx += 1
                 atStatementStart = false
@@ -1596,6 +1644,30 @@ private struct Stripper {
         } else {
             atStatementStart = false
         }
+    }
+
+    /// False when tokens `start..<end` contain an operator no type can contain,
+    /// i.e. the "type" after `as`/`satisfies` swallowed a comparison.
+    private func spanIsTypeSyntax(_ start: Int, _ end: Int) -> Bool {
+        guard start < end else { return true }
+        for i in start..<end {
+            let t = tokens[i]
+            if t.kind == .regex { return false }
+            guard t.kind == .punct else { continue }
+            let next = i + 1 < tokens.count ? tokens[i + 1] : t
+            switch t.text {
+            case "&&", "||", "??", "*", "/", "%", "**", "==", "===", "!=", "!==", "<=", ">=",
+                 "++", "--", "!", "<<", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "~", "^":
+                return false
+            case "-":
+                if !(next.kind == .number || next.text == "readonly" || next.text == "?") { return false }
+            case "+":
+                if !(next.text == "readonly" || next.text == "?") { return false }
+            default:
+                continue
+            }
+        }
+        return true
     }
 
     private func tokenCanEndExpression(_ tok: Token) -> Bool {

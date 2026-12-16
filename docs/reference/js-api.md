@@ -601,7 +601,7 @@ interface CouchPerfMetrics {
 }
 ```
 
-During a measured harness tick, raster and surface wait averages include only completed frames of the current probe. Nested `CouchKitHarness.budget()` calls return `false` and leave those averages unchanged.
+During a measured harness tick, raster and surface wait averages include only completed frames of the current probe. Both averages are zero until that probe completes its first frame. Nested `CouchKitHarness.budget()` calls return `false` and leave those averages unchanged.
 
 Field meanings are in [Rendering & Performance](/guide/rendering-and-perf#telemetry-couchkit-perf).
 

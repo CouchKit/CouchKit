@@ -845,6 +845,19 @@ final class CouchCanvasTelemetryTests: XCTestCase {
         XCTAssertEqual(engine.frameTiming(), CanvasFrameTiming())
     }
 
+    private func drawableSurface(_ drawable: Any) -> IOSurfaceRef? {
+        guard CFGetTypeID(drawable as CFTypeRef) == IOSurfaceGetTypeID() else { return nil }
+        return (drawable as! IOSurfaceRef)
+    }
+
+    func testDrawableSurfaceRejectsHeapBackedImage() throws {
+        let (ctx, engine) = try makeContext(prefersIOSurface: false)
+        ctx.evaluateScript("CouchKit.canvas.getContext('2d').fillRect(0, 0, 64, 64)")
+        let drawable = try XCTUnwrap(engine.presentMainDrawable())
+        XCTAssertEqual(CFGetTypeID(drawable as CFTypeRef), CGImage.typeID)
+        XCTAssertNil(drawableSurface(drawable))
+    }
+
     func testSurfaceWaitCountIncrementsWhenCompositorHeldSurfaceIsSkipped() throws {
         let (ctx, engine) = try makeContext(prefersIOSurface: true)
         try withExtendedLifetime(engine) {
@@ -854,8 +867,7 @@ final class CouchCanvasTelemetryTests: XCTestCase {
                 g.fillStyle = '#112233'; g.fillRect(0, 0, 64, 64);
             """)
             let first = try XCTUnwrap(engine.presentMainDrawable())
-            XCTAssertEqual(CFGetTypeID(first as CFTypeRef), IOSurfaceGetTypeID())
-            let heldSurface = first as! IOSurfaceRef
+            let heldSurface = try XCTUnwrap(drawableSurface(first))
             XCTAssertEqual(engine.frameTiming().surfaceWaitCount, 0)
             XCTAssertEqual(engine.frameTiming().surfaceFallbackCount, 0)
             XCTAssertGreaterThan(engine.frameTiming().surfaceWaitMs, 0)
@@ -889,12 +901,13 @@ final class CouchCanvasTelemetryTests: XCTestCase {
 
     func testMixedPoolKeepsTimingSurfaceSwapsAfterHeapFallback() throws {
         let (ctx, engine) = try makeContext()
+        try XCTSkipUnless(engine.metrics().usesIOSurface, "Initial IOSurface pool unavailable")
         let canvas = try XCTUnwrap(engine.canvas(for: engine.mainCanvasId))
         canvas.makeSurfaceBuffer = { _, _ in nil }
         let draw = "CouchKit.canvas.getContext('2d').fillRect(0, 0, 1280, 720)"
         ctx.evaluateScript(draw)
         let first = try XCTUnwrap(engine.presentMainDrawable())
-        let held = first as! IOSurfaceRef
+        let held = try XCTUnwrap(drawableSurface(first))
         IOSurfaceIncrementUseCount(held)
         do {
             defer { IOSurfaceDecrementUseCount(held) }

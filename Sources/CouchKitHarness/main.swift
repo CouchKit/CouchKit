@@ -364,8 +364,8 @@ private final class HarnessHost {
                     avgRasterMs = max(0.0, completed.rasterMs - start.rasterMs) / denom
                     avgSurfaceWaitMs = max(0.0, completed.surfaceWaitMs - start.surfaceWaitMs) / denom
                 } else {
-                    avgRasterMs = self.hasMeasuredProbe ? self.lastAvgRasterMs : 0.0
-                    avgSurfaceWaitMs = self.hasMeasuredProbe ? self.lastAvgSurfaceWaitMs : 0.0
+                    avgRasterMs = 0
+                    avgSurfaceWaitMs = 0
                 }
             } else if self.hasMeasuredProbe {
                 avgRasterMs = self.lastAvgRasterMs

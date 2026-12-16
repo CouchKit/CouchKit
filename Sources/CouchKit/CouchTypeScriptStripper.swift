@@ -574,7 +574,8 @@ private struct Stripper {
                 var k = o - 1
                 if tokens[k].kind == .ident && tokens[k].text == "await" && k > 0 { k -= 1 }
                 let kw = tokens[k]
-                if kw.kind == .ident && ["if", "while", "for", "with"].contains(kw.text) { closes.insert(i) }
+                let isMember = k > 0 && (tokens[k - 1].text == "." || tokens[k - 1].text == "?.")
+                if kw.kind == .ident && !isMember && ["if", "while", "for", "with"].contains(kw.text) { closes.insert(i) }
             }
         }
         controlHeaderCloses = closes
@@ -945,6 +946,7 @@ private struct Stripper {
                 idx += 3
                 if cur.text == ";" { idx += 1 }
                 blankTokens(start, idx)
+                terminateExpression(beforeErasedStatementAt: start)
                 return true
             }
             throw unsupported(
@@ -1612,8 +1614,10 @@ private struct Stripper {
         }
 
         // Postfix non-null assertion `expr!` (not `!=`, not prefix `!expr`, not on new line)
+        // A `}` before `!` closes a block far more often than an expression, so
+        // treat that `!` as prefix (JavaScript rejects it loudly if it was not).
         if tok.text == "!" && !tok.precededByNewline {
-            if liveExpressionEnds(before: idx) {
+            if liveExpressionEnds(before: idx), lastLiveToken(before: idx)?.text != "}" {
                 blankPostfixOperator(idx, idx + 1)
                 idx += 1
                 atStatementStart = false
@@ -1657,7 +1661,7 @@ private struct Stripper {
             let next = i + 1 < tokens.count ? tokens[i + 1] : t
             switch t.text {
             case "&&", "||", "??", "*", "/", "%", "**", "==", "===", "!=", "!==", "<=", ">=",
-                 "++", "--", "!", "<<", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "~", "^":
+                 "++", "--", "!", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "~", "^":
                 return false
             case "-":
                 if !(next.kind == .number || next.text == "readonly" || next.text == "?") { return false }
@@ -1668,6 +1672,18 @@ private struct Stripper {
             }
         }
         return true
+    }
+
+    private func isKeywordType(at i: Int) -> Bool {
+        guard i >= 0, i < tokens.count, tokens[i].kind == .ident else { return false }
+        if i > 0 && (tokens[i - 1].text == "." || tokens[i - 1].text == "?.") { return false }
+        switch tokens[i].text {
+        case "number", "string", "boolean", "bigint", "symbol", "object", "any", "unknown",
+             "never", "void", "undefined", "null", "const", "this", "true", "false":
+            return true
+        default:
+            return false
+        }
     }
 
     private func tokenCanEndExpression(_ tok: Token) -> Bool {
@@ -1839,8 +1855,9 @@ private struct Stripper {
             } else {
                 // Postfix & binary type continuations
                 if t == "<" {
-                    // Type arguments on a named type: `Array<number>`
-                    if !cur.precededByNewline {
+                    // Type arguments on a named type: `Array<number>`. Keyword types
+                    // never take type arguments, so `x as number < 5` is a comparison.
+                    if !cur.precededByNewline && !isKeywordType(at: idx - 1) {
                         skipBalancedAngles()
                         continue
                     }

@@ -360,6 +360,16 @@ final class CouchTypeScriptStripperTests: XCTestCase {
         XCTAssertEqual(try evalStripped("const x = 1; const g = x as unknown as <A extends Array<number>=[]>(a: A) => A, b = 2; b").toInt32(), 2)
     }
 
+    func testImportTypeQueriesPostfixUpdatesAndComputedKeysInCasts() throws {
+        let module = "declare module \"m\" { export const n: number; }\nconst x: any = () => 42;\n"
+        XCTAssertEqual(try evalStripped(module + "typeof (x! as typeof import(\"m\"))").toString(), "function")
+        XCTAssertEqual(try evalStripped(module + "typeof (x as typeof import(\"m\").n)").toString(), "function")
+        XCTAssertEqual(try evalStripped("let x = 1; x++ as number satisfies number\n[42][0]").toInt32(), 42)
+        XCTAssertEqual(try evalStripped("let x = 1; x-- as number\n(7)").toInt32(), 7)
+        XCTAssertEqual(try evalStripped("const v = {} as ({ [1!]: x }: any) => typeof x; typeof v").toString(), "object")
+        XCTAssertEqual(try evalStripped("const v = {} as { [`k` + 1]: number }; typeof v").toString(), "object")
+    }
+
     func testBlockCloseAndMemberKeywordsKeepPrefixAndCasts() throws {
         XCTAssertEqual(try evalStripped("let n = 0; const as = () => ++n; {} !as(); interface I {} !as(); n").toInt32(), 2)
         XCTAssertEqual(try evalStripped("const o = { if: () => 1, while: () => 2 }; (o.if() as number) + (o?.while() as number)").toInt32(), 3)

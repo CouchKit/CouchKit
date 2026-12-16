@@ -4,6 +4,20 @@ All notable changes to CouchKit are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) (`0.x` pre-1.0 minor releases may include breaking changes).
 
+## [0.4.0] - 2026-12-16
+
+### Added
+- `CouchKit.setFrameRate(fps)` sets the frame rate at runtime and returns the rate applied, or `null` when the request is refused. Requests snap to an even divisor of the display rate, capped at 60: 15, 20, 30 or 60 on a 60 Hz TV, 25 or 50 on a 50 Hz output. Ties round up. `setFrameRate(0)` restores the configured startup rate. The rate is applied on the main thread, and calls from other threads apply in call order. `couchkit-preview` and `couchkit-harness` snap the same way; the browser player returns `null`.
+- A 12-voice polyphonic pool for `CouchKit.playSound(name, volume?, { priority })`. When every voice is busy, a new sound steals the voice with the lowest priority, or the oldest when priorities tie. `CouchKit.stopSound(name?)` stops one sample's voices, or every pool voice when called with no name or `null`. The pool is native-only; in the browser player both calls are safe no-ops.
+- `CouchControllerFamily` and `CouchKit.gamepadFamily(slot?)`. Every `navigator.getGamepads()` entry also has a `family` field (`'dualsense'`, `'dualshock'`, `'xbox'`, `'switch'`, `'siri_remote'`, `'keyboard'` or `'generic'`), so games can show platform-native button glyphs. The Swift classifier and both JS classifiers share test vectors.
+- Native frame telemetry: `CouchKit.perf()` and the harness JSON report `avgRasterMs`, `avgSurfaceWaitMs`, `surfaceWaitCount` and `surfaceFallbackCount`. Per-probe harness averages start at zero, and a nested `CouchKitHarness.budget()` call is rejected.
+- Opt-in secure pad transports. `CouchKit.configure({ transport })` accepts `'lan'` (the default), `'relay'` or `'localTls'`, and `CouchKit.config()` returns the resolved, frozen config. Secure-only phone widgets (motion, orientation) declare `requires: ['secureContext']` with an optional non-secure `fallback`. The runtime and `couchkit-harness` report loudly when a layout needs a secure context its transport can't provide. The phone SDK adds custom widget registration (`CouchPhoneWidgetRegistry`, `defineWidget`, `widgetRequirements`) and `isSecureContext()`. There is no hosted default relay: `'relay'` requires an explicit `relay: { url }` for a relay you operate, and `configure` throws without one. A secure transport reports `secureContext: true` only once a `CouchPadTransportBackend` is attached to `CouchPadServer`. See the new Secure Transports guide.
+
+### Changed
+- `CouchKit3D` (experimental) now validates upload sizes and argument types. A typed-array upload whose view type doesn't match `type`, or which is too short for the upload at the current `UNPACK_ALIGNMENT`, raises `INVALID_OPERATION` and uploads nothing.
+
+`CouchKit3D` remains experimental and is used as a local path package from a clone of this repository (`Packages/CouchKit3D`); it is not part of the tagged `CouchKit` product.
+
 ## [0.3.0] - 2026-12-16
 
 ### Added

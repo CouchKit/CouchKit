@@ -181,17 +181,22 @@ type CouchPadCapability = 'secureContext';
 
 /** Relay options for `CouchKit.configure({ transport: 'relay', relay })`. */
 interface CouchPadRelayOptions {
-  /** Custom HTTPS relay origin. Defaults to the official CouchKit relay (`https://relay.couchkit.dev`) when omitted. */
-  url?: string;
+  /** HTTPS origin of a relay you operate (required; CouchKit has no hosted default relay). */
+  url: string;
 }
 
 /** Input accepted by `CouchKit.configure(...)`. */
-interface CouchKitConfig {
-  /** Pad transport mode (default `'lan'`). */
-  transport?: CouchPadTransportMode;
-  /** Relay host configuration; only valid when `transport` is `'relay'`. */
-  relay?: CouchPadRelayOptions;
-}
+type CouchKitConfig =
+  | {
+      /** Pad transport mode (default `'lan'`). */
+      transport?: 'lan' | 'localTls';
+      relay?: never;
+    }
+  | {
+      transport: 'relay';
+      /** Relay host configuration (required for `'relay'`). */
+      relay: CouchPadRelayOptions;
+    };
 
 /** Validated, frozen transport configuration returned by `CouchKit.configure(...)` and `CouchKit.config()`. */
 interface CouchKitResolvedConfig {
@@ -611,8 +616,8 @@ interface CouchKitAPI {
 
   /**
    * Configure pad transport settings (defaults to `{ transport: 'lan' }`, LAN-only).
-   * Opt into `'relay'` (defaulting to the official relay or a custom `relay.url`) or `'localTls'` for widgets
-   * that require a browser Secure Context. Throws on invalid transport modes, invalid relay URLs, or unexpected `relay` options.
+   * Opt into `'relay'` (with a required `relay.url` you operate) or `'localTls'` for widgets
+   * that require a browser Secure Context. Throws on invalid transport modes, a missing or invalid relay URL, or unexpected `relay` options.
    */
   configure(config: CouchKitConfig): CouchKitResolvedConfig;
   /** Active validated pad transport configuration. */

@@ -13,6 +13,7 @@ public enum CouchPadTransportError: LocalizedError, Equatable, Sendable {
     case unknownTransport(String)
     case invalidRelayURL(String)
     case unexpectedRelayConfig(transport: String)
+    case missingRelayURL
 
     public var errorDescription: String? {
         switch self {
@@ -24,6 +25,8 @@ public enum CouchPadTransportError: LocalizedError, Equatable, Sendable {
             return "Invalid relay.url '\(value)'. Expected an https:// URL with a valid host/port (1-65535) and no credentials, query, or fragment."
         case let .unexpectedRelayConfig(transport):
             return "relay options are only valid when transport is 'relay' (got '\(transport)')."
+        case .missingRelayURL:
+            return "Invalid CouchKit transport config: transport 'relay' requires relay.url: the https:// origin of a relay you operate (CouchKit has no hosted default relay)."
         }
     }
 }
@@ -34,25 +37,15 @@ public enum CouchPadTransportError: LocalizedError, Equatable, Sendable {
 public protocol CouchPadTransportBackend: AnyObject, Sendable {
     /// True while this backend is actively serving phone pages over a browser Secure Context (`https://`).
     var providesSecureContext: Bool { get }
-    /// Join URL phones should open (e.g. `https://relay.couchkit.dev/r/...`), or `""` while not ready.
+    /// Join URL phones should open (e.g. `https://relay.example.com/r/...`), or `""` while not ready.
     func joinURL() -> String
 }
 
 /// Validated configuration for the `'relay'` pad transport.
 public struct CouchPadRelayConfig: Equatable, Hashable, Sendable {
-    /// Official default CouchKit relay origin used when `transport: 'relay'` omits `relay.url`.
-    public static let defaultURL = URL(string: "https://relay.couchkit.dev")!
-
-    /// Pre-validated default relay configuration pointing at the official CouchKit relay.
-    public static let official = CouchPadRelayConfig(validatedURL: defaultURL)
-
     public let url: URL
 
-    private init(validatedURL: URL) {
-        self.url = validatedURL
-    }
-
-    public init(url: URL = CouchPadRelayConfig.defaultURL) throws {
+    public init(url: URL) throws {
         let raw = url.absoluteString
         guard raw.lowercased().hasPrefix("https://"),
               let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
@@ -140,8 +133,8 @@ public struct CouchPadRelayConfig: Equatable, Hashable, Sendable {
 public enum CouchPadTransport: Equatable, Hashable, Sendable {
     /// Direct local-network HTTP + WebSocket on the LAN (default; not a browser secure context).
     case lan
-    /// Opt-in HTTPS/WSS transport proxied through a CouchKit relay (defaults to `.official`).
-    case relay(CouchPadRelayConfig = .official)
+    /// Opt-in HTTPS/WSS transport proxied through a relay the game operates. There is no hosted default relay.
+    case relay(CouchPadRelayConfig)
     /// Opt-in local HTTPS/WSS served on the LAN.
     case localTls
 
@@ -231,10 +224,10 @@ public enum CouchPadTransport: Equatable, Hashable, Sendable {
 
         case "relay":
             guard hasRelayKey else {
-                return .relay(.official)
+                throw CouchPadTransportError.missingRelayURL
             }
             guard let relayDict = dict["relay"] as? [String: Any] else {
-                throw CouchPadTransportError.invalidConfig("'relay' must be an object with an optional 'url' string.")
+                throw CouchPadTransportError.invalidConfig("'relay' must be an object with a 'url' string.")
             }
             if let rawURL = relayDict["url"], !(rawURL is NSNull) {
                 guard let urlStr = rawURL as? String else {
@@ -243,7 +236,7 @@ public enum CouchPadTransport: Equatable, Hashable, Sendable {
                 let cfg = try CouchPadRelayConfig(urlString: urlStr)
                 return .relay(cfg)
             }
-            return .relay(.official)
+            throw CouchPadTransportError.missingRelayURL
 
         default:
             throw CouchPadTransportError.unknownTransport(modeName)
@@ -395,7 +388,7 @@ public enum CouchPadLayoutValidator {
                     hint = "Attach a \(transport.kindName) transport backend on CouchPadServer, or set \(fallbackSuggestion) on the widget."
                 } else {
                     msg = "Widget \"\(label)\"\(idSuffix) at \(location) requires \(cap.rawValue), which is unavailable under transport \"\(transport.kindName)\"."
-                    hint = "Opt into a secure transport with CouchKit.configure({ transport: 'relay' }) or { transport: 'localTls' }, or set \(fallbackSuggestion) on the widget."
+                    hint = "Opt into a secure transport with CouchKit.configure({ transport: 'relay', relay: { url: 'https://your-relay.example' } }) or { transport: 'localTls' }, or set \(fallbackSuggestion) on the widget."
                 }
                 issues.append(CouchPadLayoutIssue(
                     widgetType: label,

@@ -132,10 +132,9 @@ Registers a bundled or local `.ttf` / `.otf` file for the current process via `C
 ```ts
 type CouchPadTransportMode = 'lan' | 'relay' | 'localTls';
 
-interface CouchKitConfig {
-  transport?: CouchPadTransportMode;   // default 'lan' (LAN-only)
-  relay?: { url?: string };            // only valid when transport === 'relay'; defaults to https://relay.couchkit.dev
-}
+type CouchKitConfig =
+  | { transport?: 'lan' | 'localTls' }                   // default 'lan' (LAN-only)
+  | { transport: 'relay'; relay: { url: string } };      // relay.url is required: there is no hosted default relay
 
 interface CouchKitResolvedConfig {
   readonly transport: CouchPadTransportMode;

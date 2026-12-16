@@ -485,7 +485,7 @@ final class CouchKitPreviewWatchTests: XCTestCase {
         let dir = try makeTempDir()
         let scriptURL = dir.appendingPathComponent("game.ts")
         try """
-        CouchKit.configure({ transport: 'relay' });
+        CouchKit.configure({ transport: 'relay', relay: { url: 'https://relay.example.com' } });
         CouchKit.setPadLayout({ center: { type: 'tilt', id: 'steer' } });
         const ctx = document.getElementById('game')!.getContext('2d')!;
         ctx.fillStyle = '#00aa55';
@@ -502,7 +502,7 @@ final class CouchKitPreviewWatchTests: XCTestCase {
         // Attach a live secure backend and reload once so initial tilt layout is cleanly valid
         host.remoteServer.setTransportBackend(TestSecureBackend())
         XCTAssertTrue(host.reload())
-        XCTAssertEqual(host.remoteServer.transport, .relay(.official))
+        XCTAssertEqual(host.remoteServer.transport, .relay(try CouchPadRelayConfig(urlString: "https://relay.example.com")))
         XCTAssertEqual(host.canvasEngine.devOverlayCanvasId, 0, "Valid relay + backend should have no dev error overlay")
 
         // Now reload a script that omits configure() (resetting to .lan) AND omits setPadLayout()

@@ -236,6 +236,16 @@ bool couch_gl_view_matches_type(JSTypedArrayType view, uint32_t type) {
 
 // MARK: - Context + wrapper classes
 
+// Vertex array state the draw calls check (WebGL 1 §6.6, WebGL 2 §5.18): an enabled attribute with no buffer
+// would make GL read a client array at its offset, which WebGL forbids (INVALID_OPERATION).
+#define COUCH_GL_MAX_ATTRIBS 32
+typedef struct {
+    uint32_t enabled;  // enableVertexAttribArray bits
+    uint32_t backed;   // attributes whose vertexAttrib*Pointer captured a buffer
+    uint32_t buffer[COUCH_GL_MAX_ATTRIBS];
+    uint32_t elementBuffer;
+} CouchGLVertexState;
+
 typedef struct CouchGLContext {
     struct WebGLState *state;
     int version;
@@ -263,6 +273,14 @@ typedef struct CouchGLContext {
     // PIXEL_UNPACK_BUFFER binding (GL name). CanvasNative's getParameter cannot report it, so bindBuffer (direct
     // and batched) and deleteBuffer keep it.
     uint32_t unpackBuffer;
+    // ARRAY_BUFFER binding (context state) and vertex arrays (VAO state, indexed by GL name; slot 0 is the
+    // default VAO), kept by bindBuffer, vertexAttrib*Pointer, enable/disableVertexAttribArray, bindVertexArray and
+    // the deletes, direct and batched. A VAO without a slot (allocation failed) fails every draw closed.
+    uint32_t arrayBuffer;
+    uint32_t attribLimit;  // min(MAX_VERTEX_ATTRIBS, COUCH_GL_MAX_ATTRIBS)
+    uint32_t vertexArray;
+    CouchGLVertexState *vertexStates;
+    uint32_t vertexStateCount;
 } CouchGLContext;
 
 static void stash_error(CouchGLContext *c, uint32_t e) {
@@ -282,12 +300,73 @@ static void raise_error(CouchGLContext *c, uint32_t e) {
     stash_error(c, e);
 }
 
+enum {
+    COUCH_GL_ARRAY_BUFFER = 0x8892, COUCH_GL_ELEMENT_ARRAY_BUFFER = 0x8893, COUCH_GL_MAX_VERTEX_ATTRIBS = 0x8869,
+    COUCH_GL_VERTEX_ARRAY_SLOTS_MAX = 1 << 16,
+};
+
+static CouchGLVertexState *vertex_state(CouchGLContext *c) {
+    return c->vertexArray < c->vertexStateCount ? &c->vertexStates[c->vertexArray] : NULL;
+}
+
+// A fresh (or reused) VAO name starts with GL's initial state: every attribute disabled, no buffers.
+static void vertex_state_reset(CouchGLContext *c, uint32_t vao) {
+    if (vao == 0 || vao >= COUCH_GL_VERTEX_ARRAY_SLOTS_MAX) return;
+    if (vao >= c->vertexStateCount) {
+        uint32_t count = c->vertexStateCount ? c->vertexStateCount : 16;
+        while (count <= vao) count *= 2;
+        if (count > COUCH_GL_VERTEX_ARRAY_SLOTS_MAX) count = COUCH_GL_VERTEX_ARRAY_SLOTS_MAX;
+        CouchGLVertexState *grown = realloc(c->vertexStates, sizeof(CouchGLVertexState) * count);
+        if (!grown) return;
+        memset(grown + c->vertexStateCount, 0, sizeof(CouchGLVertexState) * (count - c->vertexStateCount));
+        c->vertexStates = grown;
+        c->vertexStateCount = count;
+    }
+    memset(&c->vertexStates[vao], 0, sizeof(CouchGLVertexState));
+}
+
+static void track_bind_buffer(CouchGLContext *c, uint32_t target, uint32_t buffer) {
+    if (target == COUCH_GL_PIXEL_UNPACK_BUFFER) c->unpackBuffer = buffer;
+    else if (target == COUCH_GL_ARRAY_BUFFER) c->arrayBuffer = buffer;
+    else if (target == COUCH_GL_ELEMENT_ARRAY_BUFFER) {
+        CouchGLVertexState *v = vertex_state(c);
+        if (v) v->elementBuffer = buffer;
+    }
+}
+
+// GL resets every binding of a deleted buffer in the current context, including the bound VAO's attributes;
+// VAOs that are not bound keep their reference (ES 3.0 §2.9.1).
+static void track_delete_buffer(CouchGLContext *c, uint32_t buffer) {
+    if (!buffer) return;
+    if (buffer == c->unpackBuffer) c->unpackBuffer = 0;
+    if (buffer == c->arrayBuffer) c->arrayBuffer = 0;
+    CouchGLVertexState *v = vertex_state(c);
+    if (!v) return;
+    if (v->elementBuffer == buffer) v->elementBuffer = 0;
+    for (uint32_t bits = v->backed; bits; bits &= bits - 1) {
+        uint32_t i = (uint32_t)__builtin_ctz(bits);
+        if (v->buffer[i] == buffer) { v->buffer[i] = 0; v->backed &= ~(1u << i); }
+    }
+}
+
+static void track_bind_vertex_array(CouchGLContext *c, uint32_t vao) { c->vertexArray = vao; }
+
+// True when a draw may reach GL: every enabled attribute has a buffer and, for indexed draws, the bound VAO
+// has an element buffer. Otherwise raises INVALID_OPERATION. O(1), no allocation: it runs on every draw.
+static inline bool draw_ready(CouchGLContext *c, bool indexed) {
+    const CouchGLVertexState *v = vertex_state(c);
+    if (v && !(v->enabled & ~v->backed) && (!indexed || v->elementBuffer)) return true;
+    raise_error(c, COUCH_GL_INVALID_OPERATION);
+    return false;
+}
+
 static void overlay_release_surfaces(CouchGLContext *c);
 
 static void context_release(CouchGLContext *c) {
     if (atomic_fetch_sub(&c->refs, 1) != 1) return;
     overlay_release_surfaces(c);
     couch_gl_queue_destroy(&c->queue);
+    free(c->vertexStates);
     free(c);
 }
 
@@ -667,14 +746,14 @@ GLFN(bindBuffer) {
     STATE();
     uint32_t target = ARGU(0), buffer = UNWRAP(1, gBufferClass);
     canvas_native_webgl_bind_buffer(target, buffer, S);
-    if (target == COUCH_GL_PIXEL_UNPACK_BUFFER) C_->unpackBuffer = buffer;
+    track_bind_buffer(C_, target, buffer);
     UNDEF;
 }
 GLFN(deleteBuffer) {
     STATE();
     uint32_t buffer = UNWRAP(0, gBufferClass);
     canvas_native_webgl_delete_buffer(buffer, S);
-    if (buffer && buffer == C_->unpackBuffer) C_->unpackBuffer = 0;  // GL unbinds a deleted buffer
+    track_delete_buffer(C_, buffer);
     invalidate(ctx, argc, argv, 0, gBufferClass);
     UNDEF;
 }
@@ -820,13 +899,74 @@ GLFN(getShaderPrecisionFormat) {
     return obj;
 }
 
-GLFN(enableVertexAttribArray) { STATE(); canvas_native_webgl_enable_vertex_attrib_array(ARGU(0), S); UNDEF; }
-GLFN(disableVertexAttribArray) { STATE(); canvas_native_webgl_disable_vertex_attrib_array(ARGU(0), S); UNDEF; }
-GLFN(vertexAttribPointer) {
+// enable / disableVertexAttribArray: an index past the limit is INVALID_VALUE (GL's own check, made here so the
+// tracked bits never name an attribute GL rejected).
+static JSValueRef set_attrib_array(JSContextRef ctx, JSObjectRef self, size_t argc, const JSValueRef argv[],
+                                   JSValueRef *exc, bool enable) {
     STATE();
-    canvas_native_webgl_vertex_attrib_pointer(ARGU(0), ARGI(1), ARGU(2), ARGB(3), ARGI(4), ARGP(5), S);
+    const char *fn = enable ? "enableVertexAttribArray" : "disableVertexAttribArray";
+    if (!require_args(ctx, argc, 1, fn, exc)) UNDEF;
+    IDL_NUM(indexArg, 0);
+    uint32_t index = idl_u32(indexArg);
+    if (index >= C_->attribLimit) { raise_error(C_, COUCH_GL_INVALID_VALUE); UNDEF; }
+    CouchGLVertexState *v = vertex_state(C_);
+    if (enable) canvas_native_webgl_enable_vertex_attrib_array(index, S);
+    else canvas_native_webgl_disable_vertex_attrib_array(index, S);
+    if (v) v->enabled = enable ? v->enabled | (1u << index) : v->enabled & ~(1u << index);
     UNDEF;
 }
+GLFN(enableVertexAttribArray) { (void)fn; return set_attrib_array(ctx, self, argc, argv, exc, true); }
+GLFN(disableVertexAttribArray) { (void)fn; return set_attrib_array(ctx, self, argc, argv, exc, false); }
+
+// Bytes per component of a vertexAttrib*Pointer type, or 0 when the context does not accept it.
+static uint32_t attrib_type_size(uint32_t type, int version, bool integer) {
+    switch (type) {
+        case 0x1400: case 0x1401: return 1;                                // BYTE UNSIGNED_BYTE
+        case 0x1402: case 0x1403: return 2;                                // SHORT UNSIGNED_SHORT
+        case 0x1404: case 0x1405: return version >= 2 ? 4 : 0;             // INT UNSIGNED_INT
+        case 0x1406: return integer ? 0 : 4;                               // FLOAT
+        case 0x140B: return version >= 2 && !integer ? 2 : 0;              // HALF_FLOAT
+        case 0x8D9F: case 0x8368: return version >= 2 && !integer ? 4 : 0; // INT_2_10_10_10_REV UNSIGNED_INT_2_10_10_10_REV
+        default: return 0;
+    }
+}
+
+// vertexAttribPointer(index, size, type, normalized, stride, offset) and
+// vertexAttribIPointer(index, size, type, stride, offset): every check GL ES and WebGL make, before GL, so the
+// tracked buffer is exactly the one GL captured (or the call changed nothing).
+static JSValueRef attrib_pointer(JSContextRef ctx, JSObjectRef self, size_t argc, const JSValueRef argv[],
+                                 JSValueRef *exc, bool integer) {
+    STATE();
+    const char *fn = integer ? "vertexAttribIPointer" : "vertexAttribPointer";
+    size_t n = integer ? 5 : 6;
+    if (!require_args(ctx, argc, n, fn, exc)) UNDEF;
+    IDL_NUM(indexArg, 0); IDL_NUM(sizeArg, 1); IDL_NUM(typeArg, 2);
+    bool normalized = integer ? false : JSValueToBoolean(ctx, argv[3]);
+    IDL_NUM(strideArg, n - 2); IDL_NUM(offsetArg, n - 1);
+    uint32_t index = idl_u32(indexArg), type = idl_u32(typeArg);
+    int32_t size = idl_i32(sizeArg), stride = idl_i32(strideArg);
+    int64_t offset = idl_i64(offsetArg);
+    if (index >= C_->attribLimit || size < 1 || size > 4 || stride < 0 || stride > 255 || offset < 0) {
+        raise_error(C_, COUCH_GL_INVALID_VALUE);
+        UNDEF;
+    }
+    uint32_t typeSize = attrib_type_size(type, C_->version, integer);
+    if (!typeSize) { raise_error(C_, COUCH_GL_INVALID_ENUM); UNDEF; }
+    bool packed = type == 0x8D9F || type == 0x8368;
+    if ((packed && size != 4) || offset % typeSize || stride % (int32_t)typeSize || (!C_->arrayBuffer && offset)) {
+        raise_error(C_, COUCH_GL_INVALID_OPERATION);
+        UNDEF;
+    }
+    if (integer) canvas_native_webgl2_vertex_attrib_i_pointer(index, size, type, stride, (intptr_t)offset, S);
+    else canvas_native_webgl_vertex_attrib_pointer(index, size, type, normalized, stride, (intptr_t)offset, S);
+    CouchGLVertexState *v = vertex_state(C_);
+    if (v) {
+        v->buffer[index] = C_->arrayBuffer;
+        v->backed = C_->arrayBuffer ? v->backed | (1u << index) : v->backed & ~(1u << index);
+    }
+    UNDEF;
+}
+GLFN(vertexAttribPointer) { (void)fn; return attrib_pointer(ctx, self, argc, argv, exc, false); }
 GLFN(vertexAttrib1f) { STATE(); canvas_native_webgl_vertex_attrib1f(ARGU(0), ARGF(1), S); UNDEF; }
 GLFN(vertexAttrib2f) { STATE(); canvas_native_webgl_vertex_attrib2f(ARGU(0), ARGF(1), ARGF(2), S); UNDEF; }
 GLFN(vertexAttrib3f) { STATE(); canvas_native_webgl_vertex_attrib3f(ARGU(0), ARGF(1), ARGF(2), ARGF(3), S); UNDEF; }
@@ -1258,8 +1398,23 @@ GLFN(stencilMask) { STATE(); canvas_native_webgl_stencil_mask(ARGU(0), S); UNDEF
 GLFN(stencilMaskSeparate) { STATE(); canvas_native_webgl_stencil_mask_separate(ARGU(0), ARGU(1), S); UNDEF; }
 GLFN(stencilOp) { STATE(); canvas_native_webgl_stencil_op(ARGU(0), ARGU(1), ARGU(2), S); UNDEF; }
 GLFN(stencilOpSeparate) { STATE(); canvas_native_webgl_stencil_op_separate(ARGU(0), ARGU(1), ARGU(2), ARGU(3), S); UNDEF; }
-GLFN(drawArrays) { STATE(); gStats.drawCalls++; canvas_native_webgl_draw_arrays(ARGU(0), ARGI(1), ARGI(2), S); UNDEF; }
-GLFN(drawElements) { STATE(); gStats.drawCalls++; canvas_native_webgl_draw_elements(ARGU(0), ARGI(1), ARGU(2), ARGP(3), S); UNDEF; }
+GLFN(drawArrays) {
+    STATE();
+    uint32_t mode = ARGU(0);
+    int32_t first = ARGI(1), count = ARGI(2);
+    gStats.drawCalls++;
+    if (draw_ready(C_, false)) canvas_native_webgl_draw_arrays(mode, first, count, S);
+    UNDEF;
+}
+GLFN(drawElements) {
+    STATE();
+    uint32_t mode = ARGU(0), type = ARGU(2);
+    int32_t count = ARGI(1);
+    intptr_t offset = ARGP(3);
+    gStats.drawCalls++;
+    if (draw_ready(C_, true)) canvas_native_webgl_draw_elements(mode, count, type, offset, S);
+    UNDEF;
+}
 GLFN(finish) { STATE(); canvas_native_webgl_finish(S); UNDEF; }
 GLFN(flush) { STATE(); canvas_native_webgl_flush(S); UNDEF; }
 GLFN(getError) {
@@ -1308,23 +1463,46 @@ GLFN(readPixels) {
 
 // MARK: - WebGL2
 
-GLFN(createVertexArray) { STATE(); return wrap_object(ctx, gVertexArrayClass, canvas_native_webgl2_create_vertex_array(S)); }
-GLFN(bindVertexArray) { STATE(); canvas_native_webgl2_bind_vertex_array(UNWRAP(0, gVertexArrayClass), S); UNDEF; }
-GLFN(deleteVertexArray) {
+GLFN(createVertexArray) {
     STATE();
-    canvas_native_webgl2_delete_vertex_array_with_vertex_array(UNWRAP(0, gVertexArrayClass), S);
-    invalidate(ctx, argc, argv, 0, gVertexArrayClass);
+    uint32_t vao = canvas_native_webgl2_create_vertex_array(S);
+    vertex_state_reset(C_, vao);
+    return wrap_object(ctx, gVertexArrayClass, vao);
+}
+GLFN(bindVertexArray) {
+    STATE();
+    uint32_t vao = UNWRAP(0, gVertexArrayClass);
+    canvas_native_webgl2_bind_vertex_array(vao, S);
+    track_bind_vertex_array(C_, vao);
     UNDEF;
 }
-GLFN(drawArraysInstanced) { STATE(); gStats.drawCalls++; canvas_native_webgl2_draw_arrays_instanced(ARGU(0), ARGI(1), ARGI(2), ARGI(3), S); UNDEF; }
+GLFN(deleteVertexArray) {
+    STATE();
+    uint32_t vao = UNWRAP(0, gVertexArrayClass);
+    canvas_native_webgl2_delete_vertex_array_with_vertex_array(vao, S);
+    invalidate(ctx, argc, argv, 0, gVertexArrayClass);
+    if (vao && vao == C_->vertexArray) C_->vertexArray = 0;  // GL reverts to the default VAO
+    UNDEF;
+}
+GLFN(drawArraysInstanced) {
+    STATE();
+    uint32_t mode = ARGU(0);
+    int32_t first = ARGI(1), count = ARGI(2), instances = ARGI(3);
+    gStats.drawCalls++;
+    if (draw_ready(C_, false)) canvas_native_webgl2_draw_arrays_instanced(mode, first, count, instances, S);
+    UNDEF;
+}
 GLFN(drawElementsInstanced) {
     STATE();
+    uint32_t mode = ARGU(0), type = ARGU(2);
+    int32_t count = ARGI(1), instances = ARGI(4);
+    intptr_t offset = ARGP(3);
     gStats.drawCalls++;
-    canvas_native_webgl2_draw_elements_instanced(ARGU(0), ARGI(1), ARGU(2), ARGP(3), ARGI(4), S);
+    if (draw_ready(C_, true)) canvas_native_webgl2_draw_elements_instanced(mode, count, type, offset, instances, S);
     UNDEF;
 }
 GLFN(vertexAttribDivisor) { STATE(); canvas_native_webgl2_vertex_attrib_divisor(ARGU(0), ARGU(1), S); UNDEF; }
-GLFN(vertexAttribIPointer) { STATE(); canvas_native_webgl2_vertex_attrib_i_pointer(ARGU(0), ARGI(1), ARGU(2), ARGI(3), ARGP(4), S); UNDEF; }
+GLFN(vertexAttribIPointer) { (void)fn; return attrib_pointer(ctx, self, argc, argv, exc, true); }
 GLFN(drawBuffers) {
     STATE();
     IntArg ia;
@@ -1511,12 +1689,22 @@ static void exec_batch_op(const CouchGLBatchOp *r, void *user) {
     const double *a = r->args;
     gStats.calls++;
     switch (r->op) {
-        case COUCH_GL_OP_DRAW_ELEMENTS: gStats.drawCalls++; canvas_native_webgl_draw_elements(BU(0), BI(1), BU(2), BP(3), S); break;
-        case COUCH_GL_OP_DRAW_ARRAYS: gStats.drawCalls++; canvas_native_webgl_draw_arrays(BU(0), BI(1), BI(2), S); break;
+        case COUCH_GL_OP_DRAW_ELEMENTS:
+            gStats.drawCalls++;
+            if (draw_ready(c, true)) canvas_native_webgl_draw_elements(BU(0), BI(1), BU(2), BP(3), S);
+            break;
+        case COUCH_GL_OP_DRAW_ARRAYS:
+            gStats.drawCalls++;
+            if (draw_ready(c, false)) canvas_native_webgl_draw_arrays(BU(0), BI(1), BI(2), S);
+            break;
         case COUCH_GL_OP_DRAW_ELEMENTS_INSTANCED:
-            gStats.drawCalls++; canvas_native_webgl2_draw_elements_instanced(BU(0), BI(1), BU(2), BP(3), BI(4), S); break;
+            gStats.drawCalls++;
+            if (draw_ready(c, true)) canvas_native_webgl2_draw_elements_instanced(BU(0), BI(1), BU(2), BP(3), BI(4), S);
+            break;
         case COUCH_GL_OP_DRAW_ARRAYS_INSTANCED:
-            gStats.drawCalls++; canvas_native_webgl2_draw_arrays_instanced(BU(0), BI(1), BI(2), BI(3), S); break;
+            gStats.drawCalls++;
+            if (draw_ready(c, false)) canvas_native_webgl2_draw_arrays_instanced(BU(0), BI(1), BI(2), BI(3), S);
+            break;
         case COUCH_GL_OP_UNIFORM1F: { LOC(loc, 0); canvas_native_webgl_uniform1f(loc, BF(1), S); break; }
         case COUCH_GL_OP_UNIFORM2F: { LOC(loc, 0); canvas_native_webgl_uniform2f(loc, BF(1), BF(2), S); break; }
         case COUCH_GL_OP_UNIFORM3F: { LOC(loc, 0); canvas_native_webgl_uniform3f(loc, BF(1), BF(2), BF(3), S); break; }
@@ -1547,13 +1735,18 @@ static void exec_batch_op(const CouchGLBatchOp *r, void *user) {
             break;
         }
         case COUCH_GL_OP_USE_PROGRAM: { OBJ(program, 0, COUCH_GL_HANDLE_PROGRAM); canvas_native_webgl_use_program(program, S); break; }
-        case COUCH_GL_OP_BIND_VERTEX_ARRAY: { OBJ(vao, 0, COUCH_GL_HANDLE_VERTEX_ARRAY); canvas_native_webgl2_bind_vertex_array(vao, S); break; }
+        case COUCH_GL_OP_BIND_VERTEX_ARRAY: {
+            OBJ(vao, 0, COUCH_GL_HANDLE_VERTEX_ARRAY);
+            canvas_native_webgl2_bind_vertex_array(vao, S);
+            track_bind_vertex_array(c, vao);
+            break;
+        }
         case COUCH_GL_OP_BIND_TEXTURE: { OBJ(tex, 1, COUCH_GL_HANDLE_TEXTURE); canvas_native_webgl_bind_texture(BU(0), tex, S); break; }
         case COUCH_GL_OP_ACTIVE_TEXTURE: canvas_native_webgl_active_texture(BU(0), S); break;
         case COUCH_GL_OP_BIND_BUFFER: {
             OBJ(buf, 1, COUCH_GL_HANDLE_BUFFER);
             canvas_native_webgl_bind_buffer(BU(0), buf, S);
-            if (BU(0) == COUCH_GL_PIXEL_UNPACK_BUFFER) c->unpackBuffer = buf;
+            track_bind_buffer(c, BU(0), buf);
             break;
         }
         case COUCH_GL_OP_BIND_FRAMEBUFFER: { OBJ(fb, 1, COUCH_GL_HANDLE_FRAMEBUFFER); canvas_native_webgl_bind_frame_buffer(BU(0), fb, S); break; }
@@ -2242,6 +2435,17 @@ JSObjectRef couch_gl_install(JSGlobalContextRef ctx, void *webglState, int versi
     c->version = v;
     c->serial = atomic_fetch_add(&gNextSerial, 1);
     atomic_init(&c->refs, 1);
+    c->vertexStates = calloc(16, sizeof(CouchGLVertexState));
+    c->vertexStateCount = c->vertexStates ? 16 : 0;
+    c->attribLimit = 16;  // the ES 2.0 / 3.0 minimum, if GL cannot say
+    struct WebGLResult *maxAttribs = canvas_native_webgl_get_parameter(COUCH_GL_MAX_VERTEX_ATTRIBS, c->state);
+    if (maxAttribs) {
+        if (canvas_native_webgl_result_get_type(maxAttribs) == WebGLResultTypeI32) {
+            int32_t m = canvas_native_webgl_result_get_i32(maxAttribs);
+            if (m > 0) c->attribLimit = m < COUCH_GL_MAX_ATTRIBS ? (uint32_t)m : COUCH_GL_MAX_ATTRIBS;
+        }
+        canvas_native_webgl_WebGLResult_destroy(maxAttribs);
+    }
 
     JSObjectRef gl = JSObjectMake(ctx, v == 2 ? gGL2Class : gGL1Class, c);
     set_constants(ctx, gl, v);

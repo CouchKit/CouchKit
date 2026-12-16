@@ -1184,6 +1184,10 @@ async function test(name, fn) {
     env.clock.advance(20);
     ws2.recv({ t: 'pong', q: p3.q, c: p3.c });
     assert.ok(rtt.classList.contains('cpu-none'), 'RTT stays hidden while full');
+    assert.ok(ui.conn.latency().count >= 1, 'latency recorded before explicit close');
+    ui.conn.close();
+    assert.strictEqual(ui.conn.latency().rttMs, null, 'explicit close clears RTT');
+    assert.strictEqual(ui.conn.latency().count, 0, 'explicit close clears RTT history');
     ui.destroy();
   });
 

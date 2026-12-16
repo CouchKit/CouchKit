@@ -162,6 +162,7 @@ async function waitForPhones(seats, ms, poll) {
 async function padload(scene, cfg, startFrame) {
   if (host.log) host.log('DT pad waiting ' + (host.padSeats || 0));
   const prev = [];
+  const tapsSeenById = {};
   let tapsSeen = 0, polls = 0;
   const poll = () => {
     const pads = navigator.getGamepads();
@@ -169,7 +170,10 @@ async function padload(scene, cfg, startFrame) {
       const p = pads[i];
       const phone = !!(p && p.connected && String(p.id).startsWith('Phone'));
       const down = phone && !!(p.buttons[0] && p.buttons[0].pressed);
-      if (down && !prev[i]) tapsSeen++;
+      if (down && !prev[i]) {
+        tapsSeen++;
+        tapsSeenById[p.id] = (tapsSeenById[p.id] || 0) + 1;
+      }
       prev[i] = down;
     }
     polls++;
@@ -180,7 +184,7 @@ async function padload(scene, cfg, startFrame) {
   const stats = CouchKit.padStats();
   // Tells pad-load to stop before the app exits, so its sockets close cleanly instead of counting as drops.
   for (const seat of stats) CouchKit.sendToPad(seat.slot, { couchkitPadLoad: 'done', tapsSeen });
-  return { ...result, pad: { seatsExpected: host.padSeats || 0, noDelay: !!host.noDelay, tapsSeen, polls, stats } };
+  return { ...result, pad: { seatsExpected: host.padSeats || 0, noDelay: !!host.noDelay, tapsSeen, tapsSeenById, polls, stats } };
 }
 
 async function soak(scene, cfg, startFrame) {

@@ -99,7 +99,7 @@ The pad-load gate measures the network and the frame loop. Two things it can't m
 | `High Latency DNS` or 3G | a phone that roamed off Wi-Fi; the pad should fail visibly, not lag silently |
 
 - Create the two `Lossy` profiles yourself in the conditioner (Manage Profiles → +, packet loss on both directions).
-- The pad runs over TCP, so a lost packet stalls every sample behind it until the retransmit arrives: head-of-line blocking. A stall longer than a frame (16.7 ms) shows up as arrival jitter p95 above 16.7 ms.
+- The pad runs over TCP, so a lost packet stalls every sample behind it until the retransmit arrives: head-of-line blocking. An isolated stall longer than a frame (16.7 ms) shows up as a spike in `transitJitterMaxMs`, and sustained stalls push `transitJitterP95Ms` above 16.7 ms.
 
 ## Several TVs, several machines
 

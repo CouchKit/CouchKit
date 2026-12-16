@@ -73,7 +73,7 @@ struct CouchPadSeatTelemetry {
     private(set) var heldMask = 0
     /// Buttons with a rising edge since the last frame consumed the latch.
     private(set) var risenMask = 0
-    private var frame: UInt64 = 0
+    private var frame: UInt64?
     private var frameMask = 0
     private(set) var samples = 0
     private(set) var tapsLatched = 0
@@ -114,7 +114,7 @@ struct CouchPadSeatTelemetry {
 
     /// Buttons for `frame`. The first call in a frame consumes the latch; later calls in that frame repeat its answer.
     mutating func buttons(forFrame f: UInt64, now: CFAbsoluteTime) -> Int {
-        if f != 0 && f == frame { return frameMask }
+        if frame == f { return frameMask }
         tapsLatched += (risenMask & ~heldMask).nonzeroBitCount
         let delivered = heldMask | risenMask
         risenMask = 0

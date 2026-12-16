@@ -599,6 +599,7 @@
         global.removeEventListener('pageshow', onPageShow);
         global.removeEventListener('online', onVisibility);
         detach(ws); ws = null; seat = 0;
+        pingSeq = 0; lastPongSeq = 0; lastRtt = -1; rtts = [];
         setStatus('closed');
       },
       state: function () {

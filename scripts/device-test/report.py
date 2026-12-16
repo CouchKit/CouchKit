@@ -122,10 +122,28 @@ def build_tv(run, tv, args, manifest, golden_summary):
             problems.append("no taps sent")
         elif taps_seen is None:
             problems.append("no taps counted by TV")
+        elif taps_seen > taps_sent:
+            problems.append(f"saw {taps_seen} taps > {taps_sent} sent (duplicate count)")
         else:
             lost = taps_sent - taps_seen
             if lost > pad_cfg["maxTapsLostPerSeat"] * pad_cfg["seats"]:
                 problems.append(f"{lost} of {taps_sent} taps never reached the game")
+        taps_by_id = pad.get("tapsSeenById")
+        gen_seats = gen.get("seats") or []
+        if isinstance(taps_by_id, dict) and gen_seats:
+            for s in gen_seats:
+                s_idx = s.get("seat")
+                s_sent = s.get("tapsSent")
+                s_id = f"Phone (Load{s_idx + 1})" if isinstance(s_idx, int) else None
+                s_seen = taps_by_id.get(s_id, 0) if s_id else None
+                if s_sent is None or s_sent <= 0:
+                    problems.append(f"seat {s_idx}: no taps sent")
+                elif s_seen is None:
+                    problems.append(f"seat {s_idx}: missing tap count")
+                elif s_seen > s_sent:
+                    problems.append(f"seat {s_idx}: saw {s_seen} taps > {s_sent} sent")
+                elif s_sent - s_seen > pad_cfg["maxTapsLostPerSeat"]:
+                    problems.append(f"seat {s_idx}: {s_sent - s_seen} of {s_sent} taps lost")
         if len(stats) < pad_cfg["seats"]:
             problems.append(f"only {len(stats)}/{pad_cfg['seats']} seats reported stats")
         if totals.get("drops"):

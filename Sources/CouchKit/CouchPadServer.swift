@@ -1382,7 +1382,7 @@ public final class CouchPadServer: @unchecked Sendable {
 
     /// Connected seats. With `frame`, a frame's first call consumes each seat's short-tap latch and every call in that
     /// frame reports the same buttons: a press released since the previous frame still reads as down, once. Without
-    /// `frame`, latched presses are included but stay latched.
+    /// `frame`, reports currently held buttons and leaves the short-tap latch untouched.
     public func activePads(frame: UInt64? = nil) -> [Int: CouchPadState] {
         lock.lock()
         if activeCount == 0 {
@@ -1398,7 +1398,7 @@ public final class CouchPadServer: @unchecked Sendable {
                 if let frame {
                     pad.buttonsMask = seatTelemetry[pad.slot].buttons(forFrame: frame, now: monoNow)
                 } else {
-                    pad.buttonsMask = seatTelemetry[pad.slot].heldMask | seatTelemetry[pad.slot].risenMask
+                    pad.buttonsMask = seatTelemetry[pad.slot].heldMask
                 }
                 active[pad.slot] = pad
             }

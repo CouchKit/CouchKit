@@ -29,6 +29,15 @@ final class CouchPadLatencyTests: XCTestCase {
         XCTAssertEqual(t.tapsMerged, 0)
     }
 
+    func testFrameZeroCachesDeliveredButtons() {
+        var t = CouchPadSeatTelemetry()
+        t.recordSample(mask: 0b1, sentAtMs: nil, now: 1.001)
+        t.recordSample(mask: 0, sentAtMs: nil, now: 1.004)
+        XCTAssertEqual(t.buttons(forFrame: 0, now: 1.016), 0b1)
+        XCTAssertEqual(t.buttons(forFrame: 0, now: 1.017), 0b1, "frame 0 caches the delivered mask too")
+        XCTAssertEqual(t.buttons(forFrame: 1, now: 1.033), 0)
+    }
+
     func testHeldButtonIsReleasedWithoutDelay() {
         var t = CouchPadSeatTelemetry()
         t.recordSample(mask: 0b10, sentAtMs: nil, now: 1.0)
@@ -144,6 +153,18 @@ final class CouchPadLatencyTests: XCTestCase {
         XCTAssertEqual(server.activePads(frame: 1)[phone.slot]?.buttonsMask, 1)
         XCTAssertEqual(server.activePads(frame: 2)[phone.slot]?.buttonsMask, 0)
         XCTAssertEqual(server.seatStats().first?.tapsLatched, 1)
+    }
+
+    func testActivePadsWithoutFrameReturnsHeldStateWithoutSticking() throws {
+        try startServer()
+        let phone = try join()
+        try send(phone.task, ["t": "s", "b": 1, "n": "P", "c": 10.0])
+        try send(phone.task, ["t": "s", "b": 0, "n": "P", "c": 14.0])
+        waitUntil { (self.server.seatStats().first?.samples ?? 0) >= 2 }
+        XCTAssertEqual(server.activePads()[phone.slot]?.buttonsMask, 0, "no-frame callers see held state, never stuck")
+        XCTAssertEqual(server.activePads()[phone.slot]?.buttonsMask, 0)
+        XCTAssertEqual(server.activePads(frame: 1)[phone.slot]?.buttonsMask, 1, "latch is preserved for framed callers")
+        XCTAssertEqual(server.activePads(frame: 2)[phone.slot]?.buttonsMask, 0)
     }
 
     func testPingIsEchoedAndItsReportedRoundTripIsKept() throws {

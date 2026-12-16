@@ -8,6 +8,8 @@ import shadowMap from './shadow-map.js';
 import srgbLinear from './srgb-linear.js';
 import hudComposite from './hud-composite.js';
 import glChurn from './gl-churn.js';
+import shaderMaterial from './shader-material.js';
+import uniformArrays from './uniform-arrays.js';
 
 export const scenes = {
   fog3d,
@@ -20,4 +22,6 @@ export const scenes = {
   'srgb-linear': srgbLinear,
   'hud-composite': hudComposite,
   'gl-churn': glChurn,
+  'shader-material': shaderMaterial,
+  'uniform-arrays': uniformArrays,
 };

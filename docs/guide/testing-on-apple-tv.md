@@ -42,7 +42,7 @@ Run them alone with `scripts/device-test/memory`, or skip them with `--no-host`.
 ## What each check does
 
 **Golden frames.**
-- `Tools/DeviceTest` renders fixed Three.js scenes: fog in a 3D texture, a textured glTF, MSAA, a half-float render target, instancing, a shadow map, sRGB and linear colour, and the HUD composited over WebGL.
+- `Tools/DeviceTest` renders fixed Three.js scenes: fog in a 3D texture, a textured glTF, MSAA, a half-float render target, instancing, a shadow map, sRGB and linear colour, ShaderMaterial attribute defaults and unsigned integer uniforms, and the HUD composited over WebGL.
 - Each scene renders in headless Chrome (WebGL 2 on ANGLE Metal) and on the TV at the same 960×540 size, and the two frames are diffed.
 - `comp-<scene>.png` shows the reference, each TV, and the difference ×4.
 - Each scene has its own tolerance (PSNR, and the share of pixels off by more than a threshold).

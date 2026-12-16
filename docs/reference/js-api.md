@@ -378,12 +378,14 @@ interface CouchSoundOptions {
 playSound(name: string, volume?: number, options?: CouchSoundOptions): void
 ```
 
-Decodes and caches a bundled audio sample (`m4a`, `caf`, `wav`, `mp3`) from `Bundle.main` and plays it on a pre-allocated 12-voice polyphonic SFX pool (`volume` defaults to `1`, clamped `0–1`, combined with `setSfxVolume` via per-voice node gain without copying the decoded buffer). Up to 12 sample voices overlap simultaneously. When all 12 voices are busy, the engine steals the active voice with the lowest `priority` (default `0`, truncated to an integer; non-finite values fall back to `0`), breaking ties by the oldest playing voice; if the incoming sound has a strictly lower `priority` than every active voice, it is dropped.
+Bundled sample playback requires tvOS or macOS. The browser preview (`web-play.html`) accepts `playSound` and `stopSound` as no-ops.
+
+Decodes and caches a bundled audio sample (`m4a`, `caf`, `wav`, `mp3`) from `Bundle.main` and plays it on a pre-allocated 12-voice polyphonic SFX pool (`volume` defaults to `1`, clamped `0–1`, combined with `setSfxVolume` via per-voice node gain without copying the decoded buffer). Up to 12 sample voices overlap simultaneously. When all 12 voices are busy, the engine steals the active voice with the lowest `priority` (default `0`, truncated toward zero and clamped to `-2147483648` through `2147483647`, with non-finite values treated as `0`), breaking ties by the oldest playing voice; if the incoming sound has a strictly lower `priority` than every active voice, it is dropped.
 
 #### `stopSound(name?)`
 
 ```ts
-stopSound(name?: string): void
+stopSound(name?: string | null): void
 ```
 
 Stops every active `playSound` voice matching `name` (unknown or empty names are a no-op), or stops all active SFX pool voices when `name` is omitted (`undefined` / `null`). Does not affect `playMusic`, mixed voices, or legacy queued `playTone` / `playNoise` / `playFoley`.

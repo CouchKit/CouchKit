@@ -13,7 +13,8 @@ public final class CouchAudioEngine: @unchecked Sendable {
 
     struct SfxVoice {
         let node: AVAudioPlayerNode
-        var inUse: Bool = false
+        var completion: DispatchGroup?
+        var inUse: Bool { completion != nil }
         var generation: UInt64 = 0
         var startSeq: UInt64 = 0
         var priority: Int = 0
@@ -149,7 +150,7 @@ public final class CouchAudioEngine: @unchecked Sendable {
     private func stopAllSfxVoicesLocked() {
         for i in sfxVoices.indices {
             sfxVoices[i].generation &+= 1
-            sfxVoices[i].inUse = false
+            sfxVoices[i].completion = nil
             sfxVoices[i].soundName = nil
             sfxVoices[i].priority = 0
             sfxVoices[i].startSeq = 0
@@ -158,11 +159,17 @@ public final class CouchAudioEngine: @unchecked Sendable {
         }
     }
 
+    private func reclaimFinishedSfxVoicesLocked() {
+        for i in sfxVoices.indices where sfxVoices[i].completion?.wait(timeout: .now()) == .success {
+            completeSfxVoiceLocked(index: i, generation: sfxVoices[i].generation)
+        }
+    }
+
     private func completeSfxVoiceLocked(index: Int, generation: UInt64) {
         guard sfxVoices.indices.contains(index),
               sfxVoices[index].generation == generation,
               sfxVoices[index].inUse else { return }
-        sfxVoices[index].inUse = false
+        sfxVoices[index].completion = nil
         sfxVoices[index].soundName = nil
         sfxVoices[index].priority = 0
         sfxVoices[index].startSeq = 0
@@ -547,6 +554,7 @@ public final class CouchAudioEngine: @unchecked Sendable {
             self.ensureRunningLocked()
             guard self.isRunning, self.engine.isRunning else { return }
 
+            self.reclaimFinishedSfxVoicesLocked()
             let idx: Int
             if let freeIdx = self.sfxVoices.firstIndex(where: { !$0.inUse }) {
                 idx = freeIdx
@@ -569,7 +577,10 @@ public final class CouchAudioEngine: @unchecked Sendable {
             let capturedGen = self.sfxVoices[idx].generation
             self.sfxVoices[idx].node.stop()
             self.nextSfxStartSeq &+= 1
-            self.sfxVoices[idx].inUse = true
+            // Each generation signals independently, even while decoding occupies the audio queue.
+            let completion = DispatchGroup()
+            completion.enter()
+            self.sfxVoices[idx].completion = completion
             self.sfxVoices[idx].startSeq = self.nextSfxStartSeq
             self.sfxVoices[idx].priority = priority
             self.sfxVoices[idx].soundName = key
@@ -584,6 +595,7 @@ public final class CouchAudioEngine: @unchecked Sendable {
                 options: [],
                 completionCallbackType: callbackType
             ) { [weak self] _ in
+                completion.leave()
                 self?.queue.async { [weak self] in
                     self?.completeSfxVoiceLocked(index: idx, generation: capturedGen)
                 }
@@ -603,7 +615,7 @@ public final class CouchAudioEngine: @unchecked Sendable {
                 guard let self = self else { return }
                 for i in self.sfxVoices.indices where self.sfxVoices[i].inUse && self.sfxVoices[i].soundName == key {
                     self.sfxVoices[i].generation &+= 1
-                    self.sfxVoices[i].inUse = false
+                    self.sfxVoices[i].completion = nil
                     self.sfxVoices[i].soundName = nil
                     self.sfxVoices[i].priority = 0
                     self.sfxVoices[i].startSeq = 0
@@ -618,8 +630,15 @@ public final class CouchAudioEngine: @unchecked Sendable {
         }
     }
 
+    private var testDecoder: ((AVAudioEngine, [DispatchGroup]) -> AVAudioPCMBuffer?)?
+
+    func setSampleDecoderForTesting(_ decode: @escaping (AVAudioEngine, [DispatchGroup]) -> AVAudioPCMBuffer?) {
+        queue.sync { testDecoder = decode }
+    }
+
     private func loadBundleAudioLocked(name: String) -> AVAudioPCMBuffer? {
         if let cached = sampleCache[name] { return cached }
+        if let testDecoder { return testDecoder(engine, sfxVoices.compactMap(\.completion)) }
         let urlObj = URL(fileURLWithPath: name)
         let ext = urlObj.pathExtension.isEmpty ? nil : urlObj.pathExtension
         let base = ext != nil ? urlObj.deletingPathExtension().lastPathComponent : urlObj.lastPathComponent

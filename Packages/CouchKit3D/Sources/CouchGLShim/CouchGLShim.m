@@ -6,6 +6,10 @@
 #include <ctype.h>
 #include <stdatomic.h>
 #include <dispatch/dispatch.h>
+#include <TargetConditionals.h>
+#if TARGET_OS_TV && !TARGET_OS_SIMULATOR
+#import <Metal/Metal.h>
+#endif
 
 #if __has_include(<CanvasNative/canvas_native.h>)
 #define COUCH_GL_HAS_CANVAS_NATIVE 1
@@ -26,6 +30,31 @@
 #else
 #define COUCH_GL_HAS_CANVAS_NATIVE 0
 #endif
+
+static atomic_int gMaskRightShiftOverride = -1;
+
+void couch_gl_set_mask_right_shift_override(int mode) {
+    atomic_store(&gMaskRightShiftOverride, mode < 0 ? -1 : (mode ? 1 : 0));
+}
+
+bool couch_gl_mask_right_shift_active(void) {
+    int ov = atomic_load(&gMaskRightShiftOverride);
+    if (ov >= 0) return ov != 0;
+    const char *env = getenv("COUCHKIT_GL_MASK_RIGHT_SHIFT");
+    if (env && env[0]) {
+        if (env[0] == '1' && env[1] == '\0') return true;
+        if (env[0] == '0' && env[1] == '\0') return false;
+    }
+    static dispatch_once_t once;
+    static bool isA8 = false;
+    dispatch_once(&once, ^{
+#if TARGET_OS_TV && !TARGET_OS_SIMULATOR
+        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+        if (dev) isA8 = ![dev supportsFamily:MTLGPUFamilyApple3];
+#endif
+    });
+    return isA8;
+}
 
 // MARK: - Method surface (single source of truth for both the bindings and couch_gl_method_names)
 
@@ -1190,7 +1219,9 @@ GLFN(shaderSource) {
     char *src = malloc(cap);
     if (src) {
         JSStringGetUTF8CString(js, src, cap);
-        canvas_native_webgl_shader_source(shader, src, S);
+        char *rewritten = couch_gl_mask_right_shift_active() ? couch_gl_rewrite_a8_shifts(src) : NULL;
+        canvas_native_webgl_shader_source(shader, rewritten ? rewritten : src, S);
+        free(rewritten);
         free(src);
         if (shader && !remember_shader_source(C_, shader, js)) forget_shader_source(C_, shader);
     }

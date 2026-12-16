@@ -36,6 +36,7 @@ let package = Package(
             linkerSettings: [
                 .linkedFramework("JavaScriptCore"),
                 .linkedFramework("OpenGLES", .when(platforms: [.tvOS, .iOS])),
+                .linkedFramework("Metal", .when(platforms: [.tvOS, .iOS])),
             ]
         ),
         .target(

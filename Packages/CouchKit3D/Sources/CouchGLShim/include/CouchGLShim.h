@@ -307,6 +307,20 @@ void couch_gl_overlay_shutdown(JSObjectRef gl);
 CouchGLStats couch_gl_stats(void);
 void couch_gl_reset_stats(void);
 
+/// Rewrites variable right shifts (`>>` / `>>=`) in a GLSL ES 3.00 shader to mask the shift amount
+/// with `& 31` via typed `highp` helpers, working around the Apple TV HD (A8) GPU bug (#31).
+/// Returns a newly `malloc`'d string (caller frees), or NULL when the source is unchanged (not
+/// `#version 300 es`, no non-literal right shift, or out of memory).
+char *couch_gl_rewrite_a8_shifts(const char *src);
+
+/// Override the A8 right-shift rewrite in `shaderSource` for tests or diagnostics:
+/// `-1` = auto (active on Apple TV HD / A8 GPU only, or `COUCHKIT_GL_MASK_RIGHT_SHIFT=1|0`),
+/// `0` = force off, `1` = force on.
+void couch_gl_set_mask_right_shift_override(int mode);
+
+/// True when `shaderSource` currently applies `couch_gl_rewrite_a8_shifts`.
+bool couch_gl_mask_right_shift_active(void);
+
 #ifdef __cplusplus
 }
 #endif

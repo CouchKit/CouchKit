@@ -3,6 +3,7 @@
 // getShaderPrecisionFormat (renderer init), getActiveAttrib / getActiveUniform (program reflection),
 // and texStorage3D / texSubImage3D (the Data3DTexture upload, repeated as the fog evolves).
 import * as THREE from 'three';
+import { runSmoke } from './smoke.js';
 
 const W = 1280, H = 720;
 const hud = CouchKit.canvas.getContext('2d');
@@ -20,6 +21,8 @@ if (!nativeGL) {
   hud.fillStyle = '#e6edf3';
   hud.font = '28px sans-serif';
   hud.fillText('ThreeFog3D needs CouchKit3D (WebGL2) on Apple TV.', 80, 360);
+} else if (host && host.scene === 'smoke') {
+  runSmoke(nativeGL, host, log);
 } else {
   start(nativeGL);
 }
@@ -27,10 +30,20 @@ if (!nativeGL) {
 function start(gl) {
   // Count the calls Three makes, while every call still runs on the real context.
   const counted = Object.create(gl);
+  // Browsers' WebGL methods require the real context as `this`, so forward every method and getter, not just the tracked ones.
+  for (let o = gl; o && o !== Object.prototype; o = Object.getPrototypeOf(o)) {
+    for (const name of Object.getOwnPropertyNames(o)) {
+      if (name === 'constructor' || Object.prototype.hasOwnProperty.call(counted, name)) continue;
+      const desc = Object.getOwnPropertyDescriptor(o, name);
+      if (!desc) continue;
+      if (typeof desc.value === 'function') Object.defineProperty(counted, name, { value: desc.value.bind(gl), configurable: true });
+      else if (desc.get) Object.defineProperty(counted, name, { get: () => gl[name], configurable: true });
+    }
+  }
   for (const name of TRACKED) {
     const fn = gl[name];
     if (typeof fn !== 'function') continue;
-    Object.defineProperty(counted, name, { value(...args) { calls[name]++; return fn.apply(gl, args); } });
+    Object.defineProperty(counted, name, { value(...args) { calls[name]++; return fn.apply(gl, args); }, configurable: true });
   }
 
   const renderer = new THREE.WebGLRenderer({ canvas: gl.canvas, context: counted, antialias: false });
@@ -129,10 +142,14 @@ function start(gl) {
   let renderMsSum = 0, p95 = 0, renderMs = 0, uploads = 0, nextUpload = 3, lastHud = 0, lastReport = 0, lastLog = 0;
   const fpsSamples = [];
   let programStats = null;
-  const captures = host && host.captureMode ? [6, 12] : [];
+  const captures = host && host.captureMode && !host.fixed ? [6, 12] : [];
+  // `fixed` mode renders one deterministic frame (t = 6 s, first fog variant, no HUD) and saves it with
+  // readPixels, plus a readback of the 3D texture, so a device frame can be diffed against a browser one.
+  const fixed = !!(host && host.fixed);
+  let fixedDone = false;
 
   function frame(now) {
-    const t = (now - t0) / 1000;
+    const t = fixed ? 6 : (now - t0) / 1000;
     const dt = now - last;
     last = now;
     if (frames++ > 0) frameMs.push(dt);
@@ -148,7 +165,7 @@ function start(gl) {
     fogUniforms.fogTime.value = t;
     sky.position.copy(camera.position);
 
-    if (t >= nextUpload) {
+    if (!fixed && t >= nextUpload) {
       nextUpload += 3;
       cycleIndex = (cycleIndex + 1) % cycle.length;
       voxels.set(variants[cycle[cycleIndex]]);
@@ -176,6 +193,22 @@ function start(gl) {
       const sorted = frameMs.slice(-120).sort((a, b) => a - b);
       p95 = sorted.length ? sorted[Math.floor(sorted.length * 0.95)] : 0;
     }
+    if (fixed) {
+      if (!fixedDone && frames === 30) {
+        fixedDone = true;
+        const texture = probeTexture(renderer, fogTexture, variants[0], N);
+        renderer.render(scene, camera);
+        const pixels = new Uint8Array(bufferW * bufferH * 4);
+        gl.readPixels(0, 0, bufferW, bufferH, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+        host.savePixels('fixed', bufferW, bufferH, pixels);
+        const result = { scene: 'fixed', model: host.model, buffer: [bufferW, bufferH], fogSteps, texture,
+          threePrecision: renderer.capabilities.precision, precision, glErrors, probes };
+        log('ThreeFog3D fixed ' + JSON.stringify(result));
+        host.report(JSON.stringify(result));
+      }
+      requestAnimationFrame(frame);
+      return;
+    }
     if (now - lastHud >= 500) { lastHud = now; drawHud(); }
     if (host && now - lastReport >= 2000) { lastReport = now; host.report(JSON.stringify(stats(t))); }
     if (now - lastLog >= 5000) { lastLog = now; log('stats ' + JSON.stringify(stats(t, true))); }
@@ -202,7 +235,7 @@ function start(gl) {
     const x = 28, lh = 21;
     let y = 30;
     hud.fillStyle = 'rgba(8,12,18,0.72)';
-    hud.fillRect(16, 12, 640, 262);
+    hud.fillRect(16, 12, 640, 283);
     hud.fillStyle = '#f0e6d2';
     hud.font = 'bold 20px sans-serif';
     hud.fillText('ThreeFog3D · Three.js r' + THREE.REVISION + ' on CouchKit3D', x, (y += 6));
@@ -224,16 +257,56 @@ function start(gl) {
     line('       texStorage3D ' + calls.texStorage3D + '  texSubImage3D ' + calls.texSubImage3D + '  texImage3D ' + calls.texImage3D + '  (fog uploads ' + (uploads + 1) + ')');
     const errs = Object.entries(glErrors).map(([code, n]) => '0x' + Number(code).toString(16) + '×' + n).join(' ');
     line('GL errors: ' + (errs || 'none'), errs ? '#ff7b72' : '#7ee787');
+    line('expect: soft blue-grey fog, smooth (no blocks), thicker near the floor; amber + cyan glow at the lanterns', '#f0e6d2');
   }
 
   drawHud();
   requestAnimationFrame(frame);
 }
 
-// CouchKit3D's WebGL2RenderingContext class inherits from WebGLRenderingContext, so a WebGL2 context also
-// passes `instanceof WebGLRenderingContext`, and Three (r163+) rejects it as WebGL 1. Hide the WebGL1
-// constructor while Three runs that check.
 // Parameters CouchKit3D's getParameter is known to mishandle on WebGL 2; logged so device runs can confirm.
+// Reads the 3D texture back through the GPU: texelFetch must equal the uploaded bytes exactly; a LINEAR sample
+// halfway between texels (in x, and in z across the RepeatWrapping seam) must be their average. Catches a wrong
+// slice order or row layout, NEAREST filtering, and a missing TEXTURE_WRAP_R.
+function probeTexture(renderer, texture, expected, N) {
+  const target = new THREE.WebGLRenderTarget(N, N * N, { type: THREE.UnsignedByteType, format: THREE.RGBAFormat,
+    minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter, depthBuffer: false });
+  const material = new THREE.RawShaderMaterial({
+    glslVersion: THREE.GLSL3,
+    uniforms: { vol: { value: texture } },
+    vertexShader: 'in vec3 position; void main() { gl_Position = vec4(position.xy, 0.0, 1.0); }',
+    fragmentShader: `precision highp float; precision highp sampler3D;
+      uniform sampler3D vol; out vec4 o;
+      void main() {
+        ivec2 pc = ivec2(gl_FragCoord.xy);
+        const float N = ${N}.0;
+        vec3 c = vec3(float(pc.x), float(pc.y % ${N}), float(pc.y / ${N}));
+        o = vec4(texelFetch(vol, ivec3(c), 0).r, texture(vol, (c + vec3(1.0, 0.5, 0.5)) / N).r,
+                 texture(vol, (c + vec3(0.5, 0.5, 1.0)) / N).r, 1.0);
+      }`,
+  });
+  const quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), material);
+  quad.frustumCulled = false;
+  const probeScene = new THREE.Scene();
+  probeScene.add(quad);
+  renderer.setRenderTarget(target);
+  renderer.render(probeScene, new THREE.Camera());
+  const out = new Uint8Array(N * N * N * 4);
+  renderer.readRenderTargetPixels(target, 0, 0, N, N * N, out);
+  renderer.setRenderTarget(null);
+  const v = (x, y, z) => expected[((z + N) % N) * N * N + y * N + ((x + N) % N)];
+  let exactBad = 0, linearXMax = 0, linearZMax = 0, firstBad = null;
+  for (let z = 0; z < N; z++) for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
+    const i = ((z * N + y) * N + x) * 4;
+    if (out[i] !== v(x, y, z)) { exactBad++; if (!firstBad) firstBad = { x, y, z, got: out[i], want: v(x, y, z) }; }
+    linearXMax = Math.max(linearXMax, Math.abs(out[i + 1] - (v(x, y, z) + v(x + 1, y, z)) / 2));
+    linearZMax = Math.max(linearZMax, Math.abs(out[i + 2] - (v(x, y, z) + v(x, y, z + 1)) / 2));
+  }
+  target.dispose();
+  material.dispose();
+  return { voxels: N * N * N, exactMismatches: exactBad, firstBad, linearXMaxErr: linearXMax, linearZWrapMaxErr: linearZMax };
+}
+
 function probeParameters(gl) {
   while (gl.getError() !== gl.NO_ERROR) { /* drain */ }
   const out = {};

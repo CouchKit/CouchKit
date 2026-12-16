@@ -85,6 +85,22 @@ final class DemoHost: CouchRenderSurface {
         host.setObject(Self.machine, forKeyedSubscript: "model" as NSString)
         host.setObject(renderScale, forKeyedSubscript: "renderScale" as NSString)
         host.setObject(UserDefaults.standard.bool(forKey: "tf_capture"), forKeyedSubscript: "captureMode" as NSString)
+        host.setObject(UserDefaults.standard.string(forKey: "tf_scene") ?? "fog", forKeyedSubscript: "scene" as NSString)
+        host.setObject(UserDefaults.standard.double(forKey: "tf_seconds"), forKeyedSubscript: "seconds" as NSString)
+        host.setObject(UserDefaults.standard.bool(forKey: "tf_fixed"), forKeyedSubscript: "fixed" as NSString)
+        // savePixels(name, width, height, Uint8Array of bottom-up RGBA from readPixels) writes <name>.png.
+        let savePixels: @convention(block) (String, Int, Int, JSValue) -> Void = { name, width, height, value in
+            guard let jsCtx = value.context, width > 0, height > 0 else { return }
+            var exc: JSValueRef?
+            let ref = value.jsValueRef
+            guard let object = JSValueToObject(jsCtx.jsGlobalContextRef, ref, &exc),
+                  let base = JSObjectGetTypedArrayBytesPtr(jsCtx.jsGlobalContextRef, object, &exc) else { return }
+            let length = JSObjectGetTypedArrayByteLength(jsCtx.jsGlobalContextRef, object, &exc)
+            guard length >= width * height * 4, let png = Self.png(fromBottomUpRGBA: base.assumingMemoryBound(to: UInt8.self), width: width, height: height) else { return }
+            Self.write(png, to: "\(name).png")
+            NSLog("[ThreeFog3D] saved %@.png (%dx%d)", name, width, height)
+        }
+        host.setObject(savePixels, forKeyedSubscript: "savePixels" as NSString)
         jsCtx.setObject(host, forKeyedSubscript: "ThreeFogHost" as NSString)
     }
 
@@ -115,6 +131,19 @@ final class DemoHost: CouchRenderSurface {
         }
         if let png = image.pngData() { Self.write(png, to: "\(name).png") }
         NSLog("[ThreeFog3D] captured %@ (gl snapshot %@)", name, gl == nil ? "missing" : "ok")
+    }
+
+    private nonisolated static func png(fromBottomUpRGBA src: UnsafePointer<UInt8>, width: Int, height: Int) -> Data? {
+        let row = width * 4
+        var flipped = Data(count: row * height)
+        flipped.withUnsafeMutableBytes { dst in
+            for y in 0..<height { memcpy(dst.baseAddress! + y * row, src + (height - 1 - y) * row, row) }
+        }
+        guard let provider = CGDataProvider(data: flipped as CFData),
+              let image = CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: row,
+                                  space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
+                                  provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent) else { return nil }
+        return UIImage(cgImage: image).pngData()
     }
 
     private nonisolated static func write(_ data: Data, to file: String) {

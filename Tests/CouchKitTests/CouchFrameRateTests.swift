@@ -45,6 +45,8 @@ final class CouchFrameRateHostSemanticsTests: XCTestCase {
         XCTAssertEqual(CouchFrameRate.configured(0, displayMaximum: 60).reported, 60)
         XCTAssertEqual(CouchFrameRate.configured(60, displayMaximum: 50).linkValue, 50)
         XCTAssertEqual(CouchFrameRate.configured(-5, displayMaximum: 60).linkValue, 0)
+        XCTAssertEqual(CouchFrameRate.configured(0, displayMaximum: 120).linkValue, 60, "faster panels are pinned to the reported 60")
+        XCTAssertEqual(CouchFrameRate.configured(0, displayMaximum: 120).reported, 60)
     }
 
     func testOffMainRequestQueuedBeforeAMainRequestDoesNotWin() {

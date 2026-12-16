@@ -541,6 +541,10 @@ final class CouchKitTests: XCTestCase {
         }
         XCTAssertNil(jsException, "setFrameRate with native hook should not throw: \(jsException ?? "")")
         XCTAssertEqual(results, "[30,60,60,15,60,20,30,60,null,null,null,null,null,null]")
+        let strictlyNull = withExtendedLifetime(engine) {
+            ctx.evaluateScript("[-1, NaN, Infinity, null, undefined, '60'].every((fps) => CouchKit.setFrameRate(fps) === null)")?.toBool()
+        }
+        XCTAssertEqual(strictlyNull, true, "refused requests return exactly null, not undefined")
         XCTAssertEqual(recorded, [30, 60, 0, 0.49, 45, 24, 29.97, 1001], "the shim forwards only finite, non-negative numbers")
     }
 

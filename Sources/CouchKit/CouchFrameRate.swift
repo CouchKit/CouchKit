@@ -23,11 +23,13 @@ public enum CouchFrameRate {
 
 extension CouchFrameRate {
     /// The `CADisplayLink.preferredFramesPerSecond` a host starts with for a configured preference, and the rate it
-    /// reports for it. A positive preference snaps like a runtime request; zero keeps the display's native rate.
+    /// reports for it. A positive preference snaps like a runtime request; zero keeps the display's native rate (on
+    /// panels faster than 60 Hz, which are paced like 60 Hz ones, zero pins the link to 60 so the two agree).
     /// `setFrameRate(0)` restores exactly this.
     public static func configured(_ preferred: Int, displayMaximum: Int) -> (linkValue: Int, reported: Int) {
         let native = resolve(Double(displayMaximum > 0 ? displayMaximum : 60), displayMaximum: displayMaximum) ?? 60
-        guard preferred > 0 else { return (0, native) }
+        // Zero keeps the native cadence when that is the reported rate; faster panels are pinned to it instead.
+        guard preferred > 0 else { return (displayMaximum > native ? native : 0, native) }
         let rate = resolve(Double(preferred), displayMaximum: displayMaximum) ?? native
         return (rate, rate)
     }

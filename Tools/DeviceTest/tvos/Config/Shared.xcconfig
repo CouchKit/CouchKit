@@ -1,0 +1,4 @@
+BUNDLE_ID_PREFIX = io.github.couchkit
+DEVELOPMENT_TEAM =
+
+#include? "Local.xcconfig"

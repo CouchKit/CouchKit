@@ -15,6 +15,7 @@ CouchKit is a native Apple TV (tvOS 15+) and macOS (13+) runtime for TypeScript 
 - `Sources/CouchKitPreview/` — `couchkit-preview` macOS desktop live-reload previewer (`--watch`)
 - `Sources/CouchKitHarness/` — `couchkit-harness` headless CI runner (`--check-ts`, `--strip-ts`, `--print-types`, `--probes`, `--out-dir`, `--budget-avg`, `--budget-max`, `--json`)
 - `Packages/CouchKit3D/` — Experimental opt-in WebGL 1/2 (`CanvasNative`) layer beneath the 2D HUD (clone-based local package via `path: "../.."`)
+- `Tools/DeviceTest/` + `scripts/device-test/` — Apple TV device test kit: golden frames vs a browser reference, perf A/B, memory soak, sanitizers (`docs/guide/testing-on-apple-tv.md`)
 - `Examples/` — Playable TypeScript examples (`CouchPoker`, `CouchWords`, `CouchSudoku`, `CouchShowcase`, `CouchDotsTS`) + `web-play.html`
 - `Templates/DownstreamGame/` — Starter `AGENTS.md`, `tsconfig.json`, `deploy-tvos.sh`, and pre-push hook for game repos
 - `skills/` — Portable agent skills (`couchkit-game`, `couchkit-phone-ui`)
@@ -36,6 +37,11 @@ swift run -c release couchkit-harness \
   --bundle Examples/CouchPoker/game.ts \
   --out-dir /tmp/ck-snaps \
   --budget-avg 12 --budget-max 45 --json
+
+# Apple TV device tests (runtime PRs paste report.md into the PR; docs/guide/testing-on-apple-tv.md)
+scripts/device-test/run-all --device <tv>                 # smoke, every iteration
+scripts/device-test/run-all --device <tv> --tier merge    # perf A/B + memory soak, before merge
+scripts/device-test/memory                                # ASan/UBSan sim tests + leaks --atExit (no TV)
 
 # Docs site (verify both /CouchKit/ and / bases; also regenerates llms.txt & llms-full.txt)
 cd docs && DOCS_BASE=/CouchKit/ npm run build && npm run build

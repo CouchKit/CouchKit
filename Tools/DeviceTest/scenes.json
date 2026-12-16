@@ -1,0 +1,121 @@
+{
+  "width": 960,
+  "height": 540,
+  "golden": [
+    {
+      "name": "fog3d",
+      "capture": "gl",
+      "tolerance": {
+        "psnrMin": 38,
+        "badThreshold": 24,
+        "maxBadPct": 0.5
+      }
+    },
+    {
+      "name": "gltf-textured",
+      "capture": "gl",
+      "tolerance": {
+        "psnrMin": 38,
+        "badThreshold": 24,
+        "maxBadPct": 0.5
+      },
+      "expect": {
+        "tvos": {
+          "status": "fail",
+          "blockedBy": "#27: GLTFLoader needs TextDecoder, AbortController, self, Blob and URL.createObjectURL, which the TV runtime lacks"
+        }
+      }
+    },
+    {
+      "name": "msaa",
+      "capture": "gl",
+      "tolerance": {
+        "psnrMin": 32,
+        "badThreshold": 48,
+        "maxBadPct": 1.0
+      }
+    },
+    {
+      "name": "float-rt",
+      "capture": "gl",
+      "tolerance": {
+        "psnrMin": 38,
+        "badThreshold": 24,
+        "maxBadPct": 0.5
+      }
+    },
+    {
+      "name": "instancing",
+      "capture": "gl",
+      "tolerance": {
+        "psnrMin": 38,
+        "badThreshold": 24,
+        "maxBadPct": 0.5
+      }
+    },
+    {
+      "name": "shadow-map",
+      "capture": "gl",
+      "tolerance": {
+        "psnrMin": 34,
+        "badThreshold": 32,
+        "maxBadPct": 1.0
+      }
+    },
+    {
+      "name": "srgb-linear",
+      "capture": "gl",
+      "tolerance": {
+        "psnrMin": 42,
+        "badThreshold": 8,
+        "maxBadPct": 0.2
+      }
+    },
+    {
+      "name": "hud-composite",
+      "capture": "screen",
+      "tolerance": {
+        "psnrMin": 30,
+        "badThreshold": 48,
+        "maxBadPct": 2.0
+      }
+    }
+  ],
+  "knownGLErrors": [
+    {
+      "code": "0x502",
+      "call": "drawBuffers",
+      "blockedBy": "#26: drawBuffers([BACK]) on the default framebuffer"
+    }
+  ],
+  "perf": {
+    "defaults": {
+      "seconds": 60,
+      "warmupSeconds": 3
+    },
+    "smoke": {
+      "scene": "fog3d",
+      "seconds": 30,
+      "p95MaxMs": {
+        "default": 18.5
+      }
+    },
+    "ab": {
+      "scenes": [
+        "fog3d",
+        "instancing"
+      ],
+      "seconds": 60,
+      "rounds": 2,
+      "maxP95RegressionPct": 2
+    }
+  },
+  "soak": {
+    "scene": "gl-churn",
+    "seconds": 330,
+    "longSeconds": 2700,
+    "warmupSeconds": 60,
+    "sampleSeconds": 10,
+    "maxSlopeMBPerMin": 0.1
+  }
+}

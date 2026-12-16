@@ -36,6 +36,17 @@ To playtest an example live on macOS with phone controllers over Wi-Fi:
 swift run couchkit-preview Examples/CouchPoker/game.ts --watch
 ```
 
+## Testing on Apple TV
+
+A PR that changes runtime code (`Sources/`, `Packages/`) must include the device test report from at least one real Apple TV. Use several models if you have them; the Apple TV HD is the slowest supported model.
+
+```bash
+scripts/device-test/run-all --device "<your TV>"                 # every iteration, ~2 min
+scripts/device-test/run-all --device "<your TV>" --tier merge    # before final review: perf A/B + memory soak
+```
+
+Paste the `report.md` it prints into the PR's **Device tests** section; a GitHub check verifies the section is there. Maintainers run the models you don't have before merging. Setup, tiers and gates are in [Testing on Apple TV](docs/guide/testing-on-apple-tv.md).
+
 ## Project Invariants
 
 1. **Zero third-party dependencies in core `CouchKit`.** Core runtime targets (`CouchKit`, `couchkit-preview`, `couchkit-harness`) use Apple system frameworks only. Opt-in 3D dependencies belong strictly under `Packages/CouchKit3D/`.
@@ -48,6 +59,6 @@ swift run couchkit-preview Examples/CouchPoker/game.ts --watch
 ## Submitting Pull Requests
 
 - Keep PRs focused on a single bug fix, feature, or documentation improvement.
-- Run the verification commands above before opening a PR.
+- Run the verification commands above before opening a PR, and the device tests for runtime changes.
 - Never commit Apple Developer team IDs, signing profiles (`*.mobileprovision`, `*.p12`, `*.p8`), personal bundle IDs, or private `Local.xcconfig` files.
 - For security-sensitive issues, follow [SECURITY.md](SECURITY.md) instead of opening a public issue or PR.

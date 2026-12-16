@@ -1,0 +1,93 @@
+#!/bin/bash
+# golden: CouchKit3D frames against a desktop WebGL2 reference (headless Chrome, ANGLE Metal).
+#
+#   scripts/device-test/golden [--device <tv>[,<tv>…]] [--scenes a,b] [--out DIR]
+#
+# Without --device it renders the browser reference only. With it, every golden scene in
+# Tools/DeviceTest/scenes.json is rendered on each TV and diffed: DIR/comp-<scene>.png (reference | TVs, with
+# |difference| ×4) and DIR/summary.md. Exit 1 on a failure that scenes.json doesn't list as known.
+# run-all uses the two halves: --reference-only, then --compare-only once its TV sessions are done.
+set -euo pipefail
+HERE=$(cd "$(dirname "$0")" && pwd)
+source "$HERE/lib.sh"
+
+DEVICES="" SCENES="" OUT="" PART=all
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --device|--devices) DEVICES=$2; shift 2 ;;
+    --scenes) SCENES=$2; shift 2 ;;
+    --out) OUT=$2; shift 2 ;;
+    --reference-only) PART=reference; shift ;;
+    --compare-only) PART=compare; shift ;;
+    -h|--help) sed -n '2,11p' "$0"; exit 0 ;;
+    *) dt_die "unknown argument: $1" ;;
+  esac
+done
+OUT=${OUT:-"$HOME/.local/state/couchkit/device-test/golden-$(date +%Y%m%d-%H%M%S)"}
+mkdir -p "$OUT/reference"
+
+ENTRIES=()
+while IFS= read -r line; do [[ -n "$line" ]] && ENTRIES+=("$line"); done < <(/usr/bin/python3 -c '
+import json, sys
+m = json.load(open(sys.argv[1])); want = [s for s in sys.argv[2].split(",") if s]
+names = [s["name"] for s in m["golden"]]
+bad = [w for w in want if w not in names]
+if bad: sys.exit("unknown scene(s): " + ", ".join(bad))
+for s in m["golden"]:
+    if not want or s["name"] in want: print(s["name"] + ":" + s["capture"])
+' "$DT_MANIFEST" "$SCENES")
+
+reference() {
+  [[ -x "$CHROME" ]] || dt_die "golden needs Chrome for the browser reference: none at $CHROME (set CHROME=/path/to/chrome)"
+  local profile; profile=$(mktemp -d)
+  local w h; w=$(dt_manifest 'm["width"]'); h=$(dt_manifest 'm["height"]')
+  for entry in "${ENTRIES[@]}"; do
+    local scene=${entry%%:*} capture=${entry##*:}
+    "$CHROME" --headless=new --use-angle=metal --enable-gpu --ignore-gpu-blocklist --allow-file-access-from-files \
+      --virtual-time-budget=20000 --user-data-dir="$profile" --dump-dom \
+      "file://$DT_TOOL/ref/host.html?scene=$scene&mode=$([[ $capture == gl ]] && echo golden || echo screen)&w=$w&h=$h" \
+      >"$OUT/reference/$scene.html" 2>/dev/null || true
+    /usr/bin/python3 - "$OUT/reference/$scene.html" "$OUT/reference/$scene" <<'PY'
+import base64, html, re, sys
+dom = open(sys.argv[1]).read()
+def grab(i):
+    m = re.search(r'<pre id="%s">(.*?)</pre>' % i, dom, re.S)
+    return html.unescape(m.group(1)) if m else ""
+out, report, log = grab("out"), grab("report"), grab("log")
+if out.startswith("data:image/png;base64,"):
+    open(sys.argv[2] + ".png", "wb").write(base64.b64decode(out.split(",", 1)[1]))
+open(sys.argv[2] + ".json", "w").write(report or '{"error": "no report"}')
+open(sys.argv[2] + ".log", "w").write(log)
+PY
+    rm -f "$OUT/reference/$scene.html"
+    echo "  reference $scene: $([[ -f "$OUT/reference/$scene.png" ]] && echo rendered || echo 'no frame')"
+  done
+  rm -rf "$profile"
+  grep -h RENDERER "$OUT"/reference/*.log 2>/dev/null | head -1 | sed 's/^ */  /' || true
+}
+
+compare() {
+  local tvs=()
+  for d in "$OUT"/*/; do
+    d=$(basename "$d")
+    [[ "$d" != reference && "$d" != host && -f "$OUT/$d/device.json" ]] && tvs+=("$d")
+  done
+  "$DT_TOOL/build/golden-compare" "$OUT" "$DT_MANIFEST" ${tvs[@]+"${tvs[@]}"}
+}
+
+dt_build_js
+[[ $PART == compare ]] || reference
+[[ $PART == reference ]] && exit 0
+if [[ $PART == all && -n "$DEVICES" ]]; then
+  APP=$(dt_build_app "$DT_TOOL" "$DT_TOOL/build/dd" "$OUT/xcodebuild.log")
+  JOBS=("install=$APP")
+  for entry in "${ENTRIES[@]}"; do
+    [[ ${entry##*:} == gl ]] && JOBS+=("golden=${entry%%:*}") || JOBS+=("screen=${entry%%:*}")
+  done
+  IFS=, read -r -a TVS <<<"$DEVICES"
+  for tv in "${TVS[@]}"; do
+    ( dt_with_tv "$tv" "$HERE/tv-session" "$tv" "$OUT" "${JOBS[@]}" || echo "  $tv: session failed" ) &
+  done
+  wait
+fi
+compare

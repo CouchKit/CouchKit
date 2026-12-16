@@ -47,7 +47,7 @@ Read the active validated configuration at any time with `CouchKit.config()`, wh
 
 ## Widget capability requirements
 
-Phone widgets declare the capabilities they need instead of failing silently when loaded over plain HTTP. The built-in `tilt` widget requires `secureContext`. The custom widgets `swing` and `motion` have the same capability metadata. You must register their factories with `CouchPhone.defineWidget` before mounting them, even over HTTPS.
+Phone widgets declare the capabilities they need instead of failing silently when loaded over plain HTTP. The built-in `tilt` widget requires `secureContext`. The custom widgets `swing` and `motion` have the same capability metadata. You must register their factories with `CouchPhone.defineWidget` before mounting them, even over HTTPS. Registration replaces the predeclared requirements. Repeat `{ requires: ['secureContext'] }` as the third argument for both widgets to keep the check. A two-argument call clears it unless the factory itself declares `requires`.
 
 When a layout uses a `secureContext` widget while `secureContext` is unavailable (and no explicit fallback is set), CouchKit fails loudly in three places:
 

@@ -2018,13 +2018,17 @@
     }
   }
 
+  function observeTransportConfig(raw) {
+    const next = freezeTransportConfig(raw);
+    if (next.secureContext !== activeTransportConfig.secureContext || next.transport !== activeTransportConfig.transport) {
+      needsLayoutValidation = true;
+    }
+    activeTransportConfig = next;
+  }
+
   function currentTransportConfig() {
     if (typeof global.__CK_GET_CONFIG === 'function') {
-      const next = freezeTransportConfig(global.__CK_GET_CONFIG());
-      if (next.secureContext !== activeTransportConfig.secureContext || next.transport !== activeTransportConfig.transport) {
-        needsLayoutValidation = true;
-      }
-      activeTransportConfig = next;
+      observeTransportConfig(global.__CK_GET_CONFIG());
     }
     return activeTransportConfig;
   }
@@ -2185,7 +2189,14 @@
     let issues;
     if (typeof global.__CK_VALIDATE_LAYOUT === 'function') {
       const raw = global.__CK_VALIDATE_LAYOUT(jsonStr, source);
-      issues = Array.isArray(raw) ? raw : [];
+      if (raw && raw.config) {
+        observeTransportConfig(raw.config);
+        issues = raw.issues;
+      } else {
+        // Older hosts return only the issues array.
+        currentTransportConfig();
+        issues = Array.isArray(raw) ? raw : [];
+      }
     } else {
       issues = validatePadLayoutJS(jsonStr, currentTransportConfig());
     }

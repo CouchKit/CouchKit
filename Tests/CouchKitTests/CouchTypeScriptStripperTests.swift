@@ -268,6 +268,29 @@ final class CouchTypeScriptStripperTests: XCTestCase {
         XCTAssertEqual(result.toInt32(), 1 + 2 + 1)
     }
 
+    func testBlankedStatementBeforePrefixBangStaysAStatementBoundary() throws {
+        let ts = """
+        let ran = 0;
+        const flag = false;
+        { ran += 1; } type Ignored = number; !flag && (ran += 10);
+        const p2 = ['ok'] as const
+        type AfterAsi = string; !flag && (ran += 100);
+        ran + p2.length;
+        """
+        let result = try evalStripped(ts)
+        XCTAssertEqual(result.toInt32(), 111 + 1)
+    }
+
+    func testRejectsComparisonDirectlyAfterCast() {
+        for src in ["const x = 5;\nx! as number < 3;\nconst y = 1;\n", "const x = 5;\nx as number < 3;\n"] {
+            XCTAssertThrowsError(try CouchTypeScriptStripper.strip(src, filename: "/tmp/game.ts"), src) { err in
+                XCTAssertTrue(err.localizedDescription.contains(":2:"), "\(err)")
+                XCTAssertTrue(err.localizedDescription.contains("Parenthesize the cast"), "\(err)")
+            }
+        }
+        XCTAssertNoThrow(try CouchTypeScriptStripper.strip("const x = 5;\n(x! as number) < 3;\n"))
+    }
+
     func testStripsSwitchCaseBlocksAndBareCatch() throws {
         let ts = """
         function pick(k: 'a' | 'b', ok: boolean): number {

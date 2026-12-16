@@ -552,8 +552,10 @@ private struct Stripper {
     let tokens: [Token]
     let filename: String?
     var idx: Int = 0
-    /// Token indices blanked as erasable TS syntax (`as T`, `: T`, `<T>`, `!`, …).
-    var blankedTokenIdx = Set<Int>()
+    /// Token indices blanked by a postfix `as T`, `satisfies T` or `!` operator.
+    var postfixBlankedTokenIdx = Set<Int>()
+    /// Set when `skipBalancedAngles` reached `;` or EOF without its `>`.
+    var unclosedTypeArguments = false
 
     init(bytes: [UInt8], tokens: [Token], filename: String?) {
         self.bytes = bytes
@@ -587,18 +589,23 @@ private struct Stripper {
         let startByte = tokens[startIdx].start
         let endByte = tokens[endIdx - 1].end
         blankBytes(startByte, endByte)
-        blankedTokenIdx.formUnion(startIdx..<endIdx)
     }
 
-    /// Last token before `idx` that was not blanked as erasable TS syntax.
+    mutating func blankPostfixOperator(_ startIdx: Int, _ endIdx: Int) {
+        blankTokens(startIdx, endIdx)
+        postfixBlankedTokenIdx.formUnion(startIdx..<endIdx)
+    }
+
+    /// Last token before `idx` outside a blanked postfix operator.
     ///
-    /// Postfix-operator and ASI checks must look past blanked runs: after
-    /// blanking `as const`, the raw predecessor `const` cannot end an
-    /// expression, but the blanked cast itself can — so `as const satisfies T`,
-    /// `x! as T`, and a following statement all key off this token.
+    /// After blanking `as const`, the raw predecessor `const` cannot end an
+    /// expression, but the cast's operand can, so chained postfix operators
+    /// and the following ASI check key off the operand. Only postfix runs are
+    /// skipped: a blanked `type`/`interface` statement still ends at its own
+    /// tokens, so a following `!x` stays a prefix operator.
     private func lastLiveToken(before idx: Int) -> Token? {
         var i = idx - 1
-        while i >= 0 && blankedTokenIdx.contains(i) { i -= 1 }
+        while i >= 0 && postfixBlankedTokenIdx.contains(i) { i -= 1 }
         return i >= 0 ? tokens[i] : nil
     }
 
@@ -1541,8 +1548,16 @@ private struct Stripper {
                tokenCanEndExpression(prev) && prev.text != "." && prev.text != "?." {
                 let s = idx
                 idx += 1
+                unclosedTypeArguments = false
                 skipType(stopAtComma: true, stopAtAssign: true, stopAtCloseAngle: false, stopAtArrow: true, stopAtBrace: false)
-                blankTokens(s, idx)
+                if unclosedTypeArguments {
+                    throw unsupported(
+                        tok,
+                        feature: "a comparison directly after `\(tok.text) Type`",
+                        hint: "Parenthesize the cast: `(x \(tok.text) T) < y`."
+                    )
+                }
+                blankPostfixOperator(s, idx)
                 atStatementStart = false
                 return
             }
@@ -1551,7 +1566,7 @@ private struct Stripper {
         // Postfix non-null assertion `expr!` (not `!=`, not prefix `!expr`, not on new line)
         if tok.text == "!" && !tok.precededByNewline {
             if let prev = lastLiveToken(before: idx), tokenCanEndExpression(prev) {
-                blankTokens(idx, idx + 1)
+                blankPostfixOperator(idx, idx + 1)
                 idx += 1
                 atStatementStart = false
                 return
@@ -2056,6 +2071,7 @@ private struct Stripper {
         idx += 1
         while cur.kind != .eof && depth > 0 {
             let t = cur.text
+            if t == ";" { break }
             if t == "<" { depth += 1; idx += 1 }
             else if t == ">" { depth -= 1; idx += 1 }
             else if t == ">>" {
@@ -2069,6 +2085,7 @@ private struct Stripper {
             else if t == "{" { skipBalancedBraces() }
             else { idx += 1 }
         }
+        if depth > 0 { unclosedTypeArguments = true }
     }
 
     private mutating func skipBalancedParens() {

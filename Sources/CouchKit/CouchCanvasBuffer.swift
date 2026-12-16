@@ -683,17 +683,18 @@ final class CouchBitmapCanvas {
     }
 
     // CoreGraphics builds every dash of a stroke, including those far outside the canvas, so a short dash along
-    // a very long path would build an unbounded path. Past this many dashes the stroke is drawn undashed.
+    // a very long path would build an unbounded path. Past this many painted dashes the stroke is drawn undashed.
     static let maxDashCount: CGFloat = 1_000_000
 
     /// Runs `stroke` with the line dash switched off when the stroked length would need more than `maxDashCount`
-    /// dashes. The length is `pathLength`, or else the current path's (its control polygon for curves).
+    /// painted dashes. The length is `pathLength`, or else the current path's (its control polygon for curves).
     func withBoundedDash(_ c: CGContext, pathLength: CGFloat? = nil, _ stroke: () -> Void) {
         let period = state.lineDash.reduce(CGFloat(0), +)
         guard period > 0 else { return stroke() }
         let length = pathLength ?? Self.controlPolygonLength(c.path)
-        let dashes = length / period * CGFloat(state.lineDash.count)
-        if dashes <= Self.maxDashCount { return stroke() }
+        // state.lineDash is always even-length (alternating painted dash and gap), so half its entries are painted dashes.
+        let paintedDashes = length / period * CGFloat(state.lineDash.count / 2)
+        if paintedDashes <= Self.maxDashCount { return stroke() }
         c.setLineDash(phase: 0, lengths: [])
         stroke()
         applyLineDash(c)

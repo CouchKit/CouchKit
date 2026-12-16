@@ -359,7 +359,41 @@ final class CouchPadTransportTests: XCTestCase {
         XCTAssertTrue(guide.contains("custom widgets `swing` and `motion`"))
         let registration = try XCTUnwrap(guide.range(of: "CouchPhone.defineWidget('swing'"))
         let mount = try XCTUnwrap(guide.range(of: "CouchPhone.mount('#app'"))
+        XCTAssertTrue(guide.contains("Registration replaces the predeclared requirements"))
         XCTAssertLessThan(registration.lowerBound, mount.lowerBound)
+        let requirements = try XCTUnwrap(guide.range(of: "{ requires: ['secureContext'] }", range: registration.upperBound..<guide.endIndex))
+        XCTAssertLessThan(requirements.lowerBound, mount.lowerBound)
+    }
+
+    func testNativeValidationTracksReadinessReversalsBeforeNextTick() throws {
+        let shim = try XCTUnwrap(CouchKitResources.loadBundledShim())
+        for install in [
+            "CouchKit.setPadLayout(layout)",
+            "CouchKit.sendToPad(-1, { couchLayout: layout })",
+            "CouchKit.sendToPad(1, { couchLayout: layout })"
+        ] {
+            for initial in [true, false] {
+                var ready = initial
+                let ctx = try XCTUnwrap(JSContext())
+                let engine = CouchCanvasEngine(prefersIOSurface: false)
+                engine.install(into: ctx)
+                ctx.exceptionHandler = { _, error in XCTFail(error?.toString() ?? "JS error") }
+                CouchJSBridge.installTransportConfig(
+                    into: ctx, get: { .localTls }, set: { _ in }, providesSecureContext: { ready }
+                )
+                CouchJSBridge.installLayoutValidator(
+                    into: ctx, transport: { .localTls }, providesSecureContext: { ready }
+                )
+                ctx.evaluateScript("function __CK_PAD_SEND() {} var layout = { center: { type: 'tilt' } };")
+                ctx.evaluateScript(shim)
+                ready = !initial
+                ctx.evaluateScript(install)
+                XCTAssertEqual(engine.hasDevOverlay, !ready, install)
+                ready = initial
+                ctx.evaluateScript("__CK_TICK(16)")
+                XCTAssertEqual(engine.hasDevOverlay, !ready, install)
+            }
+        }
     }
 
     func testBackendReadinessRevalidatesRetainedLayoutsOnTick() throws {

@@ -57,7 +57,8 @@ final class CouchPhoneUITests: XCTestCase {
         guard let node = Self.nodeExecutable() else { throw XCTSkip("node is not installed; DOM-mock harness skipped") }
         let script = try writeTemp("couchkit-phone.js", try bundledSource())
         let harness = try writeTemp("couchphone-ui-harness.js", Self.harnessSource)
-        let result = try Self.run(node.path, [harness.path, script.path])
+        let shim = try XCTUnwrap(CouchKitResources.bundledShimURL)
+        let result = try Self.run(node.path, [harness.path, script.path, shim.path])
         XCTAssertEqual(result.status, 0, "DOM-mock harness failed:\n\(result.output)")
         XCTAssertTrue(result.output.contains("ALL PASS"), result.output)
         let passed = result.output.split(separator: "\n").filter { $0.hasPrefix("PASS ") }
@@ -106,7 +107,7 @@ final class CouchPhoneUITests: XCTestCase {
         return nil
     }
 
-    // Self-contained Node harness: argv[2] is the path to couchkit-phone.js.
+    // Self-contained Node harness: argv[2] and argv[3] are the phone SDK and TV shim paths.
     private static let harnessSource = #"""
 'use strict';
 const fs = require('fs');
@@ -1031,7 +1032,18 @@ async function test(name, fn) {
     assert.strictEqual(errEl.getAttribute('data-cpu-missing'), 'secureContext');
     assert.ok(errEl.textContent.includes('tilt') && errEl.textContent.includes('HTTPS'), 'phone error states what is missing');
     assert.strictEqual(byClass(uiErr.el, 'cpu-wheel').length, 0, 'must not silently degrade to wheel');
-    assert.ok(envHttp.errors.some((m) => m.includes('tilt') && m.includes('secureContext')), 'console.error logged');
+    const logged = envHttp.errors.find(m => m.includes('tilt') && m.includes('secureContext'));
+    assert.ok(logged, 'console.error logged');
+    const shim = fs.readFileSync(process.argv[3], 'utf8');
+    for (const message of [logged, one(errEl, 'cpu-cap-hint').textContent]) {
+      const call = message.match(/CouchKit\.configure\([^)]+\)/);
+      assert.ok(call, message);
+      const tv = vm.createContext({ __CK_C_CREATE: () => 1, __CK_C_RESIZE() {} });
+      vm.runInContext(shim, tv);
+      const config = vm.runInContext(call[0], tv);
+      assert.strictEqual(config.transport, 'relay');
+      assert.strictEqual(config.relay.url, 'https://your-relay.example');
+    }
     uiErr.destroy();
 
     // 2. Plain HTTP with explicit fallback: 'drag' -> drag wheel works

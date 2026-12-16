@@ -1885,9 +1885,9 @@
 
   function makeCapabilityErrorWidget(type, missing) {
     var fallbackHint = type === 'tilt' ? "fallback: 'drag'" : "fallback: 'flick'";
+    var hint = "CouchKit.configure({ transport: 'relay', relay: { url: 'https://your-relay.example' } }) or { transport: 'localTls' }, or set " + fallbackHint;
     var msg = 'CouchPhone: widget "' + type + '" requires ' + missing.join(', ') +
-      ' (HTTPS), which is unavailable on this page. Enable CouchKit.configure({ transport: \'relay\' }) or { transport: \'localTls\' }, or set ' +
-      fallbackHint + ' on the widget.';
+      ' (HTTPS), which is unavailable on this page. Enable ' + hint + ' on the widget.';
     if (global.console && typeof global.console.error === 'function') console.error(msg);
 
     var wrap = h('div', 'cpu-cap-error cpu-grow');
@@ -1898,8 +1898,7 @@
     wrap.appendChild(h('div', 'cpu-cap-title', 'Widget "' + type + '" needs HTTPS'));
     wrap.appendChild(h('div', 'cpu-cap-detail',
       'Missing capability: ' + missing.join(', ') + '. This pad page is served over plain HTTP, so browser motion and orientation APIs are blocked.'));
-    wrap.appendChild(h('div', 'cpu-cap-hint',
-      "CouchKit.configure({ transport: 'relay', relay: { url: 'https://your-relay.example' } }) or { transport: 'localTls' }, or set " + fallbackHint));
+    wrap.appendChild(h('div', 'cpu-cap-hint', hint));
     return { el: wrap };
   }
 

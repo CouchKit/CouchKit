@@ -102,22 +102,26 @@ public enum CouchJSBridge {
     }
 
     /// Installs `__CK_VALIDATE_LAYOUT(json, source)` which checks a `CouchPadLayoutSpec` JSON string against
-    /// the active transport via `CouchPadLayoutValidator`, returning an array of issue dictionaries.
+    /// the active transport via `CouchPadLayoutValidator`, returning issues and the config used to validate them.
     public static func installLayoutValidator(
         into jsCtx: JSContext,
         transport: @escaping () -> CouchPadTransport,
         providesSecureContext: (() -> Bool)? = nil,
         onIssues: @escaping (String, [CouchPadLayoutIssue]) -> Void = { _, _ in }
     ) {
-        let validateFn: @convention(block) (String, String) -> [[String: Any]] = { json, source in
+        let validateFn: @convention(block) (String, String) -> [String: Any] = { json, source in
             let current = transport()
+            let secure = providesSecureContext?() ?? current.providesSecureContext
             let issues = CouchPadLayoutValidator.validate(
                 layoutJSON: json,
                 transport: current,
-                activeSecureContext: providesSecureContext?()
+                activeSecureContext: secure
             )
             onIssues(source, issues)
-            return issues.map { $0.toDictionary() }
+            return [
+                "config": current.toDictionary(activeSecureContext: secure),
+                "issues": issues.map { $0.toDictionary() }
+            ]
         }
         jsCtx.setObject(validateFn, forKeyedSubscript: "__CK_VALIDATE_LAYOUT" as NSString)
     }

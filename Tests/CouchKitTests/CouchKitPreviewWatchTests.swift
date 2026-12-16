@@ -485,7 +485,15 @@ final class CouchKitPreviewWatchTests: XCTestCase {
         let snapshot = "globalThis.__join = CouchKit.config().transport + ' ' + CouchKit.padUrl();"
         try snapshot.write(to: script, atomically: true, encoding: .utf8)
         let host = try PreviewHost(scriptPath: script.path, title: "Reload", port: 0, maxSeats: 4, headless: true)
+        guard CouchPadServer.localIPv4Address() != nil else { throw XCTSkip("No LAN IPv4 address") }
+        host.remoteServer.start()
+        defer { host.remoteServer.stop() }
+        let deadline = Date().addingTimeInterval(5)
+        while host.remoteServer.boundHTTPPort == 0 && Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
         let lan = host.remoteServer.joinURL()
+        XCTAssertTrue(lan.hasPrefix("http://"), lan)
         let backend = Backend()
         host.remoteServer.setTransportBackend(backend)
         let relay = "CouchKit.configure({transport:'relay', relay:{url:'https://relay.example.com'}});"

@@ -2,6 +2,7 @@ import fog3d from './fog3d.js';
 import gltfTextured from './gltf-textured.js';
 import msaa from './msaa.js';
 import floatRT from './float-rt.js';
+import layeredRT from './layered-rt.js';
 import instancing from './instancing.js';
 import shadowMap from './shadow-map.js';
 import srgbLinear from './srgb-linear.js';
@@ -13,6 +14,7 @@ export const scenes = {
   'gltf-textured': gltfTextured,
   msaa,
   'float-rt': floatRT,
+  'layered-rt': layeredRT,
   instancing,
   'shadow-map': shadowMap,
   'srgb-linear': srgbLinear,

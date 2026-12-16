@@ -7,20 +7,23 @@ import UIKit
 /// Three.js r187 on the shim: a `UniformsGroup` ShaderMaterial (uniform buffers) renders, and
 /// `readRenderTargetPixelsAsync` (PIXEL_PACK_BUFFER, fenceSync / clientWaitSync, getBufferSubData) resolves with its
 /// pixels. The check lives in Examples/ThreeFog3D/src/ubo-check.js; its bundle comes from
-/// `npm ci && npm run build:check` there, and the test is skipped until it exists.
+/// `npm ci && npm run build:check` there, and the test is skipped until it exists. The render-target check
+/// (rt-check.js) comes from the same build.
 @MainActor
 final class CouchGLThreeTests: XCTestCase {
-    private static let bundle = URL(fileURLWithPath: #filePath)
+    private static let buildDir = URL(fileURLWithPath: #filePath)
         .deletingLastPathComponent()  // CouchKit3DTests
         .deletingLastPathComponent()  // Tests
         .deletingLastPathComponent()  // CouchKit3D
         .deletingLastPathComponent()  // Packages
         .deletingLastPathComponent()  // repository
-        .appendingPathComponent("Examples/ThreeFog3D/build/ubo-check.js")
+        .appendingPathComponent("Examples/ThreeFog3D/build")
 
-    func testUniformsGroupRendersAndAsyncReadbackResolves() throws {
-        let source = try? String(contentsOf: Self.bundle, encoding: .utf8)
-        try XCTSkipIf(source == nil, "Run `npm ci && npm run build:check` in Examples/ThreeFog3D to build \(Self.bundle.path)")
+    /// Loads `bundle` into a fresh WebGL 2 context, calls `entry(gl, done)` and returns what it passed to `done`.
+    private func runCheck(_ bundle: String, _ entry: String) throws -> (json: [String: Any], text: String) {
+        let url = Self.buildDir.appendingPathComponent(bundle)
+        let source = try? String(contentsOf: url, encoding: .utf8)
+        try XCTSkipIf(source == nil, "Run `npm ci && npm run build:check` in Examples/ThreeFog3D to build \(url.path)")
         let surface = Couch3DSurface(config: Couch3DSurfaceConfig(version: .webgl2, antialias: false))
         let host = UIView(frame: CGRect(x: 0, y: 0, width: 64, height: 64))
         surface.mount(in: host)
@@ -30,14 +33,14 @@ final class CouchGLThreeTests: XCTestCase {
         surface.install(into: ctx)
         try XCTSkipIf(surface.activeVersion != .webgl2, "CanvasNative could not create a WebGL2 context here")
 
-        // Three polls the fence with setTimeout; this context has none, so the test runs the timers itself.
+        // Three polls fences with setTimeout; this context has none, so the test runs the timers itself.
         ctx.evaluateScript("""
         var timers = [];
         globalThis.setTimeout = function (f) { timers.push(f); return timers.length; };
         var checkResult = null;
         """)
         ctx.evaluateScript(source)
-        ctx.evaluateScript("runThreeUBOCheck(gl, function (r) { checkResult = JSON.stringify(r); });")
+        ctx.evaluateScript("\(entry)(gl, function (r) { checkResult = JSON.stringify(r); });")
         var result: String?
         for _ in 0..<500 where result == nil {
             ctx.evaluateScript("timers.splice(0).forEach(function (f) { f(); });")
@@ -45,9 +48,15 @@ final class CouchGLThreeTests: XCTestCase {
             else { RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.005)) }
         }
         XCTAssertEqual(exceptions, [])
-        let got = try XCTUnwrap(result, "readRenderTargetPixelsAsync never settled")
+        withExtendedLifetime((surface, host)) {}
+        let got = try XCTUnwrap(result, "\(entry) never settled")
         let json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(got.utf8)) as? [String: Any], got)
         XCTAssertNil(json["error"], got)
+        return (json, got)
+    }
+
+    func testUniformsGroupRendersAndAsyncReadbackResolves() throws {
+        let (json, got) = try runCheck("ubo-check.js", "runThreeUBOCheck")
         // The second render's color (0.2, 0.4, 1, 1) in every corner: the uniform buffer was updated and read back.
         let expected = [51, 102, 255, 255]
         for key in ["first", "last"] {
@@ -57,7 +66,25 @@ final class CouchGLThreeTests: XCTestCase {
         }
         XCTAssertEqual(json["renderError"] as? Int, 0, got)
         XCTAssertEqual(json["readbackError"] as? Int, 0, got)
-        withExtendedLifetime((surface, host)) {}
+    }
+
+    /// 3D and array render targets layer by layer, copyTextureToTexture between them, copyFramebufferToTexture and
+    /// integer render-target clears (Examples/ThreeFog3D/src/rt-check.js).
+    func testLayeredRenderTargetsCopiesAndIntegerClears() throws {
+        let (json, got) = try runCheck("rt-check.js", "runThreeRenderTargetCheck")
+        XCTAssertEqual(json["errors"] as? [String], [], got)
+        let layers = [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]]
+        for name in ["target3D", "arrayTarget"] {
+            let t = json[name] as? [String: Any]
+            XCTAssertEqual(t?["layers"] as? [[Int]], layers, "\(name) in \(got)")
+            XCTAssertEqual(t?["copied"] as? [[Int]], layers, "\(name) in \(got)")
+            XCTAssertEqual(t?["sampledLayer1"] as? [Int], layers[1], "\(name) in \(got)")
+            XCTAssertEqual(t?["layer0Copy"] as? [Int], layers[0], "\(name) in \(got)")
+        }
+        XCTAssertEqual(json["framebufferTexture"] as? [Int], [255, 0, 255, 255], got)
+        XCTAssertEqual(json["framebufferTextureAgain"] as? [Int], [0, 255, 255, 255], got)
+        XCTAssertEqual(json["intTarget"] as? [Int], [1, 0, 1, 1], got)
+        XCTAssertEqual(json["uintTarget"] as? [Int], [1, 0, 1, 1], got)
     }
 }
 #endif

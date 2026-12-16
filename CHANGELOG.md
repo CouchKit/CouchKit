@@ -4,6 +4,11 @@ All notable changes to CouchKit are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) (`0.x` pre-1.0 minor releases may include breaking changes).
 
+## [Unreleased]
+
+### Added
+- `CouchKit3D` (experimental) render-target calls: `copyTexImage2D` and `copyTexSubImage2D` on WebGL 1 and 2. On WebGL 2 only, `framebufferTextureLayer`, `copyTexSubImage3D`, `clearBufferiv`, `clearBufferuiv`, `clearBufferfi`, `invalidateFramebuffer` and `invalidateSubFramebuffer`. Three.js `WebGL3DRenderTarget`, `WebGLArrayRenderTarget`, `copyFramebufferToTexture`, `copyTextureToTexture` and integer render-target clears now work. Copies that read their own destination raise `INVALID_OPERATION`. `clearBufferfv` now checks its value count and the color buffer's type.
+
 ## [0.4.0] - 2026-12-16
 
 ### Added

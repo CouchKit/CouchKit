@@ -197,8 +197,9 @@ extension CouchCanvasEngine {
             cv.ctx?.setMiterLimit(CGFloat(limit))
         }
 
-        let setDashFn: @convention(block) (Int, [Double], Double) -> Void = { [weak self] id, segments, offset in
+        let setDashFn: @convention(block) (Int, JSValue, Double) -> Void = { [weak self] id, segmentsVal, offset in
             guard let cv = self?.canvas(for: id), offset.isFinite,
+                  let segments = CouchJSNumberList.read(segmentsVal),
                   segments.allSatisfy({ $0.isFinite && $0 >= 0 }) else { return }
             let even = segments.count % 2 == 1 ? segments + segments : segments
             cv.state.lineDash = even.map { CGFloat($0) }
@@ -222,8 +223,9 @@ extension CouchCanvasEngine {
         }
 
         // filter: [opcode, amount]* pairs (see CanvasFilter); an empty list means 'none'.
-        let setFilterFn: @convention(block) (Int, [Double]) -> Void = { [weak self] id, encoded in
-            self?.canvas(for: id)?.state.filter = encoded.isEmpty ? nil : CanvasFilter(encoded: encoded)
+        let setFilterFn: @convention(block) (Int, JSValue) -> Void = { [weak self] id, encodedVal in
+            guard let cv = self?.canvas(for: id), let encoded = CouchJSNumberList.read(encodedVal) else { return }
+            cv.state.filter = encoded.isEmpty ? nil : CanvasFilter(encoded: encoded)
         }
         jsCtx.setObject(setFilterFn, forKeyedSubscript: "__CK_C_SET_FILTER" as NSString)
     }
@@ -470,20 +472,24 @@ extension CouchCanvasEngine {
         // Path-building calls queued by the shim in one Float64Array, replayed in order through the bindings
         // above so validation and the pending-rect bookkeeping stay identical. Each record is
         // [opcode, canvasId, args...]; opcodes and arities must match PATH_OPS in couchkit-shim.js.
+        // Only a Float64Array is read, never past its end or the given count; decoding stops at the first record
+        // whose opcode or canvas id is not an exact integer, whose opcode is unknown, or that is cut short.
+        let pathBatchArity = [-1, 0, 2, 2, 0, 4, 6, 5, 4, 6, 8, 5, 8]
         let pathBatchFn: @convention(block) (JSValue, Int) -> Void = { [weak self, weak jsCtx] arrVal, count in
             guard let self = self, count > 0, let ctxRef = jsCtx?.jsGlobalContextRef,
-                  let objRef = JSValueToObject(ctxRef, arrVal.jsValueRef, nil) else { return }
+                  let batch = CouchTypedArrayBytes(ctxRef, arrVal.jsValueRef),
+                  batch.type == kJSTypedArrayTypeFloat64Array,
+                  Int(bitPattern: batch.base) % MemoryLayout<Double>.alignment == 0 else { return }
             self.measureRaster {
-                let byteOffset = JSObjectGetTypedArrayByteOffset(ctxRef, objRef, nil)
-                let available = (JSObjectGetTypedArrayByteLength(ctxRef, objRef, nil)) / MemoryLayout<Double>.size
-                guard let raw = JSObjectGetTypedArrayBytesPtr(ctxRef, objRef, nil) else { return }
-                let q = (raw + byteOffset).assumingMemoryBound(to: Double.self)
-                let end = min(count, available)
+                let q = batch.base.assumingMemoryBound(to: Double.self)
+                let end = min(count, batch.byteCount / MemoryLayout<Double>.stride)
                 var i = 0
                 while i + 1 < end {
-                    let id = Int(q[i + 1])
+                    guard let op = CouchBitmapCanvas.exactInt(q[i]), op > 0, op < pathBatchArity.count,
+                          let id = CouchBitmapCanvas.exactInt(q[i + 1]) else { return }
                     let a = i + 2
-                    switch Int(q[i]) {
+                    guard a + pathBatchArity[op] <= end else { return }
+                    switch op {
                     case 1: beginPathFn(id); i = a
                     case 2: moveToFn(id, q[a], q[a + 1]); i = a + 2
                     case 3: lineToFn(id, q[a], q[a + 1]); i = a + 2
@@ -591,9 +597,11 @@ extension CouchCanvasEngine {
 
     private func installPaintBindings(into jsCtx: JSContext) {
         // Legacy one-shot gradient bindings (pre-paint-state shims). The bundled shim uses __CK_C_SET_PAINT_GRADIENT.
-        let fillRadialFn: @convention(block) (Int, [Double], [Double]) -> Void = {
-            [weak self] id, params, stops in
-            guard params.count >= 10, let cv = self?.canvas(for: id) else { return }
+        let fillRadialFn: @convention(block) (Int, JSValue, JSValue) -> Void = {
+            [weak self] id, paramsVal, stopsVal in
+            guard let cv = self?.canvas(for: id), let params = CouchJSNumberList.read(paramsVal),
+                  let stops = CouchJSNumberList.read(stopsVal),
+                  params.count >= 10, params.prefix(10).allSatisfy({ $0.isFinite }) else { return }
             let saved = cv.state.fillPaint
             cv.state.fillPaint = .radial(gradient: Self.makeGradient(stops: stops),
                                          startCenter: CGPoint(x: params[4], y: params[5]), startRadius: CGFloat(params[6]),
@@ -603,9 +611,10 @@ extension CouchCanvasEngine {
         }
         jsCtx.setObject(fillRadialFn, forKeyedSubscript: "__CK_C_FILL_RADIAL" as NSString)
 
-        let fillPathRadialFn: @convention(block) (Int, Double, Double, Double, Double, Double, Double, [Double]) -> Void = {
-            [weak self] id, x0, y0, r0, x1, y1, r1, stops in
-            guard let cv = self?.canvas(for: id) else { return }
+        let fillPathRadialFn: @convention(block) (Int, Double, Double, Double, Double, Double, Double, JSValue) -> Void = {
+            [weak self] id, x0, y0, r0, x1, y1, r1, stopsVal in
+            guard let cv = self?.canvas(for: id), let stops = CouchJSNumberList.read(stopsVal),
+                  [x0, y0, r0, x1, y1, r1].allSatisfy({ $0.isFinite }) else { return }
             let saved = cv.state.fillPaint
             cv.state.fillPaint = .radial(gradient: Self.makeGradient(stops: stops),
                                          startCenter: CGPoint(x: x0, y: y0), startRadius: CGFloat(r0),
@@ -615,9 +624,10 @@ extension CouchCanvasEngine {
         }
         jsCtx.setObject(fillPathRadialFn, forKeyedSubscript: "__CK_C_FILL_PATH_RADIAL" as NSString)
 
-        let fillLinearFn: @convention(block) (Int, Double, Double, Double, Double, Double, Double, Double, Double, [Double]) -> Void = {
-            [weak self] id, x, y, w, h, x0, y0, x1, y1, stops in
-            guard let cv = self?.canvas(for: id) else { return }
+        let fillLinearFn: @convention(block) (Int, Double, Double, Double, Double, Double, Double, Double, Double, JSValue) -> Void = {
+            [weak self] id, x, y, w, h, x0, y0, x1, y1, stopsVal in
+            guard let cv = self?.canvas(for: id), let stops = CouchJSNumberList.read(stopsVal),
+                  [x, y, w, h, x0, y0, x1, y1].allSatisfy({ $0.isFinite }) else { return }
             let saved = cv.state.fillPaint
             cv.state.fillPaint = .linear(gradient: Self.makeGradient(stops: stops),
                                          start: CGPoint(x: x0, y: y0), end: CGPoint(x: x1, y: y1))
@@ -626,9 +636,10 @@ extension CouchCanvasEngine {
         }
         jsCtx.setObject(fillLinearFn, forKeyedSubscript: "__CK_C_FILL_LINEAR" as NSString)
 
-        let fillPathLinearFn: @convention(block) (Int, Double, Double, Double, Double, [Double]) -> Void = {
-            [weak self] id, x0, y0, x1, y1, stops in
-            guard let cv = self?.canvas(for: id) else { return }
+        let fillPathLinearFn: @convention(block) (Int, Double, Double, Double, Double, JSValue) -> Void = {
+            [weak self] id, x0, y0, x1, y1, stopsVal in
+            guard let cv = self?.canvas(for: id), let stops = CouchJSNumberList.read(stopsVal),
+                  [x0, y0, x1, y1].allSatisfy({ $0.isFinite }) else { return }
             let saved = cv.state.fillPaint
             cv.state.fillPaint = .linear(gradient: Self.makeGradient(stops: stops),
                                          start: CGPoint(x: x0, y: y0), end: CGPoint(x: x1, y: y1))
@@ -638,9 +649,10 @@ extension CouchCanvasEngine {
         jsCtx.setObject(fillPathLinearFn, forKeyedSubscript: "__CK_C_FILL_PATH_LINEAR" as NSString)
 
         // kind: 0 = linear [x0, y0, x1, y1], 1 = radial [x0, y0, r0, x1, y1, r1]; stops: [offset, r, g, b, a]*.
-        let setPaintGradientFn: @convention(block) (Int, Bool, Int, [Double], [Double]) -> Void = {
-            [weak self] id, isStroke, kind, params, stops in
-            guard let cv = self?.canvas(for: id) else { return }
+        let setPaintGradientFn: @convention(block) (Int, Bool, Int, JSValue, JSValue) -> Void = {
+            [weak self] id, isStroke, kind, paramsVal, stopsVal in
+            guard let cv = self?.canvas(for: id), let params = CouchJSNumberList.read(paramsVal),
+                  let stops = CouchJSNumberList.read(stopsVal), params.allSatisfy({ $0.isFinite }) else { return }
             let gradient = Self.makeGradient(stops: stops)
             let paint: CanvasPaint
             if kind == 1 {
@@ -675,8 +687,9 @@ extension CouchCanvasEngine {
 
         // tx: [a, b, c, d, e, f] — the pattern's local transform (set by CanvasPattern.setTransform). Missing /
         // short / non-finite values collapse to identity, matching the JS-side `setTransform` fallback.
-        let setPaintPatternFn: @convention(block) (Int, Bool, Int, [Double]) -> Void = { [weak self] id, isStroke, pid, tx in
+        let setPaintPatternFn: @convention(block) (Int, Bool, Int, JSValue) -> Void = { [weak self] id, isStroke, pid, txVal in
             guard let self = self, let cv = self.canvas(for: id), let pattern = self.patterns[pid] else { return }
+            let tx = CouchJSNumberList.read(txVal) ?? []
             if tx.count == 6, tx.allSatisfy({ $0.isFinite }) {
                 pattern.transform = CGAffineTransform(
                     a: CGFloat(tx[0]), b: CGFloat(tx[1]),
@@ -698,7 +711,7 @@ extension CouchCanvasEngine {
             guard let id = args.int(0), let family = args.string(1), let size = args.double(2), let weight = args.int(3), let italic = args.bool(4) else { return }
             guard let cv = self?.canvas(for: id) else { return }
             cv.state.fontFamily = family
-            cv.state.fontSize = size > 0 ? size : 16.0
+            cv.state.fontSize = size.isFinite && size > 0 ? size : 16.0
             cv.state.fontWeight = max(100, min(900, weight))
             cv.state.fontItalic = italic
         }
@@ -864,7 +877,8 @@ extension CouchCanvasEngine {
     private func installImageBindings(into jsCtx: JSContext) {
         CouchFastFunction.define(jsCtx, "__CK_C_DRAW_IMG") { [weak self] args in
             guard let dstId = args.int(0), let srcId = args.int(1), let sx = args.double(2), let sy = args.double(3), let sw = args.double(4), let sh = args.double(5), let dx = args.double(6), let dy = args.double(7), let dw = args.double(8), let dh = args.double(9) else { return }
-            guard let self = self,
+            guard [sx, sy, sw, sh, dx, dy, dw, dh].allSatisfy({ $0.isFinite }),
+                  let self = self,
                   let dst = self.canvas(for: dstId),
                   let src = self.canvas(for: srcId) else { return }
             self.measureRaster {
@@ -928,7 +942,7 @@ extension CouchCanvasEngine {
                 let lg = (lightRGB >> 8) & 0xFF
                 let lb = lightRGB & 0xFF
                 guard let cv = self.canvas(for: id), let c = cv.ctx,
-                      !text.isEmpty, size > 0,
+                      !text.isEmpty, x.isFinite, y.isFinite, size.isFinite, size > 0,
                       let data = text.data(using: .utf8),
                       let qrFilter = CIFilter(name: "CIQRCodeGenerator") else { return false }
                 qrFilter.setValue(data, forKey: "inputMessage")
@@ -979,19 +993,22 @@ extension CouchCanvasEngine {
 
     private func installPixelBindings(into jsCtx: JSContext) {
         // Zero-copy raw typed-array pointer transfer for putImageData (supports 3-arg and 7-arg dirty-rect!)
-        // Query byteOffset/byteLength BEFORE obtaining rawSrc (JSC temporary pointer lifetime contract).
+        // Any typed array is read as bytes, without assuming 4-byte alignment. Rect arguments are clamped to the
+        // Int32 range the shim sends, so the clipping arithmetic below cannot overflow.
         let putImgFn: @convention(block) (Int, JSValue, Int, Int, Int, Int, Int, Int, Int, Int) -> Void = {
-            [weak self, weak jsCtx] id, arrVal, sw, sh, dx, dy, dirtyX, dirtyY, dirtyW, dirtyH in
+            [weak self, weak jsCtx] id, arrVal, sw0, sh0, dx0, dy0, dirtyX, dirtyY, dirtyW, dirtyH in
             guard let self = self,
                   let cv = self.canvas(for: id),
                   let dst32 = cv.pixels32,
                   let ctxRef = jsCtx?.jsGlobalContextRef,
-                  let objRef = JSValueToObject(ctxRef, arrVal.jsValueRef, nil) else { return }
-            let srcOff = JSObjectGetTypedArrayByteOffset(ctxRef, objRef, nil)
-            let srcLen = JSObjectGetTypedArrayByteLength(ctxRef, objRef, nil)
+                  let src = CouchTypedArrayBytes(ctxRef, arrVal.jsValueRef) else { return }
+            let srcLen = src.byteCount
             let cw = cv.width, ch = cv.height
+            let sw = Self.clampRectArg(sw0), sh = Self.clampRectArg(sh0)
+            let dx = Self.clampRectArg(dx0), dy = Self.clampRectArg(dy0)
             guard sw > 0, sh > 0, cw > 0, ch > 0 else { return }
-            var dX = dirtyX, dY = dirtyY, dW = dirtyW, dH = dirtyH
+            var dX = Self.clampRectArg(dirtyX), dY = Self.clampRectArg(dirtyY)
+            var dW = Self.clampRectArg(dirtyW), dH = Self.clampRectArg(dirtyH)
             if dW < 0 { dX += dW; dW = -dW }
             if dH < 0 { dY += dH; dH = -dH }
             let maxPx = srcLen >> 2
@@ -1001,20 +1018,18 @@ extension CouchCanvasEngine {
             let sxStart = max(0, max(dX, -dx))
             let sxEnd = min(sw, min(dX + dW, cw - dx))
             guard syStart < syEnd, sxStart < sxEnd else { return }
-            guard let rawSrc = JSObjectGetTypedArrayBytesPtr(ctxRef, objRef, nil) else { return }
             self.measureRaster {
                 if dx + sxStart == 0 && dy + syStart == 0 && dx + sxEnd == cw && dy + syEnd == ch {
                     cv.needsSyncFromFront = false
                 } else {
                     cv.ensureBackSynced()
                 }
-                let src32 = rawSrc.advanced(by: srcOff).assumingMemoryBound(to: UInt32.self)
                 let count = sxEnd - sxStart
                 for sy in syStart..<syEnd {
-                    let sRow = src32 + sy * sw + sxStart
+                    let sRow = UnsafeRawPointer(src.base) + (sy * sw + sxStart) * 4
                     let dRow = dst32 + (dy + sy) * cw + (dx + sxStart)
                     for i in 0..<count {
-                        let px = sRow[i]
+                        let px = sRow.loadUnaligned(fromByteOffset: i * 4, as: UInt32.self)
                         let a = Int(px >> 24)
                         if a == 255 {
                             dRow[i] = px
@@ -1038,18 +1053,20 @@ extension CouchCanvasEngine {
 
         // Zero-copy raw typed-array pointer transfer for getImageData (unpremultiplies RGBA unless `premultiplied`,
         // which hands back the stored premultiplied texels exactly, as WebGL's UNPACK_PREMULTIPLY_ALPHA wants).
-        // Query byteOffset/byteLength BEFORE obtaining rawDst (JSC temporary pointer lifetime contract).
+        // Any typed array is written as bytes, without assuming 4-byte alignment; rect arguments are clamped as
+        // in putImageData.
         // Returns true when the whole rect lay inside the canvas and the array held it.
         let getImgFn: @convention(block) (Int, JSValue, Int, Int, Int, Int, Bool) -> Bool = {
-            [weak self, weak jsCtx] id, arrVal, sx0, sy0, w, h, premultiplied in
+            [weak self, weak jsCtx] id, arrVal, sxArg, syArg, wArg, hArg, premultiplied in
             guard let self = self,
                   let cv = self.canvas(for: id),
                   let ctxRef = jsCtx?.jsGlobalContextRef,
-                  let objRef = JSValueToObject(ctxRef, arrVal.jsValueRef, nil) else { return false }
+                  let dst = CouchTypedArrayBytes(ctxRef, arrVal.jsValueRef) else { return false }
+            let sx0 = Self.clampRectArg(sxArg), sy0 = Self.clampRectArg(syArg)
+            let w = Self.clampRectArg(wArg), h = Self.clampRectArg(hArg)
             return cv.withReadPixels32 { src32 -> Bool in
                 guard let src32 = src32 else { return false }
-                let dstOff = JSObjectGetTypedArrayByteOffset(ctxRef, objRef, nil)
-                let dstLen = JSObjectGetTypedArrayByteLength(ctxRef, objRef, nil)
+                let dstLen = dst.byteCount
                 let cw = cv.width, ch = cv.height
                 guard w > 0, h > 0, cw > 0, ch > 0 else { return false }
                 let maxPx = dstLen >> 2
@@ -1059,29 +1076,28 @@ extension CouchCanvasEngine {
                 let xStart = max(0, -sx0)
                 let xEnd = min(w, cw - sx0)
                 guard yStart < yEnd, xStart < xEnd else { return false }
-                guard let rawDst = JSObjectGetTypedArrayBytesPtr(ctxRef, objRef, nil) else { return false }
-                let dst32 = rawDst.advanced(by: dstOff).assumingMemoryBound(to: UInt32.self)
                 let count = xEnd - xStart
                 for y in yStart..<yEnd {
                     let sRow = src32 + (sy0 + y) * cw + (sx0 + xStart)
-                    let dRow = dst32 + y * w + xStart
+                    let dRow = dst.base + (y * w + xStart) * 4
                     if premultiplied {
-                        dRow.update(from: sRow, count: count)
+                        dRow.copyMemory(from: sRow, byteCount: count * 4)
                         continue
                     }
                     for i in 0..<count {
                         let px = sRow[i]
                         let a = Int(px >> 24)
                         if a == 255 {
-                            dRow[i] = px
+                            dRow.storeBytes(of: px, toByteOffset: i * 4, as: UInt32.self)
                         } else if a == 0 {
-                            dRow[i] = 0
+                            dRow.storeBytes(of: 0, toByteOffset: i * 4, as: UInt32.self)
                         } else {
                             // Round to nearest, as the WebGL upload path (CouchGLPixels.c) does.
                             let r = min(255, (Int(px & 0xFF) * 255 + a / 2) / a)
                             let g = min(255, (Int((px >> 8) & 0xFF) * 255 + a / 2) / a)
                             let b = min(255, (Int((px >> 16) & 0xFF) * 255 + a / 2) / a)
-                            dRow[i] = UInt32(r) | (UInt32(g) << 8) | (UInt32(b) << 16) | (UInt32(a) << 24)
+                            dRow.storeBytes(of: UInt32(r) | (UInt32(g) << 8) | (UInt32(b) << 16) | (UInt32(a) << 24),
+                                            toByteOffset: i * 4, as: UInt32.self)
                         }
                     }
                 }
@@ -1094,5 +1110,77 @@ extension CouchCanvasEngine {
             self?.setDevOverlayCanvas(id)
         }
         jsCtx.setObject(setDevOverlayFn, forKeyedSubscript: "__CK_C_SET_DEV_OVERLAY" as NSString)
+    }
+
+    /// Clamps a JS-supplied pixel coordinate or size to the Int32 range, which every valid caller stays within.
+    @inline(__always)
+    static func clampRectArg(_ v: Int) -> Int {
+        return max(Int(Int32.min), min(Int(Int32.max), v))
+    }
+}
+
+/// The bytes behind a JS typed array, for bridge calls that read or write it directly. Only a real typed array
+/// is accepted (not a DataView, ArrayBuffer, plain array or other object); `base` already includes the view's
+/// byte offset and `byteCount` is the view's length, so nothing past the view is reachable.
+struct CouchTypedArrayBytes {
+    let base: UnsafeMutableRawPointer
+    let byteCount: Int
+    let type: JSTypedArrayType
+
+    init?(_ ctx: JSContextRef, _ value: JSValueRef) {
+        let type = JSValueGetTypedArrayType(ctx, value, nil)
+        guard type != kJSTypedArrayTypeNone, type != kJSTypedArrayTypeArrayBuffer,
+              let obj = JSValueToObject(ctx, value, nil) else { return nil }
+        // Offset and length first: the bytes pointer is only valid until the next JSC call.
+        let offset = JSObjectGetTypedArrayByteOffset(ctx, obj, nil)
+        let length = JSObjectGetTypedArrayByteLength(ctx, obj, nil)
+        guard length > 0, let raw = JSObjectGetTypedArrayBytesPtr(ctx, obj, nil) else { return nil }
+        self.base = raw + offset
+        self.byteCount = length
+        self.type = type
+    }
+}
+
+/// Reads a JS array or typed array of numbers for a bridge call. `undefined` and `null` read as empty. Anything
+/// else that is not an array, an element that is not a number or boolean, or more than `maxCount` elements
+/// rejects the whole value (nil), so the call is ignored.
+enum CouchJSNumberList {
+    static let maxCount = 65_536
+
+    static func read(_ value: JSValue) -> [Double]? {
+        guard let ctx = value.context?.jsGlobalContextRef else { return nil }
+        let ref = value.jsValueRef
+        if JSValueIsUndefined(ctx, ref) || JSValueIsNull(ctx, ref) { return [] }
+        let typed = JSValueGetTypedArrayType(ctx, ref, nil)
+        let isTyped = typed != kJSTypedArrayTypeNone && typed != kJSTypedArrayTypeArrayBuffer
+        guard isTyped || JSValueIsArray(ctx, ref), let obj = JSValueToObject(ctx, ref, nil) else { return nil }
+        let length: Double
+        if isTyped {
+            length = Double(JSObjectGetTypedArrayLength(ctx, obj, nil))
+        } else {
+            var exc: JSValueRef?
+            let name = JSStringCreateWithUTF8CString("length")
+            let lengthVal = JSObjectGetProperty(ctx, obj, name, &exc)
+            JSStringRelease(name)
+            guard exc == nil else { return nil }
+            length = JSValueToNumber(ctx, lengthVal, &exc)
+            guard exc == nil else { return nil }
+        }
+        guard length >= 0, length <= Double(maxCount), length.rounded(.towardZero) == length else { return nil }
+        let count = Int(length)
+        var out: [Double] = []
+        out.reserveCapacity(count)
+        for i in 0..<count {
+            var exc: JSValueRef?
+            guard let element = JSObjectGetPropertyAtIndex(ctx, obj, UInt32(i), &exc), exc == nil else { return nil }
+            if JSValueIsNumber(ctx, element) {
+                out.append(JSValueToNumber(ctx, element, nil))
+            } else if JSValueIsBoolean(ctx, element) {
+                out.append(JSValueToBoolean(ctx, element) ? 1 : 0)
+            } else {
+                return nil
+            }
+        }
+        return out
     }
 }

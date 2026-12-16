@@ -498,9 +498,25 @@ final class CouchBitmapCanvas {
 
     var makeSurfaceBuffer: (Int, Int) -> PixelBufferBox? = PixelBufferBox.init(surfaceWidth:height:)
 
+    // Largest canvas side, and largest single pixel buffer (8192 x 8192 RGBA), a canvas may allocate.
+    static let maxDimension = 16_384
+    static let maxBufferBytes = 256 << 20
+
+    /// Byte size of a `width` x `height` RGBA buffer, or nil when either side is out of range or the size would
+    /// overflow or exceed `maxBufferBytes`.
+    static func bufferByteCount(width: Int, height: Int) -> Int? {
+        guard width > 0, height > 0, width <= maxDimension, height <= maxDimension else { return nil }
+        let (rowBytes, rowOverflow) = width.multipliedReportingOverflow(by: 4)
+        guard !rowOverflow else { return nil }
+        let (total, overflow) = rowBytes.multipliedReportingOverflow(by: height)
+        guard !overflow, total <= maxBufferBytes else { return nil }
+        return total
+    }
+
     private func makeSlot(width: Int, height: Int) -> BufferSlot? {
+        guard let byteCount = Self.bufferByteCount(width: width, height: height) else { return nil }
         let box = (prefersIOSurface ? makeSurfaceBuffer(width, height) : nil)
-            ?? PixelBufferBox(byteCount: width * height * 4)
+            ?? PixelBufferBox(byteCount: byteCount)
         guard let c = CGContext(
             data: box.bytes,
             width: width,
@@ -530,6 +546,11 @@ final class CouchBitmapCanvas {
         width = max(0, w)
         height = max(0, h)
         guard width > 0 && height > 0 else { return }
+        guard Self.bufferByteCount(width: width, height: height) != nil else {
+            width = 0
+            height = 0
+            return
+        }
         let slotCount = doubleBuffered ? 2 : 1
         var created: [BufferSlot] = []
         created.reserveCapacity(slotCount)
@@ -661,12 +682,54 @@ final class CouchBitmapCanvas {
         c.setShouldAntialias(state.smooth)
     }
 
+    // CoreGraphics builds every dash of a stroke, including those far outside the canvas, so a short dash along
+    // a very long path would build an unbounded path. Past this many dashes the stroke is drawn undashed.
+    static let maxDashCount: CGFloat = 1_000_000
+
+    /// Runs `stroke` with the line dash switched off when the stroked length would need more than `maxDashCount`
+    /// dashes. The length is `pathLength`, or else the current path's (its control polygon for curves).
+    func withBoundedDash(_ c: CGContext, pathLength: CGFloat? = nil, _ stroke: () -> Void) {
+        let period = state.lineDash.reduce(CGFloat(0), +)
+        guard period > 0 else { return stroke() }
+        let length = pathLength ?? Self.controlPolygonLength(c.path)
+        let dashes = length / period * CGFloat(state.lineDash.count)
+        if dashes <= Self.maxDashCount { return stroke() }
+        c.setLineDash(phase: 0, lengths: [])
+        stroke()
+        applyLineDash(c)
+    }
+
+    private static func controlPolygonLength(_ path: CGPath?) -> CGFloat {
+        guard let path else { return 0 }
+        var length: CGFloat = 0
+        var start = CGPoint.zero, last = CGPoint.zero
+        func walk(_ p: CGPoint) {
+            length += hypot(p.x - last.x, p.y - last.y)
+            last = p
+        }
+        path.applyWithBlock { element in
+            let e = element.pointee
+            switch e.type {
+            case .moveToPoint: start = e.points[0]; last = start
+            case .addLineToPoint: walk(e.points[0])
+            case .addQuadCurveToPoint: walk(e.points[0]); walk(e.points[1])
+            case .addCurveToPoint: walk(e.points[0]); walk(e.points[1]); walk(e.points[2])
+            case .closeSubpath: walk(start)
+            @unknown default: break
+            }
+        }
+        return length
+    }
+
     func applyLineDash(_ c: CGContext) {
         let total = state.lineDash.reduce(CGFloat(0), +)
         if state.lineDash.isEmpty || total <= 0 {
             c.setLineDash(phase: 0, lengths: [])
         } else {
-            c.setLineDash(phase: CGFloat(state.lineDashOffset), lengths: state.lineDash)
+            // CoreGraphics steps through the pattern to reach the phase, so reduce it to within one period first
+            // (fmod is exact; offsets already inside the period are unchanged).
+            let offset = CGFloat(state.lineDashOffset)
+            c.setLineDash(phase: abs(offset) < total ? offset : fmod(offset, total), lengths: state.lineDash)
         }
     }
 
@@ -823,13 +886,13 @@ final class CouchBitmapCanvas {
     private func paintStrokeConsumingPath(_ c: CGContext) {
         if let paint = state.strokePaint {
             withComposite(c, layerForShadow: true) { c in
-                c.replacePathWithStrokedPath()
+                withBoundedDash(c) { c.replacePathWithStrokedPath() }
                 if c.isPathEmpty { return }
                 c.clip()
                 drawPaint(paint, in: c)
             }
         } else {
-            withComposite(c, layerForShadow: false) { c in c.strokePath() }
+            withComposite(c, layerForShadow: false) { c in withBoundedDash(c) { c.strokePath() } }
         }
     }
 
@@ -890,7 +953,7 @@ final class CouchBitmapCanvas {
         let saved = c.path
         let touched = deviceBounds(c.boundingBoxOfPath, outset: strokeOutset)
         if state.strokePaint == nil && !state.composite.isUnbounded {
-            c.strokePath()
+            withBoundedDash(c) { c.strokePath() }
         } else {
             scopedPaint(c) { paintStrokeConsumingPath(c) }
         }
@@ -929,7 +992,7 @@ final class CouchBitmapCanvas {
         ensureBackSynced()
         let saved = c.isPathEmpty ? nil : c.path
         if w != 0 && h != 0 && state.strokePaint == nil && !state.composite.isUnbounded {
-            c.stroke(CGRect(x: x, y: y, width: w, height: h))
+            withBoundedDash(c, pathLength: 2 * CGFloat(abs(w) + abs(h))) { c.stroke(CGRect(x: x, y: y, width: w, height: h)) }
             restorePath(c, saved)
             markDirty(device: deviceBounds(CGRect(x: x, y: y, width: w, height: h), outset: strokeOutset))
             return

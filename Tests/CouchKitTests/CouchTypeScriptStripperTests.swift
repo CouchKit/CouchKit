@@ -341,6 +341,9 @@ final class CouchTypeScriptStripperTests: XCTestCase {
             "const x = 2; const a = x! as 2 < 5, b = 4 > -3; a",
             "const x = 2; const a = x! as (number) < 5, b = 4 > -3; a",
             "const x: any = () => 7; [x! as number < 5, 4 > (3)]",
+            "type N<T> = number; const x = 2; [x as N<1>>= -3][0]",
+            "type N<T> = number; const x = 2; x! as N<1>> -3",
+            "type N<T> = number; const x = 2; x as N<1>> -3",
         ]
         for src in sources {
             XCTAssertThrowsError(try CouchTypeScriptStripper.strip(src), src)
@@ -350,6 +353,8 @@ final class CouchTypeScriptStripperTests: XCTestCase {
 
     func testTypeQueriesAndObjectLiteralAssertionsStayAccepted() throws {
         XCTAssertEqual(try evalStripped("const v = {}!; typeof v").toString(), "object")
+        XCTAssertEqual(try evalStripped("const v = {} as { [+1]: number, [-1]: string }; typeof v").toString(), "object")
+        XCTAssertEqual(try evalStripped("const v = [] as Array<Array<number>>; const w = [] as Array<Array<Array<number>>>; v.length + w.length").toInt32(), 0)
         XCTAssertEqual(try evalStripped("function number<T>(x: T) { return x }\nconst f = number as typeof number<string>; f('a')").toString(), "a")
         XCTAssertEqual(try evalStripped("const v = {} as { f: <A extends Array<number>=[]>(a: A) => A }; typeof v").toString(), "object")
         XCTAssertEqual(try evalStripped("const x = 1; const g = x as unknown as <A extends Array<number>=[]>(a: A) => A, b = 2; b").toInt32(), 2)

@@ -1,0 +1,177 @@
+#!/bin/bash
+# report-issue: collect one diagnostic bundle from an Apple TV for a GitHub issue.
+#
+#   scripts/device-test/report-issue --device <tv> [--app <path.app> | --bundle-id <id>] [--seconds N]
+#                                    [--no-launch] [--no-screenshot] [--include-raw-crash] [--out DIR]
+#   scripts/device-test/report-issue --self-test
+#
+# <tv> is anything devicectl accepts (name or UDID), or with DEVICE_LOCK set a name the lock knows.
+# App: the DeviceTest host by default (built Release and installed, signed with Tools/DeviceTest/tvos/Config/
+# Local.xcconfig). --app installs a CouchKit game you built; --bundle-id uses one already on the TV.
+#
+# In order: a screenshot of what the TV shows now; then the app runs with its console attached for --seconds
+# (default 30; reproduce the issue then). The DeviceTest host instead runs a frame-time pass, a memory pass and a
+# WebGL caps dump. Last, the newest crash logs for the app. --no-launch skips the console run for a game.
+#
+# Privacy by not collecting: the TV's name is never written (only model, chip and a salted hash of the UDID), crash
+# logs become an allowlisted summary (--include-raw-crash adds the scrubbed raw .ips), the bundle id keeps only its
+# last segment, and the screenshot is re-encoded to pixels only. Console lines are scrubbed (credentials, UDIDs, home
+# paths, ECID, serial numbers, team ID, signing identity, user and host names). Output goes to DIR (default
+# ~/.local/state/couchkit/device-test/issue-<time>/): bundle.json, summary.md (paste it into the issue form) and
+# couchkit-issue-<time>.zip (attach it after reviewing it). --self-test runs the scrubber and schema tests.
+set -euo pipefail
+HERE=$(cd "$(dirname "$0")" && pwd)
+source "$HERE/lib.sh"
+
+# Internal: the on-device part, run under the TV's lock (dt_with_tv). Parameters come from RI_* variables.
+if [[ "${1:-}" == --session ]]; then
+  STAGE=$2 TV=${DEVICE_LOCK_DEVICE:-$3}
+  note() { printf '%s\t%s\n' "$1" "$2" >>"$STAGE/notes.txt"; }
+  dt_devicectl device info details --device "$TV" --json-output "$STAGE/details.json" >"$STAGE/details.log" 2>&1 \
+    || dt_die "devicectl could not reach the Apple TV \"$TV\": check it is awake, paired and listed by \`xcrun devicectl list devices\` (nothing was collected)"
+  dt_device_info "$TV" "$STAGE/device.json"
+  if [[ $RI_SHOT == 1 ]]; then
+    echo "  screenshot"
+    dt_devicectl device capture screenshot --device "$TV" --destination "$STAGE/screenshot.png" >"$STAGE/screenshot.log" 2>&1 \
+      || note screenshot "devicectl capture screenshot failed (tvOS or Xcode too old for screen capture?)"
+  else
+    note screenshot "skipped (--no-screenshot)"
+  fi
+  if [[ $RI_KIND == devicetest ]]; then
+    [[ -n "$RI_APP" ]] || dt_devicectl device info apps --device "$TV" --bundle-id "$RI_BUNDLE_ID" --json-output "$STAGE/apps.json" >/dev/null 2>&1 || true
+    first=$([[ -n "$RI_APP" ]] && echo "install=$RI_APP" || echo "use=$RI_BUNDLE_ID")
+    echo "  DeviceTest: ${RI_SECONDS}s frame timing, ${RI_MEM_SECONDS}s memory, WebGL caps"
+    "$HERE/tv-session" "$TV" "$STAGE/tv" "$first" "perf=$RI_SCENE:$RI_SECONDS:issue" "soak=$RI_SCENE:$RI_MEM_SECONDS:issue" caps=issue || true
+    tvdir=$(ls -d "$STAGE"/tv/*/ 2>/dev/null | head -1 || true)
+    if [[ -n "$tvdir" ]]; then
+      cp "$tvdir/perf-issue-$RI_SCENE.json" "$STAGE/perf.json" 2>/dev/null || true
+      cp "$tvdir/soak-issue.json" "$STAGE/soak.json" 2>/dev/null || true
+      cp "$tvdir/caps-issue.json" "$STAGE/caps.json" 2>/dev/null || true
+      cat "$tvdir"/install.log "$tvdir/perf-issue-$RI_SCENE.log" "$tvdir/soak-issue.log" "$tvdir/caps-issue.log" >"$STAGE/console.log" 2>/dev/null || true
+    fi
+  else
+    if [[ -n "$RI_APP" ]]; then
+      echo "  install"
+      dt_devicectl device install app --device "$TV" "$RI_APP" >"$STAGE/install.log" 2>&1 \
+        || dt_die "install failed on \"$TV\" (nothing was written)"
+    fi
+    dt_devicectl device info apps --device "$TV" --bundle-id "$RI_BUNDLE_ID" --json-output "$STAGE/apps.json" >/dev/null 2>&1 || true
+    # Crash logs are named after the executable, which the installed app's record names.
+    exe=$(/usr/bin/python3 "$HERE/issue.py" app-executable "$STAGE/apps.json" "$RI_BUNDLE_ID" 2>/dev/null || true)
+    if [[ -n "$exe" ]]; then RI_EXEC=$exe; printf '%s\n' "$exe" >"$STAGE/executable"; fi
+    if [[ $RI_LAUNCH == 1 ]]; then
+      echo "  console: relaunching $RI_BUNDLE_ID for ${RI_SECONDS}s; reproduce the issue now"
+      dt_launch "$TV" "$RI_BUNDLE_ID" "$RI_SECONDS" "$STAGE/console.log"
+    else
+      note console "skipped (--no-launch): tvOS keeps no console history, so logs come only from a launch with the console attached"
+    fi
+  fi
+  echo "  crash logs"
+  if dt_devicectl device info files --device "$TV" --domain-type systemCrashLogs --json-output "$STAGE/crash-list.json" >"$STAGE/crash-list.log" 2>&1; then
+    mkdir -p "$STAGE/crash"
+    while IFS= read -r f; do
+      [[ -n "$f" ]] || continue
+      dt_devicectl device copy from --device "$TV" --domain-type systemCrashLogs --source "$f" \
+        --destination "$STAGE/crash/$(basename "$f")" >>"$STAGE/crash-copy.log" 2>&1 || note crashes "could not copy a crash log"
+    done < <(/usr/bin/python3 "$HERE/issue.py" pick-crashes "$STAGE/crash-list.json" "$RI_EXEC")
+  else
+    note crashes "devicectl could not list systemCrashLogs on this TV"
+  fi
+  exit 0
+fi
+
+DEVICE="" APP="" BUNDLE_ID="" SECONDS_RUN=30 LAUNCH=1 SHOT=1 RAW_CRASH=0 OUT=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --device) DEVICE=$2; shift 2 ;;
+    --app) APP=$2; shift 2 ;;
+    --bundle-id) BUNDLE_ID=$2; shift 2 ;;
+    --seconds) SECONDS_RUN=$2; shift 2 ;;
+    --no-launch) LAUNCH=0; shift ;;
+    --no-screenshot) SHOT=0; shift ;;
+    --include-raw-crash) RAW_CRASH=1; shift ;;
+    --out) OUT=$2; shift 2 ;;
+    --self-test) exec /usr/bin/python3 -m unittest discover -s "$HERE" -p 'test_*.py' ;;
+    -h|--help) sed -n '2,22p' "$0"; exit 0 ;;
+    *) dt_die "unknown argument: $1" ;;
+  esac
+done
+[[ -n "$DEVICE" ]] || dt_die "--device is required: the Apple TV to collect from, by name or UDID as \`xcrun devicectl list devices\` shows it (see --help). Nothing was collected."
+[[ "$DEVICE" != *,* ]] || dt_die "--device takes one Apple TV"
+[[ -z "$APP" || -z "$BUNDLE_ID" ]] || dt_die "pass --app or --bundle-id, not both"
+[[ "$SECONDS_RUN" =~ ^[0-9]+$ && "$SECONDS_RUN" -ge 5 ]] || dt_die "--seconds must be a whole number, 5 or more"
+xcrun devicectl --version >/dev/null 2>&1 || dt_die "xcrun devicectl not found: install Xcode 15 or newer"
+
+OUT=${OUT:-"$HOME/.local/state/couchkit/device-test/issue-$(date +%Y%m%d-%H%M%S)"}
+STAGE=$(mktemp -d "${TMPDIR:-/tmp}/couchkit-issue.XXXXXX")
+chmod 700 "$STAGE"
+trap 'rm -rf "$STAGE"' EXIT
+
+# The app: DeviceTest (built here, or a DeviceTest.app / bundle id given) or a CouchKit game.
+LOCAL_XCCONFIG="$DT_TOOL/tvos/Config/Local.xcconfig"
+CONFIG=unknown CONFIG_SRC="" EXEC="" APP_VERSION="" APP_BUILD=""
+if [[ -z "$APP" && -z "$BUNDLE_ID" ]]; then
+  echo "== build DeviceTest (Release)"
+  dt_build_js
+  APP=$(dt_build_app "$DT_TOOL" "$DT_TOOL/build/dd" "$STAGE/xcodebuild.log")
+  CONFIG=Release CONFIG_SRC="built Release by report-issue"
+fi
+if [[ -n "$APP" ]]; then
+  APP=${APP%/}
+  [[ -f "$APP/Info.plist" ]] || dt_die "--app $APP is not an .app bundle (no Info.plist)"
+  BUNDLE_ID=$(dt_bundle_id "$APP")
+  EXEC=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP/Info.plist" 2>/dev/null || true)
+  APP_VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Info.plist" 2>/dev/null || true)
+  APP_BUILD=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP/Info.plist" 2>/dev/null || true)
+  if [[ -z "$CONFIG_SRC" ]]; then
+    case "$APP" in
+      */Release-appletvos/*) CONFIG=Release CONFIG_SRC="build products folder Release-appletvos" ;;
+      */Debug-appletvos/*) CONFIG=Debug CONFIG_SRC="build products folder Debug-appletvos" ;;
+    esac
+  fi
+fi
+KIND=game
+# The project sets PRODUCT_BUNDLE_IDENTIFIER to $(BUNDLE_ID_PREFIX).devicetest; match on the executable or the id, any case.
+shopt -s nocasematch
+[[ "$EXEC" == DeviceTest || "$BUNDLE_ID" == *.devicetest ]] && KIND=devicetest
+shopt -u nocasematch
+[[ $KIND == devicetest ]] && EXEC=${EXEC:-DeviceTest}
+EXEC=${EXEC:-${BUNDLE_ID##*.}}
+SCENE=$(dt_manifest 'm["perf"]["smoke"]["scene"]')
+
+VERSION=$(sed -n 's/^## \[\([0-9][^]]*\)\].*/\1/p' "$DT_ROOT/CHANGELOG.md" | head -1)
+DESCRIBE=$(git -C "$DT_ROOT" describe --tags --match '[0-9]*' --match 'v[0-9]*' --always --dirty 2>/dev/null || echo unknown)
+COMMIT=$(git -C "$DT_ROOT" rev-parse HEAD 2>/dev/null || echo "")
+DIRTY=0
+[[ "$DESCRIBE" == *-dirty ]] && DIRTY=1
+
+echo "report-issue: $BUNDLE_ID ($KIND) → $OUT"
+export RI_APP="$APP" RI_BUNDLE_ID="$BUNDLE_ID" RI_KIND="$KIND" RI_SECONDS="$SECONDS_RUN" RI_MEM_SECONDS=20 \
+  RI_LAUNCH="$LAUNCH" RI_SHOT="$SHOT" RI_EXEC="$EXEC" RI_SCENE="$SCENE"
+dt_with_tv "$DEVICE" "$HERE/report-issue" --session "$STAGE" "$DEVICE" || dt_die "the Apple TV session failed; nothing was written"
+
+ARGS=(build "$STAGE" --out "$OUT" --requested "$DEVICE" --kind "$KIND" --bundle-id "$BUNDLE_ID" --executable "$EXEC"
+      --scene "$SCENE" --configuration "$CONFIG" --version "${VERSION:-unknown}" --describe "$DESCRIBE" --commit "$COMMIT"
+      --dirty "$DIRTY" --seconds "$SECONDS_RUN" --launched "$([[ $KIND == devicetest || $LAUNCH == 1 ]] && echo 1 || echo 0)"
+      --local-xcconfig "$LOCAL_XCCONFIG")
+[[ -n "$CONFIG_SRC" ]] && ARGS+=(--configuration-source "$CONFIG_SRC")
+[[ -n "$APP_VERSION" ]] && ARGS+=(--app-version "$APP_VERSION")
+[[ -n "$APP_BUILD" ]] && ARGS+=(--app-build "$APP_BUILD")
+if [[ $RAW_CRASH == 1 ]]; then
+  ARGS+=(--include-raw-crash)
+  echo "WARNING: --include-raw-crash puts the scrubbed raw crash logs in the zip. Raw .ips files carry paths, image" >&2
+  echo "         and build identifiers the summary leaves out; the scrub catches the ones it knows. Read them first." >&2
+fi
+RESULT=$(/usr/bin/python3 "$HERE/issue.py" "${ARGS[@]}") || dt_die "the bundle was not written (see above)"
+ZIP=$(/usr/bin/python3 -c 'import json,sys; print(json.loads(sys.argv[1])["zip"])' "$RESULT")
+
+cat <<EOF
+
+Issue bundle: $OUT
+  summary.md   paste into the "Diagnostics" field of the Apple TV issue form
+  $(basename "$ZIP")   attach to the issue
+
+Review the bundle before you attach it. The scrubber removed identifiers it recognises, but it can't know
+everything: read summary.md and console.log, and look at screenshot.png, which shows whatever was on the TV.
+Open an issue: https://github.com/CouchKit/CouchKit/issues/new?template=apple-tv-issue.yml
+EOF

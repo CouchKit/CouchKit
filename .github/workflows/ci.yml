@@ -39,6 +39,9 @@ jobs:
           node --check Sources/CouchKit/Resources/couchkit-phone.js
           node --check Examples/Tsumiki/game.js
 
+      - name: Device test kit and issue-form checks
+        run: python3 -m unittest discover -s scripts/device-test -p 'test_*.py'
+
       - name: Run core Swift tests
         run: swift test --quiet
 

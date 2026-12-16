@@ -3,6 +3,7 @@
 # the TV's lock (when DEVICE_LOCK is set). Results land in <out-dir>/<tv>/, where <tv> is the TV the lock took.
 # Jobs:
 #   install=<app>                install DeviceTest.app (later jobs use it)
+#   use=<bundle-id>              use the DeviceTest already installed under <bundle-id>
 #   golden=<scene>               render, read back, fetch <scene>.png + <scene>.json
 #   screen=<scene>               HUD composited; screenshot after "DT ready"
 #   perf=<scene>:<seconds>:<tag> frame timing → perf-<tag>-<scene>.json
@@ -10,12 +11,15 @@
 #   padload=<scene>:<seconds>:<tag>:<seats>:<nodelay 0|1>
 #                                perf while pad-load.mjs streams <seats> synthetic phones from this Mac → padload-<tag>.json
 #                                (the app's report, with the generator's under "generator")
+#   caps=<tag>                   WebGL limits, extensions and a memory snapshot → caps-<tag>.json
 # Every launch gets a fresh run token (-dt_run) that the app echoes in its report. A report without this launch's
 # token (the app never started, crashed, or the fetch picked up an earlier run's file) is replaced by an error
 # report, so a stale result can never pass a gate.
 set -uo pipefail
 source "$(dirname "$0")/lib.sh"
-TV=${DEVICE_LOCK_DEVICE:-$1}; OUT="$2/$TV"; shift 2
+TV=${DEVICE_LOCK_DEVICE:-$1}
+TV_DIR=$(printf '%s' "$TV" | tr -cs 'A-Za-z0-9._-' '-' | sed 's/^-//;s/-$//')
+OUT="$2/${TV_DIR:-tv}"; shift 2
 mkdir -p "$OUT"
 [[ -f "$OUT/device.json" ]] || dt_device_info "$TV" "$OUT/device.json"
 APPID=""
@@ -53,6 +57,8 @@ for job in "$@"; do
     install)
       APPID=$(dt_bundle_id "$arg")
       dt_devicectl device install app --device "$TV" "$arg" >"$OUT/install.log" 2>&1 || { echo "  $TV: install failed (see $OUT/install.log)"; exit 1; } ;;
+    use)
+      APPID=$arg ;;
     golden)
       token=$(new_token)
       rm -f "$OUT/$arg.png" "$OUT/$arg.json"
@@ -78,6 +84,14 @@ for job in "$@"; do
       wait "$launch"
       checked_report "$arg.screen.json" "$OUT/$arg.json" "$token" "$OUT/$arg.log" || rm -f "$OUT/$arg.png"
       echo "  $TV screen $arg: $([[ -f "$OUT/$arg.png" ]] && echo captured || echo 'no frame')" ;;
+    caps)
+      token=$(new_token)
+      rm -f "$OUT/caps-$arg.json"
+      dt_launch "$TV" "$APPID" 60 "$OUT/caps-$arg.log" -dt_scene caps -dt_mode caps -dt_run "$token"
+      checked_report "caps.caps.json" "$OUT/caps-$arg.json" "$token" "$OUT/caps-$arg.log"
+      echo "  $TV caps $arg: $(/usr/bin/python3 -c '
+import json, sys; d = json.load(open(sys.argv[1])); c = d.get("caps") or {}
+print("%d params, %d extensions" % (len(c.get("params", {})), len(c.get("extensions", []))) if c else d.get("error", "?"))' "$OUT/caps-$arg.json")" ;;
     perf|soak)
       IFS=: read -r scene secs tag <<<"$arg"
       file=$([[ $kind == perf ]] && echo "perf-$tag-$scene" || echo "soak-$tag")

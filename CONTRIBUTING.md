@@ -47,6 +47,8 @@ scripts/device-test/run-all --device "<your TV>" --tier merge    # before final 
 
 Paste the `report.md` it prints into the PR's **Device tests** section; a GitHub check verifies the section is there. Maintainers run the models you don't have before merging. Setup, tiers and gates are in [Testing on Apple TV](docs/guide/testing-on-apple-tv.md).
 
+To report a problem you see on an Apple TV, run `scripts/device-test/report-issue --device "<your TV>"` and use the **Apple TV Issue** form ([Reporting an issue from your Apple TV](docs/guide/testing-on-apple-tv.md#reporting-an-issue-from-your-apple-tv)).
+
 ## Project Invariants
 
 1. **Zero third-party dependencies in core `CouchKit`.** Core runtime targets (`CouchKit`, `couchkit-preview`, `couchkit-harness`) use Apple system frameworks only. Opt-in 3D dependencies belong strictly under `Packages/CouchKit3D/`.

@@ -8,6 +8,9 @@
   report.py merge <bundle.json>... [--out report.md]
       Combines bundles from several TVs or machines into one PR section.
 
+A bundle's `kind` says what made it: "test-run" (run-all; bundles written before `kind` existed are test runs) or
+"issue-report" (report-issue, see issue.py). Both share SCHEMA, `device` and `head`; only test runs have gates.
+
 Stdlib only (macOS /usr/bin/python3).
 """
 import argparse
@@ -17,9 +20,14 @@ import statistics
 import sys
 
 SCHEMA = "couchkit-device-test/1"
+KIND_TEST_RUN, KIND_ISSUE = "test-run", "issue-report"
 # Apple TV product types → chip, newest last. Unknown models report their product type.
 CHIPS = {"AppleTV5,3": "A8 (Apple TV HD)", "AppleTV6,2": "A10X (Apple TV 4K)", "AppleTV11,1": "A12 (Apple TV 4K 2nd gen)",
          "AppleTV14,1": "A15 (Apple TV 4K 3rd gen)"}
+
+
+def bundle_kind(bundle):
+    return bundle.get("kind", KIND_TEST_RUN)
 
 
 def load(path, default=None):
@@ -202,7 +210,7 @@ def build_tv(run, tv, args, manifest, golden_summary):
                           (f"slope {slope} MB/min (max {soak_cfg['maxSlopeMBPerMin']}), {soak.get('startMB')} → {soak.get('warmMB')} (warm) → "
                            f"{soak.get('endMB')} MB over {soak.get('seconds')} s" if soak else "") + (f" · {errs[0]}" if errs else "")))
 
-    bundle = {"schema": SCHEMA, "tier": args.tier, "head": args.head, "base": args.base, "device": {**device, "chip": CHIPS.get(model, model), "tv": tv},
+    bundle = {"schema": SCHEMA, "kind": KIND_TEST_RUN, "tier": args.tier, "head": args.head, "base": args.base, "device": {**device, "chip": CHIPS.get(model, model), "tv": tv},
               "gates": gates, "perf": perf, "soak": {k: soak.get(k) for k in ("memory", "chunks", "slopeMBPerMin", "startMB", "warmMB", "endMB")} if soak else None,
               "ok": all(g["status"] in ("pass", "xfail", "xpass") for g in gates)}
     with open(os.path.join(d, "bundle.json"), "w") as f:
@@ -305,6 +313,8 @@ def cmd_merge(a):
         b = load(p)
         if not b or b.get("schema") != SCHEMA:
             sys.exit(f"{p}: not a {SCHEMA} bundle")
+        if bundle_kind(b) != KIND_TEST_RUN:
+            sys.exit(f"{p}: a {bundle_kind(b)} bundle has no gates to merge (attach it to the issue instead)")
         bundles.append(b)
         host = host or load(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(p))), "host.json"))
     text = section(bundles, host)

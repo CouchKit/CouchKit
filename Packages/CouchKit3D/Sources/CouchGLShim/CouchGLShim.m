@@ -1898,6 +1898,8 @@ static void create_classes(void) {
     created = true;
     JSClassDefinition base = kJSClassDefinitionEmpty;
     base.className = "CouchGLContext";
+    // No prototype object of its own, so both context prototypes still inherit straight from Object.prototype.
+    base.attributes = kJSClassAttributeNoAutomaticPrototype;
     gGLContextClass = JSClassCreate(&base);
 
     JSClassDefinition gl1 = kJSClassDefinitionEmpty;

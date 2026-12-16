@@ -296,6 +296,10 @@ final class CouchGLShaderQueryNativeTests: XCTestCase {
         try makeGL(.webgl2)
         // As in browsers: Three.js (r163+) refuses a context that is `instanceof WebGLRenderingContext` as WebGL 1.
         XCTAssertTrue(js("gl instanceof WebGL2RenderingContext && !(gl instanceof WebGLRenderingContext)").toBool())
+        XCTAssertTrue(js("""
+            Object.getPrototypeOf(WebGL2RenderingContext.prototype) === Object.prototype &&
+            Object.getPrototypeOf(WebGLRenderingContext.prototype) === Object.prototype
+            """).toBool(), "no hidden shared prototype between the two context classes")
         checkShaderQueries()
     }
 

@@ -4,6 +4,27 @@ All notable changes to CouchKit are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) (`0.x` pre-1.0 minor releases may include breaking changes).
 
+## [0.3.0] - 2026-12-16
+
+### Added
+- `CouchLobbyOptions.autoReadyPhones` for `CouchKit.createLobby()`: joining phones can start marked ready without sending `couchLobby: 'ready'`. When omitted, phones auto-ready while `setPadHTML` is active and wait for `'ready'` in `setPadLayout` and default pad modes.
+- `CouchKit3D` (experimental) shader queries and WebGL 2 3D textures for Three.js: `getShaderPrecisionFormat`, `getActiveAttrib` and `getActiveUniform` on WebGL 1 and 2, and `texStorage3D` / `texSubImage3D` on WebGL 2. Invalid arguments follow the WebGL spec error codes. `CouchGLShim` now also builds for the tvOS and iOS Simulator, so its tests run there.
+- `Examples/ThreeFog3D`: a Three.js r187 scene on `CouchKit3D` that raymarches volumetric fog from a `Data3DTexture`, with its own tvOS project and `deploy.sh`.
+- `Examples/CouchLanes`: a bowling physics prototype (fixed-step simulation, top-down debug view, harness probes and tuning suite). It has no final art, scoring UI or phone controls yet.
+- `Templates/DownstreamGame/deploy-tvos.sh`: optional `DEVICE_LOCK` hook that runs the whole deploy while holding a per-device lock, so two scripts never deploy to the same Apple TV at once.
+- Phone Gamepad Designer (docs site): controller recipe presets, including a Dual-Stick FPS preset; presets open on their controller phase; shareable designer URLs.
+
+### Changed
+- Tsumiki: points earned per clear with the line count in sync, a persistent entry-zone warning when the stack reaches the spawn rows, controller-specific first-round hints, a stronger ghost outline, and review fixes for menu keys and hint attribution.
+- Docs site: showcase cards and pages show TV and phone motion previews, the browser play modal runs the TV next to an interactive companion phone, and the homepage audio section notes that bring-your-own tracks are supported.
+
+### Fixed
+- `CouchKit.createLobby()` no longer blocks START for phones seated through a custom `setPadHTML` page.
+- An unnamed phone `lobby` widget now receives `couchPatch.lobby` updates by default (its id defaults to `'lobby'`). The runtime skips `couchPatch.lobby` while a custom `setPadHTML` page is up, and re-sends the current lobby snapshot when a layout with the widget is mounted. Pad Designer runtime ids match the new default.
+- Card Night phone header no longer truncates player names at a 390 px viewport.
+
+`CouchKit3D` remains experimental and is used as a local path package from a clone of this repository (`Packages/CouchKit3D`); it is not part of the tagged `CouchKit` product.
+
 ## [0.2.0] - 2026-12-09
 
 ### Added

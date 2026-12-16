@@ -81,6 +81,12 @@ const _lobbyAutoReadyCheck: CouchLobbyOptions = {
   autoReadyPhones: true,
 };
 
+declare global {
+  interface CouchPhoneWidgetRegistry {
+    swing: { sensitivity?: number };
+  }
+}
+
 function _checkCustomPhoneWidgetMount(root: HTMLElement): void {
   CouchPhone.defineWidget(
     'swing',
@@ -99,6 +105,10 @@ function _checkCustomPhoneWidgetMount(root: HTMLElement): void {
     center: { type: 'swing', id: 'bowl', fallback: 'flick' },
   });
   handle.setPhase({ center: { type: 'swing', id: 'bowl2' } });
+  // @ts-expect-error Built-in button clusters require an array.
+  CouchPhone.mount(root, { center: { type: 'buttons', items: 42 } });
+  // @ts-expect-error Custom registrations must preserve built-in tilt options.
+  handle.setPhase({ center: { type: 'tilt', maxAngle: 'wide' } });
   void reqs;
   void secure;
 }

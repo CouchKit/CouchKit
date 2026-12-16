@@ -95,11 +95,13 @@ interface CouchPhoneGamepadState {
   readonly b: number;
 }
 
-/** Custom widget registered via `CouchPhone.defineWidget` and mounted through `CouchPhone.mount`. */
-interface CouchPhoneCustomWidget extends CouchPadWidgetBase {
-  type: string;
-  [key: string]: unknown;
-}
+/** Augment with custom widget names and their options alongside runtime registration. */
+interface CouchPhoneWidgetRegistry {}
+
+type CouchPhoneCustomWidget = {
+  [K in Exclude<keyof CouchPhoneWidgetRegistry & string, CouchPadWidget['type']>]:
+    CouchPadWidgetBase & { type: K } & CouchPhoneWidgetRegistry[K]
+}[Exclude<keyof CouchPhoneWidgetRegistry & string, CouchPadWidget['type']>];
 
 /** Built-in or custom widget accepted by `CouchPhone.mount` and `ctx.child`. */
 type CouchPhoneWidget = CouchPadWidget | CouchPhoneCustomWidget;

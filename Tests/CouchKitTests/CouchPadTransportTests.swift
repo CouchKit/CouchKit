@@ -328,6 +328,67 @@ final class CouchPadTransportTests: XCTestCase {
         XCTAssertGreaterThan(restoredCenter[1], 150, "Original untouched green game pixels must be restored cleanly")
     }
 
+    private func documentation(_ path: String) throws -> String {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        return try String(contentsOf: root.appendingPathComponent(path), encoding: .utf8)
+    }
+
+    func testDocumentedRelayCallsProvideValidURLs() throws {
+        let call = try NSRegularExpression(pattern: #"CouchKit\.configure\(\s*\{[^)]*\}\s*\)"#)
+        let ctx = try XCTUnwrap(JSContext())
+        for path in ["SECURITY.md", "docs/guide/secure-transports.md"] {
+            let source = try documentation(path)
+            let examples = call.matches(in: source, range: NSRange(source.startIndex..., in: source))
+                .map { (source as NSString).substring(with: $0.range) }
+                .filter { $0.contains("relay") }
+            XCTAssertFalse(examples.isEmpty, path)
+            for example in examples {
+                let json = try XCTUnwrap(ctx.evaluateScript(example.replacingOccurrences(
+                    of: "CouchKit.configure", with: "JSON.stringify"
+                ))?.toString())
+                guard case .relay = try CouchPadTransport.parse(json: json) else {
+                    return XCTFail(example)
+                }
+            }
+        }
+    }
+
+    func testGuideRequiresRegistrationForCustomMotionWidgets() throws {
+        let guide = try documentation("docs/guide/secure-transports.md")
+        XCTAssertTrue(guide.contains("custom widgets `swing` and `motion`"))
+        let registration = try XCTUnwrap(guide.range(of: "CouchPhone.defineWidget('swing'"))
+        let mount = try XCTUnwrap(guide.range(of: "CouchPhone.mount('#app'"))
+        XCTAssertLessThan(registration.lowerBound, mount.lowerBound)
+    }
+
+    func testBackendReadinessRevalidatesRetainedLayoutsOnTick() throws {
+        let shim = try XCTUnwrap(CouchKitResources.loadBundledShim())
+        for install in [
+            "CouchKit.setPadLayout(layout)",
+            "CouchKit.sendToPad(-1, { couchLayout: layout })",
+            "CouchKit.sendToPad(1, { couchLayout: layout })"
+        ] {
+            let ctx = try XCTUnwrap(JSContext())
+            let engine = CouchCanvasEngine(prefersIOSurface: false)
+            engine.install(into: ctx)
+            ctx.exceptionHandler = { _, error in XCTFail(error?.toString() ?? "JS error") }
+            ctx.evaluateScript("""
+            var ready = false;
+            function __CK_GET_CONFIG() { return {transport: 'localTls', secureContext: ready}; }
+            function __CK_PAD_SEND() {}
+            var layout = { center: { type: 'tilt' } };
+            """)
+            ctx.evaluateScript(shim)
+            ctx.evaluateScript(install)
+            XCTAssertTrue(engine.hasDevOverlay, install)
+            ctx.evaluateScript("ready = true; __CK_TICK(16)")
+            XCTAssertFalse(engine.hasDevOverlay, install)
+            ctx.evaluateScript("ready = false; __CK_TICK(32)")
+            XCTAssertTrue(engine.hasDevOverlay, install)
+        }
+    }
+
     func testStandaloneJSValidatorHandlesPrototypeKeysAndRejectsBadPorts() throws {
         // Bare JSContext without __CK_CONFIGURE or __CK_VALIDATE_LAYOUT tests the standalone JS fallback path.
         let ctx = JSContext()!

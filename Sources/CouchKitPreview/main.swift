@@ -558,8 +558,13 @@ final class PreviewHost {
         }
         jsCtx.setObject(setFrameRateFn, forKeyedSubscript: "__CK_SET_FRAME_RATE" as NSString)
         CouchJSBridge.installMaxPads(into: jsCtx, count: padCount)
-        CouchJSBridge.installPadURL(into: jsCtx) { [weak self] in
-            self?.remoteServer.joinURL() ?? ""
+        CouchJSBridge.installPadURL(into: jsCtx) { [weak self, weak staged] in
+            guard let self, let staged else { return "" }
+            switch staged.state {
+            case .staging: return self.remoteServer.joinURL(for: staged.stagedTransport)
+            case .committed: return self.remoteServer.joinURL()
+            case .superseded: return ""
+            }
         }
 
         let hapticFn: @convention(block) (Int, Int) -> Void = { [weak self] ms, slot in

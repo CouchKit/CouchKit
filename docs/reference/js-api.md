@@ -805,6 +805,15 @@ Builds the declarative controller into `root` (an element, CSS selector string, 
 
 Registers a widget type for `mount`. It throws `TypeError` for a non-string `type` or a non-function `factory`. Built-in names can be overridden.
 
+For TypeScript, declare each custom name and its options in the global registry, then register the factory with `defineWidget` at runtime. Built-in names keep their existing option types.
+
+```ts
+// In a global .d.ts file
+interface CouchPhoneWidgetRegistry {
+  swing: { sensitivity?: number };
+}
+```
+
 Pass optional `meta` (`{ requires?: CouchPadCapability[] }`, e.g. `{ requires: ['secureContext'] }`) to declare transport capability requirements. When a required capability is missing on the phone and the widget spec does not set an explicit `fallback`, `mount` renders a loud missing-capability alert card and logs to `console.error` instead of invoking `factory`.
 
 ```ts

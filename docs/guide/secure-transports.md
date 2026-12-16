@@ -8,7 +8,7 @@ Games that use secure-only widgets must opt into a secure transport explicitly w
 
 ## Choosing a transport
 
-Call `CouchKit.configure(...)` once at startup (before or alongside `CouchKit.setPadLayout(...)`):
+Choose one of the following calls to `CouchKit.configure(...)` at startup (before or alongside `CouchKit.setPadLayout(...)`):
 
 ```ts
 // Default: LAN-only plain HTTP/WebSocket (no secure context)
@@ -34,7 +34,7 @@ Read the active validated configuration at any time with `CouchKit.config()`, wh
 
 ### Active host backends vs. headless CI
 
-- In **`couchkit-harness`** (headless CI with no live network server), `CouchKit.configure({ transport: 'relay' | 'localTls' })` declares the game's transport opt-in so CI verifies that every secure-only widget is paired with a secure transport or an explicit fallback.
+- In **`couchkit-harness`** (headless CI with no live network server), choosing either `'relay'` with an explicit `relay.url` or `'localTls'` declares the game's transport opt-in so CI verifies that every secure-only widget is paired with a secure transport or an explicit fallback.
 - On a live **`CouchPadServer`** (tvOS or `couchkit-preview`), `'relay'` and `'localTls'` require an active `CouchPadTransportBackend` attached to `CouchPadServer` (such as the `@couchkit/relay` client). If no secure backend is attached yet, `CouchPadServer.joinURL()` returns `''` instead of advertising a plain `http://` LAN URL, `CouchKit.config().secureContext` stays `false`, and the TV runtime displays a developer error rather than silently downgrading to HTTP.
 
 ### Boundary validation
@@ -47,7 +47,7 @@ Read the active validated configuration at any time with `CouchKit.config()`, wh
 
 ## Widget capability requirements
 
-Phone widgets declare the capabilities they need instead of failing silently when loaded over plain HTTP. Built-in motion and orientation widget types (`tilt`, `swing`, `motion`) require `secureContext`.
+Phone widgets declare the capabilities they need instead of failing silently when loaded over plain HTTP. The built-in `tilt` widget requires `secureContext`. The custom widgets `swing` and `motion` have the same capability metadata. You must register their factories with `CouchPhone.defineWidget` before mounting them, even over HTTPS.
 
 When a layout uses a `secureContext` widget while `secureContext` is unavailable (and no explicit fallback is set), CouchKit fails loudly in three places:
 

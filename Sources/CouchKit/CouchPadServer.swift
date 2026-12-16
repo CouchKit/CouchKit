@@ -614,9 +614,13 @@ public final class CouchPadServer: @unchecked Sendable {
     }
 
     public func joinURL() -> String {
+        joinURL(for: nil)
+    }
+
+    package func joinURL(for stagedTransport: CouchPadTransport?) -> String {
         let now = CFAbsoluteTimeGetCurrent()
         lock.lock()
-        let activeTransport = _transport
+        let activeTransport = stagedTransport ?? _transport
         let backend = _transportBackend
         if activeTransport.providesSecureContext {
             lock.unlock()

@@ -13,10 +13,10 @@ import sys
 
 body = sys.stdin.read().replace("\r\n", "\n").replace("\r", "\n")
 body = re.sub(r"<!--.*?-->", "", body, flags=re.S)
-na = re.search(r"^Device tests: not applicable\b\W*(.*)$", body, re.M | re.I)
+na = re.search(r"^Device tests: not applicable\b[ \t]*(?:[-–—:][ \t]*)?(.*)$", body, re.M | re.I)
 if na:
     reason = na.group(1).strip()
-    if len(reason) >= 10 and "<reason>" not in reason:
+    if len(reason) >= 10 and "reason>" not in reason.lower():
         print("Device tests marked not applicable: " + reason)
         sys.exit(0)
     print('Device test report check failed:\n- "Device tests: not applicable" needs a real reason (10+ characters)')
@@ -42,6 +42,10 @@ else:
             problems.append(f"TV {name.strip()} has no model")
         if result == "FAIL":
             problems.append(f"TV {name.strip()} reports FAIL: fix the failing gate, or list it in scenes.json with its issue")
+    for line in re.findall(r"^- (.*): FAIL\b.*$", sec, re.M):
+        problems.append(f"host check failed: {line.strip()}")
+    for line in re.findall(r"^\*\*Run problem:\*\* (.*)$", sec, re.M):
+        problems.append(f"run problem: {line.strip()}")
     if tvs:
         print("Device tests: " + ", ".join(f"{n.strip()} ({m.strip()}) {r}" for n, m, _, r in tvs))
 if problems:

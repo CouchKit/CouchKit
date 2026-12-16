@@ -80,7 +80,8 @@ dt_timeout() {
   "$@" &
   local pid=$!
   # The watchdog kills its own sleep when cancelled, so no sleep outlives the command holding its output open.
-  ( trap 'kill "$sleeper" 2>/dev/null; exit 0' TERM
+  ( sleeper=""
+    trap '[[ -n "$sleeper" ]] && kill "$sleeper" 2>/dev/null; exit 0' TERM
     sleep "$secs" & sleeper=$!
     wait "$sleeper"
     pkill -TERM -P "$pid" 2>/dev/null; kill -TERM "$pid" 2>/dev/null ) &

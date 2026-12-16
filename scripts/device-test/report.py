@@ -64,7 +64,7 @@ def build_tv(run, tv, args, manifest, golden_summary):
     gates, perf = [], {}
 
     # Golden: verdicts from golden-compare (pass / fail / xfail / xpass), plus any scene that never reported.
-    for g in manifest["golden"]:
+    for g in (manifest["golden"] if args.tier != "soak" else []):
         row = next((r for r in golden_summary if r["scene"] == g["name"] and r["device"] == tv), None)
         if row is None:
             gates.append(gate("golden " + g["name"], False, "not compared (no browser reference or no golden-compare result)"))

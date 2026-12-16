@@ -60,7 +60,7 @@ for job in "$@"; do
       echo "  $TV golden $arg: $([[ -f "$OUT/$arg.png" ]] && echo captured || echo 'no frame')" ;;
     screen)
       token=$(new_token)
-      rm -f "$OUT/$arg.png" "$OUT/$arg.json"
+      rm -f "$OUT/$arg.png" "$OUT/$arg.json" "$OUT/$arg.log"
       dt_launch "$TV" "$APPID" 60 "$OUT/$arg.log" -dt_scene "$arg" -dt_mode screen -dt_run "$token" &
       launch=$!
       for _ in $(seq 1 80); do

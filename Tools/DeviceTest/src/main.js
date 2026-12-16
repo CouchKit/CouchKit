@@ -29,23 +29,41 @@ const withTimeout = (promise, ms, what) => new Promise((resolve, reject) => {
 });
 
 // Collects every pending GL error as "0x502@readback": the code and the phase that raised it. Under traceGL the
-// entry also names the call that raised it: "0x502@frame0 drawBuffers(Array)".
+// entry also names the call that raised it, and repeats in a row are counted: "0x502@soak drawBuffers(Array) ×120".
 function drainErrors(into, phase) {
   for (let n = 0; n < 256; n++) {
-    const { code, call } = nextError();
-    if (code === 0) return;
-    into.push('0x' + code.toString(16) + '@' + phase + (call ? ' ' + call : ''));
+    let e = traced && traced.length ? traced.shift() : null;
+    if (!e) {
+      const code = traced ? rawGetError() : gl.getError();
+      if (code === 0) return;
+      e = { code, call: null, count: 1 };
+    }
+    into.push('0x' + e.code.toString(16) + '@' + phase + (e.call ? ' ' + e.call : '') + (e.count > 1 ? ' ×' + e.count : ''));
   }
   into.push('more errors@' + phase);
 }
 
 // Setup and the first frames of every run check getError after each GL call and queue each error with the call
-// that raised it; golden and screen runs (a few frames) stay traced to the end. Perf and soak runs stop tracing
-// once timing starts (traceGL.stop), so both arms of an A/B pay the same small proxy cost and no getError syncs.
-// The context's getError and drainErrors both take from the one queue, in order.
-let traced = null, tracing = false;
-const nextError = () => (traced && traced.length ? traced.shift() : { code: (traced ? rawGetError : () => gl.getError())(), call: null });
-let rawGetError = null;
+// that raised it; golden and screen runs (a few frames) stay traced to the end. Perf and soak runs stop full
+// tracing once timing starts, so both arms of an A/B pay the same small cost; from then on only the calls named in
+// scenes.json knownGLErrors are checked, so a known error is still attributed (and doesn't fail the run) while any
+// other error is reported without a call. The context's getError and drainErrors both take from the one queue.
+let traced = null, tracing = false, rawGetError = null;
+const knownCalls = new Set((manifest.knownGLErrors || []).map((k) => k.call));
+function enqueue(code, call) {
+  const last = traced[traced.length - 1];
+  if (last && last.code === code && last.call === call) last.count++;
+  else traced.push({ code, call, count: 1 });
+}
+function collect(call) {
+  for (let code = rawGetError(), n = 0; code !== 0 && n < 8; code = rawGetError(), n++) enqueue(code, call);
+}
+function nextError() {
+  const head = traced && traced[0];
+  if (!head) return traced ? rawGetError() : gl.getError();
+  if (--head.count === 0) traced.shift();
+  return head.code;
+}
 const describe = (v) => (v === null || typeof v !== 'object' ? String(v)
   : ArrayBuffer.isView(v) ? `${v.constructor.name}(${v.length})` : (v.constructor && v.constructor.name) || 'object');
 function traceGL() {
@@ -53,7 +71,7 @@ function traceGL() {
   rawGetError = () => t.getError();
   traced = [];
   tracing = true;
-  for (let code = rawGetError(), n = 0; code !== 0 && n < 8; code = rawGetError(), n++) traced.push({ code, call: '(before trace)' });
+  collect('(before trace)');
   const wrapped = new Map();
   // The proxy's own target is an empty stand-in, so the context's read-only properties don't bind the proxy's
   // invariants; every read and write goes to the real context.
@@ -61,14 +79,14 @@ function traceGL() {
     get(_, key) {
       const value = Reflect.get(t, key, t);
       if (typeof value !== 'function' || key === 'constructor') return value;
-      if (key === 'getError') return () => nextError().code;
+      if (key === 'getError') return nextError;
       if (!wrapped.has(key)) {
+        const known = knownCalls.has(key);
         wrapped.set(key, (...args) => {
+          if (!tracing && !known) return value.apply(t, args);
+          if (!tracing) collect(null);  // errors from untraced calls before this one stay unattributed
           const result = value.apply(t, args);
-          if (!tracing) return result;
-          for (let code = rawGetError(), n = 0; code !== 0 && n < 8; code = rawGetError(), n++) {
-            traced.push({ code, call: `${String(key)}(${args.map(describe).join(',').slice(0, 120)})` });
-          }
+          collect(`${String(key)}(${args.map(describe).join(',').slice(0, 120)})`);
           return result;
         });
       }

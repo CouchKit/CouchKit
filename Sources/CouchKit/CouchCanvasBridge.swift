@@ -9,6 +9,9 @@ import JavaScriptCore
 // The helpers are grouped so that each one owns a single Canvas2D surface area (lifecycle, GState, paths, etc.).
 extension CouchCanvasEngine {
     public func install(into jsCtx: JSContext) {
+        if !drawLists.isEmpty {
+            invalidateDrawLists()
+        }
         installLifecycleBindings(into: jsCtx)
         installStateBindings(into: jsCtx)
         installPathBindings(into: jsCtx)
@@ -16,6 +19,7 @@ extension CouchCanvasEngine {
         installTextBindings(into: jsCtx)
         installImageBindings(into: jsCtx)
         installPixelBindings(into: jsCtx)
+        installDrawListBindings(into: jsCtx)
     }
 
     // MARK: Lifecycle (create / resize / destroy)
@@ -32,8 +36,9 @@ extension CouchCanvasEngine {
                 id = self.nextId
                 self.nextId += 1
             }
+            let gen = self.allocateCanvasGeneration(for: id)
             self.trackingOffscreen(id) {
-                self.setCanvas(self.makeCanvas(id: id), for: id)
+                self.setCanvas(self.makeCanvas(id: id, generation: gen), for: id)
             }
             return id
         }
@@ -46,6 +51,7 @@ extension CouchCanvasEngine {
                 if w <= 0 && h <= 0 && id != self.mainCanvasId {
                     if let existing = self.canvas(for: id) {
                         existing.freeBuffer()
+                        _ = self.allocateCanvasGeneration(for: id)
                         self.setCanvas(nil, for: id)
                         self.freeIds.append(id)
                     }
@@ -55,9 +61,15 @@ extension CouchCanvasEngine {
                     if let fIdx = self.freeIds.firstIndex(of: id) {
                         self.freeIds.remove(at: fIdx)
                     }
-                    self.setCanvas(self.makeCanvas(id: id), for: id)
+                    let gen = self.allocateCanvasGeneration(for: id)
+                    self.setCanvas(self.makeCanvas(id: id, generation: gen), for: id)
                 }
-                self.canvas(for: id)?.resize(w: w, h: h)
+                if let cv = self.canvas(for: id) {
+                    if w <= 0 || h <= 0 {
+                        cv.generation = self.allocateCanvasGeneration(for: id)
+                    }
+                    cv.resize(w: w, h: h)
+                }
             }
         }
     }
@@ -66,38 +78,47 @@ extension CouchCanvasEngine {
 
     private func installStateBindings(into jsCtx: JSContext) {
         CouchFastFunction.define(jsCtx, "__CK_C_SET_FILL") { [weak self] args in
-            guard let id = args.int(0), let r = args.int(1), let g = args.int(2), let b = args.int(3), let a = args.int(4) else { return }
-            self?.canvas(for: id)?.setFill(r: r, g: g, b: b, a: a)
+            guard let id = args.int(0), let r = args.int(1), let g = args.int(2), let b = args.int(3), let a = args.int(4),
+                  let cv = self?.canvas(for: id) else { return }
+            if let rec = cv.recorder { rec.recordFillStyle(r: r, g: g, b: b, a: a); return }
+            cv.setFill(r: r, g: g, b: b, a: a)
         }
 
         CouchFastFunction.define(jsCtx, "__CK_C_SET_STROKE") { [weak self] args in
-            guard let id = args.int(0), let r = args.int(1), let g = args.int(2), let b = args.int(3), let a = args.int(4) else { return }
-            self?.canvas(for: id)?.setStroke(r: r, g: g, b: b, a: a)
+            guard let id = args.int(0), let r = args.int(1), let g = args.int(2), let b = args.int(3), let a = args.int(4),
+                  let cv = self?.canvas(for: id) else { return }
+            if let rec = cv.recorder { rec.recordStrokeStyle(r: r, g: g, b: b, a: a); return }
+            cv.setStroke(r: r, g: g, b: b, a: a)
         }
 
         CouchFastFunction.define(jsCtx, "__CK_C_SET_LW") { [weak self] args in
-            guard let id = args.int(0), let lw = args.double(1) else { return }
-            guard lw > 0, lw.isFinite else { return }
-            self?.canvas(for: id)?.setLineWidth(lw)
+            guard let id = args.int(0), let lw = args.double(1),
+                  lw > 0, lw.isFinite, let cv = self?.canvas(for: id) else { return }
+            if let rec = cv.recorder { rec.recordLineWidth(lw); return }
+            cv.setLineWidth(lw)
         }
 
         CouchFastFunction.define(jsCtx, "__CK_C_SET_ALPHA") { [weak self] args in
-            guard let id = args.int(0), let a = args.double(1) else { return }
-            guard let cv = self?.canvas(for: id), a >= 0, a <= 1 else { return }
+            guard let id = args.int(0), let a = args.double(1),
+                  let cv = self?.canvas(for: id), a >= 0, a <= 1 else { return }
+            if let rec = cv.recorder { rec.recordGlobalAlpha(a); return }
             cv.state.alpha = a
             cv.ctx?.setAlpha(CGFloat(a))
         }
 
         CouchFastFunction.define(jsCtx, "__CK_C_SET_COMP") { [weak self] args in
-            guard let id = args.int(0), let op = args.int(1) else { return }
-            guard let cv = self?.canvas(for: id), let composite = CanvasCompositeOperation(rawValue: op) else { return }
+            guard let id = args.int(0), let op = args.int(1),
+                  let cv = self?.canvas(for: id), let composite = CanvasCompositeOperation(rawValue: op) else { return }
+            if let rec = cv.recorder { rec.recordComposite(composite); return }
             cv.state.composite = composite
             cv.ctx?.setBlendMode(composite.blendMode)
         }
 
         CouchFastFunction.define(jsCtx, "__CK_C_SET_SMOOTH") { [weak self] args in
-            guard let id = args.int(0), let on = args.bool(1) else { return }
-            guard let cv = self?.canvas(for: id), let c = cv.ctx else { return }
+            guard let id = args.int(0), let on = args.bool(1),
+                  let cv = self?.canvas(for: id) else { return }
+            if let rec = cv.recorder { rec.recordImageSmoothing(on); return }
+            guard let c = cv.ctx else { return }
             cv.state.smooth = on
             c.interpolationQuality = on ? .low : .none
             c.setAllowsAntialiasing(on)
@@ -105,15 +126,16 @@ extension CouchCanvasEngine {
         }
 
         CouchFastFunction.define(jsCtx, "__CK_C_SAVE") { [weak self] args in
-            guard let id = args.int(0) else { return }
-            guard let cv = self?.canvas(for: id) else { return }
+            guard let id = args.int(0), let cv = self?.canvas(for: id) else { return }
+            if let rec = cv.recorder { rec.recordSave(); return }
             cv.stateStack.append(cv.state)
             cv.ctx?.saveGState()
         }
 
         CouchFastFunction.define(jsCtx, "__CK_C_RESTORE") { [weak self] args in
-            guard let id = args.int(0) else { return }
-            guard let cv = self?.canvas(for: id), let prev = cv.stateStack.popLast() else { return }
+            guard let id = args.int(0), let cv = self?.canvas(for: id) else { return }
+            if let rec = cv.recorder { rec.recordRestore(); return }
+            guard let prev = cv.stateStack.popLast() else { return }
             cv.state = prev
             if let c = cv.ctx {
                 c.restoreGState()
@@ -124,8 +146,9 @@ extension CouchCanvasEngine {
         }
 
         CouchFastFunction.define(jsCtx, "__CK_C_RESET") { [weak self] args in
-            guard let id = args.int(0) else { return }
-            guard let cv = self?.canvas(for: id), let c = cv.ctx else { return }
+            guard let id = args.int(0), let cv = self?.canvas(for: id) else { return }
+            if cv.recorder != nil { return }
+            guard let c = cv.ctx else { return }
             while cv.stateStack.popLast() != nil { c.restoreGState() }
             cv.state = CouchBitmapCanvas.GState()
             cv.pathStash.removeAll(keepingCapacity: true)
@@ -142,34 +165,64 @@ extension CouchCanvasEngine {
         }
 
         CouchFastFunction.define(jsCtx, "__CK_C_TRANSLATE") { [weak self] args in
-            guard let id = args.int(0), let x = args.double(1), let y = args.double(2) else { return }
-            self?.canvas(for: id)?.translate(x: x, y: y)
+            guard let id = args.int(0), let x = args.double(1), let y = args.double(2),
+                  let cv = self?.canvas(for: id) else { return }
+            if let rec = cv.recorder {
+                if x.isFinite, y.isFinite { rec.recordTranslate(x: x, y: y) }
+                return
+            }
+            cv.translate(x: x, y: y)
         }
 
         CouchFastFunction.define(jsCtx, "__CK_C_SCALE") { [weak self] args in
-            guard let id = args.int(0), let x = args.double(1), let y = args.double(2) else { return }
-            self?.canvas(for: id)?.scale(x: x, y: y)
+            guard let id = args.int(0), let x = args.double(1), let y = args.double(2),
+                  let cv = self?.canvas(for: id) else { return }
+            if let rec = cv.recorder {
+                if x.isFinite, y.isFinite { rec.recordScale(x: x, y: y) }
+                return
+            }
+            cv.scale(x: x, y: y)
         }
 
         CouchFastFunction.define(jsCtx, "__CK_C_ROTATE") { [weak self] args in
-            guard let id = args.int(0), let a = args.double(1) else { return }
-            self?.canvas(for: id)?.rotate(a)
+            guard let id = args.int(0), let a = args.double(1),
+                  let cv = self?.canvas(for: id) else { return }
+            if let rec = cv.recorder {
+                if a.isFinite { rec.recordRotate(a) }
+                return
+            }
+            cv.rotate(a)
         }
 
         CouchFastFunction.define(jsCtx, "__CK_C_TRANSFORM") { [weak self] args in
-            guard let id = args.int(0), let a = args.double(1), let b = args.double(2), let c = args.double(3), let d = args.double(4), let e = args.double(5), let f = args.double(6) else { return }
-            self?.canvas(for: id)?.concatUserTransform(
+            guard let id = args.int(0), let a = args.double(1), let b = args.double(2), let c = args.double(3), let d = args.double(4), let e = args.double(5), let f = args.double(6),
+                  let cv = self?.canvas(for: id) else { return }
+            if let rec = cv.recorder {
+                if a.isFinite, b.isFinite, c.isFinite, d.isFinite, e.isFinite, f.isFinite {
+                    rec.recordTransform(a: a, b: b, c: c, d: d, e: e, f: f)
+                }
+                return
+            }
+            cv.concatUserTransform(
                 CGAffineTransform(a: CGFloat(a), b: CGFloat(b), c: CGFloat(c), d: CGFloat(d), tx: CGFloat(e), ty: CGFloat(f)))
         }
 
         CouchFastFunction.define(jsCtx, "__CK_C_SET_TRANSFORM") { [weak self] args in
-            guard let id = args.int(0), let a = args.double(1), let b = args.double(2), let c = args.double(3), let d = args.double(4), let e = args.double(5), let f = args.double(6) else { return }
-            self?.canvas(for: id)?.setUserTransform(
+            guard let id = args.int(0), let a = args.double(1), let b = args.double(2), let c = args.double(3), let d = args.double(4), let e = args.double(5), let f = args.double(6),
+                  let cv = self?.canvas(for: id) else { return }
+            if let rec = cv.recorder {
+                if a.isFinite, b.isFinite, c.isFinite, d.isFinite, e.isFinite, f.isFinite {
+                    rec.recordSetTransform(a: a, b: b, c: c, d: d, e: e, f: f)
+                }
+                return
+            }
+            cv.setUserTransform(
                 CGAffineTransform(a: CGFloat(a), b: CGFloat(b), c: CGFloat(c), d: CGFloat(d), tx: CGFloat(e), ty: CGFloat(f)))
         }
 
         let getTransformFn: @convention(block) (Int) -> [Double] = { [weak self] id in
-            guard let m = self?.canvas(for: id)?.state.ctm else { return [1, 0, 0, 1, 0, 0] }
+            guard let cv = self?.canvas(for: id) else { return [1, 0, 0, 1, 0, 0] }
+            let m = (cv.recorder?.state ?? cv.state).ctm
             return [Double(m.a), Double(m.b), Double(m.c), Double(m.d), Double(m.tx), Double(m.ty)]
         }
         jsCtx.setObject(getTransformFn, forKeyedSubscript: "__CK_C_GET_TRANSFORM" as NSString)
@@ -178,6 +231,7 @@ extension CouchCanvasEngine {
             guard let id = args.int(0), let cap = args.int(1) else { return }
             guard let cv = self?.canvas(for: id) else { return }
             let value: CGLineCap = cap == 1 ? .round : cap == 2 ? .square : .butt
+            if let rec = cv.recorder { rec.recordLineCap(value); return }
             cv.state.lineCap = value
             cv.ctx?.setLineCap(value)
         }
@@ -186,6 +240,7 @@ extension CouchCanvasEngine {
             guard let id = args.int(0), let join = args.int(1) else { return }
             guard let cv = self?.canvas(for: id) else { return }
             let value: CGLineJoin = join == 1 ? .round : join == 2 ? .bevel : .miter
+            if let rec = cv.recorder { rec.recordLineJoin(value); return }
             cv.state.lineJoin = value
             cv.ctx?.setLineJoin(value)
         }
@@ -193,25 +248,46 @@ extension CouchCanvasEngine {
         CouchFastFunction.define(jsCtx, "__CK_C_SET_MITER") { [weak self] args in
             guard let id = args.int(0), let limit = args.double(1) else { return }
             guard let cv = self?.canvas(for: id), limit > 0, limit.isFinite else { return }
+            if let rec = cv.recorder { rec.recordMiterLimit(limit); return }
             cv.state.miterLimit = limit
             cv.ctx?.setMiterLimit(CGFloat(limit))
         }
 
-        let setDashFn: @convention(block) (Int, JSValue, Double) -> Void = { [weak self] id, segmentsVal, offset in
-            guard let cv = self?.canvas(for: id), offset.isFinite,
+        let setDashFn: @convention(block) (Int, JSValue, JSValue) -> Void = { [weak self] id, segmentsVal, offsetVal in
+            guard let cv = self?.canvas(for: id),
                   let segments = CouchJSNumberList.read(segmentsVal),
                   segments.allSatisfy({ $0.isFinite && $0 >= 0 }) else { return }
+            let hasOffset = !offsetVal.isUndefined
+            var offset: Double = 0
+            if hasOffset {
+                offset = offsetVal.toDouble()
+                guard offset.isFinite else { return }
+            }
             let even = segments.count % 2 == 1 ? segments + segments : segments
             guard even.count <= CouchJSNumberList.maxCount else { return }
-            cv.state.lineDash = even.map { CGFloat($0) }
-            cv.state.lineDashOffset = offset
+            let cgEven = even.map { CGFloat($0) }
+            if let rec = cv.recorder {
+                rec.recordLineDash(cgEven)
+                if hasOffset { rec.recordLineDashOffset(offset) }
+                return
+            }
+            cv.state.lineDash = cgEven
+            if hasOffset { cv.state.lineDashOffset = offset }
             if let c = cv.ctx { cv.applyLineDash(c) }
         }
         jsCtx.setObject(setDashFn, forKeyedSubscript: "__CK_C_SET_DASH" as NSString)
 
+        CouchFastFunction.define(jsCtx, "__CK_C_SET_DASH_OFFSET") { [weak self] args in
+            guard let id = args.int(0), let offset = args.double(1), offset.isFinite,
+                  let cv = self?.canvas(for: id) else { return }
+            if let rec = cv.recorder { rec.recordLineDashOffset(offset); return }
+            cv.state.lineDashOffset = offset
+            if let c = cv.ctx { cv.applyLineDash(c) }
+        }
+
         CouchFastFunction.define(jsCtx, "__CK_C_SET_SHADOW") { [weak self] args in
             guard let id = args.int(0), let blur = args.double(1), let ox = args.double(2), let oy = args.double(3), let r = args.int(4), let g = args.int(5), let b = args.int(6), let a = args.int(7) else { return }
-            guard let cv = self?.canvas(for: id), blur.isFinite, blur >= 0, ox.isFinite, oy.isFinite else { return }
+            guard let cv = self?.canvas(for: id), cv.recorder == nil, blur.isFinite, blur >= 0, ox.isFinite, oy.isFinite else { return }
             cv.state.shadowBlur = blur
             cv.state.shadowOffsetX = ox
             cv.state.shadowOffsetY = oy
@@ -225,7 +301,8 @@ extension CouchCanvasEngine {
 
         // filter: [opcode, amount]* pairs (see CanvasFilter); an empty list means 'none'.
         let setFilterFn: @convention(block) (Int, JSValue) -> Void = { [weak self] id, encodedVal in
-            guard let cv = self?.canvas(for: id), let encoded = CouchJSNumberList.read(encodedVal) else { return }
+            guard let cv = self?.canvas(for: id), cv.recorder == nil,
+                  let encoded = CouchJSNumberList.read(encodedVal) else { return }
             cv.state.filter = encoded.isEmpty ? nil : CanvasFilter(encoded: encoded)
         }
         jsCtx.setObject(setFilterFn, forKeyedSubscript: "__CK_C_SET_FILTER" as NSString)
@@ -234,112 +311,67 @@ extension CouchCanvasEngine {
     // MARK: Paths (build, clip, fill/stroke, point-in-path, rects)
 
     private func installPathBindings(into jsCtx: JSContext) {
-        // Shared path-mutation entry: invalidates the pending-rect fast-path fingerprint so clip() has to fall
-        // back to the general CoreGraphics path, and returns nil under a singular CTM (so no segment is added).
-        let pathContext: (Int) -> CGContext? = { [weak self] id in
-            guard let cv = self?.canvas(for: id) else { return nil }
-            cv.hasPendingRect = false
-            cv.pendingRectInvalid = true
-            return cv.state.singular ? nil : cv.ctx
-        }
-
         let beginPathFn: @convention(block) (Int) -> Void = { [weak self] id in
             guard let cv = self?.canvas(for: id) else { return }
-            cv.hasPendingRect = false
-            cv.pendingRectInvalid = false
-            cv.ctx?.beginPath()
+            if let rec = cv.recorder { rec.recordPathBatch([1]); return }
+            cv.pathBegin()
         }
         jsCtx.setObject(beginPathFn, forKeyedSubscript: "__CK_C_BEGIN_PATH" as NSString)
 
-        let moveToFn: @convention(block) (Int, Double, Double) -> Void = { id, x, y in
-            guard x.isFinite, y.isFinite, let c = pathContext(id) else { return }
-            c.move(to: CGPoint(x: x, y: y))
+        let moveToFn: @convention(block) (Int, Double, Double) -> Void = { [weak self] id, x, y in
+            guard let cv = self?.canvas(for: id) else { return }
+            if let rec = cv.recorder { rec.recordPathBatch([2, x, y]); return }
+            cv.pathMoveTo(x: x, y: y)
         }
         jsCtx.setObject(moveToFn, forKeyedSubscript: "__CK_C_MOVE_TO" as NSString)
 
-        let lineToFn: @convention(block) (Int, Double, Double) -> Void = { id, x, y in
-            guard x.isFinite, y.isFinite, let c = pathContext(id) else { return }
-            if c.isPathEmpty {
-                c.move(to: CGPoint(x: x, y: y))
-            } else {
-                c.addLine(to: CGPoint(x: x, y: y))
-            }
+        let lineToFn: @convention(block) (Int, Double, Double) -> Void = { [weak self] id, x, y in
+            guard let cv = self?.canvas(for: id) else { return }
+            if let rec = cv.recorder { rec.recordPathBatch([3, x, y]); return }
+            cv.pathLineTo(x: x, y: y)
         }
         jsCtx.setObject(lineToFn, forKeyedSubscript: "__CK_C_LINE_TO" as NSString)
 
-        let quadToFn: @convention(block) (Int, Double, Double, Double, Double) -> Void = { id, cpx, cpy, x, y in
-            guard cpx.isFinite, cpy.isFinite, x.isFinite, y.isFinite, let c = pathContext(id) else { return }
-            if c.isPathEmpty { c.move(to: CGPoint(x: cpx, y: cpy)) }
-            c.addQuadCurve(to: CGPoint(x: x, y: y), control: CGPoint(x: cpx, y: cpy))
+        let quadToFn: @convention(block) (Int, Double, Double, Double, Double) -> Void = { [weak self] id, cpx, cpy, x, y in
+            guard let cv = self?.canvas(for: id) else { return }
+            if let rec = cv.recorder { rec.recordPathBatch([5, cpx, cpy, x, y]); return }
+            cv.pathQuadTo(cpx: cpx, cpy: cpy, x: x, y: y)
         }
         jsCtx.setObject(quadToFn, forKeyedSubscript: "__CK_C_QUAD_TO" as NSString)
 
         let bezierToFn: @convention(block) (Int, Double, Double, Double, Double, Double, Double) -> Void = {
-            id, c1x, c1y, c2x, c2y, x, y in
-            guard c1x.isFinite, c1y.isFinite, c2x.isFinite, c2y.isFinite, x.isFinite, y.isFinite,
-                  let c = pathContext(id) else { return }
-            if c.isPathEmpty { c.move(to: CGPoint(x: c1x, y: c1y)) }
-            c.addCurve(to: CGPoint(x: x, y: y), control1: CGPoint(x: c1x, y: c1y), control2: CGPoint(x: c2x, y: c2y))
+            [weak self] id, c1x, c1y, c2x, c2y, x, y in
+            guard let cv = self?.canvas(for: id) else { return }
+            if let rec = cv.recorder { rec.recordPathBatch([6, c1x, c1y, c2x, c2y, x, y]); return }
+            cv.pathBezierTo(c1x: c1x, c1y: c1y, c2x: c2x, c2y: c2y, x: x, y: y)
         }
         jsCtx.setObject(bezierToFn, forKeyedSubscript: "__CK_C_BEZIER_TO" as NSString)
 
-        let arcToFn: @convention(block) (Int, Double, Double, Double, Double, Double) -> Void = { id, x1, y1, x2, y2, r in
-            guard x1.isFinite, y1.isFinite, x2.isFinite, y2.isFinite, r.isFinite, r >= 0,
-                  let c = pathContext(id) else { return }
-            if c.isPathEmpty {
-                c.move(to: CGPoint(x: x1, y: y1))
-                return
-            }
-            let p0 = c.currentPointOfPath
-            let p1 = CGPoint(x: x1, y: y1), p2 = CGPoint(x: x2, y: y2)
-            // Degenerate cases (coincident or collinear points, zero radius) reduce to a straight line to (x1, y1).
-            let cross = (p1.x - p0.x) * (p2.y - p1.y) - (p1.y - p0.y) * (p2.x - p1.x)
-            if p0 == p1 || p1 == p2 || r == 0 || cross == 0 {
-                c.addLine(to: p1)
-            } else {
-                c.addArc(tangent1End: p1, tangent2End: p2, radius: CGFloat(r))
-            }
+        let arcToFn: @convention(block) (Int, Double, Double, Double, Double, Double) -> Void = { [weak self] id, x1, y1, x2, y2, r in
+            guard let cv = self?.canvas(for: id) else { return }
+            if let rec = cv.recorder { rec.recordPathBatch([7, x1, y1, x2, y2, r]); return }
+            cv.pathArcTo(x1: x1, y1: y1, x2: x2, y2: y2, r: r)
         }
         jsCtx.setObject(arcToFn, forKeyedSubscript: "__CK_C_ARC_TO" as NSString)
 
         let closePathFn: @convention(block) (Int) -> Void = { [weak self] id in
-            guard let c = self?.canvas(for: id)?.ctx, !c.isPathEmpty else { return }
-            c.closePath()
+            guard let cv = self?.canvas(for: id) else { return }
+            if let rec = cv.recorder { rec.recordPathBatch([4]); return }
+            cv.pathClose()
         }
         jsCtx.setObject(closePathFn, forKeyedSubscript: "__CK_C_CLOSE_PATH" as NSString)
 
         let rectFn: @convention(block) (Int, Double, Double, Double, Double) -> Void = { [weak self] id, x, y, w, h in
-            guard let cv = self?.canvas(for: id), x.isFinite, y.isFinite, w.isFinite, h.isFinite else { return }
-            if !cv.pendingRectInvalid && !cv.hasPendingRect && cv.state.simpleCtm {
-                let rx0 = cv.state.tx + x * cv.state.sx
-                let ry0 = cv.state.ty + y * cv.state.sy
-                let rx1 = cv.state.tx + (x + w) * cv.state.sx
-                let ry1 = cv.state.ty + (y + h) * cv.state.sy
-                if let ix0 = CouchBitmapCanvas.exactInt(min(rx0, rx1)),
-                   let iy0 = CouchBitmapCanvas.exactInt(min(ry0, ry1)),
-                   let ix1 = CouchBitmapCanvas.exactInt(max(rx0, rx1)),
-                   let iy1 = CouchBitmapCanvas.exactInt(max(ry0, ry1)) {
-                    cv.hasPendingRect = true
-                    cv.pendingClipX0 = ix0
-                    cv.pendingClipY0 = iy0
-                    cv.pendingClipX1 = ix1
-                    cv.pendingClipY1 = iy1
-                } else {
-                    cv.pendingRectInvalid = true
-                }
-            } else {
-                cv.hasPendingRect = false
-                cv.pendingRectInvalid = true
-            }
-            if cv.state.singular { return }
-            cv.ctx?.addRect(CGRect(x: x, y: y, width: w, height: h))
+            guard let cv = self?.canvas(for: id) else { return }
+            if let rec = cv.recorder { rec.recordPathBatch([8, x, y, w, h]); return }
+            cv.pathRect(x: x, y: y, w: w, h: h)
         }
         jsCtx.setObject(rectFn, forKeyedSubscript: "__CK_C_RECT" as NSString)
 
         // rule: 0 = nonzero, 1 = evenodd.
         CouchFastFunction.define(jsCtx, "__CK_C_CLIP") { [weak self] args in
             guard let id = args.int(0), let rule = args.int(1) else { return }
-            guard let cv = self?.canvas(for: id) else { return }
+            guard let cv = self?.canvas(for: id), cv.recorder == nil else { return }
             if cv.state.singular {
                 cv.state.clipped = true
                 cv.state.hasClipRect = true
@@ -384,95 +416,42 @@ extension CouchCanvasEngine {
             }
         }
 
-        let arcFn: @convention(block) (Int, Double, Double, Double, Double, Double, Bool) -> Void = { id, cx, cy, r, sa, ea, ccw in
-            guard cx.isFinite, cy.isFinite, r.isFinite, sa.isFinite, ea.isFinite, r >= 0,
-                  let c = pathContext(id) else { return }
-            c.addArc(center: CGPoint(x: cx, y: cy), radius: CGFloat(r), startAngle: CGFloat(sa), endAngle: CGFloat(ea), clockwise: ccw)
+        let arcFn: @convention(block) (Int, Double, Double, Double, Double, Double, Bool) -> Void = { [weak self] id, cx, cy, r, sa, ea, ccw in
+            guard let cv = self?.canvas(for: id) else { return }
+            if let rec = cv.recorder { rec.recordPathBatch([9, cx, cy, r, sa, ea, ccw ? 1 : 0]); return }
+            cv.pathArc(cx: cx, cy: cy, r: r, sa: sa, ea: ea, ccw: ccw)
         }
         jsCtx.setObject(arcFn, forKeyedSubscript: "__CK_C_ARC" as NSString)
 
         let ellipseFn: @convention(block) (Int, Double, Double, Double, Double, Double, Double, Double, Bool) -> Void = {
-            id, cx, cy, rx, ry, rot, sa, ea, ccw in
-            guard cx.isFinite, cy.isFinite, rx.isFinite, ry.isFinite, rot.isFinite, sa.isFinite, ea.isFinite,
-                  rx >= 0, ry >= 0, let c = pathContext(id) else { return }
-            let tau = Double.pi * 2
-            let fullSweep = ccw ? (sa - ea >= tau) : (ea - sa >= tau)
-            if fullSweep && rot == 0 && sa == 0 && c.isPathEmpty && rx > 0 && ry > 0 {
-                c.addEllipse(in: CGRect(x: cx - rx, y: cy - ry, width: rx * 2, height: ry * 2))
-            } else if rx == ry {
-                c.addArc(center: CGPoint(x: cx, y: cy), radius: CGFloat(rx),
-                         startAngle: CGFloat(sa + rot), endAngle: CGFloat(ea + rot), clockwise: ccw)
-            } else if rx > 0 && ry > 0 {
-                c.saveGState()
-                c.translateBy(x: CGFloat(cx), y: CGFloat(cy))
-                c.rotate(by: CGFloat(rot))
-                c.scaleBy(x: CGFloat(rx), y: CGFloat(ry))
-                c.addArc(center: .zero, radius: 1, startAngle: CGFloat(sa), endAngle: CGFloat(ea), clockwise: ccw)
-                c.restoreGState()
-            } else {
-                // Degenerate (zero-radius axis) ellipse: trace it as a polyline.
-                var sweep = ea - sa
-                if fullSweep {
-                    sweep = ccw ? -tau : tau
-                } else {
-                    sweep = fmod(sweep, tau)
-                    if !ccw && sweep < 0 { sweep += tau }
-                    if ccw && sweep > 0 { sweep -= tau }
-                }
-                let cr = cos(rot), sr = sin(rot)
-                let steps = 32
-                for i in 0...steps {
-                    let t = sa + sweep * Double(i) / Double(steps)
-                    let ux = rx * cos(t), uy = ry * sin(t)
-                    let p = CGPoint(x: cx + ux * cr - uy * sr, y: cy + ux * sr + uy * cr)
-                    if i == 0 && c.isPathEmpty { c.move(to: p) } else { c.addLine(to: p) }
-                }
-            }
+            [weak self] id, cx, cy, rx, ry, rot, sa, ea, ccw in
+            guard let cv = self?.canvas(for: id) else { return }
+            if let rec = cv.recorder { rec.recordPathBatch([10, cx, cy, rx, ry, rot, sa, ea, ccw ? 1 : 0]); return }
+            cv.pathEllipse(cx: cx, cy: cy, rx: rx, ry: ry, rot: rot, sa: sa, ea: ea, ccw: ccw)
         }
         jsCtx.setObject(ellipseFn, forKeyedSubscript: "__CK_C_ELLIPSE" as NSString)
 
-        let roundRectFn: @convention(block) (Int, Double, Double, Double, Double, Double) -> Void = { id, x, y, w, h, radius in
-            guard x.isFinite, y.isFinite, w.isFinite, h.isFinite, radius.isFinite, let c = pathContext(id) else { return }
-            let rr = max(0.0, min(radius, min(abs(w), abs(h)) * 0.5))
-            let rect = CGRect(x: x, y: y, width: w, height: h)
-            let path = CGPath(roundedRect: rect, cornerWidth: CGFloat(rr), cornerHeight: CGFloat(rr), transform: nil)
-            c.addPath(path)
+        let roundRectFn: @convention(block) (Int, Double, Double, Double, Double, Double) -> Void = { [weak self] id, x, y, w, h, radius in
+            guard let cv = self?.canvas(for: id) else { return }
+            if let rec = cv.recorder { rec.recordPathBatch([11, x, y, w, h, radius]); return }
+            cv.pathRoundRect(x: x, y: y, w: w, h: h, radius: radius)
         }
         jsCtx.setObject(roundRectFn, forKeyedSubscript: "__CK_C_ROUND_RECT" as NSString)
 
         // Per-corner roundRect (top-left, top-right, bottom-right, bottom-left), with Canvas2D radius scaling and
         // negative-size flipping.
         let roundRect4Fn: @convention(block) (Int, Double, Double, Double, Double, Double, Double, Double, Double) -> Void = {
-            id, x0, y0, w0, h0, tl0, tr0, br0, bl0 in
-            guard x0.isFinite, y0.isFinite, w0.isFinite, h0.isFinite,
-                  tl0.isFinite, tr0.isFinite, br0.isFinite, bl0.isFinite, let c = pathContext(id) else { return }
-            var x = x0, y = y0, w = w0, h = h0
-            var tl = max(0, tl0), tr = max(0, tr0), br = max(0, br0), bl = max(0, bl0)
-            if w < 0 { x += w; w = -w; swap(&tl, &tr); swap(&bl, &br) }
-            if h < 0 { y += h; h = -h; swap(&tl, &bl); swap(&tr, &br) }
-            var scale = 1.0
-            if tl + tr > 0 { scale = min(scale, w / (tl + tr)) }
-            if bl + br > 0 { scale = min(scale, w / (bl + br)) }
-            if tl + bl > 0 { scale = min(scale, h / (tl + bl)) }
-            if tr + br > 0 { scale = min(scale, h / (tr + br)) }
-            if scale < 1 { tl *= scale; tr *= scale; br *= scale; bl *= scale }
-            c.move(to: CGPoint(x: x + tl, y: y))
-            c.addLine(to: CGPoint(x: x + w - tr, y: y))
-            if tr > 0 { c.addArc(tangent1End: CGPoint(x: x + w, y: y), tangent2End: CGPoint(x: x + w, y: y + tr), radius: CGFloat(tr)) }
-            c.addLine(to: CGPoint(x: x + w, y: y + h - br))
-            if br > 0 { c.addArc(tangent1End: CGPoint(x: x + w, y: y + h), tangent2End: CGPoint(x: x + w - br, y: y + h), radius: CGFloat(br)) }
-            c.addLine(to: CGPoint(x: x + bl, y: y + h))
-            if bl > 0 { c.addArc(tangent1End: CGPoint(x: x, y: y + h), tangent2End: CGPoint(x: x, y: y + h - bl), radius: CGFloat(bl)) }
-            c.addLine(to: CGPoint(x: x, y: y + tl))
-            if tl > 0 { c.addArc(tangent1End: CGPoint(x: x, y: y), tangent2End: CGPoint(x: x + tl, y: y), radius: CGFloat(tl)) }
-            c.closePath()
-            c.move(to: CGPoint(x: x0, y: y0))
+            [weak self] id, x0, y0, w0, h0, tl0, tr0, br0, bl0 in
+            guard let cv = self?.canvas(for: id) else { return }
+            if let rec = cv.recorder { rec.recordPathBatch([12, x0, y0, w0, h0, tl0, tr0, br0, bl0]); return }
+            cv.pathRoundRect4(x: x0, y: y0, w: w0, h: h0, tl: tl0, tr: tr0, br: br0, bl: bl0)
         }
         jsCtx.setObject(roundRect4Fn, forKeyedSubscript: "__CK_C_ROUND_RECT4" as NSString)
 
-        // Path-building calls queued by the shim in one Float64Array, replayed in order through the bindings
-        // above so validation and the pending-rect bookkeeping stay identical. Each record is
-        // [opcode, canvasId, args...]; opcodes and arities must match PATH_OPS in couchkit-shim.js.
+        // Path-building calls queued by the shim in one Float64Array, replayed in order so validation and
+        // pending-rect bookkeeping stay identical. Each record is [opcode, canvasId, args...]; opcodes and
+        // arities must match PATH_OPS in couchkit-shim.js. Canvases actively recording a CouchDrawList capture
+        // compact [opcode, args...] words without mutating their live CGContext path.
         // Only a Float64Array is read, never past its end or the given count; decoding stops at the first record
         // whose opcode or canvas id is not an exact integer, whose opcode is unknown, or that is cut short.
         let pathBatchArity = [-1, 0, 2, 2, 0, 4, 6, 5, 4, 6, 8, 5, 8]
@@ -481,32 +460,96 @@ extension CouchCanvasEngine {
                   let batch = CouchTypedArrayBytes(ctxRef, arrVal.jsValueRef),
                   batch.type == kJSTypedArrayTypeFloat64Array,
                   Int(bitPattern: batch.base) % MemoryLayout<Double>.alignment == 0 else { return }
-            self.measureRaster {
-                let q = batch.base.assumingMemoryBound(to: Double.self)
-                let end = min(count, batch.byteCount / MemoryLayout<Double>.stride)
-                var i = 0
-                while i + 1 < end {
-                    guard let op = CouchBitmapCanvas.exactInt(q[i]), op > 0, op < pathBatchArity.count,
-                          let id = CouchBitmapCanvas.exactInt(q[i + 1]) else { return }
-                    let a = i + 2
-                    guard a + pathBatchArity[op] <= end else { return }
-                    switch op {
-                    case 1: beginPathFn(id); i = a
-                    case 2: moveToFn(id, q[a], q[a + 1]); i = a + 2
-                    case 3: lineToFn(id, q[a], q[a + 1]); i = a + 2
-                    case 4: closePathFn(id); i = a
-                    case 5: quadToFn(id, q[a], q[a + 1], q[a + 2], q[a + 3]); i = a + 4
-                    case 6: bezierToFn(id, q[a], q[a + 1], q[a + 2], q[a + 3], q[a + 4], q[a + 5]); i = a + 6
-                    case 7: arcToFn(id, q[a], q[a + 1], q[a + 2], q[a + 3], q[a + 4]); i = a + 5
-                    case 8: rectFn(id, q[a], q[a + 1], q[a + 2], q[a + 3]); i = a + 4
-                    case 9: arcFn(id, q[a], q[a + 1], q[a + 2], q[a + 3], q[a + 4], q[a + 5] != 0); i = a + 6
-                    case 10: ellipseFn(id, q[a], q[a + 1], q[a + 2], q[a + 3], q[a + 4], q[a + 5], q[a + 6], q[a + 7] != 0); i = a + 8
-                    case 11: roundRectFn(id, q[a], q[a + 1], q[a + 2], q[a + 3], q[a + 4]); i = a + 5
-                    case 12: roundRect4Fn(id, q[a], q[a + 1], q[a + 2], q[a + 3], q[a + 4], q[a + 5], q[a + 6], q[a + 7]); i = a + 8
-                    default: return
-                    }
+            let q = batch.base.assumingMemoryBound(to: Double.self)
+            let end = min(count, batch.byteCount / MemoryLayout<Double>.stride)
+
+            var recordedId = -1
+            var recordedWords: [Double] = []
+            func flushRecorded() {
+                if recordedId >= 0, !recordedWords.isEmpty {
+                    self.pathBatchRecordedWordsHighWater = max(self.pathBatchRecordedWordsHighWater, recordedWords.count)
+                    self.canvas(for: recordedId)?.recorder?.recordPathBatch(recordedWords)
+                    recordedWords.removeAll(keepingCapacity: true)
+                    recordedId = -1
                 }
             }
+
+            var i = 0
+            var timingStarted: UInt64 = 0
+            func beginDirectTimingIfNeeded() {
+                if self.frameTimingEnabled && timingStarted == 0 {
+                    timingStarted = mach_absolute_time()
+                }
+            }
+            func endDirectTimingIfNeeded() {
+                if timingStarted != 0 {
+                    self.rasterTicks &+= mach_absolute_time() &- timingStarted
+                    timingStarted = 0
+                }
+            }
+            defer { endDirectTimingIfNeeded() }
+
+            while i + 1 < end {
+                guard let op = CouchBitmapCanvas.exactInt(q[i]), op > 0, op < pathBatchArity.count,
+                      let id = CouchBitmapCanvas.exactInt(q[i + 1]) else {
+                    flushRecorded()
+                    return
+                }
+                let a = i + 2
+                let argCount = pathBatchArity[op]
+                guard a + argCount <= end else {
+                    flushRecorded()
+                    return
+                }
+                guard let cv = self.canvas(for: id) else {
+                    i = a + argCount
+                    continue
+                }
+                if let rec = cv.recorder {
+                    endDirectTimingIfNeeded()
+                    if recordedId != id {
+                        flushRecorded()
+                        recordedId = id
+                    }
+                    // A run longer than any list can hold overflows the recording now, so the temporary buffer
+                    // never outgrows one list's path words.
+                    if rec.overflowed || rec.invalidated {
+                        i = a + argCount
+                        continue
+                    }
+                    if recordedWords.count + 1 + argCount > CouchDrawList.maxPathWordsPerList {
+                        recordedWords.removeAll(keepingCapacity: true)
+                        rec.stopForOverflow()
+                        i = a + argCount
+                        continue
+                    }
+                    recordedWords.append(Double(op))
+                    for k in 0..<argCount {
+                        recordedWords.append(q[a + k])
+                    }
+                    i = a + argCount
+                    continue
+                }
+                flushRecorded()
+                beginDirectTimingIfNeeded()
+                switch op {
+                case 1: cv.pathBegin()
+                case 2: cv.pathMoveTo(x: q[a], y: q[a + 1])
+                case 3: cv.pathLineTo(x: q[a], y: q[a + 1])
+                case 4: cv.pathClose()
+                case 5: cv.pathQuadTo(cpx: q[a], cpy: q[a + 1], x: q[a + 2], y: q[a + 3])
+                case 6: cv.pathBezierTo(c1x: q[a], c1y: q[a + 1], c2x: q[a + 2], c2y: q[a + 3], x: q[a + 4], y: q[a + 5])
+                case 7: cv.pathArcTo(x1: q[a], y1: q[a + 1], x2: q[a + 2], y2: q[a + 3], r: q[a + 4])
+                case 8: cv.pathRect(x: q[a], y: q[a + 1], w: q[a + 2], h: q[a + 3])
+                case 9: cv.pathArc(cx: q[a], cy: q[a + 1], r: q[a + 2], sa: q[a + 3], ea: q[a + 4], ccw: q[a + 5] != 0)
+                case 10: cv.pathEllipse(cx: q[a], cy: q[a + 1], rx: q[a + 2], ry: q[a + 3], rot: q[a + 4], sa: q[a + 5], ea: q[a + 6], ccw: q[a + 7] != 0)
+                case 11: cv.pathRoundRect(x: q[a], y: q[a + 1], w: q[a + 2], h: q[a + 3], radius: q[a + 4])
+                case 12: cv.pathRoundRect4(x: q[a], y: q[a + 1], w: q[a + 2], h: q[a + 3], tl: q[a + 4], tr: q[a + 5], br: q[a + 6], bl: q[a + 7])
+                default: break
+                }
+                i = a + argCount
+            }
+            flushRecorded()
         }
         if ProcessInfo.processInfo.environment["COUCHKIT_PATH_BATCH"] != "0" {
             jsCtx.setObject(pathBatchFn, forKeyedSubscript: "__CK_C_PATH_BATCH" as NSString)
@@ -515,6 +558,7 @@ extension CouchCanvasEngine {
         CouchFastFunction.define(jsCtx, "__CK_C_FILL") { [weak self] args in
             guard let self = self, let id = args.int(0), let rule = args.int(1),
                   let cv = self.canvas(for: id) else { return }
+            if let rec = cv.recorder { rec.recordFill(evenOdd: rule == 1); return }
             self.measureRaster {
                 cv.fillCurrentPath(rule: rule == 1 ? .evenOdd : .winding)
             }
@@ -523,6 +567,7 @@ extension CouchCanvasEngine {
         CouchFastFunction.define(jsCtx, "__CK_C_STROKE") { [weak self] args in
             guard let self = self, let id = args.int(0),
                   let cv = self.canvas(for: id) else { return }
+            if let rec = cv.recorder { rec.recordStroke(); return }
             self.measureRaster {
                 cv.strokeCurrentPath()
             }
@@ -536,40 +581,33 @@ extension CouchCanvasEngine {
         }
 
         let isPointInPathFn: @convention(block) (Int, Double, Double, Int) -> Bool = { [weak self] id, x, y, rule in
-            guard let cv = self?.canvas(for: id), let c = cv.ctx, x.isFinite, y.isFinite, !c.isPathEmpty else { return false }
+            guard let cv = self?.canvas(for: id), cv.recorder == nil, let c = cv.ctx, x.isFinite, y.isFinite, !c.isPathEmpty else { return false }
             return c.pathContains(userPoint(cv, c, x, y), mode: rule == 1 ? .eoFill : .fill)
         }
         jsCtx.setObject(isPointInPathFn, forKeyedSubscript: "__CK_C_IS_POINT_IN_PATH" as NSString)
 
         let isPointInStrokeFn: @convention(block) (Int, Double, Double) -> Bool = { [weak self] id, x, y in
-            guard let cv = self?.canvas(for: id), let c = cv.ctx, x.isFinite, y.isFinite, !c.isPathEmpty else { return false }
+            guard let cv = self?.canvas(for: id), cv.recorder == nil, let c = cv.ctx, x.isFinite, y.isFinite, !c.isPathEmpty else { return false }
             return c.pathContains(userPoint(cv, c, x, y), mode: .stroke)
         }
         jsCtx.setObject(isPointInStrokeFn, forKeyedSubscript: "__CK_C_IS_POINT_IN_STROKE" as NSString)
 
         CouchFastFunction.define(jsCtx, "__CK_C_PATH_STASH") { [weak self] args in
-            guard let id = args.int(0) else { return }
-            guard let cv = self?.canvas(for: id), let c = cv.ctx else { return }
-            cv.pathStash.append((c.isPathEmpty ? nil : c.path, cv.hasPendingRect, cv.pendingRectInvalid,
-                                 (cv.pendingClipX0, cv.pendingClipY0, cv.pendingClipX1, cv.pendingClipY1)))
-            c.beginPath()
-            cv.hasPendingRect = false
-            cv.pendingRectInvalid = false
+            guard let id = args.int(0), let cv = self?.canvas(for: id) else { return }
+            if let rec = cv.recorder { rec.recordPathStash(); return }
+            cv.stashCurrentPath()
         }
 
         CouchFastFunction.define(jsCtx, "__CK_C_PATH_UNSTASH") { [weak self] args in
-            guard let id = args.int(0) else { return }
-            guard let cv = self?.canvas(for: id), let c = cv.ctx, let entry = cv.pathStash.popLast() else { return }
-            c.beginPath()
-            if let p = entry.path { c.addPath(p) }
-            cv.hasPendingRect = entry.hasPendingRect
-            cv.pendingRectInvalid = entry.pendingRectInvalid
-            (cv.pendingClipX0, cv.pendingClipY0, cv.pendingClipX1, cv.pendingClipY1) = entry.clip
+            guard let id = args.int(0), let cv = self?.canvas(for: id) else { return }
+            if let rec = cv.recorder { rec.recordPathUnstash(); return }
+            cv.unstashCurrentPath()
         }
 
         CouchFastFunction.define(jsCtx, "__CK_C_CLEAR_RECT") { [weak self] args in
             guard let self = self, let id = args.int(0), let x = args.double(1), let y = args.double(2), let w = args.double(3), let h = args.double(4),
                   let cv = self.canvas(for: id) else { return }
+            if let rec = cv.recorder { rec.recordClearRect(x: x, y: y, w: w, h: h); return }
             self.measureRaster {
                 if cv.clearRectFast(x: x, y: y, w: w, h: h) { return }
                 cv.clearRectSlow(x: x, y: y, w: w, h: h)
@@ -579,6 +617,7 @@ extension CouchCanvasEngine {
         CouchFastFunction.define(jsCtx, "__CK_C_FILL_RECT") { [weak self] args in
             guard let self = self, let id = args.int(0), let x = args.double(1), let y = args.double(2), let w = args.double(3), let h = args.double(4),
                   let cv = self.canvas(for: id) else { return }
+            if let rec = cv.recorder { rec.recordFillRect(x: x, y: y, w: w, h: h); return }
             self.measureRaster {
                 if cv.fillRectFast(x: x, y: y, w: w, h: h) { return }
                 cv.fillRectSlow(x: x, y: y, w: w, h: h)
@@ -588,6 +627,7 @@ extension CouchCanvasEngine {
         CouchFastFunction.define(jsCtx, "__CK_C_STROKE_RECT") { [weak self] args in
             guard let self = self, let id = args.int(0), let x = args.double(1), let y = args.double(2), let w = args.double(3), let h = args.double(4),
                   let cv = self.canvas(for: id) else { return }
+            if let rec = cv.recorder { rec.recordStrokeRect(x: x, y: y, w: w, h: h); return }
             self.measureRaster {
                 cv.strokeRect(x: x, y: y, w: w, h: h)
             }
@@ -600,7 +640,8 @@ extension CouchCanvasEngine {
         // Legacy one-shot gradient bindings (pre-paint-state shims). The bundled shim uses __CK_C_SET_PAINT_GRADIENT.
         let fillRadialFn: @convention(block) (Int, JSValue, JSValue) -> Void = {
             [weak self] id, paramsVal, stopsVal in
-            guard let cv = self?.canvas(for: id), let params = CouchJSNumberList.read(paramsVal),
+            guard let cv = self?.canvas(for: id), cv.recorder == nil,
+                  let params = CouchJSNumberList.read(paramsVal),
                   let stops = CouchJSNumberList.read(stopsVal),
                   params.count >= 10, params.prefix(10).allSatisfy({ $0.isFinite }) else { return }
             let saved = cv.state.fillPaint
@@ -614,7 +655,8 @@ extension CouchCanvasEngine {
 
         let fillPathRadialFn: @convention(block) (Int, Double, Double, Double, Double, Double, Double, JSValue) -> Void = {
             [weak self] id, x0, y0, r0, x1, y1, r1, stopsVal in
-            guard let cv = self?.canvas(for: id), let stops = CouchJSNumberList.read(stopsVal),
+            guard let cv = self?.canvas(for: id), cv.recorder == nil,
+                  let stops = CouchJSNumberList.read(stopsVal),
                   [x0, y0, r0, x1, y1, r1].allSatisfy({ $0.isFinite }) else { return }
             let saved = cv.state.fillPaint
             cv.state.fillPaint = .radial(gradient: Self.makeGradient(stops: stops),
@@ -627,7 +669,8 @@ extension CouchCanvasEngine {
 
         let fillLinearFn: @convention(block) (Int, Double, Double, Double, Double, Double, Double, Double, Double, JSValue) -> Void = {
             [weak self] id, x, y, w, h, x0, y0, x1, y1, stopsVal in
-            guard let cv = self?.canvas(for: id), let stops = CouchJSNumberList.read(stopsVal),
+            guard let cv = self?.canvas(for: id), cv.recorder == nil,
+                  let stops = CouchJSNumberList.read(stopsVal),
                   [x, y, w, h, x0, y0, x1, y1].allSatisfy({ $0.isFinite }) else { return }
             let saved = cv.state.fillPaint
             cv.state.fillPaint = .linear(gradient: Self.makeGradient(stops: stops),
@@ -639,7 +682,8 @@ extension CouchCanvasEngine {
 
         let fillPathLinearFn: @convention(block) (Int, Double, Double, Double, Double, JSValue) -> Void = {
             [weak self] id, x0, y0, x1, y1, stopsVal in
-            guard let cv = self?.canvas(for: id), let stops = CouchJSNumberList.read(stopsVal),
+            guard let cv = self?.canvas(for: id), cv.recorder == nil,
+                  let stops = CouchJSNumberList.read(stopsVal),
                   [x0, y0, x1, y1].allSatisfy({ $0.isFinite }) else { return }
             let saved = cv.state.fillPaint
             cv.state.fillPaint = .linear(gradient: Self.makeGradient(stops: stops),
@@ -652,7 +696,8 @@ extension CouchCanvasEngine {
         // kind: 0 = linear [x0, y0, x1, y1], 1 = radial [x0, y0, r0, x1, y1, r1]; stops: [offset, r, g, b, a]*.
         let setPaintGradientFn: @convention(block) (Int, Bool, Int, JSValue, JSValue) -> Void = {
             [weak self] id, isStroke, kind, paramsVal, stopsVal in
-            guard let cv = self?.canvas(for: id), let params = CouchJSNumberList.read(paramsVal),
+            guard let cv = self?.canvas(for: id), cv.recorder == nil,
+                  let params = CouchJSNumberList.read(paramsVal),
                   let stops = CouchJSNumberList.read(stopsVal), params.allSatisfy({ $0.isFinite }) else { return }
             let gradient = Self.makeGradient(stops: stops)
             let paint: CanvasPaint
@@ -689,7 +734,8 @@ extension CouchCanvasEngine {
         // tx: [a, b, c, d, e, f] — the pattern's local transform (set by CanvasPattern.setTransform). Missing /
         // short / non-finite values collapse to identity, matching the JS-side `setTransform` fallback.
         let setPaintPatternFn: @convention(block) (Int, Bool, Int, JSValue) -> Void = { [weak self] id, isStroke, pid, txVal in
-            guard let self = self, let cv = self.canvas(for: id), let pattern = self.patterns[pid] else { return }
+            guard let self = self, let cv = self.canvas(for: id), cv.recorder == nil,
+                  let pattern = self.patterns[pid] else { return }
             let tx = CouchJSNumberList.read(txVal) ?? []
             if tx.count == 6, tx.allSatisfy({ $0.isFinite }) {
                 pattern.transform = CGAffineTransform(
@@ -711,6 +757,7 @@ extension CouchCanvasEngine {
         CouchFastFunction.define(jsCtx, "__CK_C_SET_FONT") { [weak self] args in
             guard let id = args.int(0), let family = args.string(1), let size = args.double(2), let weight = args.int(3), let italic = args.bool(4) else { return }
             guard let cv = self?.canvas(for: id) else { return }
+            if let rec = cv.recorder { rec.recordFont(family: family, size: size, weight: weight, italic: italic); return }
             cv.state.fontFamily = family
             cv.state.fontSize = size.isFinite && size > 0 ? size : 16.0
             cv.state.fontWeight = max(100, min(900, weight))
@@ -718,8 +765,10 @@ extension CouchCanvasEngine {
         }
 
         CouchFastFunction.define(jsCtx, "__CK_C_SET_TABULAR_NUMS") { [weak self] args in
-            guard let id = args.int(0), let enabled = args.bool(1) else { return }
-            self?.canvas(for: id)?.state.tabularNums = enabled
+            guard let id = args.int(0), let enabled = args.bool(1),
+                  let cv = self?.canvas(for: id) else { return }
+            if let rec = cv.recorder { rec.recordTabularNums(enabled); return }
+            cv.state.tabularNums = enabled
         }
 
         let loadFontFn: @convention(block) (String) -> Any? = { path in
@@ -730,22 +779,28 @@ extension CouchCanvasEngine {
         CouchFastFunction.define(jsCtx, "__CK_C_SET_LETTER_SPACING") { [weak self] args in
             guard let id = args.int(0), let px = args.double(1) else { return }
             guard let cv = self?.canvas(for: id), px.isFinite else { return }
+            if let rec = cv.recorder { rec.recordLetterSpacing(px); return }
             cv.state.letterSpacing = px
         }
 
         CouchFastFunction.define(jsCtx, "__CK_C_SET_TEXT_ALIGN") { [weak self] args in
-            guard let id = args.int(0), let align = args.int(1) else { return }
-            self?.canvas(for: id)?.state.textAlign = align
+            guard let id = args.int(0), let align = args.int(1),
+                  let cv = self?.canvas(for: id) else { return }
+            if let rec = cv.recorder { rec.recordTextAlign(align); return }
+            cv.state.textAlign = align
         }
 
         CouchFastFunction.define(jsCtx, "__CK_C_SET_TEXT_BASELINE") { [weak self] args in
-            guard let id = args.int(0), let baseline = args.int(1) else { return }
-            self?.canvas(for: id)?.state.textBaseline = baseline
+            guard let id = args.int(0), let baseline = args.int(1),
+                  let cv = self?.canvas(for: id) else { return }
+            if let rec = cv.recorder { rec.recordTextBaseline(baseline); return }
+            cv.state.textBaseline = baseline
         }
 
         let measureTextFn: @convention(block) (Int, String) -> Double = { [weak self] id, text in
             guard let cv = self?.canvas(for: id), !text.isEmpty else { return 0.0 }
-            let line = Self.makeTextLine(text, state: cv.state, isStroke: false)
+            let activeState = cv.recorder?.state ?? cv.state
+            let line = Self.makeTextLine(text, state: activeState, isStroke: false)
             return CTLineGetTypographicBounds(line, nil, nil, nil)
         }
         jsCtx.setObject(measureTextFn, forKeyedSubscript: "__CK_C_MEASURE_TEXT" as NSString)
@@ -754,14 +809,15 @@ extension CouchCanvasEngine {
         // [width, actualLeft, actualRight, actualAscent, actualDescent, fontAscent, fontDescent].
         let measureTextExFn: @convention(block) (Int, String) -> [Double] = { [weak self] id, text in
             guard let cv = self?.canvas(for: id) else { return [0, 0, 0, 0, 0, 0, 0] }
-            let line = Self.makeTextLine(text.isEmpty ? " " : text, state: cv.state, isStroke: false)
+            let activeState = cv.recorder?.state ?? cv.state
+            let line = Self.makeTextLine(text.isEmpty ? " " : text, state: activeState, isStroke: false)
             var ascent: CGFloat = 0, descent: CGFloat = 0, leading: CGFloat = 0
             let typoWidth = CTLineGetTypographicBounds(line, &ascent, &descent, &leading)
             let width = text.isEmpty ? 0 : typoWidth
             let glyphs = text.isEmpty ? .zero : CTLineGetBoundsWithOptions(line, .useGlyphPathBounds)
-            let alignX = cv.state.textAlign == 1 ? width * 0.5 : cv.state.textAlign == 2 ? width : 0
+            let alignX = activeState.textAlign == 1 ? width * 0.5 : activeState.textAlign == 2 ? width : 0
             let refY: Double
-            switch cv.state.textBaseline {
+            switch activeState.textBaseline {
             case 1: refY = Double(ascent)
             case 2: refY = Double(ascent - descent) * 0.5
             case 3: refY = -Double(descent)
@@ -779,96 +835,23 @@ extension CouchCanvasEngine {
         }
         jsCtx.setObject(measureTextExFn, forKeyedSubscript: "__CK_C_MEASURE_TEXT_EX" as NSString)
 
-        // maxWidth <= 0 means "not provided" (the shim filters invalid maxWidth before calling).
-        func drawTextImpl(_ cv: CouchBitmapCanvas, _ text: String, _ x: Double, _ y: Double, _ maxWidth: Double, _ isStroke: Bool) {
-            guard !text.isEmpty, x.isFinite, y.isFinite, !cv.state.singular, let c = cv.ctx else { return }
-            // A filtered draw recurses into this function for the actual text; only that inner draw is timed.
-            let timed = CouchHUDDiagnostics.enabled && cv.state.filter == nil
-            let started = timed ? mach_absolute_time() : 0
-            defer {
-                if timed {
-                    CouchHUDDiagnostics.noteTextTime(text, state: cv.state, isStroke: isStroke, onMain: cv.doubleBuffered,
-                                                     ticks: mach_absolute_time() - started)
-                }
-            }
-            if let filter = cv.state.filter {
-                cv.drawFiltered(filter, bounds: nil) { drawTextImpl(cv, text, x, y, maxWidth, isStroke) }
-                return
-            }
-            cv.ensureBackSynced()
-            let line = Self.makeTextLine(text, state: cv.state, isStroke: isStroke)
-            var ascent: CGFloat = 0
-            var descent: CGFloat = 0
-            var leading: CGFloat = 0
-            let width = CGFloat(CTLineGetTypographicBounds(line, &ascent, &descent, &leading))
-            let squeeze: CGFloat = (maxWidth > 0 && Double(width) > maxWidth) ? CGFloat(maxWidth) / width : 1
-
-            var alignOffset: CGFloat = 0
-            switch cv.state.textAlign {
-            case 1: alignOffset = -width * 0.5
-            case 2: alignOffset = -width
-            default: break
-            }
-
-            var drawY = CGFloat(y)
-            switch cv.state.textBaseline {
-            case 1: drawY += ascent                     // top
-            case 2: drawY += (ascent - descent) * 0.5   // middle
-            case 3: drawY -= descent                    // bottom
-            default: break                              // alphabetic
-            }
-
-            let placement = CGAffineTransform(translationX: CGFloat(x), y: drawY)
-                .scaledBy(x: squeeze, y: -1)
-                .translatedBy(x: alignOffset, y: 0)
-            let paint = isStroke ? cv.state.strokePaint : cv.state.fillPaint
-            c.saveGState()
-            c.setAllowsAntialiasing(true)
-            c.setShouldAntialias(true)
-            c.setShouldSmoothFonts(true)
-            c.textMatrix = .identity
-            c.textPosition = .zero
-            cv.withComposite(c, layerForShadow: paint != nil) { c in
-                c.concatenate(placement)
-                if let paint = paint {
-                    c.setTextDrawingMode(isStroke ? .strokeClip : .clip)
-                    CTLineDraw(line, c)
-                    c.concatenate(placement.inverted())
-                    cv.drawPaint(paint, in: c)
-                } else {
-                    c.setTextDrawingMode(isStroke ? .stroke : .fill)
-                    CTLineDraw(line, c)
-                }
-            }
-            c.restoreGState()
-            c.setAllowsAntialiasing(cv.state.smooth)
-            c.setShouldAntialias(cv.state.smooth)
-            // Glyph box in line space (placement already applies alignment, baseline, and the y-flip), padded for
-            // overhangs, italics, and stroke width.
-            // Glyph path bounds catch what the typographic box misses (stacked combining marks, swashes).
-            let inked = CTLineGetBoundsWithOptions(line, .useGlyphPathBounds)
-            guard !inked.isNull, inked.minX.isFinite, inked.minY.isFinite, inked.maxX.isFinite, inked.maxY.isFinite else {
-                cv.markDirty()
-                return
-            }
-            let glyphBox = CGRect(x: 0, y: -descent, width: width, height: ascent + descent).union(inked)
-            let pad = CGFloat(cv.state.fontSize) * 0.5 + (isStroke ? CGFloat(cv.state.lineWidth) : 0) + 2
-            cv.markDirty(device: cv.deviceBounds(glyphBox.applying(placement), outset: pad))
-        }
-
         CouchFastFunction.define(jsCtx, "__CK_C_FILL_TEXT") { [weak self] args in
             guard let self = self, let id = args.int(0), let text = args.string(1), let x = args.double(2), let y = args.double(3), let maxWidth = args.double(4),
                   let cv = self.canvas(for: id) else { return }
+            let mw = maxWidth.isNaN ? -1 : maxWidth
+            if let rec = cv.recorder { rec.recordFillText(text, x: x, y: y, maxWidth: mw); return }
             self.measureRaster {
-                drawTextImpl(cv, text, x, y, maxWidth.isNaN ? -1 : maxWidth, false)
+                cv.drawText(text, x: x, y: y, maxWidth: mw, isStroke: false)
             }
         }
 
         CouchFastFunction.define(jsCtx, "__CK_C_STROKE_TEXT") { [weak self] args in
             guard let self = self, let id = args.int(0), let text = args.string(1), let x = args.double(2), let y = args.double(3), let maxWidth = args.double(4),
                   let cv = self.canvas(for: id) else { return }
+            let mw = maxWidth.isNaN ? -1 : maxWidth
+            if let rec = cv.recorder { rec.recordStrokeText(text, x: x, y: y, maxWidth: mw); return }
             self.measureRaster {
-                drawTextImpl(cv, text, x, y, maxWidth.isNaN ? -1 : maxWidth, true)
+                cv.drawText(text, x: x, y: y, maxWidth: mw, isStroke: true)
             }
         }
     }
@@ -882,21 +865,18 @@ extension CouchCanvasEngine {
                   let self = self,
                   let dst = self.canvas(for: dstId),
                   let src = self.canvas(for: srcId) else { return }
+            if let rec = dst.recorder {
+                rec.recordDrawImage(
+                    srcId: srcId,
+                    srcGeneration: src.generation,
+                    sizing: CouchDrawCommand.ImageSizing(rawValue: args.int(10) ?? 9) ?? .cropped,
+                    sx: sx, sy: sy, sw: sw, sh: sh,
+                    dx: dx, dy: dy, dw: dw, dh: dh
+                )
+                return
+            }
             self.measureRaster {
-                if dst.drawImageFast(src: src, sx: sx, sy: sy, sw: sw, sh: sh, dx: dx, dy: dy, dw: dw, dh: dh) { return }
-                // Snapshot before a filtered draw swaps dst.ctx, so drawing a canvas onto itself still reads its pixels.
-                guard dst.ctx != nil, !dst.state.singular,
-                      let baseImg = src.snapshotImage(),
-                      sw > 0, sh > 0, dw != 0, dh != 0 else { return }
-                if let filter = dst.state.filter {
-                    dst.drawFiltered(filter, bounds: dst.deviceBounds(CGRect(x: dx, y: dy, width: dw, height: dh), outset: 1)) {
-                        Self.drawImageSlow(dst: dst, src: src, baseImg: baseImg, sx: sx, sy: sy, sw: sw, sh: sh,
-                                           dx: dx, dy: dy, dw: dw, dh: dh)
-                    }
-                } else {
-                    Self.drawImageSlow(dst: dst, src: src, baseImg: baseImg, sx: sx, sy: sy, sw: sw, sh: sh,
-                                       dx: dx, dy: dy, dw: dw, dh: dh)
-                }
+                dst.drawImage(from: src, sx: sx, sy: sy, sw: sw, sh: sh, dx: dx, dy: dy, dw: dw, dh: dh)
             }
         }
 
@@ -942,7 +922,7 @@ extension CouchCanvasEngine {
                 let lr = (lightRGB >> 16) & 0xFF
                 let lg = (lightRGB >> 8) & 0xFF
                 let lb = lightRGB & 0xFF
-                guard let cv = self.canvas(for: id), let c = cv.ctx,
+                guard let cv = self.canvas(for: id), cv.recorder == nil, let c = cv.ctx,
                       !text.isEmpty, x.isFinite, y.isFinite, size.isFinite, size > 0,
                       let data = text.data(using: .utf8),
                       let qrFilter = CIFilter(name: "CIQRCodeGenerator") else { return false }
@@ -1000,6 +980,7 @@ extension CouchCanvasEngine {
             [weak self, weak jsCtx] id, arrVal, sw0, sh0, dx0, dy0, dirtyX, dirtyY, dirtyW, dirtyH in
             guard let self = self,
                   let cv = self.canvas(for: id),
+                  cv.recorder == nil,
                   let dst32 = cv.pixels32,
                   let ctxRef = jsCtx?.jsGlobalContextRef,
                   let src = CouchTypedArrayBytes(ctxRef, arrVal.jsValueRef) else { return }
@@ -1111,6 +1092,81 @@ extension CouchCanvasEngine {
             self?.setDevOverlayCanvas(id)
         }
         jsCtx.setObject(setDevOverlayFn, forKeyedSubscript: "__CK_C_SET_DEV_OVERLAY" as NSString)
+    }
+
+    // MARK: Static Draw Lists (beginDrawList / endDrawList / drawList / dispose)
+
+    private func installDrawListBindings(into jsCtx: JSContext) {
+        let beginFn: @convention(block) (Int) -> Bool = { [weak self] canvasId in
+            return self?.beginDrawList(canvasId: canvasId) ?? false
+        }
+        jsCtx.setObject(beginFn, forKeyedSubscript: "__CK_C_DRAW_LIST_BEGIN" as NSString)
+
+        CouchFastFunction.define(jsCtx, "__CK_C_DRAW_LIST_OVERFLOW") { [weak self] args in
+            guard let id = args.int(0) else { return }
+            self?.canvas(for: id)?.recorder?.stopForOverflow()
+        }
+
+        let saveFn: @convention(block) (Int) -> Bool = { [weak self] canvasId in
+            guard let rec = self?.canvas(for: canvasId)?.recorder else { return false }
+            rec.recordSave()
+            return !rec.overflowed && !rec.invalidated
+        }
+        jsCtx.setObject(saveFn, forKeyedSubscript: "__CK_C_DRAW_LIST_SAVE" as NSString)
+
+        let canRecordFn: @convention(block) (Int, Double, Double) -> Bool = { [weak self] canvasId, neededCmds, neededWords in
+            guard let rec = self?.canvas(for: canvasId)?.recorder,
+                  !neededCmds.isNaN, !neededWords.isNaN,
+                  neededCmds >= 0, neededWords >= 0 else { return false }
+            let cmds = neededCmds > Double(CouchDrawList.maxCommandsPerList)
+                ? CouchDrawList.maxCommandsPerList + 1
+                : Int(neededCmds.rounded(.up))
+            let words = neededWords > Double(CouchDrawList.maxPathWordsPerList)
+                ? CouchDrawList.maxPathWordsPerList + 1
+                : Int(neededWords.rounded(.up))
+            return rec.canRecord(commands: cmds, pathWords: words)
+        }
+        jsCtx.setObject(canRecordFn, forKeyedSubscript: "__CK_C_DRAW_LIST_CAN_RECORD" as NSString)
+
+        let endFn: @convention(block) (Int) -> [Int] = { [weak self] canvasId in
+            guard let list = self?.endDrawList(canvasId: canvasId) else { return [] }
+            return [list.id, list.commandCount]
+        }
+        jsCtx.setObject(endFn, forKeyedSubscript: "__CK_C_DRAW_LIST_END" as NSString)
+
+        let exactSafeInt: (Double, Double) -> Int? = { d, minVal in
+            guard d.isFinite, d >= minVal, d <= Double(CouchDrawList.maxListId), d.rounded(.towardZero) == d else { return nil }
+            return Int(d)
+        }
+
+        CouchFastFunction.define(jsCtx, "__CK_C_DRAW_LIST_PLAY") { [weak self] args in
+            guard let self = self,
+                  let canvasIdD = args.double(0), let canvasId = exactSafeInt(canvasIdD, 0),
+                  let listIdD = args.double(1), let listId = exactSafeInt(listIdD, 1) else { return }
+            let dx: Double
+            if args.count > 2 {
+                guard let parsed = args.double(2) else { return }
+                dx = parsed
+            } else {
+                dx = 0.0
+            }
+            let dy: Double
+            if args.count > 3 {
+                guard let parsed = args.double(3) else { return }
+                dy = parsed
+            } else {
+                dy = 0.0
+            }
+            guard dx.isFinite, dy.isFinite else { return }
+            self.measureRaster {
+                self.replayDrawList(id: listId, on: canvasId, dx: dx, dy: dy)
+            }
+        }
+
+        CouchFastFunction.define(jsCtx, "__CK_C_DRAW_LIST_RELEASE") { [weak self] args in
+            guard let listIdD = args.double(0), let listId = exactSafeInt(listIdD, 1) else { return }
+            self?.releaseDrawList(id: listId)
+        }
     }
 
     /// Clamps a JS-supplied pixel coordinate or size to the Int32 range, which every valid caller stays within.

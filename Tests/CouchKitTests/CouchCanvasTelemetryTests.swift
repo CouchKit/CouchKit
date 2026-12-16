@@ -887,6 +887,43 @@ final class CouchCanvasTelemetryTests: XCTestCase {
         }
     }
 
+    func testMixedPoolKeepsTimingSurfaceSwapsAfterHeapFallback() throws {
+        let (ctx, engine) = try makeContext()
+        let canvas = try XCTUnwrap(engine.canvas(for: engine.mainCanvasId))
+        canvas.makeSurfaceBuffer = { _, _ in nil }
+        let draw = "CouchKit.canvas.getContext('2d').fillRect(0, 0, 1280, 720)"
+        ctx.evaluateScript(draw)
+        let first = try XCTUnwrap(engine.presentMainDrawable())
+        let held = first as! IOSurfaceRef
+        IOSurfaceIncrementUseCount(held)
+        do {
+            defer { IOSurfaceDecrementUseCount(held) }
+            ctx.evaluateScript(draw)
+            XCTAssertNotNil(engine.presentMainDrawable())
+            XCTAssertEqual(engine.frameTiming().surfaceWaitCount, 1)
+            XCTAssertEqual(engine.metrics().mainCanvasBytes, 3 * Self.mainSlotBytes)
+            XCTAssertFalse(engine.metrics().usesIOSurface)
+        }
+
+        ctx.evaluateScript(draw)
+        let heapFrame = try XCTUnwrap(engine.presentMainDrawable())
+        XCTAssertEqual(CFGetTypeID(heapFrame as CFTypeRef), CGImage.typeID)
+        for _ in 0..<2 {
+            ctx.evaluateScript(draw)
+            let before = engine.frameTiming().surfaceWaitMs
+            let frame = try XCTUnwrap(engine.presentMainDrawable())
+            XCTAssertEqual(CFGetTypeID(frame as CFTypeRef), IOSurfaceGetTypeID())
+            XCTAssertGreaterThan(engine.frameTiming().surfaceWaitMs, before)
+        }
+
+        let (heapCtx, heapEngine) = try makeContext(prefersIOSurface: false)
+        for _ in 0..<3 {
+            heapCtx.evaluateScript(draw)
+            XCTAssertNotNil(heapEngine.presentMainDrawable())
+            XCTAssertEqual(heapEngine.frameTiming().surfaceWaitMs, 0)
+        }
+    }
+
     func testSurfaceFallbackCountIncrementsInsideSaveAndStaysZeroOnCleanSwap() throws {
         let (ctx, engine) = try makeContext(prefersIOSurface: true)
         try withExtendedLifetime(engine) {
@@ -1012,6 +1049,20 @@ final class CouchCanvasTelemetryTests: XCTestCase {
             XCTAssertNotNil(engine.presentMainDrawable())
             XCTAssertEqual(engine.frameTiming().surfaceFallbackCount, 1, "refused overlay + layer retry must count fallback once")
         }
+    }
+
+    func testQROnlyRasterTimingRequiresFrameTimingEnabled() throws {
+        let (ctx, engine) = try makeContext(prefersIOSurface: false)
+        let draw = "CouchKit.drawQR(CouchKit.canvas.getContext('2d'), 'abc', 0, 0, 128)"
+        XCTAssertEqual(ctx.evaluateScript(draw)?.toBool(), true)
+        XCTAssertNotNil(engine.presentMainImage())
+        XCTAssertEqual(engine.frameTiming().avgRasterMs, 0)
+
+        engine.resetFrameTiming()
+        engine.frameTimingEnabled = true
+        XCTAssertEqual(ctx.evaluateScript(draw)?.toBool(), true)
+        XCTAssertNotNil(engine.presentMainImage())
+        XCTAssertGreaterThan(engine.frameTiming().avgRasterMs, 0)
     }
 
     func testPutImageDataOnlySceneAccumulatesRasterTimingWhenEnabled() throws {

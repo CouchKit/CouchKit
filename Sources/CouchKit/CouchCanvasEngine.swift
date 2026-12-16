@@ -77,14 +77,13 @@ public final class CouchCanvasEngine {
     }
 
     @inline(__always)
-    func measureRaster(_ body: () -> Void) {
+    func measureRaster<T>(_ body: () -> T) -> T {
         guard frameTimingEnabled else {
-            body()
-            return
+            return body()
         }
         let t0 = mach_absolute_time()
-        body()
-        rasterTicks &+= mach_absolute_time() &- t0
+        defer { rasterTicks &+= mach_absolute_time() &- t0 }
+        return body()
     }
 
     public func metrics() -> CanvasMetrics {

@@ -496,8 +496,10 @@ final class CouchBitmapCanvas {
         filterOutput = nil
     }
 
-    private static func makeSlot(width: Int, height: Int, useIOSurface: Bool) -> BufferSlot? {
-        let box = (useIOSurface ? PixelBufferBox(surfaceWidth: width, height: height) : nil)
+    var makeSurfaceBuffer: (Int, Int) -> PixelBufferBox? = PixelBufferBox.init(surfaceWidth:height:)
+
+    private func makeSlot(width: Int, height: Int) -> BufferSlot? {
+        let box = (prefersIOSurface ? makeSurfaceBuffer(width, height) : nil)
             ?? PixelBufferBox(byteCount: width * height * 4)
         guard let c = CGContext(
             data: box.bytes,
@@ -505,8 +507,8 @@ final class CouchBitmapCanvas {
             height: height,
             bitsPerComponent: 8,
             bytesPerRow: width * 4,
-            space: colorSpace,
-            bitmapInfo: bitmapInfo.rawValue
+            space: Self.colorSpace,
+            bitmapInfo: Self.bitmapInfo.rawValue
         ) else {
             return nil
         }
@@ -532,7 +534,7 @@ final class CouchBitmapCanvas {
         var created: [BufferSlot] = []
         created.reserveCapacity(slotCount)
         for _ in 0..<slotCount {
-            guard let slot = Self.makeSlot(width: width, height: height, useIOSurface: prefersIOSurface) else {
+            guard let slot = makeSlot(width: width, height: height) else {
                 width = 0
                 height = 0
                 return
@@ -999,9 +1001,10 @@ final class CouchBitmapCanvas {
     // Reuses an idle pooled slot in steady state (0 copies, 0 allocations), or allocates a fresh slot if all
     // pooled slots are still held externally so published CGImages are strictly immutable.
     // IOSurface-backed slots must additionally be released by the compositor (IOSurfaceIsInUse == false).
-    private func selectWritableBackSlot(excluding frontIdx: Int) -> Int? {
+    private func selectWritableBackSlot(excluding frontIdx: Int, touchedSurface: inout Bool) -> Int? {
         var skippedCompositorHeld = false
         for idx in 0..<slots.count where idx != frontIdx {
+            if slots[idx].box.surface != nil { touchedSurface = true }
             if slots[idx].box.isInUseByCompositor {
                 skippedCompositorHeld = true
                 continue
@@ -1016,7 +1019,8 @@ final class CouchBitmapCanvas {
         if skippedCompositorHeld {
             surfaceWaitCount += 1
         }
-        guard let fresh = Self.makeSlot(width: width, height: height, useIOSurface: prefersIOSurface) else { return nil }
+        guard let fresh = makeSlot(width: width, height: height) else { return nil }
+        if fresh.box.surface != nil { touchedSurface = true }
         if slots.count < 4 {
             slots.append(fresh)
             return slots.count - 1
@@ -1035,14 +1039,14 @@ final class CouchBitmapCanvas {
     @discardableResult
     private func swapToBackSlot(publishing frontIdx: Int) -> Bool {
         if frontIdx == activeSlot { ensureBackSynced(trackSurfaceLock: true) }  // never publish a buffer still waiting on its sync
-        let trackSurfaceWait = prefersIOSurface && usesIOSurface
-        let t0 = trackSurfaceWait ? mach_absolute_time() : 0
+        var touchedSurface = slots[frontIdx].box.surface != nil
+        let t0 = prefersIOSurface ? mach_absolute_time() : 0
         defer {
-            if trackSurfaceWait {
+            if touchedSurface {
                 surfaceWaitTicks &+= mach_absolute_time() &- t0
             }
         }
-        guard let nextIdx = selectWritableBackSlot(excluding: frontIdx) else { return false }
+        guard let nextIdx = selectWritableBackSlot(excluding: frontIdx, touchedSurface: &touchedSurface) else { return false }
         let frontBox = slots[frontIdx].box
         frontBox.unlockCPUWrite()
         presentedSlot = frontIdx

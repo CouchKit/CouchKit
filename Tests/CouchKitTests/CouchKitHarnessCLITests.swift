@@ -680,6 +680,38 @@ final class CouchKitHarnessCLITests: XCTestCase {
         XCTAssertEqual(report.probes.map(\.name), ["fps-30-budget"])
     }
 
+    func testNestedBudgetIsRejectedAndPreservesOuterPerf() throws {
+        let dir = try makeTempDir()
+        let game = dir.appendingPathComponent("nested.js")
+        let probes = dir.appendingPathComponent("probes.json")
+        try """
+        const g = CouchKit.canvas.getContext('2d');
+        g.fillStyle = '#22aa66';
+        globalThis.readings = [];
+        function loop() {
+          const before = CouchKit.perf().avgRasterMs;
+          if (readings.length === 1) {
+            globalThis.inner = CouchKitHarness.budget('inner', 1, 0, 0);
+          }
+          readings.push([before, CouchKit.perf().avgRasterMs]);
+          g.fillRect(0, 0, 1280, 720);
+          requestAnimationFrame(loop);
+        }
+        requestAnimationFrame(loop);
+        """.write(to: game, atomically: true, encoding: .utf8)
+        try """
+        [{
+          "name": "outer", "warmup": 0, "measure": 3,
+          "assert": "inner === false && readings.length === 3 && readings[1][0] > 0 && readings[1][0] === readings[1][1] && readings[2][0] > 0"
+        }]
+        """.write(to: probes, atomically: true, encoding: .utf8)
+        let result = try runHarness(["--bundle", game.path, "--probes", probes.path, "--json"])
+        XCTAssertEqual(result.status, 0, result.stderr + result.stdout)
+        let report = try JSONDecoder().decode(HarnessReport.self, from: Data(result.stdout.utf8))
+        XCTAssertTrue(report.passed)
+        XCTAssertEqual(report.probes.map(\.name), ["outer"])
+    }
+
     func testJSONAndPerfExposeRasterAndIOSurfaceTelemetryWithBackwardsCompatibility() throws {
         let dir = try makeTempDir()
         let gameURL = dir.appendingPathComponent("telemetry-game.ts")

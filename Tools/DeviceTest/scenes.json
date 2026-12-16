@@ -117,13 +117,7 @@
       }
     }
   ],
-  "knownGLErrors": [
-    {
-      "code": "0x502",
-      "call": "drawBuffers",
-      "blockedBy": "#26: drawBuffers([BACK]) on the default framebuffer"
-    }
-  ],
+  "knownGLErrors": [],
   "perf": {
     "defaults": {
       "seconds": 60,

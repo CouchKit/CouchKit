@@ -24,9 +24,7 @@ globalThis.runThreeRenderTargetCheck = function (gl, done) {
     };
     const toCanvas = () => {
       renderer.setRenderTarget(null);
-      // Back on the canvas Three calls drawBuffers([BACK]), which CanvasNative's canvas (itself a framebuffer
-      // object) rejects with INVALID_OPERATION: a separate issue, so that error is dropped.
-      gl.getError();
+      note('toCanvas');
     };
     // Samples layer 1 of a 3D or array texture over a 4×4 target.
     const sampleLayer = (texture, is3D) => {

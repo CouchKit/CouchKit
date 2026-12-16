@@ -52,7 +52,8 @@ public enum CouchGLBatch {
       // cannot run code between reserving queue space and finishing a record.
       var bind = Function.prototype.bind, apply = Reflect.apply;
       function bound(fn, self) { return bind.call(fn, self); }
-      var Q = arrays[0], P = arrays[1], H = arrays[2], nativeFlush = bound(gl.__flushBatch, gl);
+      var Q = arrays[0], P = arrays[1], H = arrays[2], retainFB = typeof arrays[3] === 'function' ? arrays[3] : null;
+      var nativeFlush = bound(gl.__flushBatch, gl);
       var QCAP = Q.length, PCAP = P.length;
       var TypedArrayProto = Object.getPrototypeOf(Float32Array.prototype);
       function intrinsic(name) { return bind.call(Function.prototype.call, Object.getOwnPropertyDescriptor(TypedArrayProto, name).get); }
@@ -191,7 +192,16 @@ public enum CouchGLBatch {
       obj2('bindTexture', 17);
       op1('activeTexture', 18);
       obj2('bindBuffer', 19);
-      obj2('bindFramebuffer', 20);
+      var bindFBNative = native('bindFramebuffer'), bindFBRaw = raw('bindFramebuffer');
+      if (bindFBNative) def('bindFramebuffer', function (t, o) {
+        if (this !== w) return apply(bindFBRaw, this, [t, o]);
+        if (H[2] !== 0) return bindFBNative(t, o);
+        if (typeof t !== 'number') t = toNumber(t);
+        var rawObj = o;
+        o = o === null || o === undefined ? 0 : (+o.__id || NaN); if (o !== o) return;
+        var i = H[0]; if (i > QCAP - 3) { nativeFlush(); i = 0; }
+        if (o && retainFB) retainFB(rawObj);
+        Q[i] = 20; Q[i + 1] = t; Q[i + 2] = o; H[0] = i + 3; });
       op1('enable', 21);
       op1('disable', 22);
       op2('blendFunc', 23, false);

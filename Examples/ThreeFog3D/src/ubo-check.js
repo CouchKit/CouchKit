@@ -24,11 +24,8 @@ globalThis.runThreeUBOCheck = function (gl, done) {
     renderer.render(scene, camera);
     tint.uniforms[0].value.set(0.2, 0.4, 1, 1);
     renderer.render(scene, camera);
-    const renderError = gl.getError();
     renderer.setRenderTarget(null);
-    // Back on the canvas, Three calls drawBuffers([BACK]); CanvasNative's canvas is itself a framebuffer object, so
-    // that raises INVALID_OPERATION, a separate issue. Only the render above and the readback below are checked.
-    gl.getError();
+    const renderError = gl.getError();
     const pixels = new Uint8Array(4 * 4 * 4);
     renderer.readRenderTargetPixelsAsync(target, 0, 0, 4, 4, pixels).then(
       () => done({ first: Array.from(pixels.slice(0, 4)), last: Array.from(pixels.slice(60, 64)), renderError, readbackError: gl.getError() }),

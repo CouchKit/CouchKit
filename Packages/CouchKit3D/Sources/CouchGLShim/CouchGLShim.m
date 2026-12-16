@@ -428,7 +428,7 @@ static void vertex_state_reset(CouchGLContext *c, uint32_t vao) {
 static void track_bind_buffer(CouchGLContext *c, uint32_t target, uint32_t buffer) {
     // CanvasNative 3.0.23 passes binds straight to GLES (no WebGL target check), so WebGL 1 must not track one.
     if (target == COUCH_GL_PIXEL_UNPACK_BUFFER) { if (c->version >= 2) c->unpackBuffer = buffer; }
-    else if (target == COUCH_GL_PIXEL_PACK_BUFFER) c->packBuffer = buffer;
+    else if (target == COUCH_GL_PIXEL_PACK_BUFFER) { if (c->version >= 2) c->packBuffer = buffer; }
     else if (target == COUCH_GL_ARRAY_BUFFER) c->arrayBuffer = buffer;
     else if (target == COUCH_GL_ELEMENT_ARRAY_BUFFER) {
         CouchGLVertexState *v = vertex_state(c);

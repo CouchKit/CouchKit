@@ -106,6 +106,7 @@ The main canvas is 1280×720. The layer scales it to the display with `contentsG
 | Shadows | `shadowBlur`, `shadowColor`, `shadowOffsetX`, `shadowOffsetY` |
 | Filters | `filter` with `none`, `blur()`, `brightness()`, `contrast()`, `grayscale()`, `saturate()`, `sepia()`, `hue-rotate()`, `invert()`, `opacity()`, chained left to right (`'blur(4px) brightness(1.2)'`) |
 | Properties | `lineWidth`, `lineCap`, `lineJoin`, `miterLimit`, `setLineDash` / `getLineDash`, `lineDashOffset`, `globalAlpha`, `globalCompositeOperation`, `imageSmoothingEnabled`, `font`, `textAlign`, `textBaseline` |
+| Draw lists | `beginDrawList()`, `endDrawList()`, `drawList(list, dx?, dy?)`, `CouchDrawList` (`commandCount`, `disposed`, `dispose()`) |
 
 Invalid values are ignored rather than applied, as in browsers: unparseable colors, non-positive `lineWidth` / `miterLimit`, `globalAlpha` outside 0–1, unknown composite operations, and non-finite transform or path arguments. Negative radii in `arc`, `arcTo`, `ellipse`, and gradients throw `IndexSizeError`. Getters return normalized values: `fillStyle` reads back as `#rrggbb` or `rgba(r, g, b, a)`. Setting `width` or `height` resets the context state.
 
@@ -237,6 +238,34 @@ chip.height = 0;   // buffer freed now
 
 Creating canvases per frame without releasing them grows `offscreenCount` and `totalCanvasMB` without bound. Watch these values in `CouchKit.perf()`.
 
+### Record static HUDs with draw lists
+
+Offscreen sprite caching trades raster work for pixel memory (a full `1280×720` layer costs 3.6 MB). On tvOS, JavaScriptCore runs without a JIT, so a static HUD or board grid with hundreds of panels, lines, badges, and labels spends significant tick time just crossing the JS→native bridge every frame. Record static vector/text chrome once with `beginDrawList()` / `endDrawList()` and replay it in a single native call without allocating an extra pixel buffer:
+
+```ts
+let hudChrome: CouchDrawList | null = null;
+
+function rebuildHudChrome(ctx: CanvasRenderingContext2D): void {
+  hudChrome?.dispose();
+  ctx.beginDrawList();
+  ctx.fillStyle = '#111827';
+  ctx.fillRect(0, 0, 1280, 64);
+  ctx.font = '700 22px ui-rounded, system-ui';
+  ctx.fillStyle = '#e5e7eb';
+  ctx.fillText('ROUND 1', 32, 40);
+  CouchKit.drawPadBadge(ctx, 1180, 32, 13, 'A', 'ps');
+  hudChrome = ctx.endDrawList();
+}
+
+// Once at scene setup (and whenever static layout changes):
+rebuildHudChrome(ctx);
+
+// Every frame: one JS -> native call
+if (hudChrome) ctx.drawList(hudChrome, 0, 0);
+```
+
+Recording is capture-only (no pixels are drawn until `ctx.drawList(…)` runs) and leaves outer context state untouched. Keep gradients, shadows, and `ctx.filter` blurs in small offscreen sprites and reference them with `ctx.drawImage(sprite, x, y)` inside the draw list. Call `list.dispose()` when replacing a list so you stay well within the 64-live-list cap. See [JavaScript API → Draw lists](/reference/js-api#draw-lists) for v1 limits and supported commands.
+
 ### Decode images once
 
 `CouchKit.loadImage(dataUrl)` decodes a `data:` URL into an offscreen canvas and caches it by URL string. Images are downscaled so the longest edge is at most **512 px**. Each decoded image counts toward `offscreenCount`.
@@ -281,7 +310,7 @@ if (p) {
 |---|---|
 | `fps` | Frames per second over the last 30-frame window on tvOS (or the effective synthetic target rate from `setFrameRate`, default `60`, in `couchkit-harness`) |
 | `avgTickMs` / `maxTickMs` | Average and max JS tick time in that window (includes native Canvas2D calls invoked from JS) |
-| `avgRasterMs` | Average native Canvas2D raster time per frame in that window (rects, paths, text, images, and batched path building inside `CouchCanvasEngine`) |
+| `avgRasterMs` | Average native Canvas2D raster time per frame in that window (rects, paths, text, images, batched path building, and `drawList` replay inside `CouchCanvasEngine`) |
 | `avgPresentMs` | Average present time in that window |
 | `avgSurfaceWaitMs` | Average time per frame spent in `IOSurface` back-slot selection, buffer swap, and CPU read/write lock management on the present path (`0` on plain-memory buffers) |
 | `hitches` | Frames over 50 ms (tick + present) since launch |

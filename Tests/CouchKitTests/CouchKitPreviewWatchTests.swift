@@ -21,7 +21,7 @@ final class CouchKitPreviewWatchTests: XCTestCase {
         let start = try XCTUnwrap(shim.range(of: "global.CouchKit = {"), "CouchKit namespace not found in shim")
         let end = try XCTUnwrap(shim.range(of: "\n  };", range: start.upperBound..<shim.endIndex))
         let body = String(shim[start.upperBound..<end.lowerBound])
-        let regex = try NSRegularExpression(pattern: #"^    ([A-Za-z_$][\w$]*)\s*[(:]"#, options: .anchorsMatchLines)
+        let regex = try NSRegularExpression(pattern: #"^    ([A-Za-z_$][\w$]*)\s*(?:[(:]|,\s*$)"#, options: .anchorsMatchLines)
         let range = NSRange(body.startIndex..., in: body)
         return regex.matches(in: body, range: range).compactMap { m in
             Range(m.range(at: 1), in: body).map { String(body[$0]) }

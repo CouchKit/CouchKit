@@ -62,6 +62,48 @@ uint32_t couch_gl_unpack_byte_length(uint32_t format, uint32_t type, int32_t wid
 /// untyped buffers never match.
 bool couch_gl_view_matches_type(JSTypedArrayType view, uint32_t type);
 
+/// Pixel-store unpack parameters the shim applies itself: CanvasNative forwards only UNPACK_ALIGNMENT to GL.
+typedef struct CouchGLUnpackParams {
+    int32_t alignment;    // UNPACK_ALIGNMENT: 1, 2, 4 or 8
+    int32_t rowLength;    // UNPACK_ROW_LENGTH; 0 means the upload width
+    int32_t imageHeight;  // UNPACK_IMAGE_HEIGHT; 0 means the upload height (3D uploads only)
+    int32_t skipPixels;   // UNPACK_SKIP_PIXELS
+    int32_t skipRows;     // UNPACK_SKIP_ROWS
+    int32_t skipImages;   // UNPACK_SKIP_IMAGES (3D uploads only)
+} CouchGLUnpackParams;
+
+/// Where a `width × height × depth` upload sits in client memory (GL ES 3.0 §3.8.3, WebGL 2 §5.35).
+typedef struct CouchGLUnpackLayout {
+    size_t bytesPerPixel;
+    size_t rowBytes;     // width * bytesPerPixel
+    size_t rowStride;    // bytes between rows: rowLength (or width) pixels, padded to the alignment
+    size_t imageStride;  // bytes between images: imageHeight (or height) rows
+    size_t firstByte;    // the skipped bytes before the first texel
+    size_t byteLength;   // bytes GL reads, the skipped ones included; 0 for an empty box
+} CouchGLUnpackLayout;
+
+/// Lays out a client-memory upload under `params`; `threeD` false ignores imageHeight and skipImages, as 2D uploads
+/// do. False for an unknown format / type pair, a negative size or parameter, or a size that overflows.
+bool couch_gl_unpack_layout(uint32_t format, uint32_t type, int32_t width, int32_t height, int32_t depth,
+                            const CouchGLUnpackParams *params, bool threeD, CouchGLUnpackLayout *out);
+
+/// Copies the box `layout` describes out of `src` into `dst` laid out with default unpack parameters at `alignment`
+/// (rows padded, nothing skipped), reversing the row order when `flipY`. `dst` must hold
+/// `couch_gl_unpack_byte_length(…, alignment)` bytes.
+void couch_gl_unpack_repack(const uint8_t *src, const CouchGLUnpackLayout *layout, int32_t width, int32_t height,
+                            int32_t depth, int32_t alignment, bool flipY, uint8_t *dst);
+
+/// Bytes per texel when RGBA8 image pixels are converted to `format` / `type` for a TexImageSource upload, or 0
+/// when the shim does not convert to that pair.
+size_t couch_gl_image_texel_size(uint32_t format, uint32_t type);
+
+/// Converts `rows` rows of `width` RGBA8 pixels (row i at `src + i * srcStride`, premultiplied when
+/// `srcPremultiplied`) to `format` / `type` texels in `dst`, rows padded to `alignment`. Alpha ends up premultiplied
+/// when `premultiply` and straight otherwise; `flipY` reverses the row order. False for an unsupported pair.
+bool couch_gl_convert_rgba8(const uint8_t *src, size_t srcStride, int32_t width, int32_t rows, bool srcPremultiplied,
+                            uint32_t format, uint32_t type, bool premultiply, bool flipY, int32_t alignment,
+                            uint8_t *dst);
+
 /// Number of numeric constants installed on every context (WebGL1 + WebGL2 core).
 size_t couch_gl_constant_count(void);
 

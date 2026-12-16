@@ -625,7 +625,11 @@ public final class CouchCanvasEngine {
 
     // Decodes a data: URL (or bare base64) into a new offscreen CouchBitmapCanvas, capped at 512 px on its longest
     // side so JS-side Image/Audio decode never explodes the pool. Returns [id, width, height] or an empty array.
-    func loadImageFromDataURL(_ dataUrl: String) -> [Int] {
+    /// Decodes a base64 data URL into a new offscreen canvas: `[id, width, height, needsRaw]`, or `[]`.
+    /// The canvas holds the image converted to the canvas colorspace; `raw` draws it in the image's own colorspace
+    /// instead (no conversion), for WebGL's `UNPACK_COLORSPACE_CONVERSION_WEBGL = NONE`. `needsRaw` is 1 when the
+    /// two differ (an RGB image tagged with a non-sRGB profile), so callers decode the raw variant only then.
+    func loadImageFromDataURL(_ dataUrl: String, raw: Bool = false) -> [Int] {
         guard !dataUrl.isEmpty else { return [] }
         let rawB64: String
         if let range = dataUrl.range(of: ";base64,") {
@@ -654,16 +658,32 @@ public final class CouchCanvasEngine {
         let cv = CouchBitmapCanvas(id: id, doubleBuffered: false)
         cv.resize(w: dstW, h: dstH)
         guard let c = cv.ctx else { return [] }
-        c.saveGState()
-        c.interpolationQuality = .high
-        c.translateBy(x: 0, y: CGFloat(dstH))
-        c.scaleBy(x: 1, y: -1)
-        c.draw(cgImg, in: CGRect(x: 0, y: 0, width: dstW, height: dstH))
-        c.restoreGState()
+        let needsRaw = Self.colorSpaceNeedsConversion(cgImg.colorSpace)
+        if raw, needsRaw, let space = cgImg.colorSpace, space.supportsOutput, let bytes = cv.bytes,
+           let rawCtx = CGContext(data: bytes, width: dstW, height: dstH, bitsPerComponent: 8, bytesPerRow: dstW * 4,
+                                  space: space, bitmapInfo: CouchBitmapCanvas.bitmapInfo.rawValue) {
+            // Same memory, drawn in the image's own colorspace: the texels keep their encoded values.
+            rawCtx.interpolationQuality = .high
+            rawCtx.draw(cgImg, in: CGRect(x: 0, y: 0, width: dstW, height: dstH))
+        } else {
+            c.saveGState()
+            c.interpolationQuality = .high
+            c.translateBy(x: 0, y: CGFloat(dstH))
+            c.scaleBy(x: 1, y: -1)
+            c.draw(cgImg, in: CGRect(x: 0, y: 0, width: dstW, height: dstH))
+            c.restoreGState()
+        }
         cv.markDirty()
         trackingOffscreen(id) {
             setCanvas(cv, for: id)
         }
-        return [id, dstW, dstH]
+        return [id, dstW, dstH, needsRaw ? 1 : 0]
+    }
+
+    /// True for an RGB colorspace other than sRGB / device RGB, which drawing into a canvas would convert.
+    static func colorSpaceNeedsConversion(_ space: CGColorSpace?) -> Bool {
+        guard let space, space.model == .rgb else { return false }
+        guard let name = space.name else { return true }
+        return name != CGColorSpace.sRGB && (name as String) != "kCGColorSpaceDeviceRGB"
     }
 }

@@ -206,19 +206,6 @@ uint32_t couch_gl_unpack_byte_length(uint32_t format, uint32_t type, int32_t wid
     return COUCH_GL_NO_ERROR;
 }
 
-// Bytes from one row's start to the next's: width × pixel size, rounded up to the unpack alignment.
-static bool unpack_row_stride(uint32_t format, uint32_t type, int32_t width, int32_t alignment, size_t *out) {
-    size_t components = unpack_components(format);
-    size_t bpp = components ? unpack_bytes_per_pixel(type, components) : 0;
-    if (alignment != 1 && alignment != 2 && alignment != 4 && alignment != 8) alignment = 4;
-    size_t row, padded;
-    if (!bpp || width < 0 || __builtin_mul_overflow((size_t)width, bpp, &row) ||
-        __builtin_add_overflow(row, (size_t)alignment - 1, &padded))
-        return false;
-    *out = padded / (size_t)alignment * (size_t)alignment;
-    return true;
-}
-
 bool couch_gl_view_matches_type(JSTypedArrayType view, uint32_t type) {
     switch (type) {
         case 0x1400: return view == kJSTypedArrayTypeInt8Array;
@@ -229,6 +216,57 @@ bool couch_gl_view_matches_type(JSTypedArrayType view, uint32_t type) {
         case 0x1405: case 0x8368: case 0x8C3B: case 0x8C3E: case 0x84FA: return view == kJSTypedArrayTypeUint32Array;
         case 0x1406: return view == kJSTypedArrayTypeFloat32Array;
         default: return false;
+    }
+}
+
+static bool checked_mul(uint64_t a, uint64_t b, uint64_t *out) { return !__builtin_mul_overflow(a, b, out); }
+static bool checked_add(uint64_t a, uint64_t b, uint64_t *out) { return !__builtin_add_overflow(a, b, out); }
+
+bool couch_gl_unpack_layout(uint32_t format, uint32_t type, int32_t width, int32_t height, int32_t depth,
+                            const CouchGLUnpackParams *p, bool threeD, CouchGLUnpackLayout *out) {
+    memset(out, 0, sizeof(*out));
+    size_t components = unpack_components(format);
+    size_t bpp = components ? unpack_bytes_per_pixel(type, components) : 0;
+    if (!bpp || width < 0 || height < 0 || depth < 0) return false;
+    if (p->rowLength < 0 || p->imageHeight < 0 || p->skipPixels < 0 || p->skipRows < 0 || p->skipImages < 0) return false;
+    int32_t alignment = p->alignment;
+    if (alignment != 1 && alignment != 2 && alignment != 4 && alignment != 8) alignment = 4;
+    uint64_t rowPixels = p->rowLength > 0 ? (uint64_t)p->rowLength : (uint64_t)width;
+    uint64_t imageRows = threeD && p->imageHeight > 0 ? (uint64_t)p->imageHeight : (uint64_t)height;
+    uint64_t skipImages = threeD ? (uint64_t)p->skipImages : 0;
+    uint64_t rowBytes, rowSpan, stride, imageStride, skipped, t;
+    if (!checked_mul((uint64_t)width, bpp, &rowBytes) || !checked_mul(rowPixels, bpp, &rowSpan)) return false;
+    // Rows are padded to the alignment (GL ES 3.0 §3.8.3: for power-of-two element sizes this is the spec's k).
+    if (!checked_add(rowSpan, (uint64_t)alignment - 1, &t)) return false;
+    stride = t / (uint64_t)alignment * (uint64_t)alignment;
+    if (!checked_mul(stride, imageRows, &imageStride)) return false;
+    uint64_t skipBytes, skipRowBytes, skipPixelBytes;
+    if (!checked_mul(skipImages, imageStride, &skipBytes) || !checked_mul((uint64_t)p->skipRows, stride, &skipRowBytes) ||
+        !checked_mul((uint64_t)p->skipPixels, bpp, &skipPixelBytes) || !checked_add(skipBytes, skipRowBytes, &t) ||
+        !checked_add(t, skipPixelBytes, &skipped)) return false;
+    uint64_t total = 0;
+    if (width && height && depth) {
+        uint64_t images, rows;
+        if (!checked_mul((uint64_t)depth - 1, imageStride, &images) || !checked_mul((uint64_t)height - 1, stride, &rows) ||
+            !checked_add(skipped, images, &t) || !checked_add(t, rows, &t) || !checked_add(t, rowBytes, &total)) return false;
+    }
+    if (total > SIZE_MAX || skipped > SIZE_MAX || imageStride > SIZE_MAX) return false;
+    *out = (CouchGLUnpackLayout){ bpp, (size_t)rowBytes, (size_t)stride, (size_t)imageStride, (size_t)skipped, (size_t)total };
+    return true;
+}
+
+void couch_gl_unpack_repack(const uint8_t *src, const CouchGLUnpackLayout *l, int32_t width, int32_t height,
+                            int32_t depth, int32_t alignment, bool flipY, uint8_t *dst) {
+    if (width <= 0 || height <= 0 || depth <= 0) return;
+    if (alignment != 1 && alignment != 2 && alignment != 4 && alignment != 8) alignment = 4;
+    size_t dstStride = (l->rowBytes + (size_t)alignment - 1) / (size_t)alignment * (size_t)alignment;
+    size_t rows = (size_t)height * (size_t)depth;
+    for (int32_t z = 0; z < depth; z++) {
+        for (int32_t y = 0; y < height; y++) {
+            size_t i = (size_t)z * (size_t)height + (size_t)y;
+            const uint8_t *s = src + l->firstByte + (size_t)z * l->imageStride + (size_t)y * l->rowStride;
+            memcpy(dst + (flipY ? rows - 1 - i : i) * dstStride, s, l->rowBytes);
+        }
     }
 }
 
@@ -271,6 +309,10 @@ typedef struct CouchGLContext {
     // own flags behave); getError reports them before anything newer.
     uint32_t stashedErrors[8];  // more than the distinct codes GLES and WebGL define
     int stashedCount;
+    // Unpack state as the game set it (pixelStorei); the shim applies it to every texture upload.
+    CouchGLUnpackParams unpack;
+    bool unpackFlipY, unpackPremultiply;
+    uint32_t unpackColorspace;
     // PIXEL_UNPACK_BUFFER binding (GL name). CanvasNative's getParameter cannot report it, so bindBuffer (direct
     // and batched) and deleteBuffer keep it.
     uint32_t unpackBuffer;
@@ -282,6 +324,9 @@ typedef struct CouchGLContext {
     uint32_t vertexArray;
     CouchGLVertexState *vertexStates;
     uint32_t vertexStateCount;
+    // Upload scratch: image pixels read from the canvas engine, and repacked / converted texels.
+    uint8_t *srcScratch, *outScratch;
+    size_t srcScratchCap, outScratchCap;
 } CouchGLContext;
 
 static void stash_error(CouchGLContext *c, uint32_t e) {
@@ -293,6 +338,8 @@ static void stash_error(CouchGLContext *c, uint32_t e) {
 
 // An error the shim raises itself. GL errors already pending were raised first, so they are stashed ahead of it.
 static void raise_error(CouchGLContext *c, uint32_t e) {
+    // A lost context ignores commands and reports only CONTEXT_LOST_WEBGL (WebGL §5.15.2).
+    if (canvas_native_webgl_get_is_context_lost(c->state)) return;
     for (int i = 0; i < 8; i++) {
         uint32_t pending = (uint32_t)canvas_native_webgl_get_error(c->state);
         if (!pending) break;
@@ -330,7 +377,8 @@ static void vertex_state_reset(CouchGLContext *c, uint32_t vao) {
 }
 
 static void track_bind_buffer(CouchGLContext *c, uint32_t target, uint32_t buffer) {
-    if (target == COUCH_GL_PIXEL_UNPACK_BUFFER) c->unpackBuffer = buffer;
+    // CanvasNative 3.0.23 passes binds straight to GLES (no WebGL target check), so WebGL 1 must not track one.
+    if (target == COUCH_GL_PIXEL_UNPACK_BUFFER) { if (c->version >= 2) c->unpackBuffer = buffer; }
     else if (target == COUCH_GL_ARRAY_BUFFER) c->arrayBuffer = buffer;
     else if (target == COUCH_GL_ELEMENT_ARRAY_BUFFER) {
         CouchGLVertexState *v = vertex_state(c);
@@ -371,6 +419,8 @@ static void context_release(CouchGLContext *c) {
     overlay_release_surfaces(c);
     couch_gl_queue_destroy(&c->queue);
     free(c->vertexStates);
+    free(c->srcScratch);
+    free(c->outScratch);
     free(c);
 }
 
@@ -701,14 +751,6 @@ static void throw_type_error(JSContextRef ctx, const char *msg, JSValueRef *exc)
     JSValueRef arg = make_string(ctx, msg);
     *exc = (ctor && JSValueIsObject(ctx, ctor)) ? JSObjectCallAsConstructor(ctx, (JSObjectRef)ctor, 1, &arg, NULL)
                                                 : JSObjectMakeError(ctx, 1, &arg, NULL);
-}
-
-static int32_t unpack_alignment(struct WebGLState *S) {
-    struct WebGLResult *r = canvas_native_webgl_get_parameter(COUCH_GL_UNPACK_ALIGNMENT, S);
-    if (!r) return 4;
-    int32_t a = canvas_native_webgl_result_get_type(r) == WebGLResultTypeI32 ? canvas_native_webgl_result_get_i32(r) : 4;
-    canvas_native_webgl_WebGLResult_destroy(r);
-    return a;
 }
 
 // MARK: - Programs & shaders
@@ -1057,301 +1099,575 @@ GLFN(deleteTexture) { STATE(); canvas_native_webgl_delete_texture(UNWRAP(0, gTex
 GLFN(texParameteri) { STATE(); canvas_native_webgl_tex_parameteri(ARGU(0), ARGU(1), ARGI(2), S); UNDEF; }
 GLFN(texParameterf) { STATE(); canvas_native_webgl_tex_parameterf(ARGU(0), ARGU(1), ARGF(2), S); UNDEF; }
 GLFN(generateMipmap) { STATE(); canvas_native_webgl_generate_mipmap(ARGU(0), S); UNDEF; }
+// MARK: - Pixel store and texture uploads
+//
+// CanvasNative 3.0.23 forwards only UNPACK_ALIGNMENT to GL, applies UNPACK_FLIP_Y to typed arrays with an unpadded
+// row size, and has no path for CouchKit's images and canvases. So the shim tracks the whole unpack state itself and
+// always hands CanvasNative tightly described client memory: typed arrays are repacked (row length, skips, flip)
+// when the state needs it, and image sources are read out of the CouchKit canvas engine, converted to the upload's
+// format / type with the WebGL unpack transforms, and uploaded as bytes. CanvasNative's own flip stays off.
+
+enum {
+    COUCH_GL_OUT_OF_MEMORY = 0x0505, COUCH_GL_NONE = 0,
+    COUCH_GL_UNPACK_ROW_LENGTH = 0x0CF2, COUCH_GL_UNPACK_SKIP_ROWS = 0x0CF3, COUCH_GL_UNPACK_SKIP_PIXELS = 0x0CF4,
+    COUCH_GL_UNPACK_SKIP_IMAGES = 0x806D, COUCH_GL_UNPACK_IMAGE_HEIGHT = 0x806E,
+    COUCH_GL_UNPACK_COLORSPACE_CONVERSION_WEBGL = 0x9243, COUCH_GL_BROWSER_DEFAULT_WEBGL = 0x9244,
+    COUCH_GL_RGBA = 0x1908, COUCH_GL_UNSIGNED_BYTE = 0x1401,
+};
+
 GLFN(pixelStorei) {
     STATE();
     uint32_t pname = ARGU(0);
     int32_t param = (argc > 1 && JSValueIsBoolean(ctx, argv[1])) ? (int32_t)JSValueToBoolean(ctx, argv[1]) : ARGI(1);
-    // WebGL treats any non-zero GLint as true for the boolean flags; CanvasNative only stores `param == 1`.
-    if (pname == COUCH_GL_UNPACK_FLIP_Y_WEBGL || pname == COUCH_GL_UNPACK_PREMULTIPLY_ALPHA_WEBGL) param = param != 0;
+    CouchGLUnpackParams *u = &C_->unpack;
+    int32_t *field = NULL;
+    switch (pname) {
+        case COUCH_GL_UNPACK_FLIP_Y_WEBGL: C_->unpackFlipY = param != 0; UNDEF;  // applied by the shim
+        case COUCH_GL_UNPACK_PREMULTIPLY_ALPHA_WEBGL: C_->unpackPremultiply = param != 0; param = param != 0; break;
+        case COUCH_GL_UNPACK_COLORSPACE_CONVERSION_WEBGL:
+            if (param != COUCH_GL_BROWSER_DEFAULT_WEBGL && param != COUCH_GL_NONE) { raise_error(C_, COUCH_GL_INVALID_VALUE); UNDEF; }
+            C_->unpackColorspace = (uint32_t)param;
+            break;
+        case COUCH_GL_UNPACK_ALIGNMENT:
+            if (param == 1 || param == 2 || param == 4 || param == 8) u->alignment = param;
+            break;  // GL raises INVALID_VALUE for anything else
+        case COUCH_GL_UNPACK_ROW_LENGTH: field = &u->rowLength; break;
+        case COUCH_GL_UNPACK_IMAGE_HEIGHT: field = &u->imageHeight; break;
+        case COUCH_GL_UNPACK_SKIP_PIXELS: field = &u->skipPixels; break;
+        case COUCH_GL_UNPACK_SKIP_ROWS: field = &u->skipRows; break;
+        case COUCH_GL_UNPACK_SKIP_IMAGES: field = &u->skipImages; break;
+        default: break;
+    }
+    if (field) {  // WebGL2 parameters CanvasNative drops; the shim applies them to client-memory uploads
+        if (C_->version < 2) raise_error(C_, COUCH_GL_INVALID_ENUM);
+        else if (param < 0) raise_error(C_, COUCH_GL_INVALID_VALUE);
+        else *field = param;
+        UNDEF;
+    }
     canvas_native_webgl_pixel_storei(pname, param, S);
     UNDEF;
 }
 
-// ImageData-like source ({ width, height, data }) for the 6/7-argument texImage2D / texSubImage2D forms.
-static bool image_source(JSContextRef ctx, JSValueRef v, int32_t *w, int32_t *h, CouchGLBytes *b, JSValueRef *exc) {
-    if (!v || !JSValueIsObject(ctx, v)) return false;
-    JSObjectRef obj = (JSObjectRef)v;
-    double dw = get_number_prop(ctx, obj, "width", exc);
-    if (exc && *exc) return false;
-    double dh = get_number_prop(ctx, obj, "height", exc);
-    if ((exc && *exc) || !(dw >= 1) || !(dh >= 1) || dw > INT32_MAX || dh > INT32_MAX) return false;
-    JSValueRef data = get_prop(ctx, obj, "data", exc);
-    if ((exc && *exc) || !couch_gl_borrow_bytes(ctx, data, b, exc)) return false;
-    *w = (int32_t)dw; *h = (int32_t)dh;
+typedef enum { TEX_IMAGE_2D, TEX_SUB_IMAGE_2D, TEX_IMAGE_3D, TEX_SUB_IMAGE_3D } TexOp;
+typedef struct {
+    TexOp op;
+    const char *name;
+    uint32_t target, format, type;
+    int32_t level, internalformat, border, x, y, z, w, h, d;
+} TexUpload;
+
+static inline bool tex_is_3d(const TexUpload *u) { return u->op == TEX_IMAGE_3D || u->op == TEX_SUB_IMAGE_3D; }
+static inline bool tex_is_sub(const TexUpload *u) { return u->op == TEX_SUB_IMAGE_2D || u->op == TEX_SUB_IMAGE_3D; }
+static inline bool unpack_moves_rows(const CouchGLUnpackParams *p, bool threeD) {
+    return p->rowLength || p->skipPixels || p->skipRows || (threeD && (p->imageHeight || p->skipImages));
+}
+static bool known_pixel_pair(uint32_t format, uint32_t type) {
+    size_t n;
+    return couch_gl_unpack_byte_length(format, type, 1, 1, 1, 4, &n) == COUCH_GL_NO_ERROR;
+}
+static bool webgl1_format(uint32_t f) { return f == 0x1908 || f == 0x1907 || f == 0x190A || f == 0x1909 || f == 0x1906; }
+// FLOAT and HALF_FLOAT_OES need OES_texture_(half_)float, which getExtension never enables.
+static bool webgl1_type(uint32_t t) { return t == 0x1401 || t == 0x8033 || t == 0x8034 || t == 0x8363; }
+// WebGL 1 core format / type pairs.
+static bool webgl1_pixel_pair(uint32_t format, uint32_t type) {
+    bool base = format == 0x1908 || format == 0x1907 || format == 0x190A || format == 0x1909 || format == 0x1906;
+    switch (type) {
+        case 0x1401: return base;                            // UNSIGNED_BYTE
+        case 0x8033: case 0x8034: return format == 0x1908;   // 4_4_4_4, 5_5_5_1
+        case 0x8363: return format == 0x1907;                // 5_6_5
+        default: return false;
+    }
+}
+
+// Client memory GL reads for the box at default unpack parameters (rows padded to `alignment`).
+static bool packed_size(size_t bpp, int32_t w, int32_t h, int32_t d, int32_t alignment, size_t *out) {
+    uint64_t row, stride, rows, total;
+    if (w <= 0 || h <= 0 || d <= 0) { *out = 0; return true; }
+    if (!checked_mul((uint64_t)w, bpp, &row) || !checked_add(row, (uint64_t)alignment - 1, &stride)) return false;
+    stride = stride / (uint64_t)alignment * (uint64_t)alignment;
+    if (!checked_mul((uint64_t)h, (uint64_t)d, &rows) || !checked_mul(stride, rows, &total) || total > SIZE_MAX) return false;
+    *out = (size_t)total;  // padding after the last row included: callers allocate this much
     return true;
 }
 
-static bool unpack_flag(struct WebGLState *S, uint32_t pname);
-static bool is_array_buffer_view(JSContextRef ctx, JSValueRef v, JSValueRef *exc);
-
-typedef enum { PIXELS_NONE, PIXELS_PBO, PIXELS_CLIENT, PIXELS_IMAGE } PixelSourceKind;
-typedef struct {
-    PixelSourceKind kind;
-    int64_t pboOffset;     // PIXELS_PBO
-    const uint8_t *bytes;  // PIXELS_CLIENT: the bytes to hand CanvasNative (see flip_ready)
-    size_t length;
-    uint8_t *owned;        // a padded copy of the client bytes, freed with pixel_source_free
-} PixelSource;
-
-static void pixel_source_free(PixelSource *px) { free(px->owned); px->owned = NULL; }
-
-enum { COUCH_GL_OUT_OF_MEMORY = 0x0505 };
-
-// The client bytes GL reads, laid out for CanvasNative. Its UNPACK_FLIP_Y swaps rows of length / height bytes,
-// so with flipping on it gets exactly height rows, each padded to the unpack alignment (the last one included, so
-// the length divides evenly) and no trailing data. When the view ends at the last row's data, those rows go
-// through a padded copy. `needed` <= `available` bytes start at `bytes`. False (error raised) when out of memory.
-static bool flip_ready(CouchGLContext *C_, uint32_t format, uint32_t type, int32_t w, int32_t h, int32_t alignment,
-                       const uint8_t *bytes, size_t needed, size_t available, PixelSource *out) {
-    out->kind = PIXELS_CLIENT;
-    out->bytes = bytes;
-    out->length = needed;
-    out->owned = NULL;
-    if (h <= 1 || needed == 0 || !unpack_flag(C_->state, COUCH_GL_UNPACK_FLIP_Y_WEBGL)) return true;
-    size_t stride, full;
-    if (!unpack_row_stride(format, type, w, alignment, &stride) || __builtin_mul_overflow(stride, (size_t)h, &full)) {
-        raise_error(C_, COUCH_GL_INVALID_OPERATION);
-        return false;
-    }
-    if (full <= available) { out->length = full; return true; }
-    uint8_t *copy = calloc(full, 1);
-    if (!copy) { raise_error(C_, COUCH_GL_OUT_OF_MEMORY); return false; }
-    memcpy(copy, bytes, needed);
-    out->bytes = copy;
-    out->length = full;
-    out->owned = copy;
-    return true;
+// Per-context scratch for repacked and converted uploads. Kept between uploads up to 16 MB.
+#define SCRATCH_MAX ((size_t)1 << 30)
+#define SCRATCH_KEEP ((size_t)16 << 20)
+static uint8_t *scratch(uint8_t **buf, size_t *cap, size_t need) {
+    if (need == 0) need = 1;
+    if (need <= *cap) return *buf;
+    if (need > SCRATCH_MAX) return NULL;
+    free(*buf);
+    *buf = malloc(need);
+    *cap = *buf ? need : 0;
+    return *buf;
+}
+static void scratch_trim(uint8_t **buf, size_t *cap) {
+    if (*cap <= SCRATCH_KEEP) return;
+    free(*buf);
+    *buf = NULL;
+    *cap = 0;
 }
 
-typedef struct {
-    const char *fn;
-    size_t index;          // argv index of the pixel source; srcOffset (WebGL2) follows it
-    bool allowNull;        // texImage*: null allocates; texSubImage*: null is INVALID_VALUE
-    bool is3D;             // 3D uploads reject image sources (TypeError) and UNPACK_FLIP_Y / PREMULTIPLY
-    uint32_t format, type;
-    int32_t width, height, depth;
-} PixelUpload;
+static void tex_upload_bytes(CouchGLContext *c, const TexUpload *u, const uint8_t *bytes, size_t len) {
+    struct WebGLState *S = c->state;
+    const uint8_t *p = NONNULL(bytes);
+    switch (u->op) {
+        case TEX_IMAGE_2D:
+            canvas_native_webgl_tex_image2d((int32_t)u->target, u->level, u->internalformat, u->w, u->h, u->border,
+                                            (int32_t)u->format, (int32_t)u->type, p, len, S);
+            break;
+        case TEX_SUB_IMAGE_2D:
+            canvas_native_webgl_tex_sub_image2d(u->target, u->level, u->x, u->y, u->w, u->h, u->format, (int32_t)u->type, p, len, S);
+            break;
+        case TEX_IMAGE_3D:
+            canvas_native_webgl2_tex_image3d(u->target, u->level, u->internalformat, u->w, u->h, u->d, u->border,
+                                             u->format, u->type, p, len, S);
+            break;
+        case TEX_SUB_IMAGE_3D:
+            canvas_native_webgl2_tex_sub_image3d(u->target, u->level, u->x, u->y, u->z, u->w, u->h, u->d, u->format,
+                                                 u->type, p, len, S);
+            break;
+    }
+}
 
-// Resolves the pixel argument of texImage2D / texSubImage2D / texImage3D the way WebIDL picks their overloads
-// (WebGL 1 §5.14.8, WebGL 2 §3.7.6): null, a PIXEL_UNPACK_BUFFER offset (WebGL2), an ArrayBufferView with an
-// optional srcOffset (WebGL2), or, for 2D, an image source left to the caller. CanvasNative hands client memory
-// straight to GL, which reads the whole rectangle or box, so a view must cover it here; nothing that fails a check
-// reaches GL. Every numeric argument has been converted before this runs, and the view is borrowed last.
-// False when the call must stop: an error was raised or a TypeError thrown.
-static bool resolve_pixels(JSContextRef ctx, CouchGLContext *C_, size_t argc, const JSValueRef argv[],
-                           const PixelUpload *u, PixelSource *out, JSValueRef *exc) {
-    struct WebGLState *S = C_->state;
-    bool webgl2 = C_->version >= 2, hasOffset = webgl2 && argc > u->index + 1;
-    char msg[160];
-    memset(out, 0, sizeof(*out));
-    JSValueRef src = argv[u->index];
-    bool nullish = JSValueIsNull(ctx, src) || JSValueIsUndefined(ctx, src);
-    bool view = !nullish && is_array_buffer_view(ctx, src, exc);
-    if (exc && *exc) return false;
-    if (!nullish && !view && JSValueIsObject(ctx, src)) {
-        // WebGL 1 has no image-source overload here, image sources have no srcOffset overload, and 3D image
-        // sources are not bridged.
-        if (!webgl2 || u->is3D || hasOffset || JSValueGetTypedArrayType(ctx, src, exc) == kJSTypedArrayTypeArrayBuffer) {
-            if (exc && *exc) return false;
-            snprintf(msg, sizeof(msg), "%s: parameter %zu is not of type 'ArrayBufferView'%s.", u->fn, u->index + 1,
-                     u->is3D ? " (image sources are not supported)" : "");
-            throw_type_error(ctx, msg, exc);
-            return false;
+static bool gLoggedPBOUnpack;
+
+// WebGL2 PIXEL_UNPACK_BUFFER uploads: GL reads the bound buffer and checks its bounds itself.
+static void tex_upload_offset(CouchGLContext *c, const TexUpload *u, int64_t offset) {
+    struct WebGLState *S = c->state;
+    // WebGL 2 §5.35: an offset needs a bound PIXEL_UNPACK_BUFFER (without one GL would read client address `offset`).
+    if (canvas_native_webgl_get_is_context_lost(S)) return;  // a lost context ignores commands
+    if (!c->unpackBuffer) { raise_error(c, COUCH_GL_INVALID_OPERATION); return; }
+    if (offset < 0 || u->w < 0 || u->h < 0 || u->d < 0) { raise_error(c, COUCH_GL_INVALID_VALUE); return; }
+    if (c->unpackFlipY || c->unpackPremultiply) { raise_error(c, COUCH_GL_INVALID_OPERATION); return; }
+    if (unpack_moves_rows(&c->unpack, tex_is_3d(u))) {
+        // CanvasNative cannot pass row length or skips to GL, and the shim cannot repack a buffer GL owns.
+        if (!gLoggedPBOUnpack) {
+            gLoggedPBOUnpack = true;
+            NSLog(@"[CouchKit3D] %s: UNPACK_ROW_LENGTH / IMAGE_HEIGHT / SKIP_* are not supported with a PIXEL_UNPACK_BUFFER; "
+                  @"the upload raises INVALID_OPERATION", u->name);
         }
-        if (C_->unpackBuffer) { raise_error(C_, COUCH_GL_INVALID_OPERATION); return false; }
-        out->kind = PIXELS_IMAGE;
-        return true;
+        raise_error(c, COUCH_GL_INVALID_OPERATION);
+        return;
     }
-    if ((!nullish && !view && !webgl2) || (nullish && hasOffset)) {
-        snprintf(msg, sizeof(msg), "%s: parameter %zu is not of type 'ArrayBufferView'.", u->fn, u->index + 1);
-        throw_type_error(ctx, msg, exc);
-        return false;
+    switch (u->op) {
+        case TEX_IMAGE_2D:
+            canvas_native_webgl2_tex_image2d_offset((int32_t)u->target, u->level, u->internalformat, (uint32_t)u->w,
+                                                    (uint32_t)u->h, u->border, (int32_t)u->format, (int32_t)u->type,
+                                                    (uint64_t)offset, S);
+            break;
+        case TEX_SUB_IMAGE_2D:
+            canvas_native_webgl_tex_sub_image2d_offset(u->target, u->level, u->x, u->y, u->w, u->h, u->format,
+                                                       (int32_t)u->type, offset, S);
+            break;
+        case TEX_IMAGE_3D:
+            canvas_native_webgl2_tex_image3d_none(u->target, u->level, u->internalformat, u->w, u->h, u->d, u->border,
+                                                  u->format, u->type, (uintptr_t)offset, S);
+            break;
+        case TEX_SUB_IMAGE_3D:
+            canvas_native_webgl2_tex_sub_image3d_none(u->target, u->level, u->x, u->y, u->z, u->w, u->h, u->d, u->format,
+                                                      u->type, (uintptr_t)offset, S);
+            break;
     }
-    if (!nullish && !view) {
-        if (hasOffset) {  // only the ArrayBufferView overload takes a srcOffset
-            snprintf(msg, sizeof(msg), "%s: parameter %zu is not of type 'ArrayBufferView'.", u->fn, u->index + 1);
-            throw_type_error(ctx, msg, exc);
-            return false;
-        }
-        double offsetArg;
-        if (!idl_number(ctx, argc, argv, u->index, &offsetArg, exc)) return false;
-        int64_t offset = idl_i64(offsetArg);
-        if (!C_->unpackBuffer) { raise_error(C_, COUCH_GL_INVALID_OPERATION); return false; }
-        if (offset < 0) { raise_error(C_, COUCH_GL_INVALID_VALUE); return false; }
-        if (unpack_flag(S, COUCH_GL_UNPACK_FLIP_Y_WEBGL) || unpack_flag(S, COUCH_GL_UNPACK_PREMULTIPLY_ALPHA_WEBGL)) {
-            raise_error(C_, COUCH_GL_INVALID_OPERATION);
-            return false;
-        }
-        out->kind = PIXELS_PBO;
-        out->pboOffset = offset;
-        return true;
-    }
-    double offsetArg = 0;
-    if (hasOffset && !idl_number(ctx, argc, argv, u->index + 1, &offsetArg, exc)) return false;
-    uint64_t srcOffset = idl_u64(offsetArg);
-    if (webgl2 && C_->unpackBuffer) { raise_error(C_, COUCH_GL_INVALID_OPERATION); return false; }
-    if (nullish) {
-        if (!u->allowNull) { raise_error(C_, COUCH_GL_INVALID_VALUE); return false; }
-        out->kind = PIXELS_NONE;
-        return true;
-    }
-    // No view type matches FLOAT_32_UNSIGNED_INT_24_8_REV: texImage* reports the mismatch (INVALID_OPERATION),
-    // texSubImage* the type (INVALID_ENUM), as texSubImage3D does; WebGL 1 has no such type.
+}
+
+static bool is_array_buffer_view(JSContextRef ctx, JSValueRef v, JSValueRef *exc) {
+    if (!JSValueIsObject(ctx, v)) return false;
+    JSTypedArrayType t = JSValueGetTypedArrayType(ctx, v, exc);
+    if (t != kJSTypedArrayTypeNone && t != kJSTypedArrayTypeArrayBuffer) return true;
+    return t == kJSTypedArrayTypeNone && is_data_view(ctx, (JSObjectRef)v, exc);
+}
+
+// ArrayBufferView uploads, checked in WebGL 2's order. `srcOffset` (in elements) was converted first, and the view
+// is borrowed last, after the checks that cannot run script.
+static void tex_from_view(JSContextRef ctx, CouchGLContext *c, const TexUpload *u, JSValueRef v, uint64_t srcOffset,
+                          JSValueRef *exc) {
+    bool threeD = tex_is_3d(u);
+    if (c->unpackBuffer) { raise_error(c, COUCH_GL_INVALID_OPERATION); return; }  // WebGL 2 §5.35
+    // No view type matches FLOAT_32_UNSIGNED_INT_24_8_REV: texImage* reports the mismatch, texSubImage* the type.
     if (u->type == COUCH_GL_FLOAT_32_UNSIGNED_INT_24_8_REV && unpack_components(u->format)) {
-        raise_error(C_, webgl2 && u->allowNull ? COUCH_GL_INVALID_OPERATION : COUCH_GL_INVALID_ENUM);
-        return false;
+        raise_error(c, c->version >= 2 && !tex_is_sub(u) ? COUCH_GL_INVALID_OPERATION : COUCH_GL_INVALID_ENUM);
+        return;
     }
-    size_t needed = 0;
-    int32_t alignment = unpack_alignment(S);
-    uint32_t err = couch_gl_unpack_byte_length(u->format, u->type, u->width, u->height, u->depth, alignment, &needed);
-    if (err) { raise_error(C_, err); return false; }
-    // A DataView (type None) never matches: rejected before its getters run.
-    JSTypedArrayType viewType = JSValueGetTypedArrayType(ctx, src, exc);
-    if (exc && *exc) return false;
-    if (!couch_gl_view_matches_type(viewType, u->type)) { raise_error(C_, COUCH_GL_INVALID_OPERATION); return false; }
+    size_t packed = 0;
+    uint32_t err = couch_gl_unpack_byte_length(u->format, u->type, u->w, u->h, u->d, c->unpack.alignment, &packed);
+    if (err) { raise_error(c, err); return; }
+    // A DataView reports kJSTypedArrayTypeNone; it is rejected here without reading its (possibly throwing) getters.
+    if (!couch_gl_view_matches_type(JSValueGetTypedArrayType(ctx, v, NULL), u->type)) {
+        raise_error(c, COUCH_GL_INVALID_OPERATION);
+        return;
+    }
+    // WebGL 2 §5.36: flip / premultiply apply to 2D ArrayBufferView uploads only.
+    if (threeD && (c->unpackFlipY || c->unpackPremultiply)) { raise_error(c, COUCH_GL_INVALID_OPERATION); return; }
     CouchGLBytes b;
-    if (!couch_gl_borrow_bytes(ctx, src, &b, exc)) {
-        if (!(exc && *exc)) raise_error(C_, COUCH_GL_INVALID_OPERATION);  // detached
-        return false;
+    if (!couch_gl_borrow_bytes(ctx, v, &b, exc)) {
+        if (!(exc && *exc)) raise_error(c, COUCH_GL_INVALID_OPERATION);
+        return;
     }
-    if (u->is3D && (unpack_flag(S, COUCH_GL_UNPACK_FLIP_Y_WEBGL) || unpack_flag(S, COUCH_GL_UNPACK_PREMULTIPLY_ALPHA_WEBGL))) {
-        raise_error(C_, COUCH_GL_INVALID_OPERATION);
-        return false;
+    size_t es = element_size(b.type), count = b.byteLength / es;
+    if (srcOffset > count) { raise_error(c, COUCH_GL_INVALID_OPERATION); return; }
+    const uint8_t *bytes = b.bytes ? (const uint8_t *)b.bytes + (size_t)srcOffset * es : NULL;
+    size_t available = (count - (size_t)srcOffset) * es;
+    const CouchGLUnpackParams *p = &c->unpack;
+    if ((p->rowLength > 0 && (int64_t)p->skipPixels + u->w > p->rowLength) ||
+        (threeD && p->imageHeight > 0 && (int64_t)p->skipRows + u->h > p->imageHeight)) {
+        raise_error(c, COUCH_GL_INVALID_OPERATION);
+        return;
     }
-    size_t es = element_size(b.type), count = b.byteLength / es, skip, available;
-    if (srcOffset > count || __builtin_mul_overflow((size_t)srcOffset, es, &skip)) {
-        raise_error(C_, COUCH_GL_INVALID_OPERATION);
-        return false;
+    CouchGLUnpackLayout layout;
+    if (!couch_gl_unpack_layout(u->format, u->type, u->w, u->h, u->d, p, threeD, &layout)) {
+        raise_error(c, COUCH_GL_INVALID_OPERATION);  // the pair is known (checked above), so the box overflows
+        return;
     }
-    available = b.byteLength - skip;
-    if (needed > available) { raise_error(C_, COUCH_GL_INVALID_OPERATION); return false; }
-    const uint8_t *bytes = b.bytes ? (const uint8_t *)b.bytes + skip : NULL;
-    if (u->is3D) {  // no flipping (rejected above)
-        out->kind = PIXELS_CLIENT;
-        out->bytes = bytes;
-        out->length = needed;
-        return true;
-    }
-    return flip_ready(C_, u->format, u->type, u->width, u->height, alignment, bytes, needed, available, out);
+    if (layout.byteLength > available) { raise_error(c, COUCH_GL_INVALID_OPERATION); return; }
+    if (layout.byteLength == 0) { tex_upload_bytes(c, u, NULL, 0); return; }  // an empty box reads nothing
+    bool flip = !threeD && c->unpackFlipY;
+    if (!flip && !unpack_moves_rows(p, threeD)) { tex_upload_bytes(c, u, bytes, available); return; }
+    size_t alloc;
+    uint8_t *dst = packed_size(layout.bytesPerPixel, u->w, u->h, u->d, p->alignment, &alloc)
+        ? scratch(&c->outScratch, &c->outScratchCap, alloc) : NULL;
+    if (!dst) { raise_error(c, COUCH_GL_OUT_OF_MEMORY); return; }
+    couch_gl_unpack_repack(bytes, &layout, u->w, u->h, u->d, p->alignment, flip, dst);
+    tex_upload_bytes(c, u, dst, alloc);
+    scratch_trim(&c->outScratch, &c->outScratchCap);
 }
 
-// The 6 / 7-argument ImageData-like form: the source's bytes must cover width × height of format / type.
-static bool image_source_covers(CouchGLContext *C_, uint32_t format, uint32_t type, int32_t w, int32_t h,
-                                const CouchGLBytes *b, PixelSource *out) {
-    if (C_->version >= 2 && C_->unpackBuffer) { raise_error(C_, COUCH_GL_INVALID_OPERATION); return false; }
-    size_t needed;
-    int32_t alignment = unpack_alignment(C_->state);
-    uint32_t err = couch_gl_unpack_byte_length(format, type, w, h, 1, alignment, &needed);
-    if (err) { raise_error(C_, err); return false; }
-    if (needed > b->byteLength) { raise_error(C_, COUCH_GL_INVALID_OPERATION); return false; }
-    return flip_ready(C_, format, type, w, h, alignment, b->bytes, needed, b->byteLength, out);
+// TexImageSource: everything CouchKit can upload that is not client memory.
+typedef struct {
+    int32_t width, height;
+    double canvasId;       // > 0: pixels live in a CouchKit canvas (image element, canvas element, ImageBitmap)
+    JSValueRef data;       // ImageData: straight RGBA8, borrowed last
+    bool bitmap;           // ImageBitmap: its own orientation and alpha; the unpack flags do not apply
+    bool bitmapPremultiplied;
+} TexSource;
+typedef enum { SOURCE_OK, SOURCE_NOT_A_SOURCE, SOURCE_UNAVAILABLE, SOURCE_WEBGL_CANVAS, SOURCE_THREW } SourceResult;
+
+static bool instance_of_global(JSContextRef ctx, JSValueRef v, const char *ctorName, JSValueRef *exc) {
+    JSValueRef ctor = get_prop(ctx, JSContextGetGlobalObject(ctx), ctorName, exc);
+    if (!ctor || !JSValueIsObject(ctx, ctor) || !JSObjectIsConstructor(ctx, (JSObjectRef)ctor)) return false;
+    return JSValueIsInstanceOfConstructor(ctx, v, (JSObjectRef)ctor, exc);
+}
+static bool source_dimension(double v, int32_t *out) {
+    if (!(v >= 0) || v > INT32_MAX || v != floor(v)) return false;
+    *out = (int32_t)v;
+    return true;
 }
 
-// CanvasNative's UNPACK_FLIP_Y path divides the data into `height` rows; with no data it would divide by zero.
-static bool flip_would_split_nothing(struct WebGLState *S, size_t length) {
-    return length == 0 && unpack_flag(S, COUCH_GL_UNPACK_FLIP_Y_WEBGL);
+// Reads the source's identity and size. Getters may run JS here; nothing is borrowed yet.
+static SourceResult resolve_source(JSContextRef ctx, JSValueRef v, bool rawColors, TexSource *s, JSValueRef *exc) {
+    memset(s, 0, sizeof(*s));
+    if (!JSValueIsObject(ctx, v)) return SOURCE_NOT_A_SOURCE;
+    JSObjectRef o = (JSObjectRef)v;
+    double id = 0, w = NAN, h = NAN;
+#define THREW_ (exc && *exc)
+    bool isBitmap = instance_of_global(ctx, v, "ImageBitmap", exc);
+    if (THREW_) return SOURCE_THREW;
+    bool isImage = !isBitmap && instance_of_global(ctx, v, "HTMLImageElement", exc);
+    if (THREW_) return SOURCE_THREW;
+    if (isBitmap) {
+        id = get_number_prop(ctx, o, "_id", exc);
+        if (THREW_) return SOURCE_THREW;
+        w = get_number_prop(ctx, o, "width", exc);
+        if (THREW_) return SOURCE_THREW;
+        h = get_number_prop(ctx, o, "height", exc);
+        if (THREW_) return SOURCE_THREW;
+        JSValueRef premultiplied = get_prop(ctx, o, "__premultiplied", exc);
+        if (THREW_) return SOURCE_THREW;
+        if (!(id > 0)) return SOURCE_UNAVAILABLE;  // closed
+        s->bitmap = true;
+        s->bitmapPremultiplied = premultiplied && JSValueToBoolean(ctx, premultiplied);
+    } else if (isImage) {
+        id = get_number_prop(ctx, o, "__imgId", exc);
+        if (THREW_) return SOURCE_THREW;
+        if (!(id > 0)) return SOURCE_UNAVAILABLE;  // not loaded, or broken
+        if (rawColors) {
+            JSValueRef raw = get_prop(ctx, o, "__rawImgId", exc);
+            if (THREW_) return SOURCE_THREW;
+            if (raw && JSValueIsObject(ctx, raw) && JSObjectIsFunction(ctx, (JSObjectRef)raw)) {
+                JSValueRef rid = JSObjectCallAsFunction(ctx, (JSObjectRef)raw, o, 0, NULL, exc);
+                if (THREW_) return SOURCE_THREW;
+                if (rid && JSValueIsNumber(ctx, rid) && JSValueToNumber(ctx, rid, NULL) > 0) id = JSValueToNumber(ctx, rid, NULL);
+            }
+        }
+        w = get_number_prop(ctx, o, "naturalWidth", exc);
+        if (THREW_) return SOURCE_THREW;
+        h = get_number_prop(ctx, o, "naturalHeight", exc);
+    } else {
+        JSValueRef getContext = get_prop(ctx, o, "getContext", exc);
+        if (THREW_) return SOURCE_THREW;
+        bool isCanvas = getContext && JSValueIsObject(ctx, getContext) && JSObjectIsFunction(ctx, (JSObjectRef)getContext);
+        id = get_number_prop(ctx, o, "_id", exc);
+        if (THREW_) return SOURCE_THREW;
+        if (isCanvas) {
+            if (!(id > 0)) return SOURCE_WEBGL_CANVAS;  // CouchKit.canvas3d: not a CouchKit 2D canvas
+        } else {
+            JSValueRef data = get_prop(ctx, o, "data", exc);
+            if (THREW_) return SOURCE_THREW;
+            JSTypedArrayType t = data ? JSValueGetTypedArrayType(ctx, data, exc) : kJSTypedArrayTypeNone;
+            if (THREW_) return SOURCE_THREW;
+            if (t == kJSTypedArrayTypeUint8ClampedArray || t == kJSTypedArrayTypeUint8Array) {
+                s->data = data;  // ImageData (or CouchKit.decodeImage's { width, height, data })
+                id = 0;
+            } else {
+                // CouchKit.loadImage's { _id, width, height, complete } handle.
+                JSValueRef complete = get_prop(ctx, o, "complete", exc);
+                if (THREW_) return SOURCE_THREW;
+                if (!(id > 0) || !complete || !JSValueIsBoolean(ctx, complete) || !JSValueToBoolean(ctx, complete))
+                    return SOURCE_NOT_A_SOURCE;
+            }
+        }
+        w = get_number_prop(ctx, o, "width", exc);
+        if (THREW_) return SOURCE_THREW;
+        h = get_number_prop(ctx, o, "height", exc);
+    }
+    if (THREW_) return SOURCE_THREW;
+#undef THREW_
+    if (!source_dimension(w, &s->width) || !source_dimension(h, &s->height)) return SOURCE_NOT_A_SOURCE;
+    s->canvasId = id;
+    return SOURCE_OK;
 }
 
-static void throw_arity(JSContextRef ctx, const char *fn, const char *arities, size_t argc, JSValueRef *exc) {
+static void noop_deallocator(void *bytes, void *context) { (void)bytes; (void)context; }
+
+// The innermost native object of `self` (the context the call resolved to): it holds the captured canvas reader.
+static JSObjectRef native_gl_object(JSContextRef ctx, JSObjectRef self) {
+    JSObjectRef o = self;
+    for (int depth = 0; o && depth < 16; depth++) {
+        if (JSValueIsObjectOfClass(ctx, o, gGLContextClass)) return o;  // either version
+        JSValueRef proto = JSObjectGetPrototype(ctx, o);
+        o = JSValueIsObject(ctx, proto) ? (JSObjectRef)proto : NULL;
+    }
+    return NULL;
+}
+#define CANVAS_READER_KEY "__ckReadCanvasPixels"
+
+// Copies the `w × rows` box at (x, y) of a CouchKit canvas into scratch as RGBA8 through the canvas engine's own
+// reader (captured at install, so game code cannot swap it or keep the scratch-backed array).
+// 1: read, 0: the canvas no longer holds that box, -1: out of memory or no reader, -2: threw.
+static int read_canvas(JSContextRef ctx, CouchGLContext *c, JSObjectRef gl, double id, int32_t x, int32_t y, int32_t w,
+                       int32_t rows, bool premultiplied, const uint8_t **out, JSValueRef *exc) {
+    uint64_t need;
+    if (!checked_mul((uint64_t)w * 4, (uint64_t)rows, &need) || need > SIZE_MAX) return -1;
+    JSValueRef reader = gl ? get_prop(ctx, gl, CANVAS_READER_KEY, NULL) : NULL;
+    if (!reader || !JSValueIsObject(ctx, reader) || !JSObjectIsFunction(ctx, (JSObjectRef)reader)) return -1;
+    uint8_t *buf = scratch(&c->srcScratch, &c->srcScratchCap, (size_t)need);
+    if (!buf) return -1;
+    JSObjectRef array = JSObjectMakeTypedArrayWithBytesNoCopy(ctx, kJSTypedArrayTypeUint8Array, buf, (size_t)need,
+                                                              noop_deallocator, NULL, exc);
+    if (!array) return (exc && *exc) ? -2 : -1;
+    JSValueRef args[7] = {
+        JSValueMakeNumber(ctx, id), array, JSValueMakeNumber(ctx, x), JSValueMakeNumber(ctx, y),
+        JSValueMakeNumber(ctx, w), JSValueMakeNumber(ctx, rows), JSValueMakeBoolean(ctx, premultiplied),
+    };
+    JSValueRef ok = JSObjectCallAsFunction(ctx, (JSObjectRef)reader, NULL, 7, args, exc);
+    if (exc && *exc) return -2;
+    *out = buf;
+    return ok && JSValueToBoolean(ctx, ok) ? 1 : 0;
+}
+
+static void throw_source_type_error(JSContextRef ctx, const char *fn, SourceResult r, JSValueRef *exc) {
+    char msg[192];
+    if (r == SOURCE_WEBGL_CANVAS)
+        snprintf(msg, sizeof(msg), "%s: uploading the WebGL canvas itself is not supported; draw into a 2D canvas", fn);
+    else
+        snprintf(msg, sizeof(msg), "%s: the source is not an ArrayBufferView, ImageData, HTMLImageElement, "
+                 "HTMLCanvasElement or ImageBitmap", fn);
+    throw_type_error(ctx, msg, exc);
+}
+
+// TexImageSource uploads. `sized` is false for the forms that take their size from the source.
+static void tex_from_source(JSContextRef ctx, CouchGLContext *c, JSObjectRef gl, TexUpload *u, bool sized,
+                            JSValueRef value, JSValueRef *exc) {
+    TexSource src;
+    SourceResult r = resolve_source(ctx, value, c->unpackColorspace == COUCH_GL_NONE, &src, exc);
+    if (r == SOURCE_THREW) return;
+    if (r == SOURCE_NOT_A_SOURCE || r == SOURCE_WEBGL_CANVAS) { throw_source_type_error(ctx, u->name, r, exc); return; }
+    if (c->unpackBuffer) { raise_error(c, COUCH_GL_INVALID_OPERATION); return; }  // WebGL 2 §5.35
+    if (r == SOURCE_UNAVAILABLE) { raise_error(c, COUCH_GL_INVALID_VALUE); return; }
+    bool threeD = tex_is_3d(u);
+    if (c->version < 2) {
+        // GL ES 2.0 §3.7.1: an unknown enum is INVALID_ENUM, two known ones that do not combine INVALID_OPERATION.
+        if (!webgl1_format(u->format) || !webgl1_type(u->type)) { raise_error(c, COUCH_GL_INVALID_ENUM); return; }
+        if (!webgl1_pixel_pair(u->format, u->type)) { raise_error(c, COUCH_GL_INVALID_OPERATION); return; }
+    }
+    if (!sized) { u->w = src.width; u->h = src.height; u->d = 1; }
+    if (u->w < 0 || u->h < 0 || u->d < 0) { raise_error(c, COUCH_GL_INVALID_VALUE); return; }
+    size_t bpp = couch_gl_image_texel_size(u->format, u->type);
+    if (!bpp) {
+        // Depth, packed-float and other pairs CouchKit does not convert image pixels to.
+        raise_error(c, c->version < 2 || known_pixel_pair(u->format, u->type) ? COUCH_GL_INVALID_OPERATION
+                                                                              : COUCH_GL_INVALID_ENUM);
+        return;
+    }
+    // WebGL 2 §5.35: SKIP_PIXELS / SKIP_ROWS pick the box's origin in the source; 3D uploads slice it into images
+    // IMAGE_HEIGHT rows apart, SKIP_IMAGES of them skipped. The box must lie inside the source.
+    const CouchGLUnpackParams *p = &c->unpack;
+    uint64_t imageRows = threeD && p->imageHeight > 0 ? (uint64_t)p->imageHeight : (uint64_t)u->h;
+    if (threeD && p->imageHeight > 0 && (uint64_t)p->skipRows + (uint64_t)u->h > imageRows) {
+        raise_error(c, COUCH_GL_INVALID_OPERATION);
+        return;
+    }
+    uint64_t skipImageRows = threeD ? (uint64_t)p->skipImages * imageRows : 0;  // < 2^62
+    uint64_t span = u->w && u->h && u->d ? ((uint64_t)u->d - 1) * imageRows + (uint64_t)u->h : 0;
+    uint64_t y0 = (uint64_t)p->skipRows + skipImageRows;
+    if ((uint64_t)p->skipPixels + (uint64_t)u->w > (uint64_t)src.width || y0 > (uint64_t)src.height ||
+        span > (uint64_t)src.height - y0) {
+        raise_error(c, COUCH_GL_INVALID_OPERATION);
+        return;
+    }
+    // UNPACK_FLIP_Y flips the whole source first, then the skips pick the box (as Chromium does): the box's rows
+    // sit `y0` rows above the source's bottom edge, read bottom-up.
+    bool flip = src.bitmap ? false : c->unpackFlipY;
+    uint64_t top = flip ? (uint64_t)src.height - y0 - span : y0;
+    size_t alloc;
+    if (!packed_size(bpp, u->w, u->h, u->d, p->alignment, &alloc)) { raise_error(c, COUCH_GL_OUT_OF_MEMORY); return; }
+    if (span == 0) { tex_upload_bytes(c, u, NULL, 0); return; }
+
+    bool premultiply = src.bitmap ? src.bitmapPremultiplied : c->unpackPremultiply;
+    const uint8_t *pixels = NULL;
+    size_t srcStride = (size_t)u->w * 4;
+    bool srcPremultiplied = premultiply;
+    int32_t x0 = p->skipPixels;
+    if (src.canvasId > 0) {
+        int got = read_canvas(ctx, c, gl, src.canvasId, x0, (int32_t)top, u->w, (int32_t)span, premultiply, &pixels, exc);
+        if (got == -2) return;
+        if (got < 0) { raise_error(c, COUCH_GL_OUT_OF_MEMORY); return; }
+        if (got == 0) { raise_error(c, COUCH_GL_INVALID_VALUE); return; }  // the backing canvas was released
+    } else {
+        // Borrowed last: nothing runs JS from here to the upload.
+        CouchGLBytes b;
+        uint64_t need;
+        if (!couch_gl_borrow_bytes(ctx, src.data, &b, exc) || !b.bytes ||
+            !checked_mul((uint64_t)src.width * 4, (uint64_t)src.height, &need) || b.byteLength < need) {
+            if (!(exc && *exc)) raise_error(c, COUCH_GL_INVALID_OPERATION);  // short or detached data
+            return;
+        }
+        srcStride = (size_t)src.width * 4;
+        pixels = (const uint8_t *)b.bytes + (size_t)top * srcStride + (size_t)x0 * 4;
+        srcPremultiplied = false;
+    }
+    int32_t alignment = p->alignment;
+    bool tight = srcStride == (size_t)u->w * 4 && ((size_t)u->w * 4) % (size_t)alignment == 0;
+    if (u->format == COUCH_GL_RGBA && u->type == COUCH_GL_UNSIGNED_BYTE && !flip && srcPremultiplied == premultiply &&
+        tight && imageRows == (uint64_t)u->h) {
+        tex_upload_bytes(c, u, pixels, alloc);  // the pixels already are the upload
+    } else {
+        uint8_t *dst = scratch(&c->outScratch, &c->outScratchCap, alloc);
+        if (!dst) { raise_error(c, COUCH_GL_OUT_OF_MEMORY); return; }
+        size_t imageBytes = alloc / (size_t)u->d;  // h padded rows
+        for (int32_t z = 0; z < u->d; z++) {
+            // Image z starts z * imageRows rows into the (flipped) source; unflipped, that is below `top` in the
+            // read rows; flipped, it ends that far above the read rows' bottom edge.
+            uint64_t first = flip ? span - (uint64_t)z * imageRows - (uint64_t)u->h : (uint64_t)z * imageRows;
+            couch_gl_convert_rgba8(pixels + (size_t)first * srcStride, srcStride, u->w, u->h,
+                                   srcPremultiplied, u->format, u->type, premultiply, flip, alignment,
+                                   dst + (size_t)z * imageBytes);
+        }
+        tex_upload_bytes(c, u, dst, alloc);
+        scratch_trim(&c->outScratch, &c->outScratchCap);
+    }
+    scratch_trim(&c->srcScratch, &c->srcScratchCap);
+}
+
+// The sized overloads: (…, pixels | null | pboOffset | source[, srcOffset]) with the source at `idx`.
+static void tex_sized(JSContextRef ctx, CouchGLContext *c, JSObjectRef gl, TexUpload *u, size_t argc,
+                      const JSValueRef argv[], size_t idx, JSValueRef *exc) {
+    JSValueRef v = argv[idx];
+    bool webgl2 = c->version >= 2;
+    if (JSValueIsNull(ctx, v) || JSValueIsUndefined(ctx, v)) {
+        struct WebGLState *S = c->state;
+        if (webgl2 && argc > idx + 1) {  // only a non-null ArrayBufferView takes a srcOffset
+            char msg[128];
+            snprintf(msg, sizeof(msg), "%s: parameter %zu is not of type 'ArrayBufferView'.", u->name, idx + 1);
+            throw_type_error(ctx, msg, exc);
+            return;
+        }
+        if (c->unpackBuffer) { raise_error(c, COUCH_GL_INVALID_OPERATION); return; }  // WebGL 2 §5.35
+        if (tex_is_sub(u)) { raise_error(c, COUCH_GL_INVALID_VALUE); return; }  // WebGL: null pixels
+        if (u->op == TEX_IMAGE_2D)
+            canvas_native_webgl_tex_image2d_none((int32_t)u->target, u->level, u->internalformat, u->w, u->h, u->border,
+                                                 (int32_t)u->format, (int32_t)u->type, S);
+        else
+            canvas_native_webgl2_tex_image3d_none(u->target, u->level, u->internalformat, u->w, u->h, u->d, u->border,
+                                                  u->format, u->type, 0, S);
+        return;
+    }
+    if (JSValueIsNumber(ctx, v)) {
+        if (!webgl2 || argc > idx + 1) {  // only the ArrayBufferView? overload takes a srcOffset
+            char msg[128];
+            snprintf(msg, sizeof(msg), "%s: pixels must be an ArrayBufferView%s", u->name, webgl2 ? "" : " or null");
+            throw_type_error(ctx, msg, exc);
+            return;
+        }
+        double offset;
+        if (!idl_number(ctx, argc, argv, idx, &offset, exc)) return;
+        tex_upload_offset(c, u, idl_i64(offset));
+        return;
+    }
+    bool view = is_array_buffer_view(ctx, v, exc);
+    if (exc && *exc) return;
+    if (view) {
+        // Converted before the borrow: its valueOf could run JS that detaches the buffer.
+        double srcOffset = 0;
+        if (webgl2 && argc > idx + 1 && !idl_number(ctx, argc, argv, idx + 1, &srcOffset, exc)) return;
+        tex_from_view(ctx, c, u, v, idl_u64(srcOffset), exc);
+        return;
+    }
+    // A bare ArrayBuffer is not an ArrayBufferView, and no overload takes a TexImageSource and a srcOffset.
+    if (JSValueGetTypedArrayType(ctx, v, NULL) == kJSTypedArrayTypeArrayBuffer || (webgl2 && argc > idx + 1)) {
+        char msg[160];
+        snprintf(msg, sizeof(msg), "%s: pixels must be an ArrayBufferView (with an optional srcOffset), null, a "
+                 "PIXEL_UNPACK_BUFFER offset or a TexImageSource without srcOffset", u->name);
+        throw_type_error(ctx, msg, exc);
+        return;
+    }
+    if (!webgl2) {
+        char msg[128];
+        snprintf(msg, sizeof(msg), "%s: pixels must be an ArrayBufferView or null", u->name);
+        throw_type_error(ctx, msg, exc);
+        return;
+    }
+    tex_from_source(ctx, c, gl, u, true, v, exc);
+}
+
+static void throw_arity(JSContextRef ctx, const char *fn, size_t argc, const char *expected, JSValueRef *exc) {
     char msg[160];
-    snprintf(msg, sizeof(msg), "%s: valid arities are %s, but %zu arguments provided.", fn, arities, argc);
+    snprintf(msg, sizeof(msg), "%s: no overload takes %zu arguments (expected %s)", fn, argc, expected);
     throw_type_error(ctx, msg, exc);
 }
 
 // texImage2D(target, level, internalformat, format, type, source)
-// texImage2D(target, level, internalformat, width, height, border, format, type, pixels | pboOffset, srcOffset?)
+// texImage2D(target, level, internalformat, width, height, border, format, type, pixels | pboOffset | source[, srcOffset])
 GLFN(texImage2D) {
     STATE();
-    if (argc < 6 || argc == 7 || argc == 8) {
-        throw_arity(ctx, "texImage2D", C_->version >= 2 ? "[6, 9, 10]" : "[6, 9]", argc, exc);
-        UNDEF;
-    }
+    TexUpload u = { .op = TEX_IMAGE_2D, .name = "texImage2D", .d = 1 };
     if (argc == 6) {
-        double n[5];
-        for (size_t i = 0; i < 5; i++) if (!idl_number(ctx, argc, argv, i, &n[i], exc)) UNDEF;
-        uint32_t format = idl_u32(n[3]), type = idl_u32(n[4]);
-        int32_t w, h;
-        CouchGLBytes b;
-        PixelSource px;
-        if (image_source(ctx, argv[5], &w, &h, &b, exc) && image_source_covers(C_, format, type, w, h, &b, &px)) {
-            canvas_native_webgl_tex_image2d(idl_i32(n[0]), idl_i32(n[1]), idl_i32(n[2]), w, h, 0, (int32_t)format,
-                                            (int32_t)type, NONNULL(px.bytes), px.length, S);
-            pixel_source_free(&px);
-        }
+        u.target = ARGU(0); u.level = ARGI(1); u.internalformat = ARGI(2); u.format = ARGU(3); u.type = ARGU(4);
+        tex_from_source(ctx, C_, native_gl_object(ctx, self), &u, false, argv[5], exc);
         UNDEF;
     }
-    double n[8];
-    for (size_t i = 0; i < 8; i++) if (!idl_number(ctx, argc, argv, i, &n[i], exc)) UNDEF;
-    int32_t target = idl_i32(n[0]), level = idl_i32(n[1]), ifmt = idl_i32(n[2]), w = idl_i32(n[3]), h = idl_i32(n[4]),
-            border = idl_i32(n[5]);
-    uint32_t format = idl_u32(n[6]), type = idl_u32(n[7]);
-    PixelUpload u = { "texImage2D", 8, true, false, format, type, w, h, 1 };
-    PixelSource px;
-    if (!resolve_pixels(ctx, C_, argc, argv, &u, &px, exc)) UNDEF;
-    switch (px.kind) {
-        case PIXELS_NONE:
-            canvas_native_webgl_tex_image2d_none(target, level, ifmt, w, h, border, (int32_t)format, (int32_t)type, S);
-            break;
-        case PIXELS_CLIENT:
-            if (flip_would_split_nothing(S, px.length))  // an empty image: nothing to read, so allocate it
-                canvas_native_webgl_tex_image2d_none(target, level, ifmt, w, h, border, (int32_t)format, (int32_t)type, S);
-            else
-                canvas_native_webgl_tex_image2d(target, level, ifmt, w, h, border, (int32_t)format, (int32_t)type,
-                                                NONNULL(px.bytes), px.length, S);
-            pixel_source_free(&px);
-            break;
-        case PIXELS_PBO:
-            canvas_native_webgl2_tex_image2d_offset(target, level, ifmt, (uint32_t)w, (uint32_t)h, border, (int32_t)format,
-                                                    (int32_t)type, (uint64_t)px.pboOffset, S);
-            break;
-        case PIXELS_IMAGE: break;  // image sources in the 9-argument form are not bridged
-    }
+    if (argc < 9) { throw_arity(ctx, u.name, argc, "6 or 9", exc); UNDEF; }
+    u.target = ARGU(0); u.level = ARGI(1); u.internalformat = ARGI(2); u.w = ARGI(3); u.h = ARGI(4); u.border = ARGI(5);
+    u.format = ARGU(6); u.type = ARGU(7);
+    tex_sized(ctx, C_, native_gl_object(ctx, self), &u, argc, argv, 8, exc);
     UNDEF;
 }
 
-// texSubImage2D(target, level, xoffset, yoffset, format, type, source)
-// texSubImage2D(target, level, xoffset, yoffset, width, height, format, type, pixels | pboOffset, srcOffset?)
+// texSubImage2D(target, level, x, y, format, type, source)
+// texSubImage2D(target, level, x, y, width, height, format, type, pixels | pboOffset | source[, srcOffset])
 GLFN(texSubImage2D) {
     STATE();
-    if (argc < 7 || argc == 8) {
-        throw_arity(ctx, "texSubImage2D", C_->version >= 2 ? "[7, 9, 10]" : "[7, 9]", argc, exc);
-        UNDEF;
-    }
+    TexUpload u = { .op = TEX_SUB_IMAGE_2D, .name = "texSubImage2D", .d = 1 };
     if (argc == 7) {
-        double n[6];
-        for (size_t i = 0; i < 6; i++) if (!idl_number(ctx, argc, argv, i, &n[i], exc)) UNDEF;
-        uint32_t format = idl_u32(n[4]), type = idl_u32(n[5]);
-        int32_t w, h;
-        CouchGLBytes b;
-        PixelSource px;
-        if (image_source(ctx, argv[6], &w, &h, &b, exc) && image_source_covers(C_, format, type, w, h, &b, &px)) {
-            canvas_native_webgl_tex_sub_image2d(idl_u32(n[0]), idl_i32(n[1]), idl_i32(n[2]), idl_i32(n[3]), w, h, format,
-                                                (int32_t)type, NONNULL(px.bytes), px.length, S);
-            pixel_source_free(&px);
-        }
+        u.target = ARGU(0); u.level = ARGI(1); u.x = ARGI(2); u.y = ARGI(3); u.format = ARGU(4); u.type = ARGU(5);
+        tex_from_source(ctx, C_, native_gl_object(ctx, self), &u, false, argv[6], exc);
         UNDEF;
     }
-    double n[8];
-    for (size_t i = 0; i < 8; i++) if (!idl_number(ctx, argc, argv, i, &n[i], exc)) UNDEF;
-    uint32_t target = idl_u32(n[0]), format = idl_u32(n[6]), type = idl_u32(n[7]);
-    int32_t level = idl_i32(n[1]), x = idl_i32(n[2]), y = idl_i32(n[3]), w = idl_i32(n[4]), h = idl_i32(n[5]);
-    PixelUpload u = { "texSubImage2D", 8, false, false, format, type, w, h, 1 };
-    PixelSource px;
-    if (!resolve_pixels(ctx, C_, argc, argv, &u, &px, exc)) UNDEF;
-    switch (px.kind) {
-        case PIXELS_PBO:
-            canvas_native_webgl_tex_sub_image2d_offset(target, level, x, y, w, h, format, (int32_t)type, px.pboOffset, S);
-            break;
-        case PIXELS_CLIENT:
-            if (flip_would_split_nothing(S, px.length))  // an empty rectangle: no data, so pass GL a null pointer
-                canvas_native_webgl_tex_sub_image2d_offset(target, level, x, y, w, h, format, (int32_t)type, 0, S);
-            else
-                canvas_native_webgl_tex_sub_image2d(target, level, x, y, w, h, format, (int32_t)type,
-                                                    NONNULL(px.bytes), px.length, S);
-            pixel_source_free(&px);
-            break;
-        case PIXELS_NONE: case PIXELS_IMAGE: break;
-    }
+    if (argc < 9) { throw_arity(ctx, u.name, argc, "7 or 9", exc); UNDEF; }
+    u.target = ARGU(0); u.level = ARGI(1); u.x = ARGI(2); u.y = ARGI(3); u.w = ARGI(4); u.h = ARGI(5);
+    u.format = ARGU(6); u.type = ARGU(7);
+    tex_sized(ctx, C_, native_gl_object(ctx, self), &u, argc, argv, 8, exc);
     UNDEF;
 }
 
@@ -1447,6 +1763,18 @@ GLFN(getParameter) {
     if (!require_args(ctx, argc, 1, "getParameter", exc)) return JSValueMakeNull(ctx);
     IDL_NUM(pnameArg, 0);
     uint32_t pname = idl_u32(pnameArg);
+    // Unpack state the shim applies itself (see pixelStorei); CanvasNative's own copy is not authoritative.
+    switch (pname) {
+        case COUCH_GL_UNPACK_FLIP_Y_WEBGL: return JSValueMakeBoolean(ctx, C_->unpackFlipY);
+        case COUCH_GL_UNPACK_PREMULTIPLY_ALPHA_WEBGL: return JSValueMakeBoolean(ctx, C_->unpackPremultiply);
+        case COUCH_GL_UNPACK_COLORSPACE_CONVERSION_WEBGL: return JSValueMakeNumber(ctx, C_->unpackColorspace);
+        case COUCH_GL_UNPACK_ROW_LENGTH: if (C_->version >= 2) return JSValueMakeNumber(ctx, C_->unpack.rowLength); break;
+        case COUCH_GL_UNPACK_IMAGE_HEIGHT: if (C_->version >= 2) return JSValueMakeNumber(ctx, C_->unpack.imageHeight); break;
+        case COUCH_GL_UNPACK_SKIP_PIXELS: if (C_->version >= 2) return JSValueMakeNumber(ctx, C_->unpack.skipPixels); break;
+        case COUCH_GL_UNPACK_SKIP_ROWS: if (C_->version >= 2) return JSValueMakeNumber(ctx, C_->unpack.skipRows); break;
+        case COUCH_GL_UNPACK_SKIP_IMAGES: if (C_->version >= 2) return JSValueMakeNumber(ctx, C_->unpack.skipImages); break;
+        default: break;
+    }
     return take_result(ctx, C_->version >= 2 ? canvas_native_webgl2_get_parameter(pname, S)
                                              : canvas_native_webgl_get_parameter(pname, S), exc);
 }
@@ -1528,27 +1856,15 @@ GLFN(drawBuffers) {
 }
 GLFN(readBuffer) { STATE(); canvas_native_webgl2_read_buffer(ARGU(0), S); UNDEF; }
 GLFN(texStorage2D) { STATE(); canvas_native_webgl2_tex_storage2d(ARGU(0), ARGI(1), ARGU(2), ARGI(3), ARGI(4), S); UNDEF; }
-// texImage3D(target, level, internalformat, width, height, depth, border, format, type, srcData | pboOffset, srcOffset?)
+// texImage3D(target, level, internalformat, width, height, depth, border, format, type,
+//            srcData | null | pboOffset | source[, srcOffset])
 GLFN(texImage3D) {
     STATE();
-    if (!require_args(ctx, argc, 10, "texImage3D", exc)) UNDEF;
-    double n[9];
-    for (size_t i = 0; i < 9; i++) if (!idl_number(ctx, argc, argv, i, &n[i], exc)) UNDEF;
-    uint32_t target = idl_u32(n[0]), format = idl_u32(n[7]), type = idl_u32(n[8]);
-    int32_t level = idl_i32(n[1]), ifmt = idl_i32(n[2]), w = idl_i32(n[3]), h = idl_i32(n[4]), d = idl_i32(n[5]),
-            border = idl_i32(n[6]);
-    PixelUpload u = { "texImage3D", 9, true, true, format, type, w, h, d };
-    PixelSource px;
-    if (!resolve_pixels(ctx, C_, argc, argv, &u, &px, exc)) UNDEF;
-    switch (px.kind) {
-        case PIXELS_NONE: case PIXELS_PBO:  // a null pointer allocates; with a PBO bound it is the buffer offset
-            canvas_native_webgl2_tex_image3d_none(target, level, ifmt, w, h, d, border, format, type, (uintptr_t)px.pboOffset, S);
-            break;
-        case PIXELS_CLIENT:
-            canvas_native_webgl2_tex_image3d(target, level, ifmt, w, h, d, border, format, type, NONNULL(px.bytes), px.length, S);
-            break;
-        case PIXELS_IMAGE: break;
-    }
+    TexUpload u = { .op = TEX_IMAGE_3D, .name = "texImage3D" };
+    if (argc < 10) { throw_arity(ctx, u.name, argc, "10", exc); UNDEF; }
+    u.target = ARGU(0); u.level = ARGI(1); u.internalformat = ARGI(2); u.w = ARGI(3); u.h = ARGI(4); u.d = ARGI(5);
+    u.border = ARGI(6); u.format = ARGU(7); u.type = ARGU(8);
+    tex_sized(ctx, C_, native_gl_object(ctx, self), &u, argc, argv, 9, exc);
     UNDEF;
 }
 GLFN(texStorage3D) {
@@ -1561,89 +1877,19 @@ GLFN(texStorage3D) {
     UNDEF;
 }
 
-static bool unpack_flag(struct WebGLState *S, uint32_t pname) {
-    struct WebGLResult *r = canvas_native_webgl_get_parameter(pname, S);
-    if (!r) return false;
-    bool on = canvas_native_webgl_result_get_type(r) == WebGLResultTypeBoolean && canvas_native_webgl_result_get_bool(r);
-    canvas_native_webgl_WebGLResult_destroy(r);
-    return on;
-}
-
-static bool is_array_buffer_view(JSContextRef ctx, JSValueRef v, JSValueRef *exc) {
-    if (!JSValueIsObject(ctx, v)) return false;
-    JSTypedArrayType t = JSValueGetTypedArrayType(ctx, v, exc);
-    if (t != kJSTypedArrayTypeNone && t != kJSTypedArrayTypeArrayBuffer) return true;
-    return t == kJSTypedArrayTypeNone && is_data_view(ctx, (JSObjectRef)v, exc);
-}
-
 // The three overloads, picked as WebIDL resolves them (WebGL 2 §3.7.6):
 //   (..., format, type, GLintptr pboOffset)
-//   (..., format, type, TexImageSource source)                    not supported: TypeError
+//   (..., format, type, TexImageSource source)
 //   (..., format, type, ArrayBufferView? srcData, optional unsigned long long srcOffset = 0)
-// CanvasNative hands client memory straight to glTexSubImage3D, which reads the whole box, so every check that
-// bounds that read happens here, and nothing that fails one reaches GL.
 GLFN(texSubImage3D) {
     STATE();
     if (!require_args(ctx, argc, 11, "texSubImage3D", exc)) UNDEF;
     double n[10];
     for (size_t i = 0; i < 10; i++) if (!idl_number(ctx, argc, argv, i, &n[i], exc)) UNDEF;
-    uint32_t target = idl_u32(n[0]), format = idl_u32(n[8]), type = idl_u32(n[9]);
-    int32_t level = idl_i32(n[1]), x = idl_i32(n[2]), y = idl_i32(n[3]), z = idl_i32(n[4]);
-    int32_t w = idl_i32(n[5]), h = idl_i32(n[6]), d = idl_i32(n[7]);
-    JSValueRef src = argv[10];
-    bool nullish = JSValueIsNull(ctx, src) || JSValueIsUndefined(ctx, src);
-    bool view = !nullish && is_array_buffer_view(ctx, src, exc);
-    if (exc && *exc) UNDEF;
-    if (!nullish && !view && JSValueIsObject(ctx, src)) {
-        throw_type_error(ctx, "texSubImage3D: srcData must be an ArrayBufferView, null, or a PIXEL_UNPACK_BUFFER offset "
-                              "(ArrayBuffer and image sources are not supported).", exc);
-        UNDEF;
-    }
-    if (!nullish && !view) {
-        if (argc > 11) {  // only the ArrayBufferView? overload takes a 12th argument
-            throw_type_error(ctx, "texSubImage3D: parameter 11 is not of type 'ArrayBufferView'.", exc);
-            UNDEF;
-        }
-        IDL_NUM(offsetArg, 10);
-        int64_t offset = idl_i64(offsetArg);
-        if (!C_->unpackBuffer) { raise_error(C_, COUCH_GL_INVALID_OPERATION); UNDEF; }
-        if (offset < 0) { raise_error(C_, COUCH_GL_INVALID_VALUE); UNDEF; }
-        if (unpack_flag(S, COUCH_GL_UNPACK_FLIP_Y_WEBGL) || unpack_flag(S, COUCH_GL_UNPACK_PREMULTIPLY_ALPHA_WEBGL)) {
-            raise_error(C_, COUCH_GL_INVALID_OPERATION);
-            UNDEF;
-        }
-        canvas_native_webgl2_tex_sub_image3d_none(target, level, x, y, z, w, h, d, format, type, (uintptr_t)offset, S);
-        UNDEF;
-    }
-    double offsetArg = 0;
-    if (argc > 11 && !idl_number(ctx, argc, argv, 11, &offsetArg, exc)) UNDEF;
-    uint64_t srcOffset = idl_u64(offsetArg);
-    if (C_->unpackBuffer) { raise_error(C_, COUCH_GL_INVALID_OPERATION); UNDEF; }
-    if (type == COUCH_GL_FLOAT_32_UNSIGNED_INT_24_8_REV) { raise_error(C_, COUCH_GL_INVALID_ENUM); UNDEF; }
-    if (nullish) { raise_error(C_, COUCH_GL_INVALID_VALUE); UNDEF; }
-    size_t needed = 0;
-    uint32_t err = couch_gl_unpack_byte_length(format, type, w, h, d, unpack_alignment(S), &needed);
-    if (err) { raise_error(C_, err); UNDEF; }
-    // A DataView reports kJSTypedArrayTypeNone; it is rejected here without reading its (possibly throwing) getters.
-    if (!couch_gl_view_matches_type(JSValueGetTypedArrayType(ctx, src, NULL), type)) { raise_error(C_, COUCH_GL_INVALID_OPERATION); UNDEF; }
-    if (unpack_flag(S, COUCH_GL_UNPACK_FLIP_Y_WEBGL) || unpack_flag(S, COUCH_GL_UNPACK_PREMULTIPLY_ALPHA_WEBGL)) {
-        raise_error(C_, COUCH_GL_INVALID_OPERATION);
-        UNDEF;
-    }
-    // Borrowed last: the conversions above can run script that detaches or resizes the buffer. A detached
-    // typed array borrows as zero bytes and fails the length check below.
-    CouchGLBytes b;
-    if (!couch_gl_borrow_bytes(ctx, src, &b, exc)) {
-        if (!(exc && *exc)) raise_error(C_, COUCH_GL_INVALID_OPERATION);
-        UNDEF;
-    }
-    size_t es = element_size(b.type), count = b.byteLength / es;
-    if (srcOffset > count) { raise_error(C_, COUCH_GL_INVALID_OPERATION); UNDEF; }
-    size_t available = (count - (size_t)srcOffset) * es;
-    if (needed > available) { raise_error(C_, COUCH_GL_INVALID_OPERATION); UNDEF; }
-    const uint8_t *bytes = b.bytes ? (const uint8_t *)b.bytes + (size_t)srcOffset * es : NULL;
-    // `needed`, not `available`: CanvasNative copies the whole slice it is given.
-    canvas_native_webgl2_tex_sub_image3d(target, level, x, y, z, w, h, d, format, type, NONNULL(bytes), needed, S);
+    TexUpload u = { .op = TEX_SUB_IMAGE_3D, .name = "texSubImage3D" };
+    u.target = idl_u32(n[0]); u.level = idl_i32(n[1]); u.x = idl_i32(n[2]); u.y = idl_i32(n[3]); u.z = idl_i32(n[4]);
+    u.w = idl_i32(n[5]); u.h = idl_i32(n[6]); u.d = idl_i32(n[7]); u.format = idl_u32(n[8]); u.type = idl_u32(n[9]);
+    tex_sized(ctx, C_, native_gl_object(ctx, self), &u, argc, argv, 10, exc);
     UNDEF;
 }
 GLFN(uniform1ui) { STATE(); canvas_native_webgl2_uniform1ui(UNWRAP_LOC(0), ARGU(1), S); UNDEF; }
@@ -2464,9 +2710,19 @@ JSObjectRef couch_gl_install(JSGlobalContextRef ctx, void *webglState, int versi
         }
         canvas_native_webgl_WebGLResult_destroy(maxAttribs);
     }
+    c->unpack.alignment = 4;
+    c->unpackColorspace = COUCH_GL_BROWSER_DEFAULT_WEBGL;
 
     JSObjectRef gl = JSObjectMake(ctx, v == 2 ? gGL2Class : gGL1Class, c);
     set_constants(ctx, gl, v);
+    // The canvas engine's pixel reader, as installed before the game runs: image-source uploads call it.
+    JSValueRef reader = get_prop(ctx, JSContextGetGlobalObject(ctx), "__CK_C_GET_IMG", NULL);
+    if (reader && JSValueIsObject(ctx, reader) && JSObjectIsFunction(ctx, (JSObjectRef)reader)) {
+        JSStringRef key = JSStringCreateWithUTF8CString(CANVAS_READER_KEY);
+        JSObjectSetProperty(ctx, gl, key, reader,
+                            kJSPropertyAttributeReadOnly | kJSPropertyAttributeDontEnum | kJSPropertyAttributeDontDelete, NULL);
+        JSStringRelease(key);
+    }
 
     publish_constructor(ctx, "WebGLRenderingContext", gGL1Class, 1);
     publish_constructor(ctx, "WebGL2RenderingContext", gGL2Class, 2);

@@ -968,8 +968,9 @@ extension CouchCanvasEngine {
         }
         jsCtx.setObject(drawQRFn, forKeyedSubscript: "__CK_C_DRAW_QR" as NSString)
 
-        let loadImageFn: @convention(block) (String) -> [Int] = { [weak self] dataUrl in
-            self?.loadImageFromDataURL(dataUrl) ?? []
+        // (dataUrl, raw): raw skips colorspace conversion (WebGL's UNPACK_COLORSPACE_CONVERSION_WEBGL = NONE).
+        let loadImageFn: @convention(block) (String, Bool) -> [Int] = { [weak self] dataUrl, raw in
+            self?.loadImageFromDataURL(dataUrl, raw: raw) ?? []
         }
         jsCtx.setObject(loadImageFn, forKeyedSubscript: "__CK_C_LOAD_IMAGE" as NSString)
     }
@@ -1035,33 +1036,39 @@ extension CouchCanvasEngine {
         }
         jsCtx.setObject(putImgFn, forKeyedSubscript: "__CK_C_PUT_IMG" as NSString)
 
-        // Zero-copy raw typed-array pointer transfer for getImageData (unpremultiplies RGBA)
+        // Zero-copy raw typed-array pointer transfer for getImageData (unpremultiplies RGBA unless `premultiplied`,
+        // which hands back the stored premultiplied texels exactly, as WebGL's UNPACK_PREMULTIPLY_ALPHA wants).
         // Query byteOffset/byteLength BEFORE obtaining rawDst (JSC temporary pointer lifetime contract).
-        let getImgFn: @convention(block) (Int, JSValue, Int, Int, Int, Int) -> Void = {
-            [weak self, weak jsCtx] id, arrVal, sx0, sy0, w, h in
+        // Returns true when the whole rect lay inside the canvas and the array held it.
+        let getImgFn: @convention(block) (Int, JSValue, Int, Int, Int, Int, Bool) -> Bool = {
+            [weak self, weak jsCtx] id, arrVal, sx0, sy0, w, h, premultiplied in
             guard let self = self,
                   let cv = self.canvas(for: id),
                   let ctxRef = jsCtx?.jsGlobalContextRef,
-                  let objRef = JSValueToObject(ctxRef, arrVal.jsValueRef, nil) else { return }
-            cv.withReadPixels32 { src32 in
-                guard let src32 = src32 else { return }
+                  let objRef = JSValueToObject(ctxRef, arrVal.jsValueRef, nil) else { return false }
+            return cv.withReadPixels32 { src32 -> Bool in
+                guard let src32 = src32 else { return false }
                 let dstOff = JSObjectGetTypedArrayByteOffset(ctxRef, objRef, nil)
                 let dstLen = JSObjectGetTypedArrayByteLength(ctxRef, objRef, nil)
                 let cw = cv.width, ch = cv.height
-                guard w > 0, h > 0, cw > 0, ch > 0 else { return }
+                guard w > 0, h > 0, cw > 0, ch > 0 else { return false }
                 let maxPx = dstLen >> 2
                 let maxRows = min(h, maxPx / w)
                 let yStart = max(0, -sy0)
                 let yEnd = min(maxRows, ch - sy0)
                 let xStart = max(0, -sx0)
                 let xEnd = min(w, cw - sx0)
-                guard yStart < yEnd, xStart < xEnd else { return }
-                guard let rawDst = JSObjectGetTypedArrayBytesPtr(ctxRef, objRef, nil) else { return }
+                guard yStart < yEnd, xStart < xEnd else { return false }
+                guard let rawDst = JSObjectGetTypedArrayBytesPtr(ctxRef, objRef, nil) else { return false }
                 let dst32 = rawDst.advanced(by: dstOff).assumingMemoryBound(to: UInt32.self)
                 let count = xEnd - xStart
                 for y in yStart..<yEnd {
                     let sRow = src32 + (sy0 + y) * cw + (sx0 + xStart)
                     let dRow = dst32 + y * w + xStart
+                    if premultiplied {
+                        dRow.update(from: sRow, count: count)
+                        continue
+                    }
                     for i in 0..<count {
                         let px = sRow[i]
                         let a = Int(px >> 24)
@@ -1070,13 +1077,15 @@ extension CouchCanvasEngine {
                         } else if a == 0 {
                             dRow[i] = 0
                         } else {
-                            let r = min(255, Int(px & 0xFF) * 255 / a)
-                            let g = min(255, Int((px >> 8) & 0xFF) * 255 / a)
-                            let b = min(255, Int((px >> 16) & 0xFF) * 255 / a)
+                            // Round to nearest, as the WebGL upload path (CouchGLPixels.c) does.
+                            let r = min(255, (Int(px & 0xFF) * 255 + a / 2) / a)
+                            let g = min(255, (Int((px >> 8) & 0xFF) * 255 + a / 2) / a)
+                            let b = min(255, (Int((px >> 16) & 0xFF) * 255 + a / 2) / a)
                             dRow[i] = UInt32(r) | (UInt32(g) << 8) | (UInt32(b) << 16) | (UInt32(a) << 24)
                         }
                     }
                 }
+                return yStart == 0 && yEnd == h && xStart == 0 && xEnd == w
             }
         }
         jsCtx.setObject(getImgFn, forKeyedSubscript: "__CK_C_GET_IMG" as NSString)

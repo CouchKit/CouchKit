@@ -445,7 +445,7 @@ final class CouchGLShaderQueryNativeTests: XCTestCase {
             "offsetPastEnd": 1282, "offsetHuge": 1282, "offsetNegative": 1282, "offsetNaN": 0,
             "offsetTwo64": 0, "offsetWrapsNegative": 0, "offsetWrapsNegativeShort": 1282, "detachedDataView": 1282, "detachedTyped": 1282, "subarray": 0,
             "nullPixels": 1281, "undefinedPixels": 1281, "dataView": 1282, "wrongView": 1282, "int8": 1282,
-            "arrayBuffer": "TypeError", "imageSource": "TypeError", "arity": "TypeError", "numberWith12": "TypeError",
+            "arrayBuffer": "TypeError", "imageSource": "none:0", "arity": "TypeError", "numberWith12": "TypeError",
             "depthStencilRev": 1280, "bgra": 1280, "overflow": 1282, "negative": 1281, "storageBadLevels": 1281, "after": 0,
         ])
     }

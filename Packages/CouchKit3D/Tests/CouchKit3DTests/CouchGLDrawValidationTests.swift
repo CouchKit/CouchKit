@@ -320,13 +320,19 @@ final class CouchGLDrawValidationTests: XCTestCase {
         r.cStillBound = drawn(() => gl.drawArrays(gl.TRIANGLES, 0, 3));
         // The direct (unbatched) VAO and instanced paths track the same state.
         native.bindVertexArray.call(gl, null);
+        r.directDefaultArrays = drawn(() => native.drawArraysInstanced.call(gl, gl.TRIANGLES, 0, 3, 2))[0];
         r.directDefault = drawn(() => native.drawElementsInstanced.call(gl, gl.TRIANGLES, 3, gl.UNSIGNED_SHORT, 0, 2));
+        const log = [];
+        const v = (i, x) => ({ valueOf() { log.push(i); return x; } });
+        native.drawElementsInstanced.call(gl, v(0, gl.TRIANGLES), v(1, 0), v(2, gl.UNSIGNED_SHORT), v(3, 0), v(4, 1));
+        errs();
+        r.instancedOrder = log;
         native.bindVertexArray.call(gl, c);
         r.directC = drawn(() => native.drawArraysInstanced.call(gl, gl.TRIANGLES, 0, 3, 2));
         gl.disableVertexAttribArray(0);
         gl.bindVertexArray(null);
         return r;
-        """, ["cUnbacked": rejected, "cAfterOtherDelete": rejected, "cStillBound": rejected, "directDefault": rejected, "directC": rejected,
+        """, ["cUnbacked": rejected, "cAfterOtherDelete": rejected, "cStillBound": rejected, "directDefaultArrays": [Int](), "directDefault": rejected, "instancedOrder": [0, 1, 2, 3, 4], "directC": rejected,
               "inA": ok, "defaultNoIndices": rejected, "defaultUnbacked": rejected, "freshArrays": [Int](),
               "freshElements": rejected, "backInA": ok, "instanced": ok, "instancedElements": ok,
               "unboundDelete": ok, "afterDelete": rejected, "afterDeleteInstanced": rejected, "reused": [Int]()])

@@ -429,11 +429,18 @@ static void vertex_state_reset(CouchGLContext *c, uint32_t vao) {
     c->vertexStates[vao].tracked = true;
 }
 
+enum {
+    COUCH_GL_COLOR = 0x1800, COUCH_GL_DEPTH = 0x1801, COUCH_GL_STENCIL = 0x1802, COUCH_GL_DEPTH_STENCIL_BUF = 0x84F9,
+    COUCH_GL_COLOR_ATTACHMENT0 = 0x8CE0, COUCH_GL_DEPTH_ATTACHMENT = 0x8D00, COUCH_GL_STENCIL_ATTACHMENT = 0x8D20,
+    COUCH_GL_DEPTH_STENCIL_ATTACHMENT = 0x821A, COUCH_GL_FRAMEBUFFER = 0x8D40, COUCH_GL_READ_FRAMEBUFFER = 0x8CA8,
+    COUCH_GL_DRAW_FRAMEBUFFER = 0x8CA9,
+};
+
 static void track_bind_framebuffer(CouchGLContext *c, uint32_t target, uint32_t fb) {
-    if (target == 0x8D40 /* FRAMEBUFFER */) c->drawFramebuffer = c->readFramebuffer = fb;
-    else if (c->version < 2) return;  // CanvasNative passes WebGL 2 targets on to ES 3 even for WebGL 1
-    else if (target == 0x8CA9 /* DRAW_FRAMEBUFFER */) c->drawFramebuffer = fb;
-    else if (target == 0x8CA8 /* READ_FRAMEBUFFER */) c->readFramebuffer = fb;
+    if (target == COUCH_GL_FRAMEBUFFER) c->drawFramebuffer = c->readFramebuffer = fb;
+    else if (c->version < 2) return;  // bindFramebuffer rejects the other targets on WebGL 1
+    else if (target == COUCH_GL_DRAW_FRAMEBUFFER) c->drawFramebuffer = fb;
+    else if (target == COUCH_GL_READ_FRAMEBUFFER) c->readFramebuffer = fb;
 }
 static void track_delete_framebuffer(CouchGLContext *c, uint32_t fb) {
     if (!fb) return;
@@ -1755,6 +1762,8 @@ GLFN(createFramebuffer) { STATE(); return wrap_object(ctx, gFramebufferClass, ca
 GLFN(bindFramebuffer) {
     STATE();
     uint32_t target = ARGU(0), fb = UNWRAP(1, gFramebufferClass);
+    // CanvasNative passes DRAW_ / READ_FRAMEBUFFER on to ES 3 even for WebGL 1, which has only FRAMEBUFFER.
+    if (C_->version < 2 && target != COUCH_GL_FRAMEBUFFER) { raise_error(C_, COUCH_GL_INVALID_ENUM); UNDEF; }
     canvas_native_webgl_bind_frame_buffer(target, fb, S);
     track_bind_framebuffer(C_, target, fb);
     UNDEF;
@@ -1762,8 +1771,13 @@ GLFN(bindFramebuffer) {
 GLFN(deleteFramebuffer) {
     STATE();
     uint32_t fb = UNWRAP(0, gFramebufferClass);
+    bool wasDraw = fb && C_->drawFramebuffer == fb, wasRead = fb && C_->readFramebuffer == fb;
     canvas_native_webgl_delete_framebuffer(fb, S);
     track_delete_framebuffer(C_, fb);
+    // GL falls back to framebuffer 0, which is not the canvas here: rebind CanvasNative's default framebuffer.
+    if (wasDraw || wasRead)
+        canvas_native_webgl_bind_frame_buffer(wasDraw && wasRead ? COUCH_GL_FRAMEBUFFER
+                                              : wasDraw ? COUCH_GL_DRAW_FRAMEBUFFER : COUCH_GL_READ_FRAMEBUFFER, 0, S);
     invalidate(ctx, argc, argv, 0, gFramebufferClass);
     UNDEF;
 }
@@ -2076,12 +2090,6 @@ GLFN(texSubImage3D) {
 GLFN(uniform1ui) { STATE(); canvas_native_webgl2_uniform1ui(UNWRAP_LOC(0), ARGU(1), S); UNDEF; }
 // MARK: - Render-target extras (copies, layered attachments, typed clears, invalidation)
 
-enum {
-    COUCH_GL_COLOR = 0x1800, COUCH_GL_DEPTH = 0x1801, COUCH_GL_STENCIL = 0x1802, COUCH_GL_DEPTH_STENCIL_BUF = 0x84F9,
-    COUCH_GL_COLOR_ATTACHMENT0 = 0x8CE0, COUCH_GL_DEPTH_ATTACHMENT = 0x8D00, COUCH_GL_STENCIL_ATTACHMENT = 0x8D20,
-    COUCH_GL_DEPTH_STENCIL_ATTACHMENT = 0x821A, COUCH_GL_FRAMEBUFFER = 0x8D40, COUCH_GL_READ_FRAMEBUFFER = 0x8CA8,
-    COUCH_GL_DRAW_FRAMEBUFFER = 0x8CA9,
-};
 
 // A WebGLTexture argument that may be null: 0 for null, the GL name for a live texture of this context. A non-texture
 // throws TypeError; a deleted texture or another context's raises INVALID_OPERATION. False when the call must stop.
@@ -2103,6 +2111,16 @@ static bool nullable_texture_arg(JSContextRef ctx, CouchGLContext *C_, JSValueRe
     }
     *out = (uint32_t)name;
     return true;
+}
+
+// The WebIDL type check of a `WebGLTexture?` argument (TypeError), done while arguments convert; liveness is
+// checked afterwards by nullable_texture_arg.
+static bool texture_type_ok(JSContextRef ctx, JSValueRef v, const char *fn, size_t param, JSValueRef *exc) {
+    if (JSValueIsNull(ctx, v) || JSValueIsUndefined(ctx, v) || JSValueIsObjectOfClass(ctx, v, gTextureClass)) return true;
+    char msg[112];
+    snprintf(msg, sizeof(msg), "%s: parameter %zu is not of type 'WebGLTexture'.", fn, param);
+    throw_type_error(ctx, msg, exc);
+    return false;
 }
 
 // Converts argv[0 ..< n] with ToNumber (in order, stopping at the first throw).
@@ -2127,23 +2145,37 @@ static bool layer_in_range(CouchGLContext *C_, int32_t layer) {
 #endif
 }
 
+// The WebGL framebuffer bound to `target`, or false (INVALID_ENUM raised) for a target that is not a framebuffer target.
+static bool bound_framebuffer(CouchGLContext *C_, uint32_t target, uint32_t *out) {
+    switch (target) {
+        case COUCH_GL_FRAMEBUFFER: case COUCH_GL_DRAW_FRAMEBUFFER: *out = C_->drawFramebuffer; return true;
+        case COUCH_GL_READ_FRAMEBUFFER: *out = C_->readFramebuffer; return true;
+        default: raise_error(C_, COUCH_GL_INVALID_ENUM); return false;
+    }
+}
+
 GLFN(framebufferTextureLayer) {
     STATE();
+    WEBGL2_ONLY("framebufferTextureLayer");
     if (!require_args(ctx, argc, 5, "framebufferTextureLayer", exc)) UNDEF;
     double n[2];
     if (!idl_numbers(ctx, argc, argv, 2, n, exc)) UNDEF;
+    if (!texture_type_ok(ctx, argv[2], "framebufferTextureLayer", 3, exc)) UNDEF;
     double level, layer;
     if (!idl_number(ctx, argc, argv, 3, &level, exc) || !idl_number(ctx, argc, argv, 4, &layer, exc)) UNDEF;
-    uint32_t texture;
+    uint32_t target = idl_u32(n[0]), bound, texture;
+    if (!bound_framebuffer(C_, target, &bound)) UNDEF;
+    // The default framebuffer has no attachments to change (CanvasNative's own FBO would accept the call).
+    if (!bound) { raise_error(C_, COUCH_GL_INVALID_OPERATION); UNDEF; }
     if (!nullable_texture_arg(ctx, C_, argv[2], "framebufferTextureLayer", 3, &texture, exc)) UNDEF;
     if (texture && !layer_in_range(C_, idl_i32(layer))) { raise_error(C_, COUCH_GL_INVALID_VALUE); UNDEF; }
-    canvas_native_webgl2_framebuffer_texture_layer(idl_u32(n[0]), idl_u32(n[1]), texture, idl_i32(level), idl_i32(layer), S);
+    canvas_native_webgl2_framebuffer_texture_layer(target, idl_u32(n[1]), texture, idl_i32(level), idl_i32(layer), S);
     UNDEF;
 }
 
 // WebGL forbids a copy whose source is the destination's own image (a feedback loop): INVALID_OPERATION, where ES 3
 // leaves the result undefined. The read framebuffer's read attachment is compared with the texture bound to
-// `target` at `level` (`layer` for 3D / array textures; -1 matches any layer, for copyTexImage2D).
+// `target` at `level` (and `layer`, for 3D / array textures). Targets are checked by the callers.
 static bool copy_is_feedback(CouchGLContext *C_, uint32_t target, int32_t level, int32_t layer) {
 #if COUCH_GL_HAS_GLES
     if (!C_->readFramebuffer || !canvas_native_webgl_make_current(C_->state)) return false;
@@ -2170,7 +2202,8 @@ static bool copy_is_feedback(CouchGLContext *C_, uint32_t target, int32_t level,
         glGetFramebufferAttachmentParameteriv(GL_READ_FRAMEBUFFER, (GLenum)readBuffer, GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_CUBE_MAP_FACE, &face);
         return (uint32_t)face == target;
     }
-    if (layer >= 0 && (binding == GL_TEXTURE_BINDING_3D || binding == GL_TEXTURE_BINDING_2D_ARRAY)) {
+    if (binding == GL_TEXTURE_BINDING_3D || binding == GL_TEXTURE_BINDING_2D_ARRAY) {
+        if (layer < 0) return false;  // GL raises INVALID_VALUE
         GLint attLayer = 0;
         glGetFramebufferAttachmentParameteriv(GL_READ_FRAMEBUFFER, (GLenum)readBuffer, GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_LAYER, &attLayer);
         return attLayer == layer;
@@ -2182,6 +2215,9 @@ static bool copy_is_feedback(CouchGLContext *C_, uint32_t target, int32_t level,
 #endif
 }
 
+static bool is_2d_image_target(uint32_t t) { return t == 0x0DE1 /* TEXTURE_2D */ || (t >= 0x8515 && t <= 0x851A) /* cube faces */; }
+static bool is_3d_image_target(uint32_t t) { return t == 0x806F /* TEXTURE_3D */ || t == 0x8C1A /* TEXTURE_2D_ARRAY */; }
+
 // copyTexImage2D(target, level, internalformat, x, y, width, height, border)
 GLFN(copyTexImage2D) {
     STATE();
@@ -2190,9 +2226,10 @@ GLFN(copyTexImage2D) {
     if (!idl_numbers(ctx, argc, argv, 8, n, exc)) UNDEF;
     uint32_t target = idl_u32(n[0]), internalformat = idl_u32(n[2]);
     int32_t level = idl_i32(n[1]);
+    if (!is_2d_image_target(target)) { raise_error(C_, COUCH_GL_INVALID_ENUM); UNDEF; }
     // WebGL 1 takes only the unsized formats; ES 3 underneath would accept sized ones.
     if (C_->version < 2 && !webgl1_format(internalformat)) { raise_error(C_, COUCH_GL_INVALID_ENUM); UNDEF; }
-    if (copy_is_feedback(C_, target, level, -1)) { raise_error(C_, COUCH_GL_INVALID_OPERATION); UNDEF; }
+    if (copy_is_feedback(C_, target, level, 0)) { raise_error(C_, COUCH_GL_INVALID_OPERATION); UNDEF; }
     canvas_native_webgl_copy_tex_image2d(target, level, internalformat, idl_i32(n[3]), idl_i32(n[4]), idl_i32(n[5]),
                                          idl_i32(n[6]), idl_i32(n[7]), S);
     UNDEF;
@@ -2206,7 +2243,8 @@ GLFN(copyTexSubImage2D) {
     if (!idl_numbers(ctx, argc, argv, 8, n, exc)) UNDEF;
     uint32_t target = idl_u32(n[0]);
     int32_t level = idl_i32(n[1]);
-    if (copy_is_feedback(C_, target, level, -1)) { raise_error(C_, COUCH_GL_INVALID_OPERATION); UNDEF; }
+    if (!is_2d_image_target(target)) { raise_error(C_, COUCH_GL_INVALID_ENUM); UNDEF; }
+    if (copy_is_feedback(C_, target, level, 0)) { raise_error(C_, COUCH_GL_INVALID_OPERATION); UNDEF; }
     canvas_native_webgl_copy_tex_sub_image2d(target, level, idl_i32(n[2]), idl_i32(n[3]), idl_i32(n[4]), idl_i32(n[5]),
                                              idl_i32(n[6]), idl_i32(n[7]), S);
     UNDEF;
@@ -2215,15 +2253,36 @@ GLFN(copyTexSubImage2D) {
 // copyTexSubImage3D(target, level, xoffset, yoffset, zoffset, x, y, width, height)
 GLFN(copyTexSubImage3D) {
     STATE();
+    WEBGL2_ONLY("copyTexSubImage3D");
     if (!require_args(ctx, argc, 9, "copyTexSubImage3D", exc)) UNDEF;
     double n[9];
     if (!idl_numbers(ctx, argc, argv, 9, n, exc)) UNDEF;
     uint32_t target = idl_u32(n[0]);
     int32_t level = idl_i32(n[1]), zoffset = idl_i32(n[4]);
+    if (!is_3d_image_target(target)) { raise_error(C_, COUCH_GL_INVALID_ENUM); UNDEF; }
     if (copy_is_feedback(C_, target, level, zoffset)) { raise_error(C_, COUCH_GL_INVALID_OPERATION); UNDEF; }
     canvas_native_webgl2_copy_tex_sub_image3d(target, level, idl_i32(n[2]), idl_i32(n[3]), zoffset, idl_i32(n[5]),
                                               idl_i32(n[6]), idl_i32(n[7]), idl_i32(n[8]), S);
     UNDEF;
+}
+
+// Whether `v` can convert as a WebIDL sequence here: an array, a typed array, or an iterable with a `length` (a Set or
+// a generator is iterable but not read by index, so it is not accepted). Anything else is a TypeError for the caller.
+static bool is_list_like(JSContextRef ctx, JSValueRef v, JSValueRef *exc) {
+    if (!JSValueIsObject(ctx, v)) return false;
+    if (JSValueIsArray(ctx, v)) return true;
+    JSTypedArrayType t = JSValueGetTypedArrayType(ctx, v, exc);
+    if (exc && *exc) return false;
+    if (t == kJSTypedArrayTypeArrayBuffer) return false;
+    if (t != kJSTypedArrayTypeNone) return true;
+    static JSStringRef script;
+    if (!script) script = JSStringCreateWithUTF8CString("return typeof o[Symbol.iterator] === 'function' && 'length' in o;");
+    static JSStringRef param;
+    if (!param) param = JSStringCreateWithUTF8CString("o");
+    JSObjectRef check = JSObjectMakeFunction(ctx, NULL, 1, &param, script, NULL, 1, exc);
+    if (!check) return false;
+    JSValueRef r = JSObjectCallAsFunction(ctx, check, NULL, 1, &v, exc);
+    return r && JSValueToBoolean(ctx, r);
 }
 
 // clearBuffer*v values: a typed array of the function's own type is read in place; anything else converts as a
@@ -2236,7 +2295,6 @@ static const char *const kClearNames[] = { "clearBufferfv", "clearBufferiv", "cl
 // Whether the color buffer `drawBuffer` of the draw framebuffer stores `kind` (WebGL 2 §5.20: a mismatch is
 // INVALID_OPERATION; ES 3 leaves it undefined). The default framebuffer is normalized fixed-point.
 static bool clear_matches_color_buffer(CouchGLContext *C_, ClearKind kind, int32_t drawBuffer) {
-    if (!C_->drawFramebuffer) return kind == CLEAR_FLOAT;
 #if COUCH_GL_HAS_GLES
     if (!canvas_native_webgl_make_current(C_->state)) return true;
     GLint maxDrawBuffers = 0, attachment = GL_NONE, type = GL_NONE, component = GL_NONE;
@@ -2244,6 +2302,7 @@ static bool clear_matches_color_buffer(CouchGLContext *C_, ClearKind kind, int32
     if (drawBuffer < 0 || drawBuffer >= maxDrawBuffers) return true;  // GL raises INVALID_VALUE
     glGetIntegerv(GL_DRAW_BUFFER0 + drawBuffer, &attachment);
     if (attachment == GL_NONE) return true;  // nothing to clear
+    if (!C_->drawFramebuffer) return kind == CLEAR_FLOAT;
     glGetFramebufferAttachmentParameteriv(GL_DRAW_FRAMEBUFFER, (GLenum)attachment, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &type);
     if (type == GL_NONE) return true;
     glGetFramebufferAttachmentParameteriv(GL_DRAW_FRAMEBUFFER, (GLenum)attachment, GL_FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE, &component);
@@ -2253,7 +2312,7 @@ static bool clear_matches_color_buffer(CouchGLContext *C_, ClearKind kind, int32
         default: return kind == CLEAR_FLOAT;  // FLOAT, UNSIGNED_NORMALIZED, SIGNED_NORMALIZED
     }
 #else
-    return true;
+    return C_->drawFramebuffer || kind == CLEAR_FLOAT || drawBuffer != 0;
 #endif
 }
 
@@ -2261,14 +2320,20 @@ static JSValueRef clear_buffer_v(JSContextRef ctx, JSObjectRef self, size_t argc
                                  JSValueRef *exc, ClearKind kind) {
     STATE();
     const char *fn = kClearNames[kind];
+    char msg[128];
+    if (C_->version < 2) {
+        snprintf(msg, sizeof(msg), "%s: Illegal invocation", fn);
+        throw_type_error(ctx, msg, exc);
+        UNDEF;
+    }
     if (!require_args(ctx, argc, 3, fn, exc)) UNDEF;
     double n[2];
     if (!idl_numbers(ctx, argc, argv, 2, n, exc)) UNDEF;
     uint32_t buffer = idl_u32(n[0]);
     int32_t drawBuffer = idl_i32(n[1]);
     JSValueRef values = argv[2];
-    if (!JSValueIsObject(ctx, values)) {
-        char msg[128];
+    if (!is_list_like(ctx, values, exc)) {
+        if (exc && *exc) UNDEF;
         snprintf(msg, sizeof(msg), "%s: parameter 3 is not of type '%s'.", fn,
                  kind == CLEAR_FLOAT ? "Float32List" : kind == CLEAR_INT ? "Int32List" : "Uint32List");
         throw_type_error(ctx, msg, exc);
@@ -2289,7 +2354,8 @@ static JSValueRef clear_buffer_v(JSContextRef ctx, JSObjectRef self, size_t argc
         count = len > 0 && len <= (double)(1 << 24) ? (size_t)len : 0;
         if (count > 16 && !(elems = malloc(count * sizeof(double)))) { raise_error(C_, COUCH_GL_OUT_OF_MEMORY); UNDEF; }
         for (size_t k = 0; k < count; k++) {
-            elems[k] = JSValueToNumber(ctx, JSObjectGetPropertyAtIndex(ctx, obj, (unsigned)k, exc), exc);
+            JSValueRef e = JSObjectGetPropertyAtIndex(ctx, obj, (unsigned)k, exc);
+            if (!(exc && *exc)) elems[k] = JSValueToNumber(ctx, e, exc);
             if (exc && *exc) { if (elems != stackElems) free(elems); UNDEF; }
         }
     }
@@ -2305,16 +2371,15 @@ static JSValueRef clear_buffer_v(JSContextRef ctx, JSObjectRef self, size_t argc
     }
     uint64_t srcOffset = idl_u64(offsetArg);
     size_t needed;
-    switch (buffer) {
-        case COUCH_GL_COLOR: needed = 4; break;
-        case COUCH_GL_DEPTH: case COUCH_GL_STENCIL: needed = 1; break;
-        default: raise_error(C_, COUCH_GL_INVALID_ENUM); UNDEF;
-    }
+    // fv clears COLOR or DEPTH, iv COLOR or STENCIL, uiv only COLOR.
+    if (buffer == COUCH_GL_COLOR) needed = 4;
+    else if ((buffer == COUCH_GL_DEPTH && kind == CLEAR_FLOAT) || (buffer == COUCH_GL_STENCIL && kind == CLEAR_INT)) needed = 1;
+    else { raise_error(C_, COUCH_GL_INVALID_ENUM); UNDEF; }
     if (typed) {  // borrowed last: the conversions above may have detached it
         CouchGLBytes b;
         if (!couch_gl_borrow_bytes(ctx, values, &b, exc)) { if (!(exc && *exc)) raise_error(C_, COUCH_GL_INVALID_VALUE); UNDEF; }
         count = b.byteLength / 4;
-        if (srcOffset <= count) memcpy(&v, (const uint8_t *)b.bytes + (size_t)srcOffset * 4, (count - (size_t)srcOffset < 4 ? count - (size_t)srcOffset : 4) * 4);
+        if (b.bytes && srcOffset < count) memcpy(&v, (const uint8_t *)b.bytes + (size_t)srcOffset * 4, (count - (size_t)srcOffset < 4 ? count - (size_t)srcOffset : 4) * 4);
     }
     if (srcOffset > count || count - (size_t)srcOffset < needed) { raise_error(C_, COUCH_GL_INVALID_VALUE); UNDEF; }
     if (buffer == COUCH_GL_COLOR && !clear_matches_color_buffer(C_, kind, drawBuffer)) {
@@ -2335,6 +2400,7 @@ GLFN(clearBufferuiv) { (void)fn; return clear_buffer_v(ctx, self, argc, argv, ex
 // clearBufferfi(buffer, drawbuffer, depth, stencil)
 GLFN(clearBufferfi) {
     STATE();
+    WEBGL2_ONLY("clearBufferfi");
     if (!require_args(ctx, argc, 4, "clearBufferfi", exc)) UNDEF;
     double n[4];
     if (!idl_numbers(ctx, argc, argv, 4, n, exc)) UNDEF;
@@ -2350,12 +2416,18 @@ static JSValueRef invalidate_framebuffer(JSContextRef ctx, JSObjectRef self, siz
                                          JSValueRef *exc, bool sub) {
     STATE();
     const char *fn = sub ? "invalidateSubFramebuffer" : "invalidateFramebuffer";
+    char msg[112];
+    if (C_->version < 2) {
+        snprintf(msg, sizeof(msg), "%s: Illegal invocation", fn);
+        throw_type_error(ctx, msg, exc);
+        UNDEF;
+    }
     if (!require_args(ctx, argc, sub ? 6 : 2, fn, exc)) UNDEF;
     double targetArg;
     if (!idl_number(ctx, argc, argv, 0, &targetArg, exc)) UNDEF;
     uint32_t target = idl_u32(targetArg);
-    if (!JSValueIsObject(ctx, argv[1])) {
-        char msg[112];
+    if (!is_list_like(ctx, argv[1], exc)) {
+        if (exc && *exc) UNDEF;
         snprintf(msg, sizeof(msg), "%s: parameter 2 is not iterable.", fn);
         throw_type_error(ctx, msg, exc);
         UNDEF;
@@ -2371,7 +2443,8 @@ static JSValueRef invalidate_framebuffer(JSContextRef ctx, JSObjectRef self, siz
     double rect[4] = {0, 0, 0, 0};
     bool ok = true;
     for (size_t k = 0; ok && k < count; k++) {
-        double d = JSValueToNumber(ctx, JSObjectGetPropertyAtIndex(ctx, list, (unsigned)k, exc), exc);
+        JSValueRef e = JSObjectGetPropertyAtIndex(ctx, list, (unsigned)k, exc);
+        double d = exc && *exc ? 0 : JSValueToNumber(ctx, e, exc);
         if (exc && *exc) ok = false;
         else attachments[k] = idl_u32(d);
     }
@@ -2989,6 +3062,7 @@ static void exec_batch_op(const CouchGLBatchOp *r, void *user) {
         }
         case COUCH_GL_OP_BIND_FRAMEBUFFER: {
             OBJ(fb, 1, COUCH_GL_HANDLE_FRAMEBUFFER);
+            if (c->version < 2 && BU(0) != COUCH_GL_FRAMEBUFFER) { raise_error((CouchGLContext *)c, COUCH_GL_INVALID_ENUM); break; }
             canvas_native_webgl_bind_frame_buffer(BU(0), fb, S);
             track_bind_framebuffer((CouchGLContext *)c, BU(0), fb);
             break;

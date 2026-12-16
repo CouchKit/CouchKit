@@ -17,9 +17,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Changed
 - `CouchKit3D` (experimental): WebGL 2 contexts no longer pass `instanceof WebGLRenderingContext`, so Three.js r163+ recognizes them as WebGL 2. Code that used that check to detect any WebGL context should also test `instanceof WebGL2RenderingContext`.
 - Tsumiki: points earned per clear with the line count in sync, a persistent entry-zone warning when the stack reaches the spawn rows, controller-specific first-round hints, a stronger ghost outline, and review fixes for menu keys and hint attribution.
-- Docs site: showcase cards and pages show TV and phone motion previews, the browser play modal runs the TV next to an interactive companion phone (browser demos now support custom HTML and declarative phone layouts, pad messaging, profiles, occupant checks and haptics), and the homepage audio section notes that bring-your-own tracks are supported.
+- Docs site: showcase cards and pages show TV and phone motion previews, the browser play modal runs the TV next to an interactive companion phone (browser demos now support custom HTML and declarative phone layouts, pad messaging, profiles, occupant checks and visual feedback for haptic events), and the homepage audio section notes that bring-your-own tracks are supported.
 
 ### Fixed
+- `CouchKit3D` (experimental) now treats any nonzero integer passed to `pixelStorei` for `UNPACK_FLIP_Y_WEBGL` or `UNPACK_PREMULTIPLY_ALPHA_WEBGL` as true.
 - `CouchKit.createLobby()` no longer blocks START for phones seated through a custom `setPadHTML` page.
 - An unnamed phone `lobby` widget now receives `couchPatch.lobby` updates by default (its id defaults to `'lobby'`). The runtime skips `couchPatch.lobby` in `setPadHTML` mode and rebroadcasts the current snapshot when an open lobby switches from HTML to layout mode. Pad Designer runtime ids match the new default.
 - Card Night's phone header gives player names more room at a 390 px viewport, reducing truncation.

@@ -88,6 +88,15 @@ final class DemoHost: CouchRenderSurface {
         host.setObject(UserDefaults.standard.string(forKey: "tf_scene") ?? "fog", forKeyedSubscript: "scene" as NSString)
         host.setObject(UserDefaults.standard.double(forKey: "tf_seconds"), forKeyedSubscript: "seconds" as NSString)
         host.setObject(UserDefaults.standard.bool(forKey: "tf_fixed"), forKeyedSubscript: "fixed" as NSString)
+        host.setObject(UserDefaults.standard.bool(forKey: "tf_soak"), forKeyedSubscript: "soak" as NSString)
+        host.setObject(UserDefaults.standard.bool(forKey: "tf_soak_gc"), forKeyedSubscript: "soakGC" as NSString)
+        host.setObject(UserDefaults.standard.bool(forKey: "tf_soak_no_churn"), forKeyedSubscript: "soakNoChurn" as NSString)
+        // `-tf_quality <level>` pins a quality level (src/quality.js); without it the demo picks one per device.
+        host.setObject(UserDefaults.standard.string(forKey: "tf_quality") ?? "", forKeyedSubscript: "quality" as NSString)
+        // `-tf_fog_steps N` (an integer ≥ 0) overrides the per-model default; anything else is ignored.
+        let fogSteps = UserDefaults.standard.string(forKey: "tf_fog_steps").flatMap { Int($0) }.flatMap { $0 >= 0 ? $0 : nil }
+        host.setObject(fogSteps != nil, forKeyedSubscript: "fogStepsSet" as NSString)
+        host.setObject(fogSteps ?? 0, forKeyedSubscript: "fogSteps" as NSString)
         // savePixels(name, width, height, Uint8Array of bottom-up RGBA from readPixels) writes <name>.png.
         let savePixels: @convention(block) (String, Int, Int, JSValue) -> Void = { name, width, height, value in
             guard let jsCtx = value.context, width > 0, height > 0 else { return }

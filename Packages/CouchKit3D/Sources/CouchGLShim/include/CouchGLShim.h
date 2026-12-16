@@ -46,6 +46,16 @@ JSObjectRef couch_gl_install(JSGlobalContextRef ctx, void *webglState, int versi
 /// Float arrays may be Float32Array or Float64Array; indices are Int32Array; optional masks are Uint8Array.
 void couch_pose_install(JSGlobalContextRef ctx, JSObjectRef target);
 
+/// True for a valid `getShaderPrecisionFormat(shaderType, precisionType)` enum pair (VERTEX / FRAGMENT_SHADER
+/// with LOW_FLOAT … HIGH_INT); anything else is WebGL's INVALID_ENUM.
+bool couch_gl_is_valid_precision_query(uint32_t shaderType, uint32_t precisionType);
+
+/// Bytes `glTexSubImage3D` reads from client memory for a `width × height × depth` box of `format` / `type`
+/// at `alignment` (1, 2, 4, 8): every row but the last is padded. False for an unknown format / type pair
+/// or a negative size.
+bool couch_gl_unpack_byte_length(uint32_t format, uint32_t type, int32_t width, int32_t height, int32_t depth,
+                                 int32_t alignment, size_t *out);
+
 /// Number of numeric constants installed on every context (WebGL1 + WebGL2 core).
 size_t couch_gl_constant_count(void);
 

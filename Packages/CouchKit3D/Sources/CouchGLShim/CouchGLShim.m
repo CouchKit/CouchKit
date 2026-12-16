@@ -37,8 +37,9 @@
     X(deleteRenderbuffer) X(deleteShader) X(deleteTexture) X(depthFunc) X(depthMask) X(depthRange) \
     X(detachShader) X(disable) X(disableVertexAttribArray) X(drawArrays) X(drawElements) X(enable) \
     X(enableVertexAttribArray) X(finish) X(flush) X(framebufferRenderbuffer) X(framebufferTexture2D) \
-    X(frontFace) X(generateMipmap) X(getAttribLocation) X(getError) X(getExtension) X(getParameter) \
-    X(getProgramInfoLog) X(getProgramParameter) X(getShaderInfoLog) X(getShaderParameter) \
+    X(frontFace) X(generateMipmap) X(getActiveAttrib) X(getActiveUniform) X(getAttribLocation) X(getError) \
+    X(getExtension) X(getParameter) X(getProgramInfoLog) X(getProgramParameter) X(getShaderInfoLog) \
+    X(getShaderParameter) X(getShaderPrecisionFormat) \
     X(getSupportedExtensions) X(getUniformLocation) X(hint) X(isContextLost) X(isEnabled) X(lineWidth) \
     X(linkProgram) X(pixelStorei) X(polygonOffset) X(readPixels) X(renderbufferStorage) X(scissor) \
     X(shaderSource) X(stencilFunc) X(stencilFuncSeparate) X(stencilMask) X(stencilMaskSeparate) \
@@ -52,8 +53,8 @@
 #define COUCH_GL2_METHODS(X) \
     X(bindVertexArray) X(blitFramebuffer) X(clearBufferfv) X(createVertexArray) X(deleteVertexArray) \
     X(drawArraysInstanced) X(drawBuffers) X(drawElementsInstanced) X(readBuffer) \
-    X(renderbufferStorageMultisample) X(texImage3D) X(texStorage2D) X(uniform1ui) X(vertexAttribDivisor) \
-    X(vertexAttribIPointer)
+    X(renderbufferStorageMultisample) X(texImage3D) X(texStorage2D) X(texStorage3D) X(texSubImage3D) \
+    X(uniform1ui) X(vertexAttribDivisor) X(vertexAttribIPointer)
 
 #define COUCH_GL_NAME(name) #name,
 static const char *const kGL1MethodNames[] = { COUCH_GL1_METHODS(COUCH_GL_NAME) NULL };
@@ -144,6 +145,55 @@ bool couch_gl_borrow_bytes(JSContextRef ctx, JSValueRef value, CouchGLBytes *out
     return false;
 }
 
+// MARK: - Argument validation (all platforms)
+
+enum {
+    COUCH_GL_INVALID_ENUM = 0x0500, COUCH_GL_INVALID_VALUE = 0x0501, COUCH_GL_INVALID_OPERATION = 0x0502,
+    COUCH_GL_UNPACK_ALIGNMENT = 0x0CF5, COUCH_GL_FRAGMENT_SHADER = 0x8B30, COUCH_GL_VERTEX_SHADER = 0x8B31,
+    COUCH_GL_LOW_FLOAT = 0x8DF0, COUCH_GL_HIGH_INT = 0x8DF5,
+};
+
+bool couch_gl_is_valid_precision_query(uint32_t shaderType, uint32_t precisionType) {
+    bool shader = shaderType == COUCH_GL_VERTEX_SHADER || shaderType == COUCH_GL_FRAGMENT_SHADER;
+    return shader && precisionType >= COUCH_GL_LOW_FLOAT && precisionType <= COUCH_GL_HIGH_INT;
+}
+
+static size_t unpack_bytes_per_pixel(uint32_t format, uint32_t type) {
+    size_t components;
+    switch (format) {
+        case 0x1903: case 0x1906: case 0x1909: case 0x8D94: case 0x1902: components = 1; break;  // RED ALPHA LUMINANCE RED_INTEGER DEPTH_COMPONENT
+        case 0x8227: case 0x190A: case 0x8228: case 0x84F9: components = 2; break;               // RG LUMINANCE_ALPHA RG_INTEGER DEPTH_STENCIL
+        case 0x1907: case 0x8D98: components = 3; break;                                         // RGB RGB_INTEGER
+        case 0x1908: case 0x8D99: components = 4; break;                                         // RGBA RGBA_INTEGER
+        default: return 0;
+    }
+    switch (type) {
+        case 0x1400: case 0x1401: return components;                                // BYTE UNSIGNED_BYTE
+        case 0x1402: case 0x1403: case 0x140B: return components * 2;              // SHORT UNSIGNED_SHORT HALF_FLOAT
+        case 0x1404: case 0x1405: case 0x1406: return components * 4;              // INT UNSIGNED_INT FLOAT
+        case 0x8363: case 0x8033: case 0x8034: return 2;                           // packed 5_6_5 4_4_4_4 5_5_5_1
+        case 0x8368: case 0x8C3B: case 0x8C3E: case 0x84FA: return 4;              // 2_10_10_10_REV 10F_11F_11F_REV 5_9_9_9_REV 24_8
+        case 0x8DAD: return 8;                                                     // FLOAT_32_UNSIGNED_INT_24_8_REV
+        default: return 0;
+    }
+}
+
+bool couch_gl_unpack_byte_length(uint32_t format, uint32_t type, int32_t width, int32_t height, int32_t depth,
+                                 int32_t alignment, size_t *out) {
+    size_t bpp = unpack_bytes_per_pixel(format, type);
+    if (!bpp || width < 0 || height < 0 || depth < 0) return false;
+    if (alignment != 1 && alignment != 2 && alignment != 4 && alignment != 8) alignment = 4;
+    if (width == 0 || height == 0 || depth == 0) { *out = 0; return true; }
+    uint64_t row = (uint64_t)width * bpp;
+    uint64_t stride = (row + (uint64_t)alignment - 1) / (uint64_t)alignment * (uint64_t)alignment;
+    uint64_t rows = (uint64_t)height * (uint64_t)depth;
+    // Every row but the last is padded to the unpack alignment (GL ES 3.0 §3.8.3 / WebGL 2 §5.36).
+    uint64_t total = stride * (rows - 1) + row;
+    if (total > SIZE_MAX) return false;
+    *out = (size_t)total;
+    return true;
+}
+
 #if COUCH_GL_HAS_CANVAS_NATIVE
 
 // MARK: - Context + wrapper classes
@@ -193,7 +243,7 @@ static void context_release(CouchGLContext *c) {
 static atomic_uint gNextSerial = 1;
 static JSClassRef gGL1Class, gGL2Class;
 static JSClassRef gShaderClass, gProgramClass, gBufferClass, gTextureClass, gFramebufferClass,
-    gRenderbufferClass, gVertexArrayClass, gUniformLocationClass;
+    gRenderbufferClass, gVertexArrayClass, gUniformLocationClass, gActiveInfoClass, gPrecisionFormatClass;
 
 // Rust's slice::from_raw_parts rejects NULL even for empty slices.
 static const uint8_t kEmptyBytes[16] = {0};
@@ -505,6 +555,22 @@ static JSValueRef take_result(JSContextRef ctx, struct WebGLResult *r, JSValueRe
     return v;
 }
 
+static void throw_type_error(JSContextRef ctx, const char *msg, JSValueRef *exc) {
+    if (!exc) return;
+    JSValueRef ctor = get_prop(ctx, JSContextGetGlobalObject(ctx), "TypeError", NULL);
+    JSValueRef arg = make_string(ctx, msg);
+    *exc = (ctor && JSValueIsObject(ctx, ctor)) ? JSObjectCallAsConstructor(ctx, (JSObjectRef)ctor, 1, &arg, NULL)
+                                                : JSObjectMakeError(ctx, 1, &arg, NULL);
+}
+
+static int32_t unpack_alignment(struct WebGLState *S) {
+    struct WebGLResult *r = canvas_native_webgl_get_parameter(COUCH_GL_UNPACK_ALIGNMENT, S);
+    if (!r) return 4;
+    int32_t a = canvas_native_webgl_result_get_type(r) == WebGLResultTypeI32 ? canvas_native_webgl_result_get_i32(r) : 4;
+    canvas_native_webgl_WebGLResult_destroy(r);
+    return a;
+}
+
 // MARK: - Programs & shaders
 
 GLFN(createShader) { STATE(); return wrap_object(ctx, gShaderClass, canvas_native_webgl_create_shader(ARGU(0), S)); }
@@ -573,6 +639,78 @@ GLFN(getAttribLocation) {
     free(name);
     return JSValueMakeNumber(ctx, loc);
 }
+
+// WebGLActiveInfo / WebGLShaderPrecisionFormat: plain read-only records, published as globals for `instanceof`.
+static void set_readonly(JSContextRef ctx, JSObjectRef obj, const char *name, JSValueRef value) {
+    JSStringRef n = JSStringCreateWithUTF8CString(name);
+    JSObjectSetProperty(ctx, obj, n, value, kJSPropertyAttributeReadOnly | kJSPropertyAttributeDontDelete, NULL);
+    JSStringRelease(n);
+}
+
+// WebGL returns null (with GL's own INVALID_VALUE already raised) for an out-of-range index or a bad program.
+static JSValueRef take_active_info(JSContextRef ctx, struct WebGLActiveInfo *info) {
+    if (!info) return JSValueMakeNull(ctx);
+    JSValueRef v = JSValueMakeNull(ctx);
+    int32_t size = canvas_native_webgl_active_info_get_size(info);
+    if (!canvas_native_webgl_active_info_get_is_empty(info) && size > 0) {
+        JSObjectRef obj = JSObjectMake(ctx, gActiveInfoClass, NULL);
+        set_readonly(ctx, obj, "size", JSValueMakeNumber(ctx, size));
+        set_readonly(ctx, obj, "type", JSValueMakeNumber(ctx, canvas_native_webgl_active_info_get_type(info)));
+        set_readonly(ctx, obj, "name", make_string(ctx, canvas_native_webgl_active_info_get_name(info)));
+        v = obj;
+    }
+    canvas_native_webgl_active_info_destroy(info);
+    return v;
+}
+
+// getActiveAttrib / getActiveUniform: `program` is non-nullable in WebGL IDL (TypeError); a deleted or
+// foreign program is INVALID_VALUE and null.
+static JSValueRef active_info_query(JSContextRef ctx, JSObjectRef self, size_t argc, const JSValueRef argv[],
+                                    JSValueRef *exc, bool uniform) {
+    STATE();
+    const char *fn = uniform ? "getActiveUniform" : "getActiveAttrib";
+    if (ARG_IS_NULLISH(0)) {
+        char msg[96];
+        snprintf(msg, sizeof(msg), "%s: parameter 1 is not of type 'WebGLProgram'", fn);
+        throw_type_error(ctx, msg, exc);
+        return JSValueMakeNull(ctx);
+    }
+    int64_t program = unwrap_raw(ctx, argc, argv, 0, gProgramClass, C_->serial, 0);
+    if (program == HANDLE_REJECTED) {
+        stash_error(C_, COUCH_GL_INVALID_VALUE);
+        return JSValueMakeNull(ctx);
+    }
+    double index = arg_num(ctx, argc, argv, 1, exc);
+    if (exc && *exc) return JSValueMakeNull(ctx);
+    if (index < 0 || index > (double)UINT32_MAX) {
+        stash_error(C_, COUCH_GL_INVALID_VALUE);
+        return JSValueMakeNull(ctx);
+    }
+    struct WebGLActiveInfo *info = uniform
+        ? canvas_native_webgl_get_active_uniform((uint32_t)program, (uint32_t)index, S)
+        : canvas_native_webgl_get_active_attrib((uint32_t)program, (uint32_t)index, S);
+    return take_active_info(ctx, info);
+}
+GLFN(getActiveAttrib) { (void)fn; return active_info_query(ctx, self, argc, argv, exc, false); }
+GLFN(getActiveUniform) { (void)fn; return active_info_query(ctx, self, argc, argv, exc, true); }
+
+GLFN(getShaderPrecisionFormat) {
+    STATE();
+    uint32_t shaderType = ARGU(0), precisionType = ARGU(1);
+    if (!couch_gl_is_valid_precision_query(shaderType, precisionType)) {
+        stash_error(C_, COUCH_GL_INVALID_ENUM);
+        return JSValueMakeNull(ctx);
+    }
+    struct WebGLShaderPrecisionFormat *f = canvas_native_webgl_get_shader_precision_format(shaderType, precisionType, S);
+    if (!f) return JSValueMakeNull(ctx);
+    JSObjectRef obj = JSObjectMake(ctx, gPrecisionFormatClass, NULL);
+    set_readonly(ctx, obj, "rangeMin", JSValueMakeNumber(ctx, canvas_native_webgl_shader_precision_format_get_range_min(f)));
+    set_readonly(ctx, obj, "rangeMax", JSValueMakeNumber(ctx, canvas_native_webgl_shader_precision_format_get_range_max(f)));
+    set_readonly(ctx, obj, "precision", JSValueMakeNumber(ctx, canvas_native_webgl_shader_precision_format_get_precision(f)));
+    canvas_native_webgl_shader_precision_format_destroy(f);
+    return obj;
+}
+
 GLFN(enableVertexAttribArray) { STATE(); canvas_native_webgl_enable_vertex_attrib_array(ARGU(0), S); UNDEF; }
 GLFN(disableVertexAttribArray) { STATE(); canvas_native_webgl_disable_vertex_attrib_array(ARGU(0), S); UNDEF; }
 GLFN(vertexAttribPointer) {
@@ -848,6 +986,48 @@ GLFN(texImage3D) {
     if (!ARG_IS_NULLISH(9) && !(couch_gl_borrow_bytes(ctx, argv[9], &b, exc) && apply_src_range(ctx, argc, argv, 10, &b, exc))) UNDEF;
     canvas_native_webgl2_tex_image3d(ARGU(0), ARGI(1), ARGI(2), ARGI(3), ARGI(4), ARGI(5), ARGI(6), ARGU(7), ARGU(8),
                                      NONNULL(b.bytes), b.byteLength, S);
+    UNDEF;
+}
+GLFN(texStorage3D) { STATE(); canvas_native_webgl2_tex_storage3d(ARGU(0), ARGI(1), ARGU(2), ARGI(3), ARGI(4), ARGI(5), S); UNDEF; }
+
+// texSubImage3D(target, level, x, y, z, w, h, d, format, type, srcData | pboOffset, srcOffset?)
+// CanvasNative hands the view straight to glTexSubImage3D, which reads the whole box, so the shim checks the
+// view covers it (CanvasNative forwards only UNPACK_ALIGNMENT, so row length / skip params never apply).
+GLFN(texSubImage3D) {
+    STATE();
+    if (argc < 11) {
+        throw_type_error(ctx, "texSubImage3D: 11 arguments required", exc);
+        UNDEF;
+    }
+    uint32_t target = ARGU(0), format = ARGU(8), type = ARGU(9);
+    int32_t level = ARGI(1), x = ARGI(2), y = ARGI(3), z = ARGI(4), w = ARGI(5), h = ARGI(6), d = ARGI(7);
+    if (ARG_IS_NUMBER(10)) {
+        int64_t offset = ARGP(10);
+        if (offset < 0) { stash_error(C_, COUCH_GL_INVALID_VALUE); UNDEF; }
+        canvas_native_webgl2_tex_sub_image3d_none(target, level, x, y, z, w, h, d, format, type, (uintptr_t)offset, S);
+        UNDEF;
+    }
+    if (ARG_IS_NULLISH(10)) { stash_error(C_, COUCH_GL_INVALID_VALUE); UNDEF; }
+    if (w < 0 || h < 0 || d < 0) { stash_error(C_, COUCH_GL_INVALID_VALUE); UNDEF; }
+    // Convert srcOffset first: its valueOf could run JS that detaches the buffer after the borrow.
+    int64_t srcOffset = argc > 11 ? ARGP(11) : 0;
+    CouchGLBytes b;
+    if (!couch_gl_borrow_bytes(ctx, argv[10], &b, exc)) {
+        if (exc && !*exc)
+            throw_type_error(ctx, "texSubImage3D: srcData must be an ArrayBufferView (image sources are not supported)", exc);
+        UNDEF;
+    }
+    size_t es = element_size(b.type);
+    if (srcOffset < 0 || (uint64_t)srcOffset > b.byteLength / es) { stash_error(C_, COUCH_GL_INVALID_VALUE); UNDEF; }
+    const uint8_t *bytes = b.bytes ? (const uint8_t *)b.bytes + (size_t)srcOffset * es : NULL;
+    size_t available = b.byteLength - (size_t)srcOffset * es;
+    size_t needed = 0;
+    if (couch_gl_unpack_byte_length(format, type, w, h, d, unpack_alignment(S), &needed) && needed > available) {
+        stash_error(C_, COUCH_GL_INVALID_OPERATION);
+        UNDEF;
+    }
+    // Unknown format / type pairs pass through for GL to reject (INVALID_ENUM) before it reads any pixels.
+    canvas_native_webgl2_tex_sub_image3d(target, level, x, y, z, w, h, d, format, type, NONNULL(bytes), available, S);
     UNDEF;
 }
 GLFN(uniform1ui) { STATE(); canvas_native_webgl2_uniform1ui(UNWRAP_LOC(0), ARGU(1), S); UNDEF; }
@@ -1265,6 +1445,10 @@ static GLuint overlay_surface_texture(CouchGLContext *c, IOSurfaceRef surface, i
         CFRelease(c->overlaySurfaces[slot].surface);
         c->overlaySurfaces[slot].surface = NULL;
     }
+#if TARGET_OS_SIMULATOR  // the Simulator SDKs omit EAGLIOSurface's binding; the overlay uploads tiles instead
+    c->overlaySurfaceSupport = -1;
+    return 0;
+#else
     EAGLContext *eagl = [EAGLContext currentContext];
     if (![eagl respondsToSelector:@selector(texImageIOSurface:target:internalFormat:width:height:format:type:plane:)]) {
         c->overlaySurfaceSupport = -1;
@@ -1301,6 +1485,7 @@ static GLuint overlay_surface_texture(CouchGLContext *c, IOSurfaceRef surface, i
     c->overlaySurfaces[slot].texture = texture;
     c->overlaySurfaces[slot].lastUse = c->overlayFrameNo;
     return texture;
+#endif
 }
 
 // Renderer teardown with the context current: wait for the GPU, then free the GL objects and the surfaces.
@@ -1572,6 +1757,12 @@ static void create_classes(void) {
     gRenderbufferClass = make_wrapper_class("WebGLRenderbuffer");
     gVertexArrayClass = make_wrapper_class("WebGLVertexArrayObject");
     gUniformLocationClass = make_wrapper_class("WebGLUniformLocation");
+    JSClassDefinition info = kJSClassDefinitionEmpty;
+    info.className = "WebGLActiveInfo";
+    gActiveInfoClass = JSClassCreate(&info);
+    JSClassDefinition precision = kJSClassDefinitionEmpty;
+    precision.className = "WebGLShaderPrecisionFormat";
+    gPrecisionFormatClass = JSClassCreate(&precision);
 }
 
 static void set_constants(JSContextRef ctx, JSObjectRef target, int version) {
@@ -1624,6 +1815,8 @@ JSObjectRef couch_gl_install(JSGlobalContextRef ctx, void *webglState, int versi
     publish_constructor(ctx, "WebGLRenderbuffer", gRenderbufferClass, 0);
     publish_constructor(ctx, "WebGLVertexArrayObject", gVertexArrayClass, 0);
     publish_constructor(ctx, "WebGLUniformLocation", gUniformLocationClass, 0);
+    publish_constructor(ctx, "WebGLActiveInfo", gActiveInfoClass, 0);
+    publish_constructor(ctx, "WebGLShaderPrecisionFormat", gPrecisionFormatClass, 0);
 
     if (globalName && globalName[0]) {
         JSStringRef g = JSStringCreateWithUTF8CString(globalName);

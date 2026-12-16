@@ -171,11 +171,11 @@ Exit codes: `0` pass, `1` JS exception, `2` usage error, `10` failed probe (blan
 See [Apple TV Setup & Troubleshooting](/guide/apple-tv-setup) for wireless Xcode 15+ pairing, free Personal Team vs. Apple Developer Program signing, caching provisioning profiles for CLI deploys, and Wi-Fi troubleshooting.
 :::
 
-**Add the package.** Add CouchKit via Swift Package Manager, either from GitHub (**File → Add Package Dependencies…** with `https://github.com/CouchKit/CouchKit.git`, `from: "0.4.0"`, or `branch: "main"` to track unreleased commits) or as a local checkout (**Add Local…**; the CI templates in `Templates/DownstreamGame/` assume `Packages/CouchKit`). Link the `CouchKit` library product to your tvOS app target:
+**Add the package.** Add CouchKit via Swift Package Manager, either from GitHub (**File → Add Package Dependencies…** with `https://github.com/CouchKit/CouchKit.git`, `from: "0.4.1"`, or `branch: "main"` to track unreleased commits) or as a local checkout (**Add Local…**; the CI templates in `Templates/DownstreamGame/` assume `Packages/CouchKit`). Link the `CouchKit` library product to your tvOS app target:
 
 ```swift
 // Package.swift (when declaring CouchKit as a remote dependency)
-.package(url: "https://github.com/CouchKit/CouchKit.git", from: "0.4.0")
+.package(url: "https://github.com/CouchKit/CouchKit.git", from: "0.4.1")
 // Or track the latest unreleased commits on main:
 // .package(url: "https://github.com/CouchKit/CouchKit.git", branch: "main")
 ```

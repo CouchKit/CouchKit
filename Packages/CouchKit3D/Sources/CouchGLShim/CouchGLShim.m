@@ -1276,7 +1276,15 @@ GLFN(getError) {
     memmove(C_->stashedErrors, C_->stashedErrors + 1, sizeof(uint32_t) * (size_t)C_->stashedCount);
     return JSValueMakeNumber(ctx, e);
 }
-GLFN(getParameter) { STATE(); return take_result(ctx, canvas_native_webgl_get_parameter(ARGU(0), S), exc); }
+// WebGL2's getter answers every WebGL1 pname too, plus the ES 3.0 ones (MAX_SAMPLES, MAX_3D_TEXTURE_SIZE, ...).
+GLFN(getParameter) {
+    STATE();
+    if (!require_args(ctx, argc, 1, "getParameter", exc)) return JSValueMakeNull(ctx);
+    IDL_NUM(pnameArg, 0);
+    uint32_t pname = idl_u32(pnameArg);
+    return take_result(ctx, C_->version >= 2 ? canvas_native_webgl2_get_parameter(pname, S)
+                                             : canvas_native_webgl_get_parameter(pname, S), exc);
+}
 GLFN(isContextLost) { STATE(); return JSValueMakeBoolean(ctx, canvas_native_webgl_get_is_context_lost(S)); }
 // Extensions are not bridged in Layer 0: WebGL2 core covers VAOs, instancing and MRT.
 GLFN(getExtension) { STATE(); return JSValueMakeNull(ctx); }

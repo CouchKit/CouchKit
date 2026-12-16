@@ -232,7 +232,7 @@ uint32_t couch_gl_pack_byte_length(uint32_t format, uint32_t type, int32_t width
     if (rowLength < 0) rowLength = 0;
     if (skipPixels < 0) skipPixels = 0;
     if (skipRows < 0) skipRows = 0;
-    if (rowLength > 0 && (int64_t)skipPixels + width > rowLength) return COUCH_GL_INVALID_OPERATION;
+    if ((int64_t)skipPixels + width > (rowLength > 0 ? rowLength : width)) return COUCH_GL_INVALID_OPERATION;  // WebGL 2 §5.14
     if (width == 0 || height == 0) { *out = 0; return COUCH_GL_NO_ERROR; }
     // Rows are PACK_ROW_LENGTH (or width) pixels padded to PACK_ALIGNMENT; the skips offset the first pixel, and
     // the last row is not padded (ES 3.0 §4.3.2).
@@ -483,7 +483,8 @@ static JSClassRef gShaderClass, gProgramClass, gBufferClass, gTextureClass, gFra
     gRenderbufferClass, gVertexArrayClass, gUniformLocationClass, gActiveInfoClass, gPrecisionFormatClass, gSyncClass;
 
 // Rust's slice::from_raw_parts rejects NULL even for empty slices.
-static const uint8_t kEmptyBytes[16] = {0};
+_Alignas(16) static const uint8_t kEmptyBytes[16] = {0};
+_Alignas(16) static uint8_t kEmptyPixels[16];  // a zero-size read's destination, aligned for any pixel type
 #define NONNULL(p) ((p) ? (const void *)(p) : (const void *)kEmptyBytes)
 
 // `self` must be a native context or an object whose prototype chain reaches one (the batch wrapper is
@@ -1905,8 +1906,12 @@ GLFN(readPixels) {
         uint32_t err = couch_gl_pack_byte_length(format, type, w, h, p.alignment, p.rowLength, p.skipPixels, p.skipRows, &needed);
         if (err) { raise_error(C_, err); UNDEF; }
 #if COUCH_GL_HAS_GLES
-        // CanvasNative has no offset form. GL checks the write against the buffer's size itself.
-        if (canvas_native_webgl_make_current(S)) glReadPixels(x, y, w, h, format, type, (void *)(intptr_t)offset);
+        // CanvasNative has no offset form. The write must fit the bound buffer from `offset`.
+        if (!canvas_native_webgl_make_current(S)) UNDEF;
+        GLint64 size = 0;
+        glGetBufferParameteri64v(GL_PIXEL_PACK_BUFFER, GL_BUFFER_SIZE, &size);
+        if (offset > size || needed > (uint64_t)(size - offset)) { raise_error(C_, COUCH_GL_INVALID_OPERATION); UNDEF; }
+        glReadPixels(x, y, w, h, format, type, (void *)(intptr_t)offset);
 #else
         raise_error(C_, COUCH_GL_INVALID_OPERATION);
 #endif
@@ -1936,7 +1941,7 @@ GLFN(readPixels) {
     }
     size_t available = b.byteLength - skip;
     if (needed > available) { raise_error(C_, COUCH_GL_INVALID_OPERATION); UNDEF; }
-    uint8_t *pixels = b.bytes ? (uint8_t *)b.bytes + skip : (uint8_t *)kEmptyBytes;  // a zero-size read writes nothing
+    uint8_t *pixels = b.bytes ? (uint8_t *)b.bytes + skip : kEmptyPixels;  // a zero-size read writes nothing
     if (b.type == kJSTypedArrayTypeFloat32Array)
         canvas_native_webgl_read_pixels_f32(x, y, w, h, format, type, (float *)pixels, available / 4, S);
     else if (b.type == kJSTypedArrayTypeUint16Array)
@@ -2080,6 +2085,14 @@ static bool live_program(CouchGLContext *C_, JSContextRef ctx, JSValueRef v, uin
         default: raise_error(C_, COUCH_GL_INVALID_VALUE); return false;
     }
 }
+// The uniform queries need a linked program: INVALID_OPERATION otherwise.
+static bool linked_program(CouchGLContext *C_, uint32_t program) {
+    struct WebGLResult *r = canvas_native_webgl_get_program_parameter(program, 0x8B82 /* LINK_STATUS */, C_->state);
+    bool linked = r && canvas_native_webgl_result_get_type(r) == WebGLResultTypeBoolean && canvas_native_webgl_result_get_bool(r);
+    if (r) canvas_native_webgl_WebGLResult_destroy(r);
+    if (!linked) raise_error(C_, COUCH_GL_INVALID_OPERATION);
+    return linked;
+}
 static int32_t program_int(CouchGLContext *C_, uint32_t program, uint32_t pname) {
     struct WebGLResult *r = canvas_native_webgl_get_program_parameter(program, pname, C_->state);
     if (!r) return 0;
@@ -2096,11 +2109,12 @@ static char *value_cstring(JSContextRef ctx, JSValueRef v, JSValueRef *exc) {
     JSStringRelease(str);
     return buf;
 }
-// A sequence<> argument, taken as an array (what WebGL callers pass); a TypeError otherwise.
+// A sequence<> argument: an array or a typed array (what WebGL callers pass, including the Uint32Array from
+// UNIFORM_BLOCK_ACTIVE_UNIFORM_INDICES); a TypeError otherwise.
 static bool sequence_arg(JSContextRef ctx, JSValueRef v, const char *fn, size_t param, size_t *count, JSValueRef *exc) {
-    if (!JSValueIsArray(ctx, v)) {
+    if (!JSValueIsArray(ctx, v) && JSValueGetTypedArrayType(ctx, v, NULL) == kJSTypedArrayTypeNone) {
         char msg[112];
-        snprintf(msg, sizeof(msg), "%s: parameter %zu is not an array.", fn, param);
+        snprintf(msg, sizeof(msg), "%s: parameter %zu is not a sequence.", fn, param);
         throw_type_error(ctx, msg, exc);
         return false;
     }
@@ -2128,16 +2142,40 @@ enum {
     COUCH_GL_SYNC_GPU_COMMANDS_COMPLETE = 0x9117, COUCH_GL_SYNC_FLUSH_COMMANDS_BIT = 1, COUCH_GL_WAIT_FAILED = 0x911D,
 };
 
+// The WebGLBuffer argument of bindBufferBase/Range: null unbinds; another type is a TypeError (checked in argument
+// order); another context's or a deleted buffer is INVALID_OPERATION (reported by `buffer_status` after conversion).
+static bool buffer_arg(JSContextRef ctx, JSValueRef v, const char *fn, JSValueRef *exc) {
+    if (JSValueIsNull(ctx, v) || JSValueIsUndefined(ctx, v) || JSValueIsObjectOfClass(ctx, v, gBufferClass)) return true;
+    char msg[112];
+    snprintf(msg, sizeof(msg), "%s: parameter 3 is not of type 'WebGLBuffer'.", fn);
+    throw_type_error(ctx, msg, exc);
+    return false;
+}
+static bool buffer_status(CouchGLContext *C_, JSContextRef ctx, JSValueRef v, uint32_t *buffer) {
+    *buffer = 0;
+    if (JSValueIsNull(ctx, v) || JSValueIsUndefined(ctx, v)) return true;
+    int64_t name = 0;
+    if (couch_gl_handle_status((double)(uintptr_t)JSObjectGetPrivate((JSObjectRef)v), COUCH_GL_HANDLE_BUFFER, C_->serial, &name) !=
+        COUCH_GL_HANDLE_LIVE) {
+        raise_error(C_, COUCH_GL_INVALID_OPERATION);
+        return false;
+    }
+    *buffer = (uint32_t)name;
+    return true;
+}
+
 GLFN(bindBufferBase) {
     STATE();
     WEBGL2_ONLY("bindBufferBase");
     if (!require_args(ctx, argc, 3, "bindBufferBase", exc)) UNDEF;
     IDL_NUM(targetArg, 0); IDL_NUM(indexArg, 1);
-    uint32_t target = idl_u32(targetArg), index = idl_u32(indexArg), buffer = UNWRAP(2, gBufferClass);
+    if (!buffer_arg(ctx, argv[2], "bindBufferBase", exc)) UNDEF;
+    uint32_t target = idl_u32(targetArg), index = idl_u32(indexArg), buffer;
     if (target != COUCH_GL_UNIFORM_BUFFER && target != COUCH_GL_TRANSFORM_FEEDBACK_BUFFER) {
         raise_error(C_, COUCH_GL_INVALID_ENUM);
         UNDEF;
     }
+    if (!buffer_status(C_, ctx, argv[2], &buffer)) UNDEF;
     canvas_native_webgl2_bind_buffer_base(target, index, buffer, S);  // GL checks the index
     UNDEF;
 }
@@ -2146,12 +2184,14 @@ GLFN(bindBufferRange) {
     WEBGL2_ONLY("bindBufferRange");
     if (!require_args(ctx, argc, 5, "bindBufferRange", exc)) UNDEF;
     IDL_NUM(targetArg, 0); IDL_NUM(indexArg, 1);
-    uint32_t target = idl_u32(targetArg), index = idl_u32(indexArg), buffer = UNWRAP(2, gBufferClass);
+    if (!buffer_arg(ctx, argv[2], "bindBufferRange", exc)) UNDEF;
     IDL_NUM(offsetArg, 3); IDL_NUM(sizeArg, 4);
+    uint32_t target = idl_u32(targetArg), index = idl_u32(indexArg), buffer;
     if (target != COUCH_GL_UNIFORM_BUFFER && target != COUCH_GL_TRANSFORM_FEEDBACK_BUFFER) {
         raise_error(C_, COUCH_GL_INVALID_ENUM);
         UNDEF;
     }
+    if (!buffer_status(C_, ctx, argv[2], &buffer)) UNDEF;
     // GL checks the index, a negative offset or size, and UNIFORM_BUFFER_OFFSET_ALIGNMENT.
     canvas_native_webgl2_bind_buffer_range(target, index, buffer, (intptr_t)idl_i64(offsetArg), (intptr_t)idl_i64(sizeArg), S);
     UNDEF;
@@ -2243,7 +2283,7 @@ GLFN(getUniformIndices) {
         if ((exc && *exc) || !(names[converted] = value_cstring(ctx, item, exc))) break;
     }
     uint32_t program;
-    if (converted == count && live_program(C_, ctx, argv[0], &program)) {
+    if (converted == count && live_program(C_, ctx, argv[0], &program) && linked_program(C_, program)) {
         struct U32Buffer *b = canvas_native_webgl2_get_uniform_indices(program, (const char *const *)names, count, S);
         if (b) {
             result = number_array(ctx, (const int32_t *)canvas_native_u32_buffer_get_bytes(b), canvas_native_u32_buffer_get_length(b), true, exc);
@@ -2276,7 +2316,8 @@ GLFN(getActiveUniforms) {
         indices[converted] = idl_u32(d);
     }
     uint32_t program;
-    if (converted == count && idl_number(ctx, argc, argv, 2, &pnameArg, exc) && live_program(C_, ctx, argv[0], &program)) {
+    if (converted == count && idl_number(ctx, argc, argv, 2, &pnameArg, exc) && live_program(C_, ctx, argv[0], &program) &&
+        linked_program(C_, program)) {
         uint32_t pname = idl_u32(pnameArg), active = (uint32_t)program_int(C_, program, COUCH_GL_ACTIVE_UNIFORMS);
         bool known = pname == 0x8A37 || pname == 0x8A38 || (pname >= 0x8A3A && pname <= 0x8A3E);  // TYPE SIZE BLOCK_INDEX..IS_ROW_MAJOR
         bool inRange = true;
@@ -2349,6 +2390,10 @@ GLFN(fenceSync) {
     if (idl_u32(flagsArg) != 0) { raise_error(C_, COUCH_GL_INVALID_VALUE); return JSValueMakeNull(ctx); }
     struct WebGLSync *sync = canvas_native_webgl2_fence_sync(COUCH_GL_SYNC_GPU_COMMANDS_COMPLETE, 0, S);
     if (!sync) return JSValueMakeNull(ctx);
+    if (!canvas_native_webgl2_is_sync(sync, S)) {  // CanvasNative boxes whatever glFenceSync returned, NULL included
+        canvas_native_webgl2_sync_destroy(sync);
+        return JSValueMakeNull(ctx);
+    }
     CouchGLSyncObject *s = malloc(sizeof(*s));
     if (!s) {
         canvas_native_webgl2_delete_sync_with_sync(sync, S);
@@ -2390,8 +2435,9 @@ GLFN(deleteSync) {
     STATE();
     WEBGL2_ONLY("deleteSync");
     CouchGLSyncObject *s;
-    if (!require_args(ctx, argc, 1, "deleteSync", exc) || !sync_arg(ctx, argv[0], "deleteSync", true, &s, exc) || !s || s->deleted) UNDEF;
+    if (!require_args(ctx, argc, 1, "deleteSync", exc) || !sync_arg(ctx, argv[0], "deleteSync", true, &s, exc) || !s) UNDEF;
     if (s->owner != C_->serial) { raise_error(C_, COUCH_GL_INVALID_OPERATION); UNDEF; }
+    if (s->deleted) UNDEF;
     canvas_native_webgl2_delete_sync_with_sync(s->sync, S);
     s->deleted = true;
     UNDEF;

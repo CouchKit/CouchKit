@@ -46,7 +46,9 @@ final class CouchGLShaderQueryTests: XCTestCase {
         // PACK_ROW_LENGTH sets the row stride; the skips move the first pixel.
         XCTAssertEqual(packLength(rgba, ubyte, 1, 2, rowLength: 4), .success(16 + 4))
         XCTAssertEqual(packLength(rgba, ubyte, 1, 1, rowLength: 4, skipPixels: 1, skipRows: 1), .success(16 + 4 + 4))
-        XCTAssertEqual(packLength(rgba, ubyte, 2, 1, skipPixels: 3), .success(12 + 8), "no row length: skips within width rows")
+        XCTAssertEqual(packLength(rgba, ubyte, 2, 1, skipPixels: 3), .failure(GLError(code: invalidOperation)),
+                       "with no row length the store is `width` pixels wide (WebGL 2 §5.14)")
+        XCTAssertEqual(packLength(rgba, ubyte, 2, 2, rowLength: 3, skipPixels: 1), .success(12 + 4 + 8))
         XCTAssertEqual(packLength(rgba, ubyte, 2, 1, rowLength: 2, skipPixels: 1), .failure(GLError(code: invalidOperation)))
         XCTAssertEqual(packLength(rgba, ubyte, 0, 5, rowLength: 4, skipPixels: 9, skipRows: 9), .failure(GLError(code: invalidOperation)))
         XCTAssertEqual(packLength(rgba, ubyte, 0, 5), .success(0), "an empty rectangle writes nothing")

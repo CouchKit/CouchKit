@@ -164,12 +164,16 @@ final class CouchGLReadbackTests: XCTestCase {
         gl.pixelStorei(gl.PACK_SKIP_PIXELS, 0);
         gl.pixelStorei(gl.PACK_SKIP_ROWS, 0);
         r.maxWait = gl.getParameter(gl.MAX_CLIENT_WAIT_TIMEOUT_WEBGL);
+        // A zero-size read takes an empty view of any element type.
+        r.emptyReads = [thrown(() => gl.readPixels(0, 0, 0, 0, gl.RGBA, gl.FLOAT, new Float32Array(0))),
+                        thrown(() => gl.readPixels(0, 0, 0, 0, gl.RGBA, gl.UNSIGNED_SHORT_4_4_4_4, new Uint16Array(0)))];
+        errs();
         return r;
         """, ["dstOffset": [none, [0xAB, 0xAB, 0xAB, 0xAB, 0xAB, 0xAB, 0xAB, 0xAB, 10, 20, 30, 255]],
               "dstOffsetShort": [invalidOperation], "dstOffsetPastEnd": [invalidValue],
               "nullWithOffset": "TypeError", "numberWithOffset": "TypeError",
               "packLayoutIgnored": [none, true, [10, 20, 30, 255]],
-              "maxWait": 0])
+              "maxWait": 0, "emptyReads": ["none", "none"]])
     }
 
     // MARK: - PIXEL_PACK_BUFFER, sync objects, getBufferSubData (WebGL2)
@@ -251,16 +255,27 @@ final class CouchGLReadbackTests: XCTestCase {
         other.install(into: otherCtx)
         try XCTSkipIf(other.activeVersion != .webgl2, "no second WebGL2 context")
         let foreign = otherCtx.evaluateScript("gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0)")!
+        let foreignDeleted = otherCtx.evaluateScript("(() => { const s = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0); gl.deleteSync(s); return s; })()")!
+        let foreignBuffer = otherCtx.evaluateScript("gl.createBuffer()")!
         // A sync object only works with the context that made it; JSC lets the wrapper cross JS contexts.
         ctx.setObject(foreign, forKeyedSubscript: "foreign" as NSString)
+        ctx.setObject(foreignDeleted, forKeyedSubscript: "foreignDeleted" as NSString)
+        ctx.setObject(foreignBuffer, forKeyedSubscript: "foreignBuffer" as NSString)
         expect("""
         const r = {};
         r.wait = [gl.clientWaitSync(foreign, 0, 0) === gl.WAIT_FAILED, errs()];
         r.isSync = [gl.isSync(foreign), errs()];
         gl.deleteSync(foreign);
         r.del = errs();
+        gl.deleteSync(foreignDeleted);
+        r.delDeleted = errs();
+        gl.bindBufferBase(gl.UNIFORM_BUFFER, 0, foreignBuffer);
+        r.base = errs();
+        gl.bindBufferRange(gl.UNIFORM_BUFFER, 0, foreignBuffer, 0, 16);
+        r.range = errs();
         return r;
-        """, ["wait": [true, [invalidOperation]], "isSync": [false, none], "del": [invalidOperation]])
+        """, ["wait": [true, [invalidOperation]], "isSync": [false, none], "del": [invalidOperation],
+              "delDeleted": [invalidOperation], "base": [invalidOperation], "range": [invalidOperation]])
         withExtendedLifetime((other, otherHost, otherCtx)) {}
     }
 
@@ -354,6 +369,8 @@ final class CouchGLReadbackTests: XCTestCase {
         r.types = gl.getActiveUniforms(program, known, gl.UNIFORM_TYPE).map((t) => t === gl.FLOAT_VEC4 || t === gl.FLOAT_MAT4);
         r.blockIndex = gl.getActiveUniforms(program, known, gl.UNIFORM_BLOCK_INDEX);
         r.rowMajor = gl.getActiveUniforms(program, known, gl.UNIFORM_IS_ROW_MAJOR);
+        // The block's own index list (a Uint32Array) is a valid sequence.
+        r.typedIndices = gl.getActiveUniforms(program, indices, gl.UNIFORM_BLOCK_INDEX);
         r.queryErrors = errs();
         // Bind the block to point 2 and draw with a buffer behind it, then with a range of a larger one.
         gl.uniformBlockBinding(program, block, 2);
@@ -379,7 +396,7 @@ final class CouchGLReadbackTests: XCTestCase {
         """, ["block": 0, "missing": true, "name": "Tint", "sizeAtLeast": true, "activeUniforms": 3, "indicesType": true,
               "fragment": true, "vertex": false, "binding": 0, "errors": none, "unknownIndex": true,
               "offsets": [0, 16, 32], "types": [true, true, true], "blockIndex": [0, 0, 0], "rowMajor": [false, false, false],
-              "queryErrors": none, "base": [[255, 0, 0, 255], none], "range": [[0, 0, 255, 255], none], "bindingAfter": 2])
+              "typedIndices": [0, 0, 0], "queryErrors": none, "base": [[255, 0, 0, 255], none], "range": [[0, 0, 255, 255], none], "bindingAfter": 2])
     }
 
     func testUniformBlockValidation() throws {
@@ -409,13 +426,32 @@ final class CouchGLReadbackTests: XCTestCase {
         const p2 = gl.createProgram();
         gl.deleteProgram(p2);
         r.deletedProgram = [gl.getUniformBlockIndex(p2, 'Tint') === gl.INVALID_INDEX, errs()];
+        // An unlinked program has no uniforms to query.
+        const p3 = gl.createProgram();
+        r.unlinked = [gl.getUniformIndices(p3, ['color']), errs(), gl.getActiveUniforms(p3, [], gl.UNIFORM_OFFSET), errs(),
+                      gl.getActiveUniforms(p3, [], gl.UNIFORM_IS_ROW_MAJOR), errs()];
+        gl.deleteProgram(p3);
+        // A buffer argument must be a WebGLBuffer (TypeError, before later arguments convert); a deleted one is
+        // INVALID_OPERATION after the offset and size convert.
+        const boom = { valueOf() { throw new RangeError('boom'); } };
+        r.notABuffer = [thrown(() => gl.bindBufferBase(gl.UNIFORM_BUFFER, 0, {})), thrown(() => gl.bindBufferRange(gl.UNIFORM_BUFFER, 0, 123, boom, 16))];
+        const dead = gl.createBuffer();
+        gl.deleteBuffer(dead);
+        gl.bindBufferBase(gl.UNIFORM_BUFFER, 0, dead);
+        r.deletedBase = errs();
+        gl.bindBufferRange(gl.UNIFORM_BUFFER, 0, dead, 0, 16);
+        r.deletedRange = errs();
+        r.deletedRangeConverts = [thrown(() => gl.bindBufferRange(gl.UNIFORM_BUFFER, 0, dead, boom, 16)), errs()];
         return r;
         """, ["blockParamBadIndex": [NSNull(), [invalidValue]], "blockParamBadPname": [NSNull(), [invalidEnum]],
               "blockNameBadIndex": [NSNull(), [invalidValue]], "bindingBadIndex": [invalidValue], "bindingPastMax": [invalidValue],
               "activeBadIndex": [NSNull(), [invalidValue]], "activeBadPname": [NSNull(), [invalidEnum]],
               "notAnArray": "TypeError", "notAProgram": ["TypeError", "TypeError"], "baseBadTarget": [invalidEnum],
               "rangeBadTarget": [invalidEnum], "basePastMax": [invalidValue], "arity": ["TypeError", "TypeError"],
-              "deletedProgram": [true, [invalidValue]]])
+              "deletedProgram": [true, [invalidValue]],
+              "unlinked": [NSNull(), [invalidOperation], NSNull(), [invalidOperation], NSNull(), [invalidOperation]],
+              "notABuffer": ["TypeError", "TypeError"], "deletedBase": [invalidOperation], "deletedRange": [invalidOperation],
+              "deletedRangeConverts": ["RangeError", none]])
     }
 
     func testWebGL2ReadbackMethodsRejectWebGL1Receivers() throws {

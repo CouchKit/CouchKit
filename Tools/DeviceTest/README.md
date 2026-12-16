@@ -4,7 +4,7 @@ DeviceTest is the Apple TV app and the scenes behind the device test kit. You dr
 
 | path | what |
 |---|---|
-| `scenes.json` | golden scenes and their tolerances or known failures; perf smoke budget and A/B settings; soak settings |
+| `scenes.json` | golden scenes and their tolerances or known failures; GL errors that are known runtime bugs (`knownGLErrors`); perf smoke budget and A/B settings; soak settings |
 | `src/main.js` | runs one scene per launch in a mode: `golden` (read the frame back), `screen` (HUD composited, screenshot), `perf` (frame timing), `soak` (memory footprint slope) |
 | `src/scenes/` | the deterministic Three.js scenes, plus `gl-churn` for the memory soak |
 | `ref/host.html` | the browser host for the reference frames (headless Chrome) |

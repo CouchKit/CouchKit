@@ -18,7 +18,10 @@ struct SceneSpec: Decodable {
     let tolerance: Tolerance
     let expect: [String: Expectation]?
 }
-struct Manifest: Decodable { let golden: [SceneSpec] }
+/// A GL error that is a known runtime bug: entries matching `code` (e.g. "0x502") raised by `call` (the traced GL
+/// call name) are reported but don't fail a scene.
+struct KnownGLError: Decodable { let code: String; let call: String; let blockedBy: String }
+struct Manifest: Decodable { let golden: [SceneSpec]; let knownGLErrors: [KnownGLError]? }
 
 struct Metrics: Encodable { let psnr: Double; let maxErr: Int; let meanAbsErr: Double; let badPct: Double }
 struct Result: Encodable {
@@ -132,14 +135,26 @@ func writePNG(_ img: CGImage, _ url: URL) {
     CGImageDestinationFinalize(dest)
 }
 
-func sceneError(_ url: URL) -> String? {
+/// Entries look like "0x502@frame0 drawBuffers(Array)" (traced) or "0x502@frame0".
+func knownGLError(_ entry: String) -> KnownGLError? {
+    let code = entry.split(separator: "@").first.map(String.init) ?? entry
+    let call = entry.split(separator: " ", maxSplits: 1).dropFirst().first.map { String($0.prefix { $0 != "(" }) }
+    return manifest.knownGLErrors?.first { $0.code == code && $0.call == call }
+}
+
+/// (error, known): `error` fails the scene; `known` lists GL errors that match `knownGLErrors`.
+func sceneError(_ url: URL) -> (error: String?, known: String?) {
     guard let data = try? Data(contentsOf: url),
-          let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
-    if let error = json["error"] as? String { return error.components(separatedBy: "\n").first }
-    let gl = (json["glErrors"] as? [Any]) ?? [], shader = (json["shaderErrors"] as? [String]) ?? []
-    if !gl.isEmpty { return "GL errors " + gl.map { ($0 as? Int).map { "0x" + String($0, radix: 16) } ?? "\($0)" }.joined(separator: " ") }
-    if let first = shader.first { return "shader error: " + first.prefix(120) }
-    return nil
+          let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return (nil, nil) }
+    if let error = json["error"] as? String { return (error.components(separatedBy: "\n").first, nil) }
+    let gl = ((json["glErrors"] as? [Any]) ?? []).map { ($0 as? Int).map { "0x" + String($0, radix: 16) } ?? "\($0)" }
+    let shader = (json["shaderErrors"] as? [String]) ?? []
+    let unknown = gl.filter { knownGLError($0) == nil }
+    let known = Array(Set(gl.compactMap { e in knownGLError(e).map { "\($0.code) \($0.call) (\($0.blockedBy))" } })).sorted()
+    let knownNote = known.isEmpty ? nil : "known GL errors " + known.joined(separator: ", ")
+    if !unknown.isEmpty { return ("GL errors " + unknown.joined(separator: " "), knownNote) }
+    if let first = shader.first { return ("shader error: " + first.prefix(120), knownNote) }
+    return (nil, knownNote)
 }
 
 // MARK: run
@@ -151,7 +166,7 @@ for spec in manifest.golden where FileManager.default.fileExists(atPath: runDir.
     let refURL = runDir.appendingPathComponent("reference/\(spec.name).png")
     guard let ref = load(refURL) else {
         results.append(Result(scene: spec.name, device: "reference", verdict: "fail", metrics: nil,
-                              note: sceneError(runDir.appendingPathComponent("reference/\(spec.name).json")) ?? "no reference image"))
+                              note: sceneError(runDir.appendingPathComponent("reference/\(spec.name).json")).error ?? "no reference image"))
         continue
     }
     let (rw, rh) = (ref.width, ref.height)
@@ -163,7 +178,8 @@ for spec in manifest.golden where FileManager.default.fileExists(atPath: runDir.
         let knownFail = expectation?.status == "fail"
         var metrics: Metrics?
         var passed = false
-        var note = sceneError(dir.appendingPathComponent("\(spec.name).json"))
+        let (sceneFailure, knownNote) = sceneError(dir.appendingPathComponent("\(spec.name).json"))
+        var note = sceneFailure
         var devImage: CGImage?, diffImage: CGImage?
         if let dev = load(dir.appendingPathComponent("\(spec.name).png")) {
             let (m, diff) = measure(refPx, pixels(dev, rw, rh), badThreshold: tolerance.badThreshold)
@@ -177,6 +193,7 @@ for spec in manifest.golden where FileManager.default.fileExists(atPath: runDir.
         } else if note == nil {
             note = "no frame captured"
         }
+        if let knownNote { note = [note, knownNote].compactMap { $0 }.joined(separator: " · ") }
         let verdict = passed ? (knownFail ? "xpass" : "pass") : (knownFail ? "xfail" : "fail")
         if knownFail, let blocker = expectation?.blockedBy { note = [note, "known: \(blocker)"].compactMap { $0 }.joined(separator: " · ") }
         results.append(Result(scene: spec.name, device: device, verdict: verdict, metrics: metrics, note: note))

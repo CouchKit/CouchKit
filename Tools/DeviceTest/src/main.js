@@ -9,23 +9,71 @@ import manifest from '../scenes.json';
 import { scenes } from './scenes/index.js';
 
 const host = globalThis.DeviceTestHost;
-const gl = CouchKit.gl;
+let gl = CouchKit.gl;
 const hud = CouchKit.canvas.getContext('2d');
 const SCREEN_HOLD_SECONDS = 8;
 
 const nextFrame = () => new Promise((resolve) => requestAnimationFrame(resolve));
-const withTimeout = (promise, ms, what) => Promise.race([
-  promise,
-  new Promise((_, reject) => setTimeout(() => reject(new Error(`${what} timed out after ${ms} ms`)), ms)),
-]);
+// The TV runtime has no setTimeout (by design: timing comes from requestAnimationFrame), so the deadline is
+// checked once per frame.
+const withTimeout = (promise, ms, what) => new Promise((resolve, reject) => {
+  let settled = false;
+  promise.then((v) => { settled = true; resolve(v); }, (e) => { settled = true; reject(e); });
+  const deadline = performance.now() + ms;
+  const tick = () => {
+    if (settled) return;
+    if (performance.now() > deadline) reject(new Error(`${what} timed out after ${ms} ms`));
+    else requestAnimationFrame(tick);
+  };
+  requestAnimationFrame(tick);
+});
 
-// Collects pending GL errors as "0x502@readback": the code and the phase that raised it.
+// Collects pending GL errors as "0x502@readback": the code and the phase that raised it. Under traceGL the entry
+// also names the call that raised it: "0x502@frame0 bindFramebuffer(36160,null)".
 function drainErrors(into, phase) {
   for (let i = 0; i < 16; i++) {
     const e = gl.getError();
     if (e === gl.NO_ERROR) return;
-    into.push('0x' + e.toString(16) + '@' + phase);
+    const call = tracedCalls.get(e);
+    into.push('0x' + e.toString(16) + '@' + phase + (call ? ' ' + call.shift() : ''));
+    if (call && !call.length) tracedCalls.delete(e);
   }
+}
+
+// Golden and screen runs are a few frames, so they check getError after every GL call and remember which call
+// raised each error. getError keeps its meaning: it still returns those errors, in order.
+const tracedCalls = new Map();
+const describe = (v) => (v === null || typeof v !== 'object' ? String(v)
+  : ArrayBuffer.isView(v) ? `${v.constructor.name}(${v.length})` : (v.constructor && v.constructor.name) || 'object');
+function traceGL() {
+  const target = gl;
+  const getError = () => target.getError();
+  const pending = [];
+  const wrapped = new Map();
+  // The proxy's own target is an empty stand-in, so the context's read-only properties don't bind the proxy's
+  // invariants; every read and write goes to the real context.
+  const t = target;
+  gl = new Proxy(Object.create(Object.getPrototypeOf(target)), {
+    get(_, key) {
+      const value = Reflect.get(t, key, t);
+      if (typeof value !== 'function' || key === 'constructor') return value;
+      if (key === 'getError') return () => (pending.length ? pending.shift() : getError());
+      if (!wrapped.has(key)) {
+        wrapped.set(key, (...args) => {
+          const result = value.apply(t, args);
+          for (let e = getError(), n = 0; e !== 0 && n < 4; e = getError(), n++) {
+            pending.push(e);
+            if (!tracedCalls.has(e)) tracedCalls.set(e, []);
+            tracedCalls.get(e).push(`${String(key)}(${args.map(describe).join(',').slice(0, 120)})`);
+          }
+          return result;
+        });
+      }
+      return wrapped.get(key);
+    },
+    set(_, key, value) { return Reflect.set(t, key, value, t); },
+    has(_, key) { return key in t; },
+  });
 }
 
 export function percentiles(values) {
@@ -112,6 +160,7 @@ async function run() {
   const report = { scene: name, mode, ok: false, model: host.model || null, glErrors: [], shaderErrors: [], warnings: [] };
   try {
     if (!impl) throw new Error(`unknown scene "${name}"`);
+    if (mode === 'golden' || mode === 'screen') traceGL();
     const width = gl.drawingBufferWidth, height = gl.drawingBufferHeight;
     Object.assign(report, { width, height });
     const renderer = new THREE.WebGLRenderer({ canvas: gl.canvas, context: gl, antialias: false });

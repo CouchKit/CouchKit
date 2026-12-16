@@ -47,6 +47,7 @@ Run them alone with `scripts/device-test/memory`, or skip them with `--no-host`.
 - `comp-<scene>.png` shows the reference, each TV, and the difference ×4.
 - Each scene has its own tolerance (PSNR, and the share of pixels off by more than a threshold).
 - A scene that is known to fail on tvOS because of an open issue is listed in `scenes.json` with the issue, and reports `XFAIL` instead of failing. Once it starts to pass it reports `XPASS`; remove the entry in the PR that fixes it.
+- Golden and screen runs check `getError` after every GL call, so each GL error is reported with the call that raised it, for example `0x502@frame0 drawBuffers(Array)`. A GL error that is a known runtime bug with an open issue goes in `knownGLErrors` in `scenes.json`, matched by code and call name. It is shown next to the scene's result but doesn't fail it. Any other GL error does.
 
 **Perf A/B.**
 - The base arm builds the same test app against the base commit's runtime: `origin/main`'s merge base, or `--base <ref>`.

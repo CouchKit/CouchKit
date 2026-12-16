@@ -27,12 +27,6 @@
         "psnrMin": 32,
         "badThreshold": 48,
         "maxBadPct": 1.0
-      },
-      "expect": {
-        "tvos": {
-          "status": "fail",
-          "blockedBy": "COUCHK-71: getParameter(MAX_SAMPLES) is null, so Three renders samples:4 targets without multisampling"
-        }
       }
     },
     {
@@ -79,6 +73,13 @@
         "badThreshold": 48,
         "maxBadPct": 2.0
       }
+    }
+  ],
+  "knownGLErrors": [
+    {
+      "code": "0x502",
+      "call": "drawBuffers",
+      "blockedBy": "#26: drawBuffers([BACK]) on the default framebuffer"
     }
   ],
   "perf": {

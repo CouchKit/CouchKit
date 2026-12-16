@@ -5,8 +5,21 @@ import { encodePNG } from './util.js';
 
 export default {
   frames: 4,
-  async setup({ THREE, renderer, width, height }) {
+  async setup({ THREE, renderer, width, height, warn }) {
     renderer.setClearColor(0x14161c, 1);
+    // GLTFLoader reads a .glb's JSON chunk with TextDecoder, which the TV runtime doesn't provide. Polyfill it for
+    // this scene so it still checks the render, and say so in the report.
+    if (typeof TextDecoder === 'undefined') {
+      warn('TextDecoder is not provided by the runtime; polyfilled for GLTFLoader');
+      globalThis.TextDecoder = class {
+        decode(view) {
+          const bytes = view instanceof Uint8Array ? view : new Uint8Array(view.buffer || view, view.byteOffset || 0, view.byteLength);
+          let s = '';
+          for (let i = 0; i < bytes.length; i += 8192) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 8192));
+          return decodeURIComponent(escape(s));
+        }
+      };
+    }
     const glb = buildGLB(THREE);
     const gltf = await new Promise((resolve, reject) => new GLTFLoader().parse(glb, '', resolve, reject));
     const scene = new THREE.Scene();
@@ -67,7 +80,8 @@ function buildGLB(THREE) {
     bufferViews: views,
     buffers: [{ byteLength: offset }],
   };
-  let text = new TextEncoder().encode(JSON.stringify(json));
+  // JSON.stringify of this object is ASCII; TextEncoder isn't available on every host (tvOS JavaScriptCore).
+  const text = Uint8Array.from(JSON.stringify(json), (c) => c.charCodeAt(0));
   const jsonLen = (text.length + 3) & ~3;
   const glb = new Uint8Array(12 + 8 + jsonLen + 8 + offset);
   const dv = new DataView(glb.buffer);

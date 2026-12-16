@@ -8,20 +8,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 - `CouchLobbyOptions.autoReadyPhones` for `CouchKit.createLobby()`: joining phones can start marked ready without sending `couchLobby: 'ready'`. When omitted, phones auto-ready while `setPadHTML` is active and wait for `'ready'` in `setPadLayout` and default pad modes.
-- `CouchKit3D` (experimental) shader queries and WebGL 2 3D textures for Three.js: `getShaderPrecisionFormat`, `getActiveAttrib` and `getActiveUniform` on WebGL 1 and 2, and `texStorage3D` / `texSubImage3D` on WebGL 2. Invalid arguments follow the WebGL spec error codes. `CouchGLShim` now also builds for the tvOS and iOS Simulator, so its tests run there.
+- `CouchKit3D` (experimental) shader queries and WebGL 2 3D textures for Three.js: `getShaderPrecisionFormat`, `getActiveAttrib` and `getActiveUniform` on WebGL 1 and 2, and `texStorage3D` / `texSubImage3D` on WebGL 2. The new bindings validate arguments and report WebGL errors or throw `TypeError` as appropriate. Shader queries return `WebGLActiveInfo` and `WebGLShaderPrecisionFormat` objects, published as globals. Fixes #7. `CouchGLShim` now also builds for the tvOS and iOS Simulator, so its tests run there.
 - `Examples/ThreeFog3D`: a Three.js r187 scene on `CouchKit3D` that raymarches volumetric fog from a `Data3DTexture`, with its own tvOS project and `deploy.sh`.
 - `Examples/CouchLanes`: a bowling physics prototype (fixed-step simulation, top-down debug view, harness probes and tuning suite). It has no final art, scoring UI or phone controls yet.
-- `Templates/DownstreamGame/deploy-tvos.sh`: optional `DEVICE_LOCK` hook that runs the whole deploy while holding a per-device lock, so two scripts never deploy to the same Apple TV at once.
+- `Templates/DownstreamGame/deploy-tvos.sh` supports an optional `DEVICE_LOCK` executable and `DEVICE_LOCK_HOLDER` name, with ownership checks before building and installing, so cooperating scripts that share a lock provider never deploy to the same Apple TV at once.
 - Phone Gamepad Designer (docs site): controller recipe presets, including a Dual-Stick FPS preset; presets open on their controller phase; shareable designer URLs.
 
 ### Changed
+- `CouchKit3D` (experimental): WebGL 2 contexts no longer pass `instanceof WebGLRenderingContext`, so Three.js r163+ recognizes them as WebGL 2. Code that used that check to detect any WebGL context should also test `instanceof WebGL2RenderingContext`.
 - Tsumiki: points earned per clear with the line count in sync, a persistent entry-zone warning when the stack reaches the spawn rows, controller-specific first-round hints, a stronger ghost outline, and review fixes for menu keys and hint attribution.
-- Docs site: showcase cards and pages show TV and phone motion previews, the browser play modal runs the TV next to an interactive companion phone, and the homepage audio section notes that bring-your-own tracks are supported.
+- Docs site: showcase cards and pages show TV and phone motion previews, the browser play modal runs the TV next to an interactive companion phone (browser demos now support custom HTML and declarative phone layouts, pad messaging, profiles, occupant checks and haptics), and the homepage audio section notes that bring-your-own tracks are supported.
 
 ### Fixed
 - `CouchKit.createLobby()` no longer blocks START for phones seated through a custom `setPadHTML` page.
-- An unnamed phone `lobby` widget now receives `couchPatch.lobby` updates by default (its id defaults to `'lobby'`). The runtime skips `couchPatch.lobby` while a custom `setPadHTML` page is up, and re-sends the current lobby snapshot when a layout with the widget is mounted. Pad Designer runtime ids match the new default.
-- Card Night phone header no longer truncates player names at a 390 px viewport.
+- An unnamed phone `lobby` widget now receives `couchPatch.lobby` updates by default (its id defaults to `'lobby'`). The runtime skips `couchPatch.lobby` in `setPadHTML` mode and rebroadcasts the current snapshot when an open lobby switches from HTML to layout mode. Pad Designer runtime ids match the new default.
+- Card Night's phone header gives player names more room at a 390 px viewport, reducing truncation.
 
 `CouchKit3D` remains experimental and is used as a local path package from a clone of this repository (`Packages/CouchKit3D`); it is not part of the tagged `CouchKit` product.
 

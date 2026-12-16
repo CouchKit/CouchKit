@@ -1,0 +1,49 @@
+#!/bin/bash
+# tv-session <tv> <out-dir> <job>...: runs jobs on one Apple TV, in order. run-all, golden and perf call it under
+# the TV's lock (when DEVICE_LOCK is set). Results land in <out-dir>/<tv>/, where <tv> is the TV the lock took.
+# Jobs:
+#   install=<app>                install DeviceTest.app (later jobs use it)
+#   golden=<scene>               render, read back, fetch <scene>.png + <scene>.json
+#   screen=<scene>               HUD composited; screenshot after "DT ready"
+#   perf=<scene>:<seconds>:<tag> frame timing → perf-<tag>-<scene>.json
+#   soak=<scene>:<seconds>:<tag> footprint samples → soak-<tag>.json
+set -uo pipefail
+source "$(dirname "$0")/lib.sh"
+TV=${DEVICE_LOCK_DEVICE:-$1}; OUT="$2/$TV"; shift 2
+mkdir -p "$OUT"
+[[ -f "$OUT/device.json" ]] || dt_device_info "$TV" "$OUT/device.json"
+APPID=""
+for job in "$@"; do
+  kind=${job%%=*} arg=${job#*=}
+  case "$kind" in
+    install)
+      APPID=$(dt_bundle_id "$arg")
+      dt_devicectl device install app --device "$TV" "$arg" >"$OUT/install.log" 2>&1 || { echo "  $TV: install failed (see $OUT/install.log)"; exit 1; } ;;
+    golden)
+      dt_launch "$TV" "$APPID" 60 "$OUT/$arg.log" -dt_scene "$arg" -dt_mode golden
+      dt_fetch "$TV" "$APPID" "$arg.png" "$OUT/$arg.png"
+      dt_fetch "$TV" "$APPID" "$arg.golden.json" "$OUT/$arg.json"
+      echo "  $TV golden $arg: $([[ -f "$OUT/$arg.png" ]] && echo captured || echo 'no frame')" ;;
+    screen)
+      dt_launch "$TV" "$APPID" 60 "$OUT/$arg.log" -dt_scene "$arg" -dt_mode screen &
+      launch=$!
+      for _ in $(seq 1 80); do grep -q "DT ready $arg" "$OUT/$arg.log" 2>/dev/null && break; sleep 0.5; done
+      if grep -q "DT ready $arg" "$OUT/$arg.log" 2>/dev/null; then
+        sleep 1
+        dt_devicectl device capture screenshot --device "$TV" --destination "$OUT/$arg.png" >>"$OUT/$arg.log" 2>&1
+      fi
+      wait "$launch"
+      dt_fetch "$TV" "$APPID" "$arg.screen.json" "$OUT/$arg.json"
+      echo "  $TV screen $arg: $([[ -f "$OUT/$arg.png" ]] && echo captured || echo 'no frame')" ;;
+    perf|soak)
+      IFS=: read -r scene secs tag <<<"$arg"
+      file=$([[ $kind == perf ]] && echo "perf-$tag-$scene" || echo "soak-$tag")
+      dt_launch "$TV" "$APPID" $((secs + 120)) "$OUT/$file.log" -dt_scene "$scene" -dt_mode "$kind" -dt_seconds "$secs"
+      dt_fetch "$TV" "$APPID" "$scene.$kind.json" "$OUT/$file.json"
+      echo "  $TV $kind $tag $scene: $([[ -f "$OUT/$file.json" ]] && /usr/bin/python3 -c '
+import json, sys; d = json.load(open(sys.argv[1]))
+print(("p95 %s ms, %s dropped/min" % (d.get("frameMs", {}).get("p95"), d.get("droppedPerMin"))) if "frameMs" in d else
+      ("slope %s MB/min, %s -> %s MB" % (d.get("slopeMBPerMin"), d.get("startMB"), d.get("endMB"))) if "memory" in d else d.get("error", "?"))' "$OUT/$file.json" || echo 'no report')" ;;
+    *) echo "unknown job: $job" >&2; exit 2 ;;
+  esac
+done

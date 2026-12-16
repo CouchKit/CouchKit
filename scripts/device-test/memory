@@ -1,0 +1,79 @@
+#!/bin/bash
+# memory: host-side memory-safety and leak checks (no TV needed).
+#
+#   scripts/device-test/memory [--out DIR] [--simulator <udid|name>]
+#
+# 1. CouchKit3D tests on a tvOS simulator with Address Sanitizer and Undefined Behavior Sanitizer
+#    (CanvasNative is a prebuilt binary: its own code is not instrumented, only calls into it from ours).
+# 2. The macOS test bundles of CouchKit and CouchKit3D under `leaks --atExit` with MallocStackLogging.
+#    The gate is zero leaked objects whose allocation stack names CouchKit code.
+# Writes DIR/memory.json (read by report.py) and the raw logs. Exit 1 when a check fails.
+set -uo pipefail
+HERE=$(cd "$(dirname "$0")" && pwd)
+source "$HERE/lib.sh"
+OUT="" SIM=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --out) OUT=$2; shift 2 ;;
+    --simulator) SIM=$2; shift 2 ;;
+    -h|--help) sed -n '2,10p' "$0"; exit 0 ;;
+    *) dt_die "unknown argument: $1" ;;
+  esac
+done
+OUT=${OUT:-"$HOME/.local/state/couchkit/device-test/memory-$(date +%Y%m%d-%H%M%S)"}
+mkdir -p "$OUT"
+if [[ -z "$SIM" ]]; then
+  SIM=$(xcrun simctl list devices available -j | /usr/bin/python3 -c '
+import json, sys
+d = json.load(sys.stdin)["devices"]
+tv = [x for k, v in d.items() if "tvOS" in k for x in v]
+print(next((x["udid"] for x in tv if "4K" in x["name"]), tv[0]["udid"] if tv else ""))')
+fi
+[[ -n "$SIM" ]] || dt_die "no tvOS simulator found (install one in Xcode, or pass --simulator)"
+
+echo "== CouchKit3D tvOS simulator tests, ASan + UBSan"
+(cd "$DT_ROOT/Packages/CouchKit3D" && xcodebuild test -scheme CouchKit3D -destination "platform=tvOS Simulator,id=$SIM" \
+  -derivedDataPath "$OUT/dd-sanitizers" -enableAddressSanitizer YES -enableUndefinedBehaviorSanitizer YES) >"$OUT/sanitizers.log" 2>&1
+SAN_RC=$?
+grep -E "TEST (SUCCEEDED|FAILED)|ERROR: AddressSanitizer|runtime error:" "$OUT/sanitizers.log" | head -5
+
+LEAK_ROWS=()
+for pkg in "$DT_ROOT" "$DT_ROOT/Packages/CouchKit3D"; do
+  name=$(basename "$(cd "$pkg" && swift package describe --type json 2>/dev/null | /usr/bin/python3 -c 'import json,sys; print(json.load(sys.stdin)["name"])' 2>/dev/null || basename "$pkg")")
+  echo "== $name macOS tests under leaks --atExit"
+  (cd "$pkg" && swift build --build-tests -q) >"$OUT/build-$name.log" 2>&1 || { LEAK_ROWS+=("$name:build-failed:0:0"); continue; }
+  bundle=$(ls -d "$(cd "$pkg" && swift build --show-bin-path)"/*.xctest | head -1)
+  # leaks must watch xctest itself: `leaks -- xcrun xctest` would check xcrun.
+  MallocStackLogging=1 leaks --atExit -- "$(xcrun -f xctest)" "$bundle" >"$OUT/leaks-$name.txt" 2>&1
+  read -r count bytes < <(/usr/bin/python3 - "$OUT/leaks-$name.txt" <<'PY'
+import re, sys
+t = open(sys.argv[1], errors="replace").read()
+m = re.search(r"Process \d+: (\d+) leaks? for (\d+) total leaked bytes", t)
+print(m.group(1), m.group(2)) if m else print(-1, -1)
+PY
+)
+  ours=$(sed -n '/leaks Report/,$p' "$OUT/leaks-$name.txt" | grep -cE '(^| )(Couch[A-Z][A-Za-z0-9]*|couch_gl_[a-z0-9_]+)[ .(]' || true)
+  tests=$(grep -E "Executed [0-9]+ tests" "$OUT/leaks-$name.txt" | tail -1 | sed -E 's/.*Executed ([0-9]+) tests, with ([0-9]+) failures.*/\1:\2/')
+  echo "  $count leaks, $bytes bytes; stack lines naming CouchKit code: $ours; tests run:failed $tests"
+  LEAK_ROWS+=("$name:$count:$bytes:$ours:${tests:-0:0}")
+done
+
+/usr/bin/python3 - "$OUT/memory.json" "$SAN_RC" "$OUT/sanitizers.log" "${LEAK_ROWS[@]}" <<'PY'
+import json, re, sys
+out, rc, log = sys.argv[1], int(sys.argv[2]), open(sys.argv[3], errors="replace").read()
+executed = re.findall(r"Executed (\d+) tests?, with (\d+) failures", log)
+san = {"ok": rc == 0 and "ERROR: AddressSanitizer" not in log and "runtime error:" not in log,
+       "tests": int(executed[-1][0]) if executed else 0, "failures": int(executed[-1][1]) if executed else None,
+       "asanErrors": log.count("ERROR: AddressSanitizer"), "ubsanErrors": log.count("runtime error:")}
+leaks = []
+for row in sys.argv[4:]:
+    parts = row.split(":")
+    if parts[1] == "build-failed":
+        leaks.append({"package": parts[0], "ok": False, "error": "build failed"}); continue
+    name, count, size, ours, tests, failed = parts[0], int(parts[1]), int(parts[2]), int(parts[3]), int(parts[4]), int(parts[5])
+    leaks.append({"package": name, "leaks": count, "bytes": size, "couchKitStackLines": ours, "tests": tests,
+                  "ok": count >= 0 and ours == 0 and failed == 0})
+json.dump({"sanitizers": san, "leaks": leaks, "ok": san["ok"] and all(l["ok"] for l in leaks)}, open(out, "w"), indent=2)
+print("memory:", "PASS" if san["ok"] and all(l["ok"] for l in leaks) else "FAIL")
+sys.exit(0 if san["ok"] and all(l["ok"] for l in leaks) else 1)
+PY

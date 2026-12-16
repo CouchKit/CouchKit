@@ -1,0 +1,21 @@
+import fog3d from './fog3d.js';
+import gltfTextured from './gltf-textured.js';
+import msaa from './msaa.js';
+import floatRT from './float-rt.js';
+import instancing from './instancing.js';
+import shadowMap from './shadow-map.js';
+import srgbLinear from './srgb-linear.js';
+import hudComposite from './hud-composite.js';
+import glChurn from './gl-churn.js';
+
+export const scenes = {
+  fog3d,
+  'gltf-textured': gltfTextured,
+  msaa,
+  'float-rt': floatRT,
+  instancing,
+  'shadow-map': shadowMap,
+  'srgb-linear': srgbLinear,
+  'hud-composite': hudComposite,
+  'gl-churn': glChurn,
+};

@@ -1,0 +1,112 @@
+#!/bin/bash
+# run-all: the Apple TV device test suite, one report bundle per TV.
+#
+#   scripts/device-test/run-all --device <tv>[,<tv>…] [--tier smoke|merge|soak] [--base <git-ref>] [--out DIR]
+#                               [--no-host]
+#
+# <tv> is anything devicectl accepts (name, UDID, …), or with DEVICE_LOCK set any name or class the lock knows
+# (e.g. any-a8). Tiers:
+#   smoke  (~2 min per TV, every PR iteration) golden frames vs the browser reference, 0 GL/JS errors, 30 s frame
+#          timing against the budget in Tools/DeviceTest/scenes.json
+#   merge  (~15 min per TV, once per stack tip) smoke + perf A/B against --base (interleaved, 2 × 60 s per arm,
+#          p95 within +2%) + a 5.5 min create/delete GL memory soak
+#   soak   (45 min per TV, nightly) the memory soak only, long, with a liveness line every 5 min
+# Host checks (all tiers unless --no-host): CouchKit3D simulator tests under ASan+UBSan, and macOS tests under
+# `leaks --atExit` (scripts/device-test/memory).
+#
+# Output: DIR (default ~/.local/state/couchkit/device-test/<time>/) with one folder per TV holding bundle.json and
+# summary.md, plus report.md for the PR (`report merge` combines bundles from other machines).
+# Exit 1 when any gate fails.
+set -euo pipefail
+HERE=$(cd "$(dirname "$0")" && pwd)
+source "$HERE/lib.sh"
+
+DEVICES="" TIER=smoke BASE="" OUT="" HOST=1
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --device|--devices) DEVICES=$2; shift 2 ;;
+    --tier) TIER=$2; shift 2 ;;
+    --base) BASE=$2; shift 2 ;;
+    --out) OUT=$2; shift 2 ;;
+    --no-host) HOST=0; shift ;;
+    -h|--help) sed -n '2,22p' "$0"; exit 0 ;;
+    *) dt_die "unknown argument: $1" ;;
+  esac
+done
+[[ -n "$DEVICES" ]] || dt_die "--device is required (see --help)"
+[[ "$TIER" =~ ^(smoke|merge|soak)$ ]] || dt_die "--tier must be smoke, merge or soak"
+OUT=${OUT:-"$HOME/.local/state/couchkit/device-test/$(date +%Y%m%d-%H%M%S)"}
+mkdir -p "$OUT"
+HEAD_SHA=$(git -C "$DT_ROOT" rev-parse HEAD)
+if [[ "$TIER" == merge ]]; then
+  BASE=${BASE:-$(git -C "$DT_ROOT" merge-base HEAD origin/main)}
+  BASE_SHA=$(git -C "$DT_ROOT" rev-parse "$BASE^{commit}")
+fi
+echo "device-test $TIER: $DEVICES → $OUT"
+
+dt_build_js
+echo "== build head"
+HEAD_APP=$(dt_build_app "$DT_TOOL" "$DT_TOOL/build/dd" "$OUT/xcodebuild-head.log")
+
+# The base arm runs the same harness (this checkout's Tools/DeviceTest) against the base commit's runtime.
+BASE_APP=""
+if [[ "$TIER" == merge ]]; then
+  echo "== build base ${BASE_SHA:0:9}"
+  BASE_TREE="$DT_TOOL/build/base-tree"
+  git -C "$DT_ROOT" worktree remove --force "$BASE_TREE" >/dev/null 2>&1 || rm -rf "$BASE_TREE"
+  git -C "$DT_ROOT" worktree add --detach "$BASE_TREE" "$BASE_SHA" >/dev/null 2>&1 || dt_die "could not check out $BASE_SHA"
+  trap 'git -C "$DT_ROOT" worktree remove --force "$BASE_TREE" >/dev/null 2>&1 || true' EXIT
+  rm -rf "$BASE_TREE/Tools/DeviceTest"
+  mkdir -p "$BASE_TREE/Tools/DeviceTest"
+  (cd "$DT_TOOL" && tar cf - --exclude ./build --exclude ./node_modules .) | (cd "$BASE_TREE/Tools/DeviceTest" && tar xf -)
+  mkdir -p "$BASE_TREE/Tools/DeviceTest/build"
+  cp "$DT_TOOL/build/devicetest.js" "$BASE_TREE/Tools/DeviceTest/build/"
+  BASE_APP=$(dt_build_app "$BASE_TREE/Tools/DeviceTest" "$DT_TOOL/build/dd-base" "$OUT/xcodebuild-base.log")
+fi
+
+GOLDEN=() SCREEN=()
+while IFS=: read -r name capture; do
+  [[ "$capture" == gl ]] && GOLDEN+=("$name") || SCREEN+=("$name")
+done < <(dt_manifest '"\n".join(s["name"] + ":" + s["capture"] for s in m["golden"])')
+
+# Jobs per tier (tv-session runs them in order).
+JOBS=("install=$HEAD_APP")
+if [[ "$TIER" != soak ]]; then
+  for s in "${GOLDEN[@]}"; do JOBS+=("golden=$s"); done
+  for s in "${SCREEN[@]}"; do JOBS+=("screen=$s"); done
+  JOBS+=("perf=$(dt_manifest 'm["perf"]["smoke"]["scene"]'):$(dt_manifest 'm["perf"]["smoke"]["seconds"]'):smoke")
+fi
+if [[ "$TIER" == merge ]]; then
+  AB_SECONDS=$(dt_manifest 'm["perf"]["ab"]["seconds"]')
+  for r in $(seq 1 "$(dt_manifest 'm["perf"]["ab"]["rounds"]')"); do
+    for arm in base head; do
+      app=$([[ $arm == base ]] && echo "$BASE_APP" || echo "$HEAD_APP")
+      JOBS+=("install=$app")
+      for s in $(dt_manifest '" ".join(m["perf"]["ab"]["scenes"])'); do JOBS+=("perf=$s:$AB_SECONDS:$arm-$r"); done
+    done
+  done
+  JOBS+=("soak=$(dt_manifest 'm["soak"]["scene"]'):$(dt_manifest 'm["soak"]["seconds"]'):merge")
+elif [[ "$TIER" == soak ]]; then
+  JOBS+=("soak=$(dt_manifest 'm["soak"]["scene"]'):$(dt_manifest 'm["soak"]["longSeconds"]'):long")
+fi
+
+if [[ "$TIER" != soak ]]; then
+  echo "== browser reference"
+  "$HERE/golden" --reference-only --out "$OUT"
+fi
+
+echo "== Apple TV sessions (in parallel; each waits for its TV)"
+IFS=, read -r -a TVS <<<"$DEVICES"
+for tv in "${TVS[@]}"; do
+  ( dt_with_tv "$tv" "$HERE/tv-session" "$tv" "$OUT" "${JOBS[@]}" || echo "  $tv: session failed (exit $?)" ) &
+done
+if [[ $HOST == 1 ]]; then
+  echo "== host memory checks"
+  "$HERE/memory" --out "$OUT/host" >"$OUT/host.log" 2>&1 || true
+fi
+wait
+
+if [[ "$TIER" != soak ]]; then
+  "$HERE/golden" --compare-only --out "$OUT" >/dev/null || true
+fi
+/usr/bin/python3 "$HERE/report.py" build "$OUT" --tier "$TIER" --head "$HEAD_SHA" ${BASE_SHA:+--base "$BASE_SHA"} --manifest "$DT_MANIFEST"

@@ -259,7 +259,8 @@ final class CouchKitPreviewWatchTests: XCTestCase {
 
         var stopMusicCount = 0
         var padHTMLAtStopMusic: String? = nil
-        var hostRef: PreviewHost? = nil
+        // Weak: the host owns this closure, so a strong reference would leak both (leaks --atExit gate).
+        weak var hostRef: PreviewHost?
 
         let host = try PreviewHost(
             scriptPath: scriptURL.path,

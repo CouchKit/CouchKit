@@ -29,6 +29,8 @@ const PAGE_DESCRIPTIONS: Record<string, string> = {
     'Persist saves and player profiles with localStorage, optional iCloud key-value sync, pre-game lobbies, and Game Center.',
   'guide/3d.md':
     'Experimental opt-in WebGL 1.0 / 2.0 3D rendering via CouchKit3D (CanvasNative) underneath a 2D Canvas HUD.',
+  'guide/testing-on-apple-tv.md':
+    'Run the Apple TV device test kit: golden frames against a browser reference, perf A/B against main, memory soaks and sanitizers, with one command.',
   'guide/security-and-fit.md':
     'LAN trust model for CouchPadServer, seat tokens, payload caps, and the tvOS App Store review checklist.',
   'showcase/index.md':
@@ -196,6 +198,7 @@ export default defineConfig({
             { text: 'Rendering & Performance', link: '/guide/rendering-and-perf' },
             { text: 'Saves, Profiles & Game Center', link: '/guide/saves-and-game-center' },
             { text: '3D with CouchKit3D (Experimental)', link: '/guide/3d' },
+            { text: 'Testing on Apple TV', link: '/guide/testing-on-apple-tv' },
             { text: 'Security & App Store Review', link: '/guide/security-and-fit' },
           ],
         },

@@ -1,0 +1,4 @@
+#!/bin/bash
+# report merge <bundle.json>... [--out report.md]: one PR "Device tests" section from bundles made on several TVs
+# or machines (each run-all writes <run>/<tv>/bundle.json). See report.py for `build`.
+exec /usr/bin/python3 "$(dirname "$0")/report.py" "$@"

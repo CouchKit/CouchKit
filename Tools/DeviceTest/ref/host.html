@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<!-- Browser reference host for DeviceTest: headless Chrome loads this with ?scene=<name>&mode=golden|screen&w=960&h=540 and
+     dumps the DOM; #out holds the frame as a PNG data URL and #report the scene's JSON report. -->
+<html><body>
+<pre id="out"></pre><pre id="report"></pre><pre id="log"></pre>
+<canvas id="gl"></canvas><canvas id="hud" width="1280" height="720"></canvas>
+<script>
+const q = new URLSearchParams(location.search);
+const glCanvas = document.getElementById('gl');
+glCanvas.width = +q.get('w'); glCanvas.height = +q.get('h');
+const gl = glCanvas.getContext('webgl2', { antialias: false, preserveDrawingBuffer: true });
+const hudCanvas = document.getElementById('hud');
+const say = (id, text) => { document.getElementById(id).textContent += text; };
+window.onerror = (m, src, l, c) => say('log', `\nERR ${m} ${l}:${c}`);
+// Headless Chrome under --virtual-time-budget stalls requestAnimationFrame; timers advance virtual time.
+window.requestAnimationFrame = (f) => setTimeout(() => f(performance.now()), 16);
+globalThis.CouchKit = { canvas: hudCanvas, gl };
+globalThis.DeviceTestHost = {
+  scene: q.get('scene'),
+  mode: q.get('mode') || 'golden',
+  seconds: 0,
+  model: 'browser',
+  log(text) { say('log', '\n' + text); },
+  report(json) { say('report', json); },
+  savePixels(name, w, h, px) {
+    const c = document.createElement('canvas'); c.width = w; c.height = h;
+    const x = c.getContext('2d'); const img = x.createImageData(w, h);
+    for (let y = 0; y < h; y++) img.data.set(px.subarray((h - 1 - y) * w * 4, (h - y) * w * 4), y * w * 4);
+    for (let i = 3; i < img.data.length; i += 4) img.data[i] = 255;
+    x.putImageData(img, 0, 0);
+    say('out', c.toDataURL('image/png'));
+  },
+  // The screen a TV would show: the GL frame scaled to the 1280×720 HUD space, the HUD drawn over it.
+  ready() {
+    const c = document.createElement('canvas'); c.width = 1280; c.height = 720;
+    const x = c.getContext('2d');
+    x.imageSmoothingQuality = 'high';
+    x.drawImage(glCanvas, 0, 0, 1280, 720);
+    x.drawImage(hudCanvas, 0, 0);
+    say('out', c.toDataURL('image/png'));
+  },
+  done() { document.title = 'done'; },
+};
+const dbg = gl && gl.getExtension('WEBGL_debug_renderer_info');
+say('log', '\nRENDERER ' + (gl ? gl.getParameter(dbg ? dbg.UNMASKED_RENDERER_WEBGL : gl.RENDERER) : 'no webgl2'));
+</script>
+<script src="../build/devicetest.js"></script>
+</body></html>

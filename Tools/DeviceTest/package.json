@@ -1,0 +1,12 @@
+{
+  "name": "devicetest",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "esbuild src/main.js --bundle --format=iife --target=safari15 --minify --outfile=build/devicetest.js"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2",
+    "three": "0.187.0"
+  }
+}

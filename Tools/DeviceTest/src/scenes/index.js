@@ -11,6 +11,8 @@ import hudComposite from './hud-composite.js';
 import glChurn from './gl-churn.js';
 import shaderMaterial from './shader-material.js';
 import uniformArrays from './uniform-arrays.js';
+import uintShift from './uint-shift.js';
+import uintShiftPerf from './uint-shift-perf.js';
 
 export const scenes = {
   fog3d,
@@ -26,4 +28,6 @@ export const scenes = {
   'gl-churn': glChurn,
   'shader-material': shaderMaterial,
   'uniform-arrays': uniformArrays,
+  'uint-shift': uintShift,
+  'uint-shift-perf': uintShiftPerf,
 };

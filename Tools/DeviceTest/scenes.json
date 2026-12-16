@@ -106,6 +106,15 @@
         "badThreshold": 48,
         "maxBadPct": 2.0
       }
+    },
+    {
+      "name": "uint-shift",
+      "capture": "gl",
+      "tolerance": {
+        "psnrMin": 38,
+        "badThreshold": 24,
+        "maxBadPct": 0.5
+      }
     }
   ],
   "knownGLErrors": [

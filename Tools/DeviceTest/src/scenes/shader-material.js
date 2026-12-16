@@ -33,8 +33,7 @@ export default {
     quad(0.5, 6.2, 15, 2.2, defaults);
 
     uniformQuad(0.5, 8,
-      // A left shift: the Apple TV HD (A8) GPU gets a uint right shift by a non-constant amount wrong.
-      'uniform uint bits;\nvoid main() { uint b = uint(floor(vPos.x * 32.0)); bool on = ((bits << b) & 0x80000000u) != 0u;\n' +
+      'uniform uint bits;\nvoid main() { uint b = uint(floor(vPos.x * 32.0)); bool on = ((bits >> (31u - b)) & 1u) == 1u;\n' +
       '  fragColor = on ? vec4(1.0, 0.85, 0.3, 1.0) : vec4(0.15, 0.15, 0.2, 1.0); }',
       { bits: { value: 0xDEADBEEF } });
     uniformQuad(9, 2, 'uniform uvec2 v;\nvoid main() { fragColor = vec4(vec2(v) / 255.0, 0.5, 1.0); }', { v: { value: [200, 60] } });

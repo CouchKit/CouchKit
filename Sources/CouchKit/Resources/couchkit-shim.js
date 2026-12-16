@@ -1584,8 +1584,8 @@
   });
 
   function parseUsbIds(s) {
-    const vm = /(?:^|[ \t\r\n(])vendor:[ \t\r\n]*(?:0x)?([0-9a-f]{1,4})(?=$|[ \t\r\n),;-])/.exec(s);
-    const pm = /(?:^|[ \t\r\n(])product:[ \t\r\n]*(?:0x)?([0-9a-f]{1,4})(?=$|[ \t\r\n),;-])/.exec(s);
+    const vm = /(?:^|[ \t\r\n(,;])vendor:[ \t\r\n]*(?:0x)?([0-9a-f]{1,4})(?=$|[ \t\r\n),;-])/.exec(s);
+    const pm = /(?:^|[ \t\r\n(,;])product:[ \t\r\n]*(?:0x)?([0-9a-f]{1,4})(?=$|[ \t\r\n),;-])/.exec(s);
     if (vm || pm) {
       return {
         vid: vm ? parseInt(vm[1], 16) : -1,
@@ -1610,9 +1610,7 @@
     if (
       s.indexOf('dualsense') >= 0 ||
       s.indexOf('dual sense') >= 0 ||
-      s.indexOf('ps5') >= 0 ||
-      s.indexOf('playstation 5') >= 0 ||
-      s.indexOf('playstation(r)5') >= 0 ||
+      /(?:^|[^a-z0-9])(?:ps5|playstation\s*(?:\(r\)|®)?\s*5)(?![a-z0-9])/.test(s) ||
       (usb.vid === 0x054c && (usb.pid === 0x0ce6 || usb.pid === 0x0df2))
     ) {
       return 'dualsense';
@@ -1620,8 +1618,7 @@
     if (
       s.indexOf('dualshock') >= 0 ||
       s.indexOf('dual shock') >= 0 ||
-      s.indexOf('ps4') >= 0 ||
-      s.indexOf('ps3') >= 0 ||
+      /(?:^|[^a-z0-9])ps[34](?![a-z0-9])/.test(s) ||
       s.indexOf('playstation') >= 0 ||
       s.indexOf('sony') >= 0 ||
       usb.vid === 0x054c
@@ -1647,7 +1644,7 @@
       return 'switch';
     }
     if (
-      s.indexOf('siri') >= 0 ||
+      /(?:^|[^a-z0-9])siri(?![a-z0-9])/.test(s) ||
       s.indexOf('apple tv remote') >= 0 ||
       s.indexOf('apple remote') >= 0 ||
       s.indexOf('tv remote') >= 0 ||

@@ -61,7 +61,7 @@ public enum CouchControllerFamily: String, CaseIterable, Sendable, Equatable {
         guard n > m else { return nil }
         var i = 0
         while i + m <= n {
-            if i == 0 || isBoundaryBefore(bytes[i - 1]) {
+            if i == 0 || isBoundaryBefore(bytes[i - 1]) || bytes[i - 1] == 44 || bytes[i - 1] == 59 {
                 var matched = true
                 for k in 0..<m where bytes[i + k] != label[k] {
                     matched = false
@@ -150,12 +150,14 @@ public enum CouchControllerFamily: String, CaseIterable, Sendable, Equatable {
         let s = parts.joined(separator: " ").lowercased()
         let usb = parseUsbIds(from: s)
 
+        func matchesToken(_ pattern: String) -> Bool {
+            s.range(of: "(?:^|[^a-z0-9])(?:\(pattern))(?![a-z0-9])", options: .regularExpression) != nil
+        }
+
         // DualSense must precede DualShock / PlayStation / Sony / Sony VID (0x054c).
         if s.contains("dualsense")
             || s.contains("dual sense")
-            || s.contains("ps5")
-            || s.contains("playstation 5")
-            || s.contains("playstation(r)5")
+            || matchesToken(#"ps5|playstation\s*(?:\(r\)|®)?\s*5"#)
             || (usb.vid == 0x054c && (usb.pid == 0x0ce6 || usb.pid == 0x0df2))
         {
             return .dualsense
@@ -163,8 +165,7 @@ public enum CouchControllerFamily: String, CaseIterable, Sendable, Equatable {
 
         if s.contains("dualshock")
             || s.contains("dual shock")
-            || s.contains("ps4")
-            || s.contains("ps3")
+            || matchesToken("ps[34]")
             || s.contains("playstation")
             || s.contains("sony")
             || usb.vid == 0x054c
@@ -190,7 +191,7 @@ public enum CouchControllerFamily: String, CaseIterable, Sendable, Equatable {
             return .switch
         }
 
-        if s.contains("siri")
+        if matchesToken("siri")
             || s.contains("apple tv remote")
             || s.contains("apple remote")
             || s.contains("tv remote")

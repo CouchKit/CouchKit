@@ -236,6 +236,44 @@ final class CouchCanvasBridgeValidationTests: XCTestCase {
             """)
         }
         XCTAssertLessThan(Date().timeIntervalSince(started), 5, "dashed strokes of huge paths finish promptly")
+
+        // Painted-dash threshold (1,000,000 painted dashes): 500,500 painted dashes stays dashed,
+        // >1,000,000 painted dashes falls back to solid, and the next short stroke restores dashing.
+        js("""
+        __CK_C_SET_STROKE(\(id), 255, 255, 255, 255);
+        __CK_C_SET_LW(\(id), 2);
+        __CK_C_SET_DASH(\(id), [2, 2], 0);
+        __CK_C_CLEAR_RECT(\(id), 0, 0, 8, 8);
+        __CK_C_BEGIN_PATH(\(id)); __CK_C_MOVE_TO(\(id), 0, 4); __CK_C_LINE_TO(\(id), 2002000, 4); __CK_C_STROKE(\(id));
+        """)
+        XCTAssertEqual(pixel(1, 4)[3], 255, "below painted-dash limit draws dash")
+        XCTAssertEqual(pixel(3, 4)[3], 0, "below painted-dash limit keeps gap")
+
+        js("""
+        __CK_C_CLEAR_RECT(\(id), 0, 0, 8, 8);
+        __CK_C_BEGIN_PATH(\(id)); __CK_C_MOVE_TO(\(id), 0, 4); __CK_C_LINE_TO(\(id), 4000008, 4); __CK_C_STROKE(\(id));
+        """)
+        XCTAssertEqual(pixel(3, 4)[3], 255, "above painted-dash limit falls back to solid")
+
+        js("""
+        __CK_C_CLEAR_RECT(\(id), 0, 0, 8, 8);
+        __CK_C_BEGIN_PATH(\(id)); __CK_C_MOVE_TO(\(id), 0, 4); __CK_C_LINE_TO(\(id), 8, 4); __CK_C_STROKE(\(id));
+        """)
+        XCTAssertEqual(pixel(1, 4)[3], 255, "subsequent short stroke draws dash")
+        XCTAssertEqual(pixel(3, 4)[3], 0, "subsequent short stroke restores gap")
+
+        // Positive and negative periodic offsets match their in-period equivalent.
+        let sampleOffset: (String) -> [Int] = { expr in
+            self.js("""
+            __CK_C_CLEAR_RECT(\(self.id), 0, 0, 8, 8);
+            __CK_C_SET_DASH(\(self.id), [2, 2], \(expr));
+            __CK_C_BEGIN_PATH(\(self.id)); __CK_C_MOVE_TO(\(self.id), 0, 4); __CK_C_LINE_TO(\(self.id), 8, 4); __CK_C_STROKE(\(self.id));
+            """)
+            return (0..<8).map { self.pixel($0, 4)[3] }
+        }
+        let baseRow = sampleOffset("1")
+        XCTAssertEqual(sampleOffset("1 + 4 * 1000000"), baseRow, "positive periodic offset matches")
+        XCTAssertEqual(sampleOffset("1 - 4 * 1000000"), baseRow, "negative periodic offset matches")
         assertBridgeWorks()
     }
 
@@ -448,15 +486,60 @@ final class CouchCanvasBridgeValidationTests: XCTestCase {
           g.fillStyle = '#ff0000'; g.beginPath(); g.moveTo(0, 0); g.lineTo(8, 0); g.lineTo(8, 8); g.lineTo(0, 8); g.closePath(); g.fill();
           var grad = g.createLinearGradient(8, 0, 16, 0); grad.addColorStop(0, '#00ff00'); grad.addColorStop(1, '#00ff00');
           g.fillStyle = grad; g.fillRect(8, 0, 8, 8);
-          g.setLineDash([2, 2]); g.font = '12px sans-serif'; g.filter = 'opacity(1)';
+          g.strokeStyle = '#ffffff'; g.lineWidth = 2;
+          g.setLineDash([2, 2]);
+          g.beginPath(); g.moveTo(0, 10); g.lineTo(8, 10); g.stroke();
+          var dashOn = g.getImageData(1, 10, 1, 1).data[3];
+          var dashGap = g.getImageData(3, 10, 1, 1).data[3];
+          g.font = '12px sans-serif';
+          var tw = g.measureText('Hi').width > 0;
+          g.filter = 'opacity(0.5)';
+          g.fillStyle = '#ff0000';
+          g.fillRect(8, 8, 8, 8);
+          g.filter = 'none';
+          var filteredAlpha = g.getImageData(12, 12, 1, 1).data[3];
           var img = g.createImageData(2, 2); for (var i = 0; i < 16; i += 4) { img.data[i + 2] = 255; img.data[i + 3] = 255; }
           g.putImageData(img, 0, 12);
           var out = [g.getImageData(4, 4, 1, 1).data, g.getImageData(12, 4, 1, 1).data, g.getImageData(1, 13, 1, 1).data];
-          return out.map(function (d) { return Array.from(d).join(','); }).join(' ');
+          return out.map(function (d) { return Array.from(d).join(','); }).join(' ')
+            + ' ' + dashOn + ',' + dashGap + ' ' + tw + ' ' + (filteredAlpha > 100 && filteredAlpha < 160);
         })()
         """)
         XCTAssertEqual(exceptions, [])
-        XCTAssertEqual(result?.toString(), "255,0,0,255 0,255,0,255 0,0,255,255")
+        XCTAssertEqual(result?.toString(), "255,0,0,255 0,255,0,255 0,0,255,255 255,0 true true")
+    }
+
+    func testShimSetLineDashLimitKeepsJSAndNativeInSync() throws {
+        let shimCtx = try XCTUnwrap(JSContext())
+        var exceptions: [String] = []
+        shimCtx.exceptionHandler = { _, e in exceptions.append(e?.toString() ?? "?") }
+        let shimEngine = CouchCanvasEngine(prefersIOSurface: false)
+        shimEngine.install(into: shimCtx)
+        shimCtx.evaluateScript(try XCTUnwrap(CouchKitResources.loadBundledShim()))
+        let result = shimCtx.evaluateScript("""
+        (function () {
+          var c = document.createElement('canvas'); c.width = 16; c.height = 16;
+          var g = c.getContext('2d');
+          g.strokeStyle = '#ffffff'; g.lineWidth = 2;
+          // Odd list of 32,767 duplicates to 65,534 (within limit).
+          var okOdd = new Array(32767).fill(2);
+          g.setLineDash(okOdd);
+          var okLen = g.getLineDash().length;
+          // Establish a known dash pattern, then attempt an odd list of 32,769 (duplicates to 65,538 > limit).
+          g.setLineDash([2, 2]);
+          g.setLineDash(new Array(32769).fill(4));
+          var kept = g.getLineDash().join(',');
+          // Offset change after rejected oversized list must still reach native state.
+          g.lineDashOffset = 2;
+          g.clearRect(0, 0, 16, 16);
+          g.beginPath(); g.moveTo(0, 4); g.lineTo(8, 4); g.stroke();
+          var shiftedGap = g.getImageData(1, 4, 1, 1).data[3];
+          var shiftedDash = g.getImageData(3, 4, 1, 1).data[3];
+          return [okLen, kept, shiftedGap, shiftedDash].join('|');
+        })()
+        """)
+        XCTAssertEqual(exceptions, [])
+        XCTAssertEqual(result?.toString(), "65534|2,2|0|255")
     }
 }
 

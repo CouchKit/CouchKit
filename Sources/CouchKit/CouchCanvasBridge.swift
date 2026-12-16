@@ -202,6 +202,7 @@ extension CouchCanvasEngine {
                   let segments = CouchJSNumberList.read(segmentsVal),
                   segments.allSatisfy({ $0.isFinite && $0 >= 0 }) else { return }
             let even = segments.count % 2 == 1 ? segments + segments : segments
+            guard even.count <= CouchJSNumberList.maxCount else { return }
             cv.state.lineDash = even.map { CGFloat($0) }
             cv.state.lineDashOffset = offset
             if let c = cv.ctx { cv.applyLineDash(c) }

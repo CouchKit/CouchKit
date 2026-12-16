@@ -990,7 +990,9 @@
       }
       const list = Array.from(segments, Number);
       for (let i = 0; i < list.length; i++) if (!(list[i] >= 0) || list[i] === Infinity) return;
-      this._lineDash = list.length % 2 ? list.concat(list) : list;
+      const even = list.length % 2 ? list.concat(list) : list;
+      if (even.length > 65536) return;
+      this._lineDash = even;
       global.__CK_C_SET_DASH(this._id, this._lineDash, this._lineDashOffset);
     }
     getLineDash() { return this._lineDash.slice(); }

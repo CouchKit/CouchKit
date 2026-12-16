@@ -188,6 +188,7 @@ final class CouchGLReadbackTests: XCTestCase {
         gl.bindBuffer(gl.PIXEL_PACK_BUFFER, pbo);
         gl.bufferData(gl.PIXEL_PACK_BUFFER, 16, gl.STREAM_READ);
         r.clientWithPBO = (() => { gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4)); return errs(); })();
+        r.nullWithPBO = (() => { gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, null); return errs(); })();
         r.negativeOffset = (() => { gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, -4); return errs(); })();
         r.pastBuffer = (() => { gl.readPixels(0, 0, 2, 2, gl.RGBA, gl.UNSIGNED_BYTE, 4); return errs(); })();
         gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, 4);
@@ -209,7 +210,7 @@ final class CouchGLReadbackTests: XCTestCase {
         gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
         gl.deleteBuffer(pbo);
         return r;
-        """, ["noPBO": [invalidOperation], "clientWithPBO": [invalidOperation], "negativeOffset": [invalidValue],
+        """, ["noPBO": [invalidOperation], "clientWithPBO": [invalidOperation], "nullWithPBO": [invalidOperation], "negativeOffset": [invalidValue],
               "pastBuffer": [invalidOperation], "read": none, "isSyncObject": true, "objectType": true, "condition": true,
               "flags": 0, "status": true, "waited": true,
               "copied": [none, [0xAB, 0xAB, 10, 20, 30, 255, 0xAB, 0xAB]], "deleted": [false, true, [invalidValue]]])
@@ -414,7 +415,8 @@ final class CouchGLReadbackTests: XCTestCase {
         r.bindingPastMax = errs();
         r.activeBadIndex = [gl.getActiveUniforms(program, [0, 999], gl.UNIFORM_OFFSET), errs()];
         r.activeBadPname = [gl.getActiveUniforms(program, [0], 0x1234), errs()];
-        r.notAnArray = thrown(() => gl.getUniformIndices(program, 'color'));
+        r.notAnArray = [thrown(() => gl.getUniformIndices(program, 'color')),
+                        thrown(() => gl.getActiveUniforms(program, new ArrayBuffer(4), gl.UNIFORM_OFFSET))];
         r.notAProgram = [thrown(() => gl.getUniformBlockIndex({}, 'Tint')), thrown(() => gl.getActiveUniforms(null, [0], gl.UNIFORM_OFFSET))];
         gl.bindBufferBase(0x1234, 0, null);
         r.baseBadTarget = errs();
@@ -446,7 +448,7 @@ final class CouchGLReadbackTests: XCTestCase {
         """, ["blockParamBadIndex": [NSNull(), [invalidValue]], "blockParamBadPname": [NSNull(), [invalidEnum]],
               "blockNameBadIndex": [NSNull(), [invalidValue]], "bindingBadIndex": [invalidValue], "bindingPastMax": [invalidValue],
               "activeBadIndex": [NSNull(), [invalidValue]], "activeBadPname": [NSNull(), [invalidEnum]],
-              "notAnArray": "TypeError", "notAProgram": ["TypeError", "TypeError"], "baseBadTarget": [invalidEnum],
+              "notAnArray": ["TypeError", "TypeError"], "notAProgram": ["TypeError", "TypeError"], "baseBadTarget": [invalidEnum],
               "rangeBadTarget": [invalidEnum], "basePastMax": [invalidValue], "arity": ["TypeError", "TypeError"],
               "deletedProgram": [true, [invalidValue]],
               "unlinked": [NSNull(), [invalidOperation], NSNull(), [invalidOperation], NSNull(), [invalidOperation]],

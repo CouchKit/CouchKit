@@ -61,8 +61,8 @@ uint32_t couch_gl_unpack_byte_length(uint32_t format, uint32_t type, int32_t wid
 /// Bytes `glReadPixels` writes to client memory for a `width × height` rectangle of `format` / `type` with the
 /// given PACK_ALIGNMENT (1, 2, 4, 8; anything else counts as 4), PACK_ROW_LENGTH and PACK_SKIP_* (negative counts
 /// as 0). Returns 0 and sets `*out`, or the WebGL error: INVALID_ENUM for a format / type readPixels cannot return,
-/// INVALID_VALUE for a negative size, and INVALID_OPERATION when PACK_SKIP_PIXELS + width exceeds a non-zero
-/// PACK_ROW_LENGTH or the size overflows.
+/// INVALID_VALUE for a negative size, and INVALID_OPERATION when PACK_SKIP_PIXELS + width exceeds PACK_ROW_LENGTH
+/// (width when PACK_ROW_LENGTH is 0) or the size overflows.
 uint32_t couch_gl_pack_byte_length(uint32_t format, uint32_t type, int32_t width, int32_t height, int32_t alignment,
                                    int32_t rowLength, int32_t skipPixels, int32_t skipRows, size_t *out);
 

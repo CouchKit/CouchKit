@@ -1919,8 +1919,8 @@ GLFN(readPixels) {
     }
     double dstOffsetArg = 0;
     if (withOffset && !idl_number(ctx, argc, argv, 7, &dstOffsetArg, exc)) UNDEF;
-    if (nullish) { raise_error(C_, COUCH_GL_INVALID_VALUE); UNDEF; }
     if (webgl2 && C_->packBuffer) { raise_error(C_, COUCH_GL_INVALID_OPERATION); UNDEF; }
+    if (nullish) { raise_error(C_, COUCH_GL_INVALID_VALUE); UNDEF; }
     PackState p = pack_state(C_);
     uint32_t err = couch_gl_pack_byte_length(format, type, w, h, p.alignment, p.rowLength, p.skipPixels, p.skipRows, &needed);
     if (err) { raise_error(C_, err); UNDEF; }
@@ -2112,7 +2112,8 @@ static char *value_cstring(JSContextRef ctx, JSValueRef v, JSValueRef *exc) {
 // A sequence<> argument: an array or a typed array (what WebGL callers pass, including the Uint32Array from
 // UNIFORM_BLOCK_ACTIVE_UNIFORM_INDICES); a TypeError otherwise.
 static bool sequence_arg(JSContextRef ctx, JSValueRef v, const char *fn, size_t param, size_t *count, JSValueRef *exc) {
-    if (!JSValueIsArray(ctx, v) && JSValueGetTypedArrayType(ctx, v, NULL) == kJSTypedArrayTypeNone) {
+    JSTypedArrayType tt = JSValueGetTypedArrayType(ctx, v, NULL);
+    if (!JSValueIsArray(ctx, v) && (tt == kJSTypedArrayTypeNone || tt == kJSTypedArrayTypeArrayBuffer)) {
         char msg[112];
         snprintf(msg, sizeof(msg), "%s: parameter %zu is not a sequence.", fn, param);
         throw_type_error(ctx, msg, exc);

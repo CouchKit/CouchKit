@@ -349,7 +349,7 @@ public final class CouchCanvasEngine {
             return cached
         }
 
-        let sz = CGFloat(max(1.0, size))
+        let sz = CGFloat(size.isFinite ? max(1.0, size) : 16.0)
         var font = resolveBaseFont(familyList: family, size: sz, weight: clampedWeight)
         if italic {
             var traits = CTFontGetSymbolicTraits(font)
@@ -642,7 +642,10 @@ public final class CouchCanvasEngine {
               let cgImg = CGImageSourceCreateImageAtIndex(src, 0, nil) else { return [] }
         let srcW = cgImg.width
         let srcH = cgImg.height
-        guard srcW > 0, srcH > 0 else { return [] }
+        // Decoding draws the full-size image, so refuse one larger than a canvas buffer may be.
+        guard srcW > 0, srcH > 0,
+              case let (pixels, overflow) = srcW.multipliedReportingOverflow(by: srcH), !overflow,
+              pixels <= CouchBitmapCanvas.maxBufferBytes / 4 else { return [] }
         let maxDim = 512
         let scale = min(1.0, Double(maxDim) / Double(max(srcW, srcH)))
         let dstW = max(1, Int((Double(srcW) * scale).rounded()))

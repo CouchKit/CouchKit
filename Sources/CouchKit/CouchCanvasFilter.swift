@@ -21,7 +21,8 @@ final class CanvasFilter {
         var i = 0
         while i + 1 < encoded.count {
             let amount = encoded[i + 1]
-            guard amount.isFinite, let stage = Self.stage(opcode: Int(encoded[i]), amount: amount) else { return nil }
+            guard amount.isFinite, let opcode = CouchBitmapCanvas.exactInt(encoded[i]),
+                  let stage = Self.stage(opcode: opcode, amount: amount) else { return nil }
             if case let .blur(sigma) = stage { sigmaSum += sigma }
             stages.append(stage)
             i += 2

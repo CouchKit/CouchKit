@@ -661,7 +661,8 @@ interface CouchKitAPI {
   /** tvOS: whether the Menu button exits the app (true) or is delivered to the game (false). */
   setMenuExitsApp(exits: boolean): void;
   /**
-   * Set the target frame rate at runtime (`0` restores the display's native / 60 fps default).
+   * Set the target frame rate at runtime. Rates round to the nearest integer.
+   * A rounded zero (including 0.49) restores the native / 60 fps default. 0.5 requests 1 fps.
    * Updates `CADisplayLink.preferredFramesPerSecond` on tvOS, the tick timer in `couchkit-preview` (clamped 1–120),
    * and the synthetic frame step in `couchkit-harness` (clamped 1–120).
    */

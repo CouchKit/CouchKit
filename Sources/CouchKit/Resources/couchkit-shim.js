@@ -1425,7 +1425,17 @@
       this.onload = null;
       this.onerror = null;
       this.__imgId = 0;
+      this.__needsRaw = false;
       this._listeners = { load: [], error: [] };
+    }
+    // Native id of the pixels decoded without colorspace conversion (WebGL uploads with
+    // UNPACK_COLORSPACE_CONVERSION_WEBGL = NONE); the converted pixels when the two are the same.
+    // Looked up in the image cache on every call (not kept here): the cache may have evicted and freed it.
+    __rawImgId() {
+      if (!this.__imgId || !this.__needsRaw) return this.__imgId;
+      const raw = loadImageFromDataUrl(this._src, true);
+      const same = raw && raw._id && raw.width === this.naturalWidth && raw.height === this.naturalHeight;
+      return same ? raw._id : this.__imgId;
     }
     addEventListener(type, fn) {
       if (typeof fn !== 'function') return;
@@ -1452,6 +1462,7 @@
     set src(v) {
       const value = v == null ? '' : String(v);
       this._src = value;
+      this.__needsRaw = false;
       // An empty src resets the image, as browsers do; neither event fires.
       if (value === '') {
         this.__imgId = 0;
@@ -1463,6 +1474,7 @@
       const img = value.indexOf('data:') === 0 ? loadImageFromDataUrl(value) : CouchKit.loadImage(value);
       if (img && img._id) {
         this.__imgId = img._id;
+        this.__needsRaw = !!img.needsRaw;
         this.naturalWidth = img.width;
         this.naturalHeight = img.height;
         if (!this.width) this.width = img.width;
@@ -1518,6 +1530,120 @@
   const mainCanvas = new CanvasElementShim(true);
   mainCanvas.width = 1280;
   mainCanvas.height = 720;
+
+  // ---- ImageBitmap / createImageBitmap ----
+  // An ImageBitmap owns an offscreen canvas (`_id`, so drawImage and createPattern take it directly). Its
+  // orientation and alpha are fixed when it is made, from the createImageBitmap options; WebGL uploads ignore
+  // UNPACK_FLIP_Y / PREMULTIPLY_ALPHA / COLORSPACE_CONVERSION for it, as the WebGL spec says.
+  const IMAGE_BITMAP_KEY = {};
+  const MAX_BITMAP_SIDE = 16384;
+  class ImageBitmapShim {
+    constructor(key, id, width, height, premultiplied) {
+      if (key !== IMAGE_BITMAP_KEY) throw new TypeError('Illegal constructor');
+      this._id = id;
+      this._width = width;
+      this._height = height;
+      this.__premultiplied = premultiplied;
+    }
+    get width() { return this._width; }
+    get height() { return this._height; }
+    close() {
+      if (this._id && typeof global.__CK_C_RESIZE === 'function') global.__CK_C_RESIZE(this._id, 0, 0);
+      this._id = 0;
+      this._width = 0;
+      this._height = 0;
+    }
+  }
+
+  function bitmapSource(image, rawColors) {
+    if (image instanceof ImageBitmapShim) {
+      if (!image._id) throw domError('InvalidStateError', 'createImageBitmap: the ImageBitmap is closed');
+      return { id: image._id, width: image._width, height: image._height };
+    }
+    if (image instanceof HTMLImageElementShim) {
+      if (!image.__imgId) throw domError('InvalidStateError', 'createImageBitmap: the image is not loaded');
+      return { id: rawColors ? image.__rawImgId() : image.__imgId, width: image.naturalWidth, height: image.naturalHeight };
+    }
+    if (image instanceof CanvasElementShim) return { id: image._id, width: image.width, height: image.height };
+    if (image && typeof image === 'object' && (image.data instanceof Uint8ClampedArray || image.data instanceof Uint8Array) &&
+        Number.isInteger(image.width) && Number.isInteger(image.height) && image.width >= 0 && image.height >= 0) {
+      if (image.data.byteLength < image.width * image.height * 4) throw new TypeError('createImageBitmap: ImageData data is too short');
+      if (image.width === 0 || image.height === 0) return { id: 0, width: 0, height: 0 };
+      const c = new CanvasElementShim(false);
+      try {
+        c.width = image.width;
+        c.height = image.height;
+        c.getContext('2d').putImageData(image, 0, 0);
+      } catch (e) {
+        global.__CK_C_RESIZE(c._id, 0, 0);
+        throw e;
+      }
+      return { id: c._id, width: c.width, height: c.height, temporary: true };
+    }
+    throw new TypeError('createImageBitmap: the source is not an image, canvas, ImageBitmap or ImageData');
+  }
+
+  // Note: bitmaps live in CouchKit canvases, which store premultiplied pixels, so a `premultiplyAlpha: 'none'`
+  // bitmap made from ImageData loses the colour of fully transparent pixels.
+  function createImageBitmap(image, sx, sy, sw, sh, options) {
+    let src = null;
+    try {
+      const cropped = arguments.length >= 5;
+      if (!cropped) options = sx;
+      // Read every option once, up front: getters run before anything is allocated.
+      const o = options && typeof options === 'object' ? options : {};
+      const opts = { imageOrientation: o.imageOrientation, premultiplyAlpha: o.premultiplyAlpha,
+        colorSpaceConversion: o.colorSpaceConversion, resizeWidth: o.resizeWidth, resizeHeight: o.resizeHeight };
+      let x = 0, y = 0, w = 0, h = 0;
+      if (cropped) {
+        // `long` arguments: ToInt32 (non-finite values become 0).
+        x = (+sx) | 0; y = (+sy) | 0; w = (+sw) | 0; h = (+sh) | 0;
+        if (w === 0 || h === 0) throw new RangeError('createImageBitmap: the source width and height must not be 0');
+        if (w < 0) { x += w; w = -w; }
+        if (h < 0) { y += h; h = -h; }
+      }
+      // resizeWidth / resizeHeight are [EnforceRange] unsigned longs: non-finite or out of range is a TypeError,
+      // 0 an InvalidStateError. Sides past MAX_BITMAP_SIDE cannot be allocated.
+      const enforce = (v) => {
+        if (v === undefined) return undefined;
+        const n = +v;
+        if (!Number.isFinite(n)) throw new TypeError('createImageBitmap: resizeWidth / resizeHeight must be finite');
+        const t = Math.trunc(n);  // [EnforceRange]: truncate, then range-check
+        if (t < 0 || t > 4294967295) throw new TypeError('createImageBitmap: resizeWidth / resizeHeight out of range');
+        return t;
+      };
+      const rw = enforce(opts.resizeWidth), rh = enforce(opts.resizeHeight);
+      if (rw === 0 || rh === 0) throw domError('InvalidStateError', 'createImageBitmap: resizeWidth and resizeHeight must be positive');
+      src = bitmapSource(image, opts.colorSpaceConversion === 'none');
+      if (!(src.width > 0 && src.height > 0)) throw domError('InvalidStateError', 'createImageBitmap: the source has no pixels');
+      if (!cropped) { w = src.width; h = src.height; }
+      const outW = rw !== undefined ? rw : rh !== undefined ? Math.max(1, Math.ceil(w * rh / h)) : w;
+      const outH = rh !== undefined ? rh : rw !== undefined ? Math.max(1, Math.ceil(h * rw / w)) : h;
+      if (outW > MAX_BITMAP_SIDE || outH > MAX_BITMAP_SIDE) {
+        throw domError('InvalidStateError', 'createImageBitmap: the bitmap would be larger than ' + MAX_BITMAP_SIDE + ' pixels on a side');
+      }
+      const out = new CanvasElementShim(false);
+      out.width = outW;
+      out.height = outH;
+      // Only the part of the crop rectangle inside the source is drawn; the rest stays transparent black.
+      const ix0 = Math.max(x, 0), iy0 = Math.max(y, 0);
+      const ix1 = Math.min(x + w, src.width), iy1 = Math.min(y + h, src.height);
+      if (ix1 > ix0 && iy1 > iy0) {
+        const g = out.getContext('2d');
+        if (opts.imageOrientation === 'flipY') { g.translate(0, outH); g.scale(1, -1); }
+        const kx = outW / w, ky = outH / h;
+        global.__CK_C_DRAW_IMG(out._id, src.id, ix0, iy0, ix1 - ix0, iy1 - iy0,
+          (ix0 - x) * kx, (iy0 - y) * ky, (ix1 - ix0) * kx, (iy1 - iy0) * ky);
+      }
+      return Promise.resolve(new ImageBitmapShim(IMAGE_BITMAP_KEY, out._id, outW, outH, opts.premultiplyAlpha === 'premultiply'));
+    } catch (e) {
+      return Promise.reject(e);
+    } finally {
+      if (src && src.temporary) global.__CK_C_RESIZE(src.id, 0, 0);
+    }
+  }
+  if (typeof global.ImageBitmap === 'undefined') global.ImageBitmap = ImageBitmapShim;
+  if (typeof global.createImageBitmap === 'undefined') global.createImageBitmap = createImageBitmap;
 
   // ---- Events & rAF ----
   const listeners = Object.create(null);
@@ -1769,8 +1895,14 @@
       return null;
     },
     createElement(tag) {
-      if (String(tag).toLowerCase() === 'canvas') return new CanvasElementShim(false);
+      const name = String(tag).toLowerCase();
+      if (name === 'canvas') return new CanvasElementShim(false);
+      if (name === 'img') return new HTMLImageElementShim();
       return { style: {} };
+    },
+    // Three.js's ImageLoader makes its <img> through createElementNS.
+    createElementNS(namespace, tag) {
+      return global.document.createElement(tag);
     },
     addEventListener,
     removeEventListener,
@@ -1784,24 +1916,28 @@
   const imageCacheOrder = [];
   const MAX_CACHED_IMAGES = 64;
 
-  function loadImageFromDataUrl(dataUrl) {
+  // `raw` decodes without colorspace conversion (WebGL's UNPACK_COLORSPACE_CONVERSION_WEBGL = NONE); `needsRaw` on
+  // the result says whether that differs from the converted pixels.
+  function loadImageFromDataUrl(dataUrl, raw) {
     if (!dataUrl || typeof dataUrl !== 'string') return null;
-    if (imageCache[dataUrl]) {
-      const idx = imageCacheOrder.indexOf(dataUrl);
-      if (idx >= 0) { imageCacheOrder.splice(idx, 1); imageCacheOrder.push(dataUrl); }
-      return imageCache[dataUrl];
+    const key = raw ? '\u0000raw:' + dataUrl : dataUrl;
+    if (imageCache[key]) {
+      const idx = imageCacheOrder.indexOf(key);
+      if (idx >= 0) { imageCacheOrder.splice(idx, 1); imageCacheOrder.push(key); }
+      return imageCache[key];
     }
     if (typeof global.__CK_C_LOAD_IMAGE !== 'function') return null;
-    const meta = global.__CK_C_LOAD_IMAGE(dataUrl);
+    const meta = global.__CK_C_LOAD_IMAGE(dataUrl, !!raw);
     if (!meta || meta.length < 3 || !meta[0]) return null;
     const img = {
       _id: meta[0] | 0,
       width: meta[1] | 0,
       height: meta[2] | 0,
       complete: true,
+      needsRaw: !!meta[3],
     };
-    imageCache[dataUrl] = img;
-    imageCacheOrder.push(dataUrl);
+    imageCache[key] = img;
+    imageCacheOrder.push(key);
     while (imageCacheOrder.length > MAX_CACHED_IMAGES) {
       const oldKey = imageCacheOrder.shift();
       const oldImg = imageCache[oldKey];

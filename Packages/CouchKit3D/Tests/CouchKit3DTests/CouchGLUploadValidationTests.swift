@@ -151,7 +151,7 @@ final class CouchGLUploadValidationTests: XCTestCase {
     }
 
     /// A short ImageData-like `{ width, height, data }` source in the 6 / 7-argument form.
-    private func checkImageDataLikeSource() {
+    private func checkImageDataLikeSource(_ version: Couch3DSurfaceConfig.Version) {
         expect("""
         drain();
         gl.bindTexture(gl.TEXTURE_2D, tex2D(4, 4));
@@ -164,12 +164,15 @@ final class CouchGLUploadValidationTests: XCTestCase {
         gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, { width: 4, height: 4, data: new Uint8ClampedArray(64) });
         const exact = errs();
         return { shortImage, shortSub, floatOverRGBA8, exact };
-        """, ["shortImage": [invalidOperation], "shortSub": [invalidOperation], "floatOverRGBA8": [invalidOperation],
+        """, ["shortImage": [invalidOperation], "shortSub": [invalidOperation], // WebGL 1 has no FLOAT type without OES_texture_float (INVALID_ENUM); WebGL 2 converts the pixels to FLOAT,
+              // which RGBA / RGBA / FLOAT cannot store (INVALID_OPERATION).
+              "floatOverRGBA8": [version == .webgl1 ? invalidEnum : invalidOperation],
               "exact": [Int]()])
     }
 
-    /// The byte-length math assumes CanvasNative forwards only UNPACK_ALIGNMENT. If UNPACK_ROW_LENGTH or
-    /// UNPACK_SKIP_* ever reach GL, it reads past what the shim checked; this fails first.
+    /// The shim applies UNPACK_ROW_LENGTH / UNPACK_SKIP_* itself (CanvasNative forwards only UNPACK_ALIGNMENT), so
+    /// the view must cover the skipped read; a 16-byte view with 64-pixel rows and skips is INVALID_OPERATION and
+    /// leaves the texture untouched.
     private func checkRowLengthAndSkipsDoNotWidenTheRead(_ version: Couch3DSurfaceConfig.Version) {
         guard version == .webgl2 else { return }
         expect("""
@@ -186,8 +189,8 @@ final class CouchGLUploadValidationTests: XCTestCase {
         gl.pixelStorei(gl.UNPACK_SKIP_ROWS, 0);
         gl.pixelStorei(gl.UNPACK_SKIP_PIXELS, 0);
         drain();
-        return { err, tight: JSON.stringify(readTex(t, 2, 2)) === JSON.stringify(Array.from(data)) };
-        """, ["err": [Int](), "tight": true])
+        return { err, untouched: JSON.stringify(readTex(t, 2, 2)) !== JSON.stringify(Array.from(data)) };
+        """, ["err": [invalidOperation], "untouched": true])
     }
 
     private func checkArities() {
@@ -253,8 +256,8 @@ final class CouchGLUploadValidationTests: XCTestCase {
         gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 0, 2, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(0));
         gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(0));
         const emptySub = errs();
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, { width: 1, height: 0.5, data: new Uint8Array(0) });
-        const halfPixelSource = errs();
+        // Not a TexImageSource: ImageData sizes are whole pixels.
+        const halfPixelSource = thrown(() => gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, { width: 1, height: 0.5, data: new Uint8Array(0) }));
         gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
         gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 1, 2, gl.RGBA, gl.UNSIGNED_BYTE, big);
         const unflipped = readTex(t, 1, 2);
@@ -271,7 +274,8 @@ final class CouchGLUploadValidationTests: XCTestCase {
         const fullPadded = readTex(t, 1, 2);
         gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 2, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(padded(30)));
         const imagePadded = readTex(t, 1, 2);
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, { width: 1, height: 2, data: new Uint8Array(padded(40)) });
+        // ImageData-like data is tight RGBA8 whatever UNPACK_ALIGNMENT says, as in browsers.
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, { width: 1, height: 2, data: new Uint8Array([41, 42, 43, 44, 45, 46, 47, 48]) });
         const sourcePadded = readTex(t, 1, 2);
         const paddedErr = errs();
         gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
@@ -280,13 +284,13 @@ final class CouchGLUploadValidationTests: XCTestCase {
                  sourcePadded, paddedErr };
         """, ["exactPadded": [15, 16, 17, 18, 11, 12, 13, 14], "fullPadded": [25, 26, 27, 28, 21, 22, 23, 24],
               "imagePadded": [35, 36, 37, 38, 31, 32, 33, 34], "sourcePadded": [45, 46, 47, 48, 41, 42, 43, 44], "paddedErr": [Int](),
-              "err": [Int](), "emptyImage": [Int](), "emptySub": [Int](), "halfPixelSource": [Int](),
+              "err": [Int](), "emptyImage": [Int](), "emptySub": [Int](), "halfPixelSource": "TypeError",
               "unflipped": [1, 2, 3, 4, 5, 6, 7, 8], "flipped": [5, 6, 7, 8, 1, 2, 3, 4]])
     }
 
     private func checkAll(_ version: Couch3DSurfaceConfig.Version) {
         checkSizeAndTypeRules()
-        checkImageDataLikeSource()
+        checkImageDataLikeSource(version)
         checkRowLengthAndSkipsDoNotWidenTheRead(version)
         checkArities()
         checkPendingErrorsComeFirst()
@@ -417,7 +421,7 @@ final class CouchGLUploadValidationTests: XCTestCase {
           unknownType: up(1, 1, 1, new Uint8Array(4), gl.RED, 0x1234), unknownFormat: up(1, 1, 1, new Uint8Array(4), 0x1234),
           depth32fStencil8: (() => { gl.texImage3D(gl.TEXTURE_3D, 0, gl.DEPTH32F_STENCIL8, 1, 1, 1, 0, gl.DEPTH_STENCIL, gl.FLOAT_32_UNSIGNED_INT_24_8_REV, new Uint32Array(2)); return errs(); })(),
           arrayBuffer: thrown(() => gl.texImage3D(gl.TEXTURE_3D, 0, gl.R8, 1, 1, 1, 0, gl.RED, gl.UNSIGNED_BYTE, new ArrayBuffer(1))),
-          imageSource: thrown(() => gl.texImage3D(gl.TEXTURE_3D, 0, gl.R8, 1, 1, 1, 0, gl.RED, gl.UNSIGNED_BYTE, { width: 1, height: 1, data: new Uint8Array(1) })),
+          imageSource: thrown(() => gl.texImage3D(gl.TEXTURE_3D, 0, gl.R8, 1, 1, 1, 0, gl.RED, gl.UNSIGNED_BYTE, { width: 1, height: 1, data: new Uint8Array(4) })),
           arity: thrown(() => gl.texImage3D(gl.TEXTURE_3D, 0, gl.R8, 1, 1, 1, 0, gl.RED, gl.UNSIGNED_BYTE)),
         };
         gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
@@ -431,7 +435,7 @@ final class CouchGLUploadValidationTests: XCTestCase {
         """, ["exact": [Int](), "short": [invalidOperation], "srcOffsetShort": [invalidOperation], "srcOffsetOk": [Int](),
               "pastEnd": [invalidOperation], "nullAllocates": [Int](), "typeMismatch": [invalidOperation],
               "dataView": [invalidOperation], "unknownType": [invalidEnum], "unknownFormat": [invalidEnum],
-              "depth32fStencil8": [invalidOperation], "arrayBuffer": "TypeError", "imageSource": "TypeError",
+              "depth32fStencil8": [invalidOperation], "arrayBuffer": "TypeError", "imageSource": "none",
               "arity": "TypeError", "padded": [Int](), "paddedShort": [invalidOperation], "flipY": [invalidOperation],
               "after": [Int]()])
     }

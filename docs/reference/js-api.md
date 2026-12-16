@@ -33,7 +33,7 @@ The shim provides only what canvas games need:
 |---|---|
 | `document.getElementById(id)` | Returns the main canvas for `'game'`, `'canvas'`, `'screen'`; otherwise `null` |
 | `document.querySelector(sel)` | Returns the main canvas for `'canvas'`, `'#game'`, `'#canvas'` |
-| `document.createElement('canvas')` | Offscreen canvas. Any other tag returns a stub `{ style: {} }`. |
+| `document.createElement('canvas')` | Offscreen canvas. `'img'` returns an `HTMLImageElement`; any other tag returns a stub `{ style: {} }`. `document.createElementNS(ns, tag)` does the same. |
 | `document.body.appendChild` | No-op |
 | `window` | Alias of the global object. `innerWidth` = 1280, `innerHeight` = 720. |
 | `requestAnimationFrame(cb)` / `cancelAnimationFrame(id)` | Callbacks run once per host tick with `nowMs` |
@@ -42,6 +42,7 @@ The shim provides only what canvas games need:
 | `localStorage.getItem` / `setItem` / `removeItem` | Persistent, see below. No `clear`, `key`, or `length`. |
 | `navigator.getGamepads()` | Returns `maxSeats` entries (`Gamepad` or `null`, default 4, up to 16) |
 | `new Image()` / `HTMLImageElement` | Decodes base64 `data:` URLs (max 512 px edge) via `CouchKit.loadImage`; fires `onload`/`onerror` on a microtask |
+| `createImageBitmap(source, [sx, sy, sw, sh], options?)` / `ImageBitmap` | Copies an image, canvas, `ImageData`, or another `ImageBitmap` (optionally a sub-rectangle) into a new bitmap. Resolves synchronously, so the `Promise` settles on the next microtask. Supports `imageOrientation: 'flipY'`, `premultiplyAlpha`, `colorSpaceConversion: 'none'`, `resizeWidth`, `resizeHeight`; `close()` frees it. Drawable with `ctx.drawImage`, and a texture source in [CouchKit3D](/guide/3d#textures-from-images-and-canvases). |
 | `DOMMatrix` / `Path2D` | 2D matrix math and reusable/SVG paths on `window` |
 | `addEventListener` / `removeEventListener` | On `window` or `document`; both share one registry |
 

@@ -122,7 +122,7 @@ final class CouchCanvasTelemetryTests: XCTestCase {
             XCTAssertEqual(m.offscreenBytes, 4 * 4 * 4)
 
             let meta = try XCTUnwrap(ints(ctx, "__CK_C_LOAD_IMAGE('\(Self.redPngDataUrl)');"))
-            XCTAssertEqual(meta.count, 3)
+            XCTAssertEqual(meta.count, 4, "id, width, height, needsRaw")
             m = engine.metrics()
             XCTAssertEqual(m.offscreenCount, 2)
             XCTAssertEqual(m.offscreenBytes, (4 * 4 + meta[1] * meta[2]) * 4)

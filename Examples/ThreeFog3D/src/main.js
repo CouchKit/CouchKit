@@ -1,9 +1,10 @@
 // ThreeFog3D: a Three.js r187 WebGLRenderer on CouchKit3D, drifting down a pillared hall through
 // volumetric fog stored in a Data3DTexture. It exercises the WebGL calls added for issue #7:
 // getShaderPrecisionFormat (renderer init), getActiveAttrib / getActiveUniform (program reflection),
-// and texStorage3D / texSubImage3D (the Data3DTexture upload, repeated as the fog evolves).
+// and texStorage3D / texSubImage3D (the Data3DTexture upload; `soak` mode repeats it every frame).
 import * as THREE from 'three';
-import { runSmoke } from './smoke.js';
+import { runSmoke, frameStats, percentiles } from './smoke.js';
+import { LEVELS, gpuTier, createGovernor } from './quality.js';
 
 const W = 1280, H = 720;
 const hud = CouchKit.canvas.getContext('2d');
@@ -55,10 +56,16 @@ function start(gl) {
   const precision = readPrecision(counted);
   const probes = probeParameters(gl);
   log('ThreeFog3D probes ' + JSON.stringify(probes));
-  const fogSteps = (host && String(host.model).startsWith('AppleTV5,')) ? 12 : 20;
+  const tier = gpuTier(host && host.model);
+  // `-tf_fog_steps N` pins the step count (0 = no fog) for cost measurements; `-tf_quality <level>` pins a level.
+  const stepsPinned = !!(host && host.fogStepsSet && Number.isInteger(host.fogSteps) && host.fogSteps >= 0);
+  const pinnedLevel = host && LEVELS.some((l) => l.name === host.quality) ? host.quality : null;
+  const MAX_STEPS = Math.max(...LEVELS.map((l) => l.steps), stepsPinned ? host.fogSteps : 0);
+  let fogSteps = stepsPinned ? host.fogSteps : 0;
 
-  // Fog density: 32³ R8, tileable value noise, re-uploaded every few seconds as it drifts.
-  const N = 32;
+  // Fog density: a static 64³ R8 volume of tileable value noise, built and uploaded once; the shader scrolls
+  // through it over time, the way a game would use a baked fog volume.
+  const N = 64;
   const voxels = new Uint8Array(N * N * N);
   const fogTexture = new THREE.Data3DTexture(voxels, N, N, N);
   fogTexture.format = THREE.RedFormat;
@@ -66,23 +73,33 @@ function start(gl) {
   fogTexture.minFilter = fogTexture.magFilter = THREE.LinearFilter;
   fogTexture.wrapS = fogTexture.wrapT = fogTexture.wrapR = THREE.RepeatWrapping;
   fogTexture.unpackAlignment = 1;
-  // Interpreted JSC (no JIT on tvOS) can't rebuild the volume mid-frame, so build a few drifted variants
-  // up front and re-upload them in a ping-pong cycle.
-  const noise = makeNoise(N);
   const tv = performance.now();
-  const variants = [0, 0.18, 0.36, 0.54].map((phase) => { const v = new Uint8Array(N * N * N); fillFog(v, N, noise, phase); return v; });
+  fillFog(voxels, N, makeNoise(N), 0);
   const variantMs = performance.now() - tv;
-  const cycle = [0, 1, 2, 3, 2, 1];
-  let cycleIndex = 0;
-  voxels.set(variants[0]);
   fogTexture.needsUpdate = true;
 
   const fogUniforms = {
     fogVolume: { value: fogTexture },
     fogTime: { value: 0 },
+    fogSteps: { value: 1 },
     lanternPos: { value: [new THREE.Vector3(), new THREE.Vector3()] },
     lanternColor: { value: [new THREE.Color(1.6, 0.85, 0.35), new THREE.Color(0.3, 0.9, 1.1)] },
   };
+  // Fixed frames compare against a browser reference, so they always use the full level. Perf runs
+  // (-tf_seconds) and soaks hold their starting level unless -tf_quality says otherwise.
+  const measuring = !!(host && (host.fixed || host.soak || host.seconds > 0));
+  const governor = createGovernor({
+    tier,
+    canSetFrameRate: typeof CouchKit.setFrameRate === 'function',
+    pinned: host && host.fixed ? 'full' : pinnedLevel || (measuring ? (tier === 'a8' ? 'hd-60' : 'full') : null),
+    log,
+    apply(level) {
+      fogSteps = stepsPinned ? host.fogSteps : level.steps;
+      fogUniforms.fogSteps.value = Math.max(1, fogSteps);
+      if (typeof CouchKit.setFrameRate !== 'function') return 60;
+      return CouchKit.setFrameRate(level.fps) ?? 60;
+    },
+  });
   const withFog = (material) => {
     material.onBeforeCompile = (shader) => {
       Object.assign(shader.uniforms, fogUniforms);
@@ -96,7 +113,7 @@ function start(gl) {
           #endif
           vFogWorld = (modelMatrix * fogWorld).xyz;
         }`);
-      shader.fragmentShader = fogChunk(fogSteps) + shader.fragmentShader.replace(
+      shader.fragmentShader = fogChunk(stepsPinned && fogSteps === 0 ? 0 : MAX_STEPS) + shader.fragmentShader.replace(
         '#include <fog_fragment>', 'gl_FragColor = applyVolumeFog(gl_FragColor);');
     };
     return material;
@@ -139,11 +156,19 @@ function start(gl) {
   const t0 = performance.now();
   let last = t0, frames = 0, windowFrames = 0, windowStart = t0, fps = 0, fpsMin = Infinity, fpsMax = 0;
   const frameMs = [];
-  let renderMsSum = 0, p95 = 0, renderMs = 0, uploads = 0, nextUpload = 3, lastHud = 0, lastReport = 0, lastLog = 0;
+  let renderMsSum = 0, p95 = 0, renderMs = 0, lastHud = 0, lastReport = 0, lastLog = 0;
+  const perfWindow = { start: 5, end: 5 + (host && host.seconds > 0 ? host.seconds : 30), intervals: [], renderMs: [], done: false };
+  let uploadBench = null;
+  // `soak` mode keeps the issue #7 entry points busy so a leak in any of them shows in the footprint: one fog
+  // slice re-uploaded every frame, the program/precision queries every second, memory logged every 10 s.
+  const soak = !!(host && host.soak) && !(host && host.fixed);
+  const soakChurn = soak && !(host && host.soakNoChurn), soakGC = !!(host && host.soakGC);
+  const memory = [];
+  let soakSlice = 0, lastSoakQuery = 0, lastMemory = -10, soakCalls = 0;
   const fpsSamples = [];
   let programStats = null;
   const captures = host && host.captureMode && !host.fixed ? [6, 12] : [];
-  // `fixed` mode renders one deterministic frame (t = 6 s, first fog variant, no HUD) and saves it with
+  // `fixed` mode renders one deterministic frame (t = 6 s, no HUD) and saves it with
   // readPixels, plus a readback of the 3D texture, so a device frame can be diffed against a browser one.
   const fixed = !!(host && host.fixed);
   let fixedDone = false;
@@ -152,7 +177,7 @@ function start(gl) {
     const t = fixed ? 6 : (now - t0) / 1000;
     const dt = now - last;
     last = now;
-    if (frames++ > 0) frameMs.push(dt);
+    if (frames++ > 0) { frameMs.push(dt); if (!fixed) governor.frame(now, dt); }
     windowFrames++;
 
     const z = -((t * 1.7) % LOOP);
@@ -165,18 +190,56 @@ function start(gl) {
     fogUniforms.fogTime.value = t;
     sky.position.copy(camera.position);
 
-    if (!fixed && t >= nextUpload) {
-      nextUpload += 3;
-      cycleIndex = (cycleIndex + 1) % cycle.length;
-      voxels.set(variants[cycle[cycleIndex]]);
-      fogTexture.needsUpdate = true;
-      uploads++;
-    }
 
     const r0 = performance.now();
     renderer.render(scene, camera);
     renderMs = performance.now() - r0;
     renderMsSum += renderMs;
+    const soakTex = soakChurn && frames > 3 ? renderer.properties.get(fogTexture).__webglTexture : null;
+    if (soakTex) {
+      gl.bindTexture(gl.TEXTURE_3D, soakTex);
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+      gl.texSubImage3D(gl.TEXTURE_3D, 0, 0, 0, soakSlice, N, N, 1, gl.RED, gl.UNSIGNED_BYTE, voxels, soakSlice * N * N);
+      soakSlice = (soakSlice + 1) % N;
+      soakCalls++;
+      if (now - lastSoakQuery >= 1000) {
+        lastSoakQuery = now;
+        for (const p of renderer.info.programs || []) {
+          const na = gl.getProgramParameter(p.program, gl.ACTIVE_ATTRIBUTES), nu = gl.getProgramParameter(p.program, gl.ACTIVE_UNIFORMS);
+          for (let i = 0; i < na; i++) gl.getActiveAttrib(p.program, i);
+          for (let i = 0; i < nu; i++) gl.getActiveUniform(p.program, i);
+          soakCalls += na + nu;
+        }
+        gl.getShaderPrecisionFormat(gl.FRAGMENT_SHADER, gl.HIGH_FLOAT);
+        gl.getShaderPrecisionFormat(gl.VERTEX_SHADER, gl.MEDIUM_INT);
+        soakCalls += 2;
+      }
+      renderer.resetState();
+    }
+    if (soak && t - lastMemory >= 10 && typeof CouchKit.memoryInfo === 'function') {
+      lastMemory = t;
+      if (soakGC && typeof CouchKit.collectGarbage === 'function') CouchKit.collectGarbage();
+      const m = CouchKit.memoryInfo();
+      if (m) {
+        memory.push([Math.round(t), Math.round(m.footprint / 10485.76) / 100]);
+        log('ThreeFog3D mem ' + JSON.stringify({ t: Math.round(t), footprintMB: memory[memory.length - 1][1], soakCalls, glErrors }));
+        if (host) host.report(JSON.stringify({ scene: 'soak', model: host.model, memory, soakCalls, glErrors }));
+      }
+    }
+    if (!fixed && !soak && frames === 3 && !uploadBench) uploadBench = benchUpload(gl, renderer, fogTexture, voxels, N, glErrors);
+    if (!fixed && !soak && !perfWindow.done && t >= perfWindow.start && frames > 1) {
+      perfWindow.intervals.push(dt);
+      perfWindow.renderMs.push(renderMs);
+      if (t >= perfWindow.end) {
+        perfWindow.done = true;
+        const ck = typeof CouchKit.perf === 'function' ? CouchKit.perf() : null;
+        const result = { scene: 'fog', model: host ? host.model : 'browser', buffer: [bufferW, bufferH], fogSteps, fogSize: N, tier, quality: governor.level.name, qualityHistory: governor.history,
+          seconds: perfWindow.end - perfWindow.start, ...frameStats(perfWindow.intervals, 1000 / governor.history[governor.history.length - 1].fps), renderCpuMs: percentiles(perfWindow.renderMs),
+          couchPerf: ck, uploadBench, fogBuildMs: Math.round(variantMs), glErrors };
+        log('ThreeFog3D perf ' + JSON.stringify(result));
+        if (host) host.report(JSON.stringify(result));
+      }
+    }
 
     if (!programStats) programStats = readPrograms(renderer, gl);
     if (frames % 30 === 0) {
@@ -196,7 +259,7 @@ function start(gl) {
     if (fixed) {
       if (!fixedDone && frames === 30) {
         fixedDone = true;
-        const texture = probeTexture(renderer, fogTexture, variants[0], N);
+        const texture = probeTexture(renderer, fogTexture, voxels, N);
         renderer.render(scene, camera);
         const pixels = new Uint8Array(bufferW * bufferH * 4);
         gl.readPixels(0, 0, bufferW, bufferH, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
@@ -210,7 +273,7 @@ function start(gl) {
       return;
     }
     if (now - lastHud >= 500) { lastHud = now; drawHud(); }
-    if (host && now - lastReport >= 2000) { lastReport = now; host.report(JSON.stringify(stats(t))); }
+    if (host && !soak && perfWindow.done === false && now - lastReport >= 2000) { lastReport = now; host.report(JSON.stringify(stats(t))); }
     if (now - lastLog >= 5000) { lastLog = now; log('stats ' + JSON.stringify(stats(t, true))); }
     if (captures.length && t >= captures[0]) host.capture('frame-' + captures.shift() + 's');
     requestAnimationFrame(frame);
@@ -221,9 +284,9 @@ function start(gl) {
     const avg = steady.length ? steady.reduce((a, s) => a + s.fps, 0) / steady.length : fps;
     const out = {
       model: host ? host.model : 'unknown', renderScale: host ? host.renderScale : 1, buffer: [bufferW, bufferH],
-      fogSteps, t: Math.round(t), fps: Math.round(fps * 10) / 10, fpsAvg: Math.round(avg * 10) / 10,
+      fogSteps, tier, quality: governor.level.name, qualityHistory: governor.history, t: Math.round(t), fps: Math.round(fps * 10) / 10, fpsAvg: Math.round(avg * 10) / 10,
       fpsMin: isFinite(fpsMin) ? Math.round(fpsMin * 10) / 10 : null, p95FrameMs: Math.round(p95 * 10) / 10,
-      renderCpuMs: Math.round(renderMsSum / Math.max(1, frames) * 100) / 100, uploads, fogBuildMs: Math.round(variantMs), calls, glErrors,
+      renderCpuMs: Math.round(renderMsSum / Math.max(1, frames) * 100) / 100, fogBuildMs: Math.round(variantMs), calls, glErrors,
       threePrecision: renderer.capabilities.precision, precision, programs: programStats, probes,
     };
     if (!brief) out.fpsSamples = fpsSamples.map(({ t: st, fps: f }) => [st, f]);
@@ -235,15 +298,17 @@ function start(gl) {
     const x = 28, lh = 21;
     let y = 30;
     hud.fillStyle = 'rgba(8,12,18,0.72)';
-    hud.fillRect(16, 12, 640, 283);
+    hud.fillRect(16, 12, 780, 304);
     hud.fillStyle = '#f0e6d2';
     hud.font = 'bold 20px sans-serif';
     hud.fillText('ThreeFog3D · Three.js r' + THREE.REVISION + ' on CouchKit3D', x, (y += 6));
     hud.font = '15px monospace';
     hud.fillStyle = '#c9d1d9';
     const line = (s, color) => { if (color) hud.fillStyle = color; hud.fillText(s, x, (y += lh)); hud.fillStyle = '#c9d1d9'; };
-    line((host ? host.model : '?') + '  scale ' + (host ? host.renderScale : 1) + '  ' + bufferW + '×' + bufferH + '  fog steps ' + fogSteps);
-    line('fps ' + fps.toFixed(1) + '  p95 ' + p95.toFixed(1) + ' ms  render cpu ' + renderMs.toFixed(1) + ' ms', fps >= 55 ? '#7ee787' : fps >= 28 ? '#e3b341' : '#ff7b72');
+    const q = governor.level, target = governor.history[governor.history.length - 1].fps;
+    line('quality ' + q.name + (governor.adaptive ? ' (auto)' : ' (pinned)') + '  ' + target + ' fps target  fog ' + fogSteps + ' steps · ' + N + '³  scale ' + (host ? host.renderScale : 1) + ' (' + bufferW + '×' + bufferH + ')', '#f0e6d2');
+    line((host ? host.model : '?') + '  GPU tier ' + tier + (governor.history.length > 1 ? '  stepped down: ' + governor.history.slice(1).map((h) => h.level).join(' → ') : ''));
+    line('fps ' + fps.toFixed(1) + '  p95 ' + p95.toFixed(1) + ' ms  render cpu ' + renderMs.toFixed(1) + ' ms', fps >= target * 0.92 ? '#7ee787' : fps >= target * 0.75 ? '#e3b341' : '#ff7b72');
     line('getShaderPrecisionFormat  three: ' + renderer.capabilities.precision);
     for (const shader of ['VERTEX', 'FRAGMENT']) {
       const p = precision[shader];
@@ -254,7 +319,7 @@ function start(gl) {
       line('programs ' + programStats.count + '  attribs ' + programStats.attributes + '  uniforms ' + programStats.uniforms + ' (GL active ' + programStats.activeUniforms + ')');
     }
     line('calls  precision ' + calls.getShaderPrecisionFormat + '  activeAttrib ' + calls.getActiveAttrib + '  activeUniform ' + calls.getActiveUniform);
-    line('       texStorage3D ' + calls.texStorage3D + '  texSubImage3D ' + calls.texSubImage3D + '  texImage3D ' + calls.texImage3D + '  (fog uploads ' + (uploads + 1) + ')');
+    line('       texStorage3D ' + calls.texStorage3D + '  texSubImage3D ' + calls.texSubImage3D + '  texImage3D ' + calls.texImage3D + '  (fog uploads ' + (calls.texSubImage3D + calls.texImage3D) + ')');
     const errs = Object.entries(glErrors).map(([code, n]) => '0x' + Number(code).toString(16) + '×' + n).join(' ');
     line('GL errors: ' + (errs || 'none'), errs ? '#ff7b72' : '#7ee787');
     line('expect: soft blue-grey fog, smooth (no blocks), thicker near the floor; amber + cyan glow at the lanterns', '#f0e6d2');
@@ -264,7 +329,29 @@ function start(gl) {
   requestAnimationFrame(frame);
 }
 
-// Parameters CouchKit3D's getParameter is known to mishandle on WebGL 2; logged so device runs can confirm.
+// Upload cost through CouchKit3D on its own: the batch is flushed first (getError), then a full-volume and an
+// 8-slice texSubImage3D are timed, each followed by getError so the call has returned from native.
+function benchUpload(gl, renderer, texture, voxels, N, glErrors) {
+  const glTex = renderer.properties.get(texture).__webglTexture;
+  if (!glTex) return null;
+  gl.bindTexture(gl.TEXTURE_3D, glTex);
+  gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+  // getError flushes the batch; anything it returns is kept, not dropped.
+  const sync = () => { for (let e = gl.getError(); e !== gl.NO_ERROR; e = gl.getError()) glErrors[e] = (glErrors[e] || 0) + 1; };
+  const time = (count, depth) => {
+    sync();
+    const t0 = performance.now();
+    for (let i = 0; i < count; i++) gl.texSubImage3D(gl.TEXTURE_3D, 0, 0, 0, 0, N, N, depth, gl.RED, gl.UNSIGNED_BYTE, voxels);
+    sync();
+    return (performance.now() - t0) / count;
+  };
+  time(2, N);
+  const fullMs = time(10, N), slabMs = time(20, 8);
+  renderer.resetState();
+  return { fullVolumeBytes: N * N * N, fullMs: Math.round(fullMs * 1000) / 1000,
+    fullMBps: fullMs > 0 ? Math.round(N * N * N / 1048.576 / fullMs) : null, slab8Ms: Math.round(slabMs * 1000) / 1000 };
+}
+
 // Reads the 3D texture back through the GPU: texelFetch must equal the uploaded bytes exactly; a LINEAR sample
 // halfway between texels (in x, and in z across the RepeatWrapping seam) must be their average. Catches a wrong
 // slice order or row layout, NEAREST filtering, and a missing TEXTURE_WRAP_R.
@@ -307,6 +394,7 @@ function probeTexture(renderer, texture, expected, N) {
   return { voxels: N * N * N, exactMismatches: exactBad, firstBad, linearXMaxErr: linearXMax, linearZWrapMaxErr: linearZMax };
 }
 
+// Parameters CouchKit3D's getParameter is known to mishandle on WebGL 2; logged so device runs can confirm.
 function probeParameters(gl) {
   while (gl.getError() !== gl.NO_ERROR) { /* drain */ }
   const out = {};
@@ -346,7 +434,7 @@ function readPrograms(renderer, gl) {
   return { count: programs.length, attributes, uniforms, activeAttributes, activeUniforms };
 }
 
-// Tileable value noise on a 32³ grid: two octaves over periodic lattices.
+// Tileable value noise on an n³ grid: two octaves over periodic lattices.
 function makeNoise(n) {
   let seed = 1337;
   const rand = () => ((seed = (seed * 1664525 + 1013904223) >>> 0) / 4294967296);
@@ -394,9 +482,11 @@ function fillFog(out, n, lattices, phase) {
 }
 
 function fogChunk(steps) {
+  if (steps <= 0) return 'uniform highp sampler3D fogVolume; uniform float fogTime; uniform int fogSteps; uniform vec3 lanternPos[2]; uniform vec3 lanternColor[2]; varying vec3 vFogWorld;\nvec4 applyVolumeFog(vec4 color) { return color; }\n';
   return `
 uniform highp sampler3D fogVolume;
 uniform float fogTime;
+uniform int fogSteps;
 uniform vec3 lanternPos[2];
 uniform vec3 lanternColor[2];
 varying vec3 vFogWorld;
@@ -405,11 +495,12 @@ vec4 applyVolumeFog(vec4 color) {
   vec3 seg = vFogWorld - cameraPosition;
   float dist = length(seg);
   vec3 rd = seg / max(dist, 1e-4);
-  float dt = min(dist, RANGE) / ${steps}.0;
+  float dt = min(dist, RANGE) / float(fogSteps);
   float jitter = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453);
   float trans = 1.0;
   vec3 acc = vec3(0.0);
   for (int i = 0; i < ${steps}; i++) {
+    if (i >= fogSteps) break;
     vec3 p = cameraPosition + rd * (dt * (float(i) + jitter));
     float n = texture(fogVolume, p * 0.125 + vec3(fogTime * 0.013, 0.0, fogTime * 0.021)).r;
     float dens = smoothstep(0.42, 0.74, n) * exp(-max(p.y, 0.0) * 0.45) * 0.85 + 0.008;
@@ -418,6 +509,7 @@ vec4 applyVolumeFog(vec4 color) {
     float a = 1.0 - exp(-dens * dt);
     acc += trans * a * light;
     trans *= 1.0 - a;
+    if (trans < 0.02) break;
   }
   float haze = 1.0 - exp(-max(dist - RANGE, 0.0) * 0.06);
   vec3 col = color.rgb * trans + acc;

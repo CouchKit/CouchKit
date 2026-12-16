@@ -86,14 +86,15 @@ export function runSmoke(gl, host, log) {
   requestAnimationFrame(frame);
 }
 
-function frameStats(intervals) {
+// `period` is the frame period the loop targets: 1000/60 ms, or 1000/30 when the host runs at 30 fps.
+export function frameStats(intervals, period = VSYNC) {
   const totalMs = intervals.reduce((a, b) => a + b, 0);
   let dropped = 0;
-  for (const dt of intervals) dropped += Math.max(0, Math.round(dt / VSYNC) - 1);
+  for (const dt of intervals) dropped += Math.max(0, Math.round(dt / period) - 1);
   return { frames: intervals.length, frameMs: percentiles(intervals), droppedPerMin: round(dropped / (totalMs / 60000), 2) };
 }
 
-function percentiles(values) {
+export function percentiles(values) {
   const s = Float64Array.from(values).sort();
   const at = (q) => (s.length ? round(s[Math.min(s.length - 1, Math.floor(q * s.length))], 3) : null);
   return { p50: at(0.5), p95: at(0.95), p99: at(0.99), max: s.length ? round(s[s.length - 1], 3) : null,

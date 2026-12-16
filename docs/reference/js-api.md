@@ -20,7 +20,7 @@ Signatures and defaults below are taken from those files.
 | [Haptics & input](#haptics-input) | [`gamepadFamily`](#gamepadfamily-slot), [`haptic`](#haptic-kindorms-slot), [`setMenuExitsApp`](#setmenuexitsapp-exits) |
 | [Audio](#audio) | [`playFoley`](#playfoley-name), [`playTone`](#playtone-freq-durationms-wave-volume-endfreq-opts), [`playNoise`](#playnoise-durationms-volume-cutoffhz-opts), [`audioTime`](#audiotime), [`audioEpoch`](#audioepoch), [`cancelVoices`](#cancelvoices-bus), [`playSound`](#playsound-name-volume), [`stopSound`](#stopsound-name), [`setSfxVolume`](#setsfxvolume-volume), [`playMusic`](#playmusic-name-volume), [`setMusicVolume`](#setmusicvolume-volume), [`stopMusic`](#stopmusic), [`duckMusic`](#duckmusic-factor-durationms) |
 | [Drawing & assets](#drawing-helpers) | [`drawQR`](#drawqr-ctx-text-x-y-size-darkcolor-lightcolor), [`drawPadBadge`](#drawpadbadge-ctx-x-y-r-button-style), [`loadImage`](#loadimage-dataurl), [`loadText`](#loadtext-filename) |
-| [Lobby & telemetry](#multiplayer-lobby) | [`createLobby`](#createlobby-opts), [`perf`](#perf), [`setFrameRate`](#setframerate-fps) |
+| [Lobby & telemetry](#multiplayer-lobby) | [`createLobby`](#createlobby-opts), [`perf`](#perf), [`padStats`](#padstats), [`setFrameRate`](#setframerate-fps) |
 | [3D surface (`CouchKit3D`)](/guide/3d#the-javascript-side) | `CouchKit.gl`, `CouchKit.canvas3d`, `loadBinary`, `decodeImage`, `loadImageData`, `memoryInfo`, `collectGarbage`, `poseCompose`, `posePalette`, `poseEvalClip`, `poseBlend`, `poseRenormRot` (experimental opt-in companion package) |
 | [Layout spec](#couchpadlayoutspec) | [`CouchPadLayoutSpec`](#couchpadlayoutspec) widgets (`joystick`, `tilt`, `buttons`, `dpad`, `cardTray`, `bettingBar`, `choices`, `buzzer`, `prompt`, `text`, `lobby`), [extra options](#extra-layout-widget-options) |
 | [Phone SDK (`CouchPhone`)](#couchphone) | [`connect`](#couchphone-connect-opts), [`mount`](#couchphone-mount-root-spec), [`defineWidget`](#couchphone-definewidget-type-factory-meta), [`isSecureContext`](#couchphone-issecurecontext), [`widgetRequirements`](#couchphone-widgetrequirements-type), [`loadProfile`](#couchphone-loadprofile), [`saveProfile`](#couchphone-saveprofile-partial), [`compressAvatar`](#couchphone-compressavatar-fileordataurl-opts), [`haptic`](#couchphone-haptic-msorkind-opts), [`setSoundMode`](#couchphone-setsoundmode-mode), [`unlockAudio`](#couchphone-unlockaudio), [`requestWakeLock`](#couchphone-requestwakelock-releasewakelock), [`requestTiltPermission`](#couchphone-requesttiltpermission) |
@@ -631,12 +631,67 @@ interface CouchPerfMetrics {
   readonly totalCanvasMB?: number;
   readonly surfaceWaitCount?: number;
   readonly surfaceFallbackCount?: number;
+  /** Phone seats connected. The `pad*` fields below are present only while at least one is. */
+  readonly padSeats?: number;
+  /** Samples per second, summed over seats. */
+  readonly padSamplesPerSec?: number;
+  /** Worst seat's p95 age of its newest sample when a frame polled it, in ms. */
+  readonly padSampleAgeP95Ms?: number;
+  /** Worst seat's p95 arrival delay beyond its fastest recent sample, in ms. */
+  readonly padTransitJitterP95Ms?: number;
+  /** Worst seat's p95 round-trip time, as its phone measured it, in ms. */
+  readonly padRttP95Ms?: number;
+  /** Short taps the latch delivered, summed over seats. */
+  readonly padTapsLatched?: number;
+  /** Repeat taps merged within one frame, summed over seats. */
+  readonly padTapsMerged?: number;
 }
 ```
+
+The `pad*` fields summarize `padStats()` while phones are seated.
 
 During a measured harness tick, raster and surface wait averages include only completed frames of the current probe. Both averages are zero until that probe completes its first frame. Nested `CouchKitHarness.budget()` calls return `false` and leave those averages unchanged.
 
 Field meanings are in [Rendering & Performance](/guide/rendering-and-perf#telemetry-couchkit-perf).
+
+#### `padStats()`
+
+```ts
+padStats(): CouchPadSeatStats[]
+```
+
+```ts
+/** Latency and input-delivery figures for one phone seat (`CouchKit.padStats()`). Times are in ms; a field is
+ * missing until it has been measured. */
+interface CouchPadSeatStats {
+  readonly slot: number;
+  /** Samples received since the phone took the seat. */
+  readonly samples: number;
+  readonly samplesPerSecond: number;
+  /** Age of the seat's newest sample when a frame polled it. */
+  readonly sampleAgeP50Ms?: number;
+  readonly sampleAgeP95Ms?: number;
+  /** Arrival delay beyond the fastest recent sample: network queueing and head-of-line stalls. */
+  readonly transitJitterP50Ms?: number;
+  readonly transitJitterP95Ms?: number;
+  readonly transitJitterMaxMs?: number;
+  /** Round trip the phone timed with ping/pong and reported. */
+  readonly rttP50Ms?: number;
+  readonly rttP95Ms?: number;
+  /** Presses released before the next frame. The short-tap latch shows each one as down for one frame. */
+  readonly tapsLatched: number;
+  /** Extra presses of a button that was already pressed and released in the same frame. Those merge into one. */
+  readonly tapsMerged: number;
+}
+```
+
+One entry per connected phone seat, ordered by slot. The headless harness has no pad server, so it returns `[]`.
+
+- **Sample age** is how stale a seat's input was when the game read it. The built-in pad page sends on change and at least once a second, while `CouchPhone.mount` sends on change and keeps alive with pings, so an idle phone's age is large. Read it under steady input, such as the pad-load generator.
+- **Transit jitter** uses the send stamp the phone adds to each sample (`c`). Only variation is measured, so the phone and TV clocks don't need to agree. A p95 above one frame (16.7 ms) means samples queue behind each other on the socket.
+- **RTT** comes from ping/pong. `couchkit-phone.js` pings every 1.5 s, times the echo, and reports the result on its next ping.
+- **Short taps.** When a phone presses and releases a button between two frames, the next frame's `getGamepads()` reads it as pressed, and the frame after that as released. `tapsLatched` counts those taps. Two taps of one button inside one frame still read as one press; `tapsMerged` counts the extra ones.
+
 
 #### `setFrameRate(fps)`
 
@@ -753,7 +808,7 @@ Opens the WebSocket to `ws(s)://<host>/ws`, says hello with the seat token, keep
 | `tagToken` | `true` | Add `tok` to outgoing `t:'m'` messages |
 | `hapticOnPulse` | `true` | Vibrate on TV `h` pulses |
 | `minDelay` / `maxDelay` | `800` / `3000` ms | Reconnect backoff: `min(maxDelay, minDelay × 1.6^attempt)` |
-| `pingInterval` | `1500` ms | Keepalive `ping` period |
+| `pingInterval` | `1500` ms | Keepalive `ping` period; each ping also times a round trip |
 | `deadAfter` | `6000` ms | Drop and reconnect after this much silence (once a `pong` has been seen) |
 
 | Callback | Args |
@@ -765,16 +820,18 @@ Opens the WebSocket to `ws(s)://<host>/ws`, says hello with the seat token, keep
 | `onClose` | `(conn)`. Fires only if a seat was held. |
 | `onMessage` | `(d, conn)`. `d` is the TV's `sendToPad` payload. |
 | `onHaptic` | `(ms, conn, vibrated)`. `ms` is clamped to 1–120; `vibrated` is `true` when physical vibration fired, or `false` when falling back to audio/visual feedback (e.g. async TV pulses on iPhone). |
+| `onLatency` | `(latency, conn)` after each timed ping round trip. `latency` is the same object `conn.latency()` returns. |
 
 Returns a connection:
 
 | Member | Description |
 |---|---|
 | `token` | Seat token (32 hex chars, kept in `localStorage` and `sessionStorage` as `couchkit_tok_v1`) |
-| `send(obj)` | Sends `obj`. `t` defaults to `'m'`, and `tok` is added for `t:'m'`. Returns `false` if the socket isn't open. |
+| `send(obj)` | Sends `obj`. `t` defaults to `'m'`, `tok` is added for `t:'m'`, and the send time `c` for `t:'s'`. Returns `false` if the socket isn't open. |
 | `sendProfile(partial?)` | Saves `partial` (if given) and pushes the profile |
 | `close()` | Sends `bye`, stops timers, status `'closed'` |
 | `state()` | `{ status, seat, connected, token, attempt }` |
+| `latency()` | `{ rttMs, rttP50Ms, rttP95Ms, count }` over the last 32 ping round trips, in ms; `null` until the first one. `CouchPhone.mount` shows `rttMs` next to the seat label. |
 
 The SDK also reconnects on `visibilitychange`, `pageshow` (including restores from the back/forward cache), and `online`.
 

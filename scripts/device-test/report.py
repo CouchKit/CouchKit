@@ -88,6 +88,73 @@ def build_tv(run, tv, args, manifest, golden_summary):
         else:
             gates.append(gate("smoke " + smoke_cfg["scene"], False, "; ".join(errors_of(smoke))))
 
+    # Pad load: the smoke scene again under synthetic phones. Frame p95 within maxP95OverSmokeMs of the smoke run,
+    # every short tap seen (minus at most maxTapsLostPerSeat in flight when the run ended), no dropped sockets.
+    pad_cfg = manifest.get("padLoad")
+    padload = load(os.path.join(d, "padload-gate.json")) if pad_cfg and args.require_pad_load else None
+    if pad_cfg and args.require_pad_load:
+        name = f"pad load {pad_cfg['scene']} ({pad_cfg['seats']} phones)"
+        errs = errors_of(padload)
+        gen = (padload or {}).get("generator") or {}
+        totals = gen.get("totals") or {}
+        pad = (padload or {}).get("pad") or {}
+        p95 = ((padload or {}).get("frameMs") or {}).get("p95")
+        smoke_p95 = ((smoke or {}).get("frameMs") or {}).get("p95")
+        if gen.get("error"):
+            errs.append("generator: " + str(gen["error"])[:160])
+        taps_sent = totals.get("tapsSent")
+        taps_seen = pad.get("tapsSeen")
+        stats = pad.get("stats") or []
+        worst = lambda k: max((x[k] for x in stats if x.get(k) is not None), default=None)
+        perf["padLoad"] = {
+            "seats": pad_cfg["seats"], "noDelay": pad.get("noDelay"), "frameMs": (padload or {}).get("frameMs"), "smokeP95": smoke_p95,
+            "tapsSent": taps_sent, "tapsSeen": taps_seen, "drops": totals.get("drops"),
+            "rttMs": totals.get("rttMs"), "rttOverFrame": totals.get("rttOverFrame"),
+            "sampleAgeP95Ms": worst("sampleAgeP95Ms"), "transitJitterP95Ms": worst("transitJitterP95Ms"),
+            "transitJitterMaxMs": worst("transitJitterMaxMs"), "samplesPerSecond": sum(x.get("samplesPerSecond") or 0 for x in stats),
+        }
+        problems = list(errs)
+        if p95 is None or smoke_p95 is None:
+            problems.append("no frame timing" if p95 is None else "no smoke run to compare with")
+        elif p95 > smoke_p95 + pad_cfg["maxP95OverSmokeMs"]:
+            problems.append(f"p95 {p95} ms > smoke {smoke_p95} + {pad_cfg['maxP95OverSmokeMs']} ms")
+        if taps_sent is None or taps_sent <= 0:
+            problems.append("no taps sent")
+        elif taps_seen is None:
+            problems.append("no taps counted by TV")
+        elif taps_seen > taps_sent:
+            problems.append(f"saw {taps_seen} taps > {taps_sent} sent (duplicate count)")
+        else:
+            lost = taps_sent - taps_seen
+            if lost > pad_cfg["maxTapsLostPerSeat"] * pad_cfg["seats"]:
+                problems.append(f"{lost} of {taps_sent} taps never reached the game")
+        taps_by_id = pad.get("tapsSeenById")
+        gen_seats = gen.get("seats") or []
+        if isinstance(taps_by_id, dict) and gen_seats:
+            for s in gen_seats:
+                s_idx = s.get("seat")
+                s_sent = s.get("tapsSent")
+                s_id = f"Phone (Load{s_idx + 1})" if isinstance(s_idx, int) else None
+                s_seen = taps_by_id.get(s_id, 0) if s_id else None
+                if s_sent is None or s_sent <= 0:
+                    problems.append(f"seat {s_idx}: no taps sent")
+                elif s_seen is None:
+                    problems.append(f"seat {s_idx}: missing tap count")
+                elif s_seen > s_sent:
+                    problems.append(f"seat {s_idx}: saw {s_seen} taps > {s_sent} sent")
+                elif s_sent - s_seen > pad_cfg["maxTapsLostPerSeat"]:
+                    problems.append(f"seat {s_idx}: {s_sent - s_seen} of {s_sent} taps lost")
+        if len(stats) < pad_cfg["seats"]:
+            problems.append(f"only {len(stats)}/{pad_cfg['seats']} seats reported stats")
+        if totals.get("drops"):
+            problems.append(f"{totals['drops']} sockets dropped")
+        age_p95 = perf["padLoad"]["sampleAgeP95Ms"]
+        age_str = f"{round(age_p95, 1)} ms" if age_p95 is not None else "—"
+        detail = (f"p95 {p95} ms (smoke {smoke_p95}), taps {taps_seen}/{taps_sent}, "
+                  f"sample age p95 {age_str}, "
+                  f"RTT p95 {(totals.get('rttMs') or {}).get('p95')} ms")
+        gates.append(gate(name, not problems, detail + (f" · {problems[0]}" if problems else "")))
+
     # Perf A/B: median over rounds of each arm's p95, head within +maxP95RegressionPct of base.
     if args.tier == "merge":
         ab = manifest["perf"]["ab"]
@@ -176,6 +243,19 @@ def section(bundles, host):
                 x = a[arm]
                 out.append(f"| {b['device'].get('name') or b['device']['tv']} | {s} | {arm} | {x['p50']} | {x['p95']} | {x['p99']} | {x['droppedPerMin']} | {x['renderCpuP50']} | {x['jsTickMs']} |")
             out.append(f"| | | Δ p95 | | {a['p95DeltaPct']:+.2f}% | | | | |")
+    pads = [b for b in bundles if (b.get("perf") or {}).get("padLoad")]
+    if pads:
+        out += ["", "### Phone input", "",
+                "| TV | phones | noDelay | frame p95 (smoke) | taps seen | samples/s | sample age p95 | arrival jitter p95 / max | RTT p50 / p95 / max | RTT > 1 frame |",
+                "|---|---|---|---|---|---|---|---|---|---|"]
+        r1 = lambda v: "—" if v is None else round(v, 1)
+        for b in pads:
+            x = b["perf"]["padLoad"]
+            rtt = x.get("rttMs") or {}
+            out.append(f"| {b['device'].get('name') or b['device']['tv']} | {x['seats']} | {'on' if x.get('noDelay') else 'off'} | "
+                       f"{(x.get('frameMs') or {}).get('p95')} ({x.get('smokeP95')}) ms | {x.get('tapsSeen')}/{x.get('tapsSent')} | "
+                       f"{r1(x.get('samplesPerSecond'))} | {r1(x.get('sampleAgeP95Ms'))} ms | {r1(x.get('transitJitterP95Ms'))} / {r1(x.get('transitJitterMaxMs'))} ms | "
+                       f"{rtt.get('p50')} / {rtt.get('p95')} / {rtt.get('max')} ms | {x.get('rttOverFrame')} |")
     soaks = [b for b in bundles if b.get("soak")]
     if soaks or host:
         out += ["", "### Memory", ""]
@@ -246,6 +326,7 @@ def main():
     b.add_argument("--manifest", required=True)
     b.add_argument("--expect-tvs", type=int, default=0)
     b.add_argument("--require-host", action="store_true")
+    b.add_argument("--require-pad-load", action="store_true")
     m = sub.add_parser("merge")
     m.add_argument("bundles", nargs="+")
     m.add_argument("--out")

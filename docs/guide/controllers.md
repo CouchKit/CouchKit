@@ -455,6 +455,8 @@ All inputs appear in `navigator.getGamepads()` (`CouchPadConfig.maxSeats` slots,
 2. Phones take the next seats. The pad server starts assigning after the hardware count, so the first phone joins as P2 when one controller is connected. A phone's `gp.index` is its 0-based server seat.
 3. A Siri Remote fills a remaining seat unless a phone holds it. When no extended gamepad is connected and the first phone joins, that phone takes seat 0 and the Siri Remote shifts to the next open seat without carrying its ready state onto the phone.
 
+**Quick taps on phones.** A phone button pressed and released between two frames still reads as pressed for one frame, the next frame `getGamepads()` is called; the Siri Remote's buttons already behave this way. Every call within that frame sees the same buttons. `CouchKit.padStats()` reports per seat how many taps this caught (`tapsLatched`), with sample age, arrival jitter and round-trip time; see [`padStats()`](/reference/js-api#padstats).
+
 **Siri Remote mapping:**
 
 | Input | Gamepad |

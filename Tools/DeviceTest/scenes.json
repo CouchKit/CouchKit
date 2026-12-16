@@ -119,6 +119,14 @@
       "maxP95RegressionPct": 2
     }
   },
+  "padLoad": {
+    "scene": "fog3d",
+    "seconds": 30,
+    "seats": 4,
+    "noDelay": true,
+    "maxP95OverSmokeMs": 0.8,
+    "maxTapsLostPerSeat": 1
+  },
   "soak": {
     "scene": "gl-churn",
     "seconds": 330,

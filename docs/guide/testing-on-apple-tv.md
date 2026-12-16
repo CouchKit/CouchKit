@@ -16,7 +16,7 @@ The simulator and `swift test` can't tell you whether a change holds 60 fps on a
 ## One command
 
 ```bash
-scripts/device-test/run-all --device "Living Room"            # smoke: ~2 min per TV, run it on every iteration
+scripts/device-test/run-all --device "Living Room"            # smoke: ~3 min per TV, run it on every iteration
 scripts/device-test/run-all --device "Living Room" --tier merge   # before merge: ~20 min per TV
 ```
 
@@ -28,7 +28,7 @@ When it finishes, it prints `report.md`. The file and each TV's bundle are writt
 
 | tier | when | what runs on each TV | pass |
 |---|---|---|---|
-| `smoke` | every PR iteration | all golden scenes, then 30 s of frame timing on the fog scene | no GL, shader or JS errors; golden frames within tolerance; frame-time p95 within the budget in `scenes.json` |
+| `smoke` | every PR iteration | all golden scenes, then 30 s of frame timing on the fog scene, then the fog scene again under 4 synthetic phones | no GL, shader or JS errors; golden frames within tolerance; frame-time p95 within the budget in `scenes.json`; under phone load, p95 within +0.8 ms of the plain run and every short tap seen |
 | `merge` | once before merge (once per stack tip) | smoke, then perf A/B against the base commit (2 rounds × 60 s per arm, interleaved), then a 5.5 min memory soak | p95 within +2% of base; footprint slope after warmup ≤ 0.1 MB/min |
 | `soak` | nightly, on idle TVs | a 45 min memory soak with a liveness line every 5 min | flat footprint, frames still coming |
 
@@ -55,10 +55,51 @@ Run them alone with `scripts/device-test/memory`, or skip them with `--no-host`.
 - Head and base alternate on the TV: base, head, base, head.
 - Per arm it reports p50/p95/p99 frame time, dropped frames per minute, render CPU time, and the average JS tick (`CouchKit.perf().avgTickMs`), which includes the time spent in native calls.
 
+**Pad load.**
+- `scripts/device-test/pad-load.mjs` runs on the Mac and joins the TV's pad server as 4 phones (`padLoad` in `scenes.json`). The Mac and the TV must be on the same network; `--no-pad-load` skips the gate.
+- Each phone streams stick samples at 60 Hz, taps A for 6 ms (shorter than a frame) every 250 ms, and pings every 250 ms.
+- The app plays the fog scene and polls `navigator.getGamepads()` every frame, as a game does. It counts the taps it sees and reports `CouchKit.padStats()`.
+- The gate passes when:
+  - frame p95 stays within 0.8 ms of the plain smoke run;
+  - every tap reaches the game (one per phone may still be in flight when the run ends);
+  - no socket drops.
+- The report's **Phone input** table also gives:
+  - samples per second;
+  - sample age at poll;
+  - arrival jitter, which is where head-of-line stalls show;
+  - round trips, including how many took longer than a frame.
+- To load a game other than the test app, run the generator by hand against the pad URL it logs: `node scripts/device-test/pad-load.mjs --join http://<tv-ip>:7742/pad --seats 4 --seconds 120 --out load.json`. The game's own `CouchKit.padStats()` and `CouchKit.perf()` show the TV's side.
+
 **Memory soak.**
 - Every frame creates, uses and deletes textures, buffers, framebuffers, renderbuffers, shaders and programs.
 - Every 30 frames it also creates and disposes a Three.js mesh, material and render target.
 - The footprint is sampled every 10 s after a GC hint. The slope is fitted over the samples taken after a 60 s warmup.
+
+## Input latency by hand
+
+The pad-load gate measures the network and the frame loop. Two things it can't measure need a person:
+
+**Press to photon.**
+1. Film the phone and the TV together with a 240 fps camera; most current phones can.
+2. Use a scene that changes on a button press, for example a full-screen flash.
+3. Tap the phone's button 20 times, a second or more apart.
+4. Step through the video frame by frame. For each tap, count the frames from the finger first touching the glass to the TV first changing. Each frame is 4.2 ms.
+5. Report the median and the worst of the 20. The figure includes the phone's touch latency and the TV's display latency, so compare runs on the same phone, TV and picture mode (Game mode on, if the TV has one).
+
+**Lossy Wi-Fi.**
+- Apple's Network Link Conditioner shapes the phone's link. It ships in Additional Tools for Xcode on the Mac. On an iPhone, it's under Settings → Developer once the phone is paired with Xcode.
+- Run the conditioner on the phone that holds the pad, or on the Mac running `pad-load.mjs`, then watch `padStats()` jitter and RTT, or the generator's `rttOverFrame`.
+- Profiles to try:
+
+| profile | what it stands for |
+|---|---|
+| Wi-Fi (no loss) | the baseline |
+| `Lossy 1%`: 1% loss, no added delay | a busy apartment block |
+| `Lossy 5%`: 5% loss, 10 ms delay | the far end of a house, through walls |
+| `High Latency DNS` or 3G | a phone that roamed off Wi-Fi; the pad should fail visibly, not lag silently |
+
+- Create the two `Lossy` profiles yourself in the conditioner (Manage Profiles → +, packet loss on both directions).
+- The pad runs over TCP, so a lost packet stalls every sample behind it until the retransmit arrives: head-of-line blocking. An isolated stall longer than a frame (16.7 ms) shows up as a spike in `transitJitterMaxMs`, and sustained stalls push `transitJitterP95Ms` above 16.7 ms.
 
 ## Several TVs, several machines
 

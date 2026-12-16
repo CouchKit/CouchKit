@@ -4,6 +4,9 @@
 //   screen  keep drawing with the HUD composited while the runner takes a screenshot
 //   perf    draw for `seconds`; report frame-interval percentiles, dropped frames and render CPU time
 //   soak    draw for `seconds`; sample the memory footprint and report its slope after warmup
+//   padload perf while synthetic phones (scripts/device-test/pad-load.mjs) stream input: waits for `padSeats`
+//           phones, polls getGamepads() every frame like a game, counts the button-0 taps it sees, and adds
+//           CouchKit.padStats() to the report
 import * as THREE from 'three';
 import manifest from '../scenes.json';
 import { scenes } from './scenes/index.js';
@@ -145,6 +148,45 @@ async function perf(scene, cfg, startFrame) {
   };
 }
 
+// Waits (up to `ms`) until `seats` phones are seated, so the timed window runs under the full load. Polls the pads
+// meanwhile, so taps sent while the other phones join are counted too.
+async function waitForPhones(seats, ms, poll) {
+  const deadline = performance.now() + ms;
+  while (CouchKit.padStats().length < seats) {
+    if (performance.now() > deadline) throw new Error(`only ${CouchKit.padStats().length} of ${seats} phones joined within ${ms / 1000} s`);
+    await nextFrame();
+    poll();
+  }
+}
+
+async function padload(scene, cfg, startFrame) {
+  if (host.log) host.log('DT pad waiting ' + (host.padSeats || 0));
+  const prev = [];
+  const tapsSeenById = {};
+  let tapsSeen = 0, polls = 0;
+  const poll = () => {
+    const pads = navigator.getGamepads();
+    for (let i = 0; i < pads.length; i++) {
+      const p = pads[i];
+      const phone = !!(p && p.connected && String(p.id).startsWith('Phone'));
+      const down = phone && !!(p.buttons[0] && p.buttons[0].pressed);
+      if (down && !prev[i]) {
+        tapsSeen++;
+        tapsSeenById[p.id] = (tapsSeenById[p.id] || 0) + 1;
+      }
+      prev[i] = down;
+    }
+    polls++;
+  };
+  await waitForPhones(host.padSeats || 1, 30000, poll);
+  const sceneWithInput = { render: (i) => { poll(); scene.render(i); } };
+  const result = await perf(sceneWithInput, cfg, startFrame);
+  const stats = CouchKit.padStats();
+  // Tells pad-load to stop before the app exits, so its sockets close cleanly instead of counting as drops.
+  for (const seat of stats) CouchKit.sendToPad(seat.slot, { couchkitPadLoad: 'done', tapsSeen });
+  return { ...result, pad: { seatsExpected: host.padSeats || 0, noDelay: !!host.noDelay, tapsSeen, tapsSeenById, polls, stats } };
+}
+
 async function soak(scene, cfg, startFrame) {
   if (typeof CouchKit.memoryInfo !== 'function') return { skipped: 'no CouchKit.memoryInfo on this host' };
   const memory = [], chunks = [];
@@ -203,7 +245,7 @@ async function run() {
       drainErrors(report.glErrors, 'frame' + i);
     }
     const seconds = host.seconds > 0 ? host.seconds : null;
-    if (mode === 'perf' || mode === 'soak') tracing = false;
+    if (mode === 'perf' || mode === 'soak' || mode === 'padload') tracing = false;
     if (mode === 'golden') {
       if (!golden || golden.capture !== 'gl') throw new Error(`"${name}" is not a gl golden scene`);
       const pixels = new Uint8Array(width * height * 4);
@@ -218,6 +260,8 @@ async function run() {
       await drive(scene, frames, SCREEN_HOLD_SECONDS, () => {});
     } else if (mode === 'perf') {
       Object.assign(report, await perf(scene, { ...manifest.perf.defaults, ...(seconds ? { seconds } : {}) }, frames));
+    } else if (mode === 'padload') {
+      Object.assign(report, await padload(scene, { ...manifest.perf.defaults, ...(seconds ? { seconds } : {}) }, frames));
     } else if (mode === 'soak') {
       Object.assign(report, await soak(scene, { ...manifest.soak, ...(seconds ? { seconds } : {}) }, frames));
     } else {

@@ -2,12 +2,14 @@
 # run-all: the Apple TV device test suite, one report bundle per TV.
 #
 #   scripts/device-test/run-all --device <tv>[,<tv>…] [--tier smoke|merge|soak] [--base <git-ref>] [--out DIR]
-#                               [--no-host]
+#                               [--no-host] [--no-pad-load]
 #
 # <tv> is anything devicectl accepts (name, UDID, …), or with DEVICE_LOCK set any name or class the lock knows
 # (e.g. any-a8). Tiers:
-#   smoke  (~2 min per TV, every PR iteration) golden frames vs the browser reference, 0 GL/JS errors, 30 s frame
-#          timing against the budget in Tools/DeviceTest/scenes.json
+#   smoke  (~3 min per TV, every PR iteration) golden frames vs the browser reference, 0 GL/JS errors, 30 s frame
+#          timing against the budget in Tools/DeviceTest/scenes.json, and the pad-load gate: the same scene again
+#          while pad-load.mjs streams synthetic phones from this Mac (frame p95 within +0.8 ms of the smoke run,
+#          every short tap seen); needs the Mac and the TVs on one LAN, --no-pad-load skips it
 #   merge  (~20 min per TV, once per stack tip) smoke + perf A/B against --base (interleaved, 2 × 60 s per arm,
 #          p95 within +2%) + a 5.5 min create/delete GL memory soak
 #   soak   (45 min per TV, nightly) the memory soak only, long, with a liveness line every 5 min
@@ -21,7 +23,7 @@ set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 source "$HERE/lib.sh"
 
-DEVICES="" TIER=smoke BASE="" OUT="" HOST=1
+DEVICES="" TIER=smoke BASE="" OUT="" HOST=1 PADLOAD=1
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --device|--devices) DEVICES=$2; shift 2 ;;
@@ -29,6 +31,7 @@ while [[ $# -gt 0 ]]; do
     --base) BASE=$2; shift 2 ;;
     --out) OUT=$2; shift 2 ;;
     --no-host) HOST=0; shift ;;
+    --no-pad-load) PADLOAD=0; shift ;;
     -h|--help) sed -n '2,22p' "$0"; exit 0 ;;
     *) dt_die "unknown argument: $1" ;;
   esac
@@ -60,9 +63,18 @@ if [[ "$TIER" == merge ]]; then
   git -C "$DT_ROOT" worktree remove --force "$BASE_TREE" >/dev/null 2>&1 || rm -rf "$BASE_TREE"
   git -C "$DT_ROOT" worktree add --detach "$BASE_TREE" "$BASE_SHA" >/dev/null 2>&1 || dt_die "could not check out $BASE_SHA"
   trap 'git -C "$DT_ROOT" worktree remove --force "$BASE_TREE" >/dev/null 2>&1 || true' EXIT
+  BASE_APP_SRC=""
+  if [[ -f "$BASE_TREE/Tools/DeviceTest/tvos/Sources/DeviceTestAppDelegate.swift" ]]; then
+    BASE_APP_SRC=$(mktemp)
+    cp "$BASE_TREE/Tools/DeviceTest/tvos/Sources/DeviceTestAppDelegate.swift" "$BASE_APP_SRC"
+  fi
   rm -rf "$BASE_TREE/Tools/DeviceTest"
   mkdir -p "$BASE_TREE/Tools/DeviceTest"
   (cd "$DT_TOOL" && tar cf - --exclude ./build --exclude ./node_modules .) | (cd "$BASE_TREE/Tools/DeviceTest" && tar xf -)
+  if [[ -n "$BASE_APP_SRC" ]]; then
+    cp "$BASE_APP_SRC" "$BASE_TREE/Tools/DeviceTest/tvos/Sources/DeviceTestAppDelegate.swift"
+    rm -f "$BASE_APP_SRC"
+  fi
   mkdir -p "$BASE_TREE/Tools/DeviceTest/build"
   cp "$DT_TOOL/build/devicetest.js" "$BASE_TREE/Tools/DeviceTest/build/"
   BASE_APP=$(dt_build_app "$BASE_TREE/Tools/DeviceTest" "$DT_TOOL/build/dd-base" "$OUT/xcodebuild-base.log")
@@ -79,6 +91,9 @@ if [[ "$TIER" != soak ]]; then
   for s in ${GOLDEN[@]+"${GOLDEN[@]}"}; do JOBS+=("golden=$s"); done
   for s in ${SCREEN[@]+"${SCREEN[@]}"}; do JOBS+=("screen=$s"); done
   JOBS+=("perf=$(dt_manifest 'm["perf"]["smoke"]["scene"]'):$(dt_manifest 'm["perf"]["smoke"]["seconds"]'):smoke")
+  if [[ $PADLOAD == 1 ]]; then
+    JOBS+=("padload=$(dt_manifest 'm["padLoad"]["scene"] + ":" + str(m["padLoad"]["seconds"]) + ":gate:" + str(m["padLoad"]["seats"]) + ":" + str(int(m["padLoad"]["noDelay"]))')")
+  fi
 fi
 if [[ "$TIER" == merge ]]; then
   AB_SECONDS=$(dt_manifest 'm["perf"]["ab"]["seconds"]')
@@ -115,5 +130,8 @@ if [[ "$TIER" != soak ]]; then
 fi
 HOST_ARGS=()
 [[ $HOST == 1 ]] && HOST_ARGS=(--require-host)
+PAD_ARGS=()
+[[ $PADLOAD == 1 && "$TIER" != soak ]] && PAD_ARGS=(--require-pad-load)
 /usr/bin/python3 "$HERE/report.py" build "$OUT" --tier "$TIER" --head "$HEAD_SHA" ${BASE_SHA:+--base "$BASE_SHA"} --manifest "$DT_MANIFEST" \
+  ${PAD_ARGS[@]+"${PAD_ARGS[@]}"} \
   --expect-tvs "${#TVS[@]}" ${HOST_ARGS[@]+"${HOST_ARGS[@]}"}

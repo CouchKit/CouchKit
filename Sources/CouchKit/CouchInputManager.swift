@@ -611,7 +611,7 @@ public final class CouchInputManager {
     }
 
     private func writePads(into dst: UnsafeMutablePointer<Double>) -> Int {
-        let remotes = remoteServer?.activePads() ?? [:]
+        let remotes = remoteServer?.activePads(frame: frameSeq) ?? [:]
         let layout = CouchTVPadSeatLayout(
             maxPadSlots: maxPadSlots,
             extendedStableSlots: extendedControllers.map(\.stableSlot),

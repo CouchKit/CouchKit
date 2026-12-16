@@ -69,6 +69,16 @@ interface CouchPhoneConnectOptions {
   onClose?: (conn: CouchPhoneConnection) => void;
   onMessage?: (data: any, conn: CouchPhoneConnection) => void;
   onHaptic?: (ms: number, conn: CouchPhoneConnection, vibrated: boolean) => void;
+  /** After each timed ping/pong round trip. */
+  onLatency?: (latency: CouchPhoneLatency, conn: CouchPhoneConnection) => void;
+}
+
+/** Ping/pong round trips over the last 32 pings, in ms; `null` until the first one. */
+interface CouchPhoneLatency {
+  readonly rttMs: number | null;
+  readonly rttP50Ms: number | null;
+  readonly rttP95Ms: number | null;
+  readonly count: number;
 }
 
 interface CouchPhoneConnectionState {
@@ -85,6 +95,8 @@ interface CouchPhoneConnection {
   sendProfile(partial?: Partial<CouchPhoneProfile>): boolean;
   close(): void;
   state(): CouchPhoneConnectionState;
+  /** Round-trip times measured with ping/pong. */
+  latency(): CouchPhoneLatency;
 }
 
 interface CouchPhoneGamepadState {

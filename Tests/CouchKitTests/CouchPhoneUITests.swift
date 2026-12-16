@@ -63,7 +63,7 @@ final class CouchPhoneUITests: XCTestCase {
         XCTAssertTrue(result.output.contains("ALL PASS"), result.output)
         let passed = result.output.split(separator: "\n").filter { $0.hasPrefix("PASS ") }
         for scenario in ["mount injects CSS", "joystick", "twin-stick", "tilt:", "hold-to-confirm", "bettingBar stepper",
-                         "locked orientation", "auto orientation", "couchLayout", "button haptic:false"] {
+                         "locked orientation", "auto orientation", "couchLayout", "button haptic:false", "ping latency"] {
             XCTAssertTrue(passed.contains { $0.contains(scenario) }, "harness did not pass a \(scenario) scenario")
         }
     }
@@ -1123,6 +1123,72 @@ async function test(name, fn) {
     assert.strictEqual(ranSecure, true);
     assert.strictEqual(byClass(ui4.el, 'cpu-cap-error').length, 0);
     ui4.destroy();
+  });
+
+  await test('ping latency: stamped pings, pong round trip, reported back, shown in the top bar; samples stamped', () => {
+    const env = makeEnv();
+    const ui = env.CouchPhone.mount(env.doc.body, { center: { type: 'text', text: 'x' } });
+    const ws = seated(env);
+    const rtt = one(ui.el, 'cpu-rtt');
+    assert.ok(rtt.classList.contains('cpu-none'), 'hidden before a round trip');
+    assert.strictEqual(ui.conn.latency().rttMs, null);
+    env.clock.advance(1500);
+    const pings = ws.sent.filter((m) => m.t === 'ping');
+    assert.ok(pings.length >= 1, 'pinged');
+    const p = pings[pings.length - 1];
+    assert.ok(Number.isInteger(p.q) && p.q > 0, 'sequence number');
+    assert.ok(p.c <= env.clock.now() && p.c > env.clock.now() - 1500, 'send stamp');
+    assert.strictEqual(p.r, undefined, 'no rtt to report yet');
+    env.clock.advance(30);
+    const expected = env.clock.now() - p.c;
+    ws.recv({ t: 'pong', q: p.q, c: p.c });
+    const l = ui.conn.latency();
+    assert.strictEqual(l.rttMs, expected);
+    assert.strictEqual(l.rttP95Ms, expected);
+    assert.strictEqual(l.count, 1);
+    assert.strictEqual(rtt.textContent, Math.round(expected) + ' ms');
+    assert.ok(!rtt.classList.contains('cpu-none'), 'shown after a round trip');
+    ws.recv({ t: 'pong' });
+    ws.recv({ t: 'pong', q: p.q + 5, c: 0 });
+    ws.recv({ t: 'pong', q: p.q, c: p.c });
+    ws.recv({ t: 'pong', q: 0, c: p.c });
+    ws.recv({ t: 'pong', q: -1, c: p.c });
+    ws.recv({ t: 'pong', q: p.q + 0.5, c: p.c });
+    assert.strictEqual(ui.conn.latency().count, 1, 'bare, future, duplicate, non-positive, and float pongs are not timed');
+    ws.sent.length = 0;
+    env.clock.advance(1500);
+    const next = ws.sent.filter((m) => m.t === 'ping').pop();
+    assert.strictEqual(next.q, p.q + 1);
+    assert.strictEqual(next.r, expected, 'reports the last round trip');
+    ws.sent.length = 0;
+    ui.conn.send({ t: 's', mx: 0, my: 0, rx: 0, ry: 0, b: 1 });
+    const sample = ws.sent.filter((m) => m.t === 's').pop();
+    assert.strictEqual(sample.c, env.clock.now(), 'sample carries its send time');
+    // Reconnect resets latency state, and pongs while unseated (open/full) do not reveal rttEl.
+    if (ws.onclose) ws.onclose();
+    assert.strictEqual(ui.conn.latency().rttMs, null, 'disconnect clears RTT');
+    assert.ok(rtt.classList.contains('cpu-none'), 'hidden on disconnect');
+    env.clock.advance(1000);
+    const ws2 = env.sockets[env.sockets.length - 1];
+    ws2.open();
+    env.clock.advance(1500);
+    const p2 = ws2.sent.filter((m) => m.t === 'ping').pop();
+    assert.strictEqual(p2.q, 1, 'sequence resets on reconnect');
+    assert.strictEqual(p2.r, undefined, 'no stale RTT carried over across reconnect');
+    env.clock.advance(20);
+    ws2.recv({ t: 'pong', q: p2.q, c: p2.c });
+    assert.ok(rtt.classList.contains('cpu-none'), 'RTT stays hidden while open/unseated');
+    ws2.recv({ t: 'full' });
+    env.clock.advance(1500);
+    const p3 = ws2.sent.filter((m) => m.t === 'ping').pop();
+    env.clock.advance(20);
+    ws2.recv({ t: 'pong', q: p3.q, c: p3.c });
+    assert.ok(rtt.classList.contains('cpu-none'), 'RTT stays hidden while full');
+    assert.ok(ui.conn.latency().count >= 1, 'latency recorded before explicit close');
+    ui.conn.close();
+    assert.strictEqual(ui.conn.latency().rttMs, null, 'explicit close clears RTT');
+    assert.strictEqual(ui.conn.latency().count, 0, 'explicit close clears RTT history');
+    ui.destroy();
   });
 
   const failed = results.filter((r) => !r.ok);

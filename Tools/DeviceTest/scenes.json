@@ -45,6 +45,15 @@
       }
     },
     {
+      "name": "layered-rt",
+      "capture": "gl",
+      "tolerance": {
+        "psnrMin": 38,
+        "badThreshold": 24,
+        "maxBadPct": 0.5
+      }
+    },
+    {
       "name": "instancing",
       "capture": "gl",
       "tolerance": {

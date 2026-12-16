@@ -1550,6 +1550,13 @@
     rafQueue = rafQueue.filter((item) => item.id !== id);
   };
   global.__CK_TICK = function (nowMs) {
+    if (typeof global.__CK_GET_CONFIG === 'function' &&
+        (lastPadLayoutJSON !== null || inlineBroadcastLayoutJSON !== null || Object.keys(inlineLayoutsBySlot).length)) {
+      currentTransportConfig();
+      if (needsLayoutValidation) {
+        revalidateRetainedLayouts();
+      }
+    }
     const current = rafQueue;
     rafQueue = [];
     for (let i = 0; i < current.length; i++) {
@@ -1973,6 +1980,7 @@
   let activeTransportConfig = typeof global.__CK_GET_CONFIG === 'function'
     ? freezeTransportConfig(global.__CK_GET_CONFIG())
     : freezeTransportConfig({ transport: 'lan' });
+  let needsLayoutValidation = false;
   let lastPadLayoutJSON = null;
   let knownLayoutPhases = Object.create(null); // phaseName -> true (from active declarative setPadLayout)
   let inlineBroadcastLayoutJSON = null;
@@ -1995,9 +2003,28 @@
     }
   }
 
+  function revalidateRetainedLayouts() {
+    needsLayoutValidation = false;
+    if (lastPadLayoutJSON !== null) {
+      validatePadLayout(lastPadLayoutJSON, 'layout');
+    }
+    if (inlineBroadcastLayoutJSON !== null) {
+      validatePadLayout(inlineBroadcastLayoutJSON, 'inline:broadcast');
+    }
+    const inlineSlots = Object.keys(inlineLayoutsBySlot);
+    for (let i = 0; i < inlineSlots.length; i++) {
+      const s = inlineSlots[i];
+      validatePadLayout(inlineLayoutsBySlot[s], 'inline:slot:' + s);
+    }
+  }
+
   function currentTransportConfig() {
     if (typeof global.__CK_GET_CONFIG === 'function') {
-      activeTransportConfig = freezeTransportConfig(global.__CK_GET_CONFIG());
+      const next = freezeTransportConfig(global.__CK_GET_CONFIG());
+      if (next.secureContext !== activeTransportConfig.secureContext || next.transport !== activeTransportConfig.transport) {
+        needsLayoutValidation = true;
+      }
+      activeTransportConfig = next;
     }
     return activeTransportConfig;
   }
@@ -2406,17 +2433,7 @@
       } else {
         activeTransportConfig = parseTransportConfigJS(cfg);
       }
-      if (lastPadLayoutJSON !== null) {
-        validatePadLayout(lastPadLayoutJSON, 'layout');
-      }
-      if (inlineBroadcastLayoutJSON !== null) {
-        validatePadLayout(inlineBroadcastLayoutJSON, 'inline:broadcast');
-      }
-      const inlineSlots = Object.keys(inlineLayoutsBySlot);
-      for (let i = 0; i < inlineSlots.length; i++) {
-        const s = inlineSlots[i];
-        validatePadLayout(inlineLayoutsBySlot[s], 'inline:slot:' + s);
-      }
+      revalidateRetainedLayouts();
       return activeTransportConfig;
     },
     config() {

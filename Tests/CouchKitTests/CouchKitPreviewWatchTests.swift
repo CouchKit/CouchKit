@@ -476,6 +476,33 @@ final class CouchKitPreviewWatchTests: XCTestCase {
         XCTAssertEqual(snap2?.objectForKeyedSubscript("ax")?.toDouble(), 1.0, "continuous touchpad axis remains active while held")
     }
 
+    func testReloadCachesStagedPadURLAndRollsBackOnFailure() throws {
+        final class Backend: CouchPadTransportBackend, @unchecked Sendable {
+            let providesSecureContext = true
+            func joinURL() -> String { "https://relay.example.com/r/test" }
+        }
+        let script = try makeTempDir().appendingPathComponent("game.ts")
+        let snapshot = "globalThis.__join = CouchKit.config().transport + ' ' + CouchKit.padUrl();"
+        try snapshot.write(to: script, atomically: true, encoding: .utf8)
+        let host = try PreviewHost(scriptPath: script.path, title: "Reload", port: 0, maxSeats: 4, headless: true)
+        let lan = host.remoteServer.joinURL()
+        let backend = Backend()
+        host.remoteServer.setTransportBackend(backend)
+        let relay = "CouchKit.configure({transport:'relay', relay:{url:'https://relay.example.com'}});"
+        try (relay + snapshot).write(to: script, atomically: true, encoding: .utf8)
+        XCTAssertTrue(host.reload())
+        XCTAssertEqual(host.jsCtx.evaluateScript("__join")?.toString(), "relay " + backend.joinURL())
+
+        try (snapshot + "throw new Error('rollback');").write(to: script, atomically: true, encoding: .utf8)
+        XCTAssertFalse(host.reload())
+        XCTAssertEqual(host.remoteServer.joinURL(), backend.joinURL())
+        XCTAssertEqual(host.jsCtx.evaluateScript("__join")?.toString(), "relay " + backend.joinURL())
+
+        try snapshot.write(to: script, atomically: true, encoding: .utf8)
+        XCTAssertTrue(host.reload())
+        XCTAssertEqual(host.jsCtx.evaluateScript("__join")?.toString(), "lan " + lan)
+    }
+
     func testReloadRevalidatesRetainedLayoutWhenNewScriptResetsTransportToLan() throws {
         final class TestSecureBackend: CouchPadTransportBackend, @unchecked Sendable {
             let providesSecureContext = true

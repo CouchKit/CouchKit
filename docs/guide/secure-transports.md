@@ -14,10 +14,7 @@ Call `CouchKit.configure(...)` once at startup (before or alongside `CouchKit.se
 // Default: LAN-only plain HTTP/WebSocket (no secure context)
 CouchKit.configure({ transport: 'lan' });
 
-// Opt-in HTTPS/WSS through the official CouchKit relay (https://relay.couchkit.dev)
-CouchKit.configure({ transport: 'relay' });
-
-// Opt-in HTTPS/WSS through your own self-hosted relay
+// Opt-in HTTPS/WSS through a relay you operate (relay.url is required)
 CouchKit.configure({
   transport: 'relay',
   relay: { url: 'https://relay.example.com' },
@@ -46,7 +43,7 @@ Read the active validated configuration at any time with `CouchKit.config()`, wh
 
 - `transport` must be `'lan'`, `'relay'`, or `'localTls'` (omitting it defaults to `'lan'`).
 - `relay` is only allowed when `transport` is `'relay'`.
-- `relay.url` must be an `https://` URL with a non-empty host, a valid port (`1–65535` if specified), and no embedded credentials, query string, or fragment. Omitting `relay` or `relay.url` under `'relay'` defaults to the official relay (`https://relay.couchkit.dev`).
+- `relay.url` must be an `https://` URL with a non-empty host, a valid port (`1–65535` if specified), and no embedded credentials, query string, or fragment. `relay.url` is required under `'relay'`: CouchKit has no hosted default relay, so omitting `relay` or `relay.url` throws.
 
 ## Widget capability requirements
 

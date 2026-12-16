@@ -968,12 +968,12 @@ final class CouchKitHarnessCLITests: XCTestCase {
     func testSecureTransportAndExplicitFallbackPassHarnessAndInvalidConfigFails() throws {
         let dir = try makeTempDir()
 
-        // 1. Opt-in relay transport (default official relay) passes with tilt
+        // 1. Opt-in relay transport (explicit relay.url) passes with tilt
         let relayURL = dir.appendingPathComponent("relay-ok.ts")
         try minimalDrawingTS(extraBody: """
-            const cfg = CouchKit.configure({ transport: 'relay' });
+            const cfg = CouchKit.configure({ transport: 'relay', relay: { url: 'https://relay.example.com' } });
             if (!cfg.secureContext || !cfg.relay || !cfg.relay.url.startsWith('https://')) {
-              throw new Error('expected official https relay config');
+              throw new Error('expected explicit https relay config');
             }
             CouchKit.setPadLayout({
               center: { type: 'tilt', id: 'steer' },

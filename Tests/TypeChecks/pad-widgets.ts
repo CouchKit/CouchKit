@@ -52,11 +52,12 @@ const _buttonHapticVariants: CouchPadButtonItem[] = [
 
 const _transportConfigCheck: CouchKitConfig[] = [
   { transport: 'lan' },
-  { transport: 'relay' },
   { transport: 'relay', relay: { url: 'https://relay.example.com' } },
   { transport: 'localTls' },
 ];
 const _resolvedConfigCheck: CouchKitResolvedConfig = CouchKit.configure(_transportConfigCheck[1]);
+// @ts-expect-error relay.url is required for the relay transport (no hosted default relay)
+const _relayWithoutUrlCheck: CouchKitConfig = { transport: 'relay' };
 const _currentConfigCheck: CouchKitResolvedConfig = CouchKit.config();
 
 const _secureWidgetFallbackCheck: CouchPadLayoutSpec = {
@@ -107,6 +108,7 @@ void _buzzerDefaultsCheck;
 void _buttonHapticVariants;
 void _lobbyAutoReadyCheck;
 void _transportConfigCheck;
+void _relayWithoutUrlCheck;
 void _resolvedConfigCheck;
 void _currentConfigCheck;
 void _secureWidgetFallbackCheck;

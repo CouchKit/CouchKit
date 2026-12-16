@@ -127,7 +127,7 @@ Tilt steers on `axes[0]`. The two big pedals map to the triggers.
 
 ```js
 // Opt into a secure transport for real phone tilt:
-CouchKit.configure({ transport: 'relay' });
+CouchKit.configure({ transport: 'relay', relay: { url: 'https://relay.example.com' } });
 
 CouchKit.setPadLayout({
   title: 'Coast GP',

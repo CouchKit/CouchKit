@@ -1894,7 +1894,7 @@
   }
 
   // ---- Opt-in Secure Pad Transport & Layout Capability Validation ----
-  const OFFICIAL_RELAY_URL = 'https://relay.couchkit.dev';
+  const MISSING_RELAY_URL_MESSAGE = "Invalid CouchKit transport config: transport 'relay' requires relay.url: the https:// origin of a relay you operate (CouchKit has no hosted default relay).";
   const BUILTIN_WIDGET_REQS = Object.assign(Object.create(null), {
     tilt: ['secureContext'],
     swing: ['secureContext'],
@@ -1914,7 +1914,8 @@
       ? raw.secureContext
       : (mode === 'relay' || mode === 'localTls');
     const relay = mode === 'relay'
-      ? Object.freeze({ url: (raw && raw.relay && typeof raw.relay.url === 'string' && raw.relay.url) || OFFICIAL_RELAY_URL })
+      && raw && raw.relay && typeof raw.relay.url === 'string' && raw.relay.url
+      ? Object.freeze({ url: raw.relay.url })
       : null;
     return Object.freeze({ transport: mode, secureContext, relay });
   }
@@ -1955,10 +1956,10 @@
       return freezeTransportConfig({ transport: mode });
     }
     if (!hasRelay) {
-      return freezeTransportConfig({ transport: 'relay', relay: { url: OFFICIAL_RELAY_URL } });
+      throw new Error(MISSING_RELAY_URL_MESSAGE);
     }
     if (typeof cfg.relay !== 'object' || Array.isArray(cfg.relay)) {
-      throw new TypeError("Invalid CouchKit transport config: 'relay' must be an object with an optional 'url' string.");
+      throw new TypeError("Invalid CouchKit transport config: 'relay' must be an object with a 'url' string.");
     }
     if (cfg.relay.url !== undefined && cfg.relay.url !== null) {
       if (typeof cfg.relay.url !== 'string' || !isValidHttpsRelayUrl(cfg.relay.url)) {
@@ -1966,7 +1967,7 @@
       }
       return freezeTransportConfig({ transport: 'relay', relay: { url: trimASCII(cfg.relay.url) } });
     }
-    return freezeTransportConfig({ transport: 'relay', relay: { url: OFFICIAL_RELAY_URL } });
+    throw new Error(MISSING_RELAY_URL_MESSAGE);
   }
 
   let activeTransportConfig = typeof global.__CK_GET_CONFIG === 'function'
@@ -2050,7 +2051,7 @@
               : 'Widget "' + label + '"' + idSuffix + ' at ' + loc + ' requires ' + cap + ', which is unavailable under transport "' + transportName + '".';
             const hint = transportWantsSecure
               ? 'Attach a ' + transportName + ' transport backend on CouchPadServer, or set ' + fb + ' on the widget.'
-              : "Opt into a secure transport with CouchKit.configure({ transport: 'relay' }) or { transport: 'localTls' }, or set " + fb + ' on the widget.';
+              : "Opt into a secure transport with CouchKit.configure({ transport: 'relay', relay: { url: 'https://your-relay.example' } }) or { transport: 'localTls' }, or set " + fb + ' on the widget.';
             const entry = { widgetType: label, location: loc, missingCapability: cap, transport: transportName, message: msg, fixHint: hint };
             if (widgetId) entry.widgetId = widgetId;
             issues.push(entry);
@@ -2372,7 +2373,7 @@
     ctx.fillText('1. Opt into a secure transport in your game script:', padX + 20, fixY + 38);
     ctx.fillStyle = '#9be8ff';
     ctx.font = '600 15px ui-monospace, monospace';
-    ctx.fillText("CouchKit.configure({ transport: 'relay' });   // or { transport: 'localTls' }", padX + 42, fixY + 62);
+    ctx.fillText("CouchKit.configure({ transport: 'localTls' });   // or 'relay' + relay.url", padX + 42, fixY + 62);
 
     ctx.fillStyle = 'rgba(242, 244, 248, 0.78)';
     ctx.font = '600 15px system-ui, sans-serif';

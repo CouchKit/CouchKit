@@ -1899,7 +1899,7 @@
     wrap.appendChild(h('div', 'cpu-cap-detail',
       'Missing capability: ' + missing.join(', ') + '. This pad page is served over plain HTTP, so browser motion and orientation APIs are blocked.'));
     wrap.appendChild(h('div', 'cpu-cap-hint',
-      "CouchKit.configure({ transport: 'relay' }) or { transport: 'localTls' }, or set " + fallbackHint));
+      "CouchKit.configure({ transport: 'relay', relay: { url: 'https://your-relay.example' } }) or { transport: 'localTls' }, or set " + fallbackHint));
     return { el: wrap };
   }
 

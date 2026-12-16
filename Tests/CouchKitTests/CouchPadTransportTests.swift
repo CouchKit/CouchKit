@@ -68,13 +68,16 @@ final class CouchPadTransportTests: XCTestCase {
         XCTAssertEqual(try CouchPadTransport.parse(json: #"{"transport":"lan"}"#), .lan)
         XCTAssertEqual(try CouchPadTransport.parse(json: #"{"transport":"localTls"}"#), .localTls)
 
-        let defaultRelay = try CouchPadTransport.parse(json: #"{"transport":"relay"}"#)
-        XCTAssertEqual(defaultRelay, .relay(.official))
-        XCTAssertEqual(defaultRelay.relayConfig?.url, CouchPadRelayConfig.defaultURL)
-        XCTAssertTrue(defaultRelay.providesSecureContext)
-
-        let emptyRelayObj = try CouchPadTransport.parse(json: #"{"transport":"relay","relay":{}}"#)
-        XCTAssertEqual(emptyRelayObj, .relay(.official))
+        // There is no hosted default relay: 'relay' without relay.url must fail loudly.
+        XCTAssertThrowsError(try CouchPadTransport.parse(json: #"{"transport":"relay"}"#)) { err in
+            XCTAssertEqual(err as? CouchPadTransportError, .missingRelayURL)
+        }
+        XCTAssertThrowsError(try CouchPadTransport.parse(json: #"{"transport":"relay","relay":{}}"#)) { err in
+            XCTAssertEqual(err as? CouchPadTransportError, .missingRelayURL)
+        }
+        XCTAssertThrowsError(try CouchPadTransport.parse(json: #"{"transport":"relay","relay":{"url":null}}"#)) { err in
+            XCTAssertEqual(err as? CouchPadTransportError, .missingRelayURL)
+        }
 
         let customRelay = try CouchPadTransport.parse(
             json: #"{"transport":"relay","relay":{"url":"https://relay.example.com:8443"}}"#
@@ -169,7 +172,8 @@ final class CouchPadTransportTests: XCTestCase {
 
     // MARK: - Layout capability validator
 
-    func testValidatorFlagsSecureWidgetsUnderLanAcrossZonesOrientationsAndPhases() {
+    func testValidatorFlagsSecureWidgetsUnderLanAcrossZonesOrientationsAndPhases() throws {
+        let relay = CouchPadTransport.relay(try CouchPadRelayConfig(urlString: "https://relay.example.com"))
         let layout = #"""
         {
           "center": { "type": "tilt", "id": "mainTilt" },
@@ -195,11 +199,11 @@ final class CouchPadTransportTests: XCTestCase {
         XCTAssertTrue(lanIssues[0].fixHint.contains("fallback: 'drag'"))
         XCTAssertTrue(lanIssues[1].fixHint.contains("fallback: 'flick'"))
 
-        XCTAssertTrue(CouchPadLayoutValidator.validate(layoutJSON: layout, transport: .relay()).isEmpty)
+        XCTAssertTrue(CouchPadLayoutValidator.validate(layoutJSON: layout, transport: relay).isEmpty)
         XCTAssertTrue(CouchPadLayoutValidator.validate(layoutJSON: layout, transport: .localTls).isEmpty)
 
         // When activeSecureContext is false on a live host with relay configured, validator surfaces missing backend
-        let unbackedIssues = CouchPadLayoutValidator.validate(layoutJSON: layout, transport: .relay(), activeSecureContext: false)
+        let unbackedIssues = CouchPadLayoutValidator.validate(layoutJSON: layout, transport: relay, activeSecureContext: false)
         XCTAssertEqual(unbackedIssues.count, 3)
         XCTAssertTrue(unbackedIssues[0].message.contains("no active secure transport backend"))
     }
@@ -385,7 +389,7 @@ final class CouchPadTransportTests: XCTestCase {
             "http://example.test",
         ]
         let validURLs = [
-            "https://relay.couchkit.dev",
+            "https://relay.example.com",
             "https://example.test:443",
             "https://example.test:8443/v1/relay",
             "https://[::1]:8443/relay",
@@ -431,6 +435,40 @@ final class CouchPadTransportTests: XCTestCase {
             """)?.toBool()
             XCTAssertEqual(accepted, true, "Standalone JS should accept valid relay URL: \(good)")
         }
+    }
+
+    func testRelayTransportWithoutExplicitURLFailsLoudlyInSwiftAndJS() throws {
+        // CouchKit has no hosted default relay; an implicit default host could be registered by anyone.
+        let missing = [
+            #"{"transport":"relay"}"#,
+            #"{"transport":"relay","relay":{}}"#,
+            #"{"transport":"relay","relay":{"url":null}}"#,
+        ]
+        for json in missing {
+            XCTAssertThrowsError(try CouchPadTransport.parse(json: json), json) { err in
+                XCTAssertEqual(err as? CouchPadTransportError, .missingRelayURL)
+                XCTAssertTrue(err.localizedDescription.contains("requires relay.url"))
+            }
+        }
+
+        let shimURL = try XCTUnwrap(Bundle.module.url(forResource: "couchkit-shim", withExtension: "js"))
+        let shimSrc = try String(contentsOf: shimURL, encoding: .utf8)
+        let ctx = JSContext()!
+        let engine = CouchCanvasEngine(prefersIOSurface: false)
+        engine.install(into: ctx)
+        ctx.evaluateScript(shimSrc, withSourceURL: shimURL)
+
+        for literal in ["{ transport: 'relay' }", "{ transport: 'relay', relay: {} }", "{ transport: 'relay', relay: { url: null } }"] {
+            let message = ctx.evaluateScript("""
+            (function() {
+              try { CouchKit.configure(\(literal)); return ''; }
+              catch (e) { return String(e && e.message); }
+            })()
+            """)?.toString() ?? ""
+            XCTAssertTrue(message.contains("requires relay.url"), "Standalone JS must reject \(literal) loudly, got: \(message)")
+        }
+        let transport = ctx.evaluateScript("CouchKit.config().transport")?.toString()
+        XCTAssertEqual(transport, "lan", "A rejected relay config must not change the active transport")
     }
 
     func testDevOverlayYieldsMainOverlayFrameAsNilSo3DPresentationDoesNotStall() throws {

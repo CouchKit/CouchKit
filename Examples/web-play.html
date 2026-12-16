@@ -1656,7 +1656,7 @@
       if (mode === 'relay') {
         if (cfg.relay !== undefined && cfg.relay !== null) {
           if (typeof cfg.relay !== 'object' || Array.isArray(cfg.relay)) {
-            throw new TypeError("Invalid CouchKit transport config: 'relay' must be an object with an optional 'url' string.");
+            throw new TypeError("Invalid CouchKit transport config: 'relay' must be an object with a 'url' string.");
           }
           if (cfg.relay.url !== undefined && cfg.relay.url !== null) {
             const rawUrl = String(cfg.relay.url).trim();
@@ -1669,7 +1669,9 @@
             relayUrl = rawUrl;
           }
         }
-        if (!relayUrl) relayUrl = 'https://relay.couchkit.dev';
+        if (!relayUrl) {
+          throw new Error("Invalid CouchKit transport config: transport 'relay' requires relay.url: the https:// origin of a relay you operate (CouchKit has no hosted default relay).");
+        }
       }
       activeTransportConfig = Object.freeze({
         transport: mode,

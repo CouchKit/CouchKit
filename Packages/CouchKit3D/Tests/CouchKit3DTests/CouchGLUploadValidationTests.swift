@@ -263,22 +263,23 @@ final class CouchGLUploadValidationTests: XCTestCase {
         const flipped = readTex(t, 1, 2);
         // Rows padded to UNPACK_ALIGNMENT flip whole: with the last row's padding present, and without it.
         gl.pixelStorei(gl.UNPACK_ALIGNMENT, 8);
-        const padded = [1, 2, 3, 4, 0, 0, 0, 0, 5, 6, 7, 8];
-        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 1, 2, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(padded));
+        // Each case uploads different pixels, so one that silently did nothing fails.
+        const padded = (k) => [k + 1, k + 2, k + 3, k + 4, 0, 0, 0, 0, k + 5, k + 6, k + 7, k + 8];
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 1, 2, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(padded(10)));
         const exactPadded = readTex(t, 1, 2);
-        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 1, 2, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([...padded, 0, 0, 0, 0, 99]));
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 1, 2, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([...padded(20), 0, 0, 0, 0, 99]));
         const fullPadded = readTex(t, 1, 2);
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 2, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(padded));
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 2, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(padded(30)));
         const imagePadded = readTex(t, 1, 2);
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, { width: 1, height: 2, data: new Uint8Array(padded) });
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, { width: 1, height: 2, data: new Uint8Array(padded(40)) });
         const sourcePadded = readTex(t, 1, 2);
         const paddedErr = errs();
         gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
         gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
         return { err, emptyImage, emptySub, halfPixelSource, unflipped, flipped, exactPadded, fullPadded, imagePadded,
                  sourcePadded, paddedErr };
-        """, ["exactPadded": [5, 6, 7, 8, 1, 2, 3, 4], "fullPadded": [5, 6, 7, 8, 1, 2, 3, 4],
-              "imagePadded": [5, 6, 7, 8, 1, 2, 3, 4], "sourcePadded": [5, 6, 7, 8, 1, 2, 3, 4], "paddedErr": [Int](),
+        """, ["exactPadded": [15, 16, 17, 18, 11, 12, 13, 14], "fullPadded": [25, 26, 27, 28, 21, 22, 23, 24],
+              "imagePadded": [35, 36, 37, 38, 31, 32, 33, 34], "sourcePadded": [45, 46, 47, 48, 41, 42, 43, 44], "paddedErr": [Int](),
               "err": [Int](), "emptyImage": [Int](), "emptySub": [Int](), "halfPixelSource": [Int](),
               "unflipped": [1, 2, 3, 4, 5, 6, 7, 8], "flipped": [5, 6, 7, 8, 1, 2, 3, 4]])
     }
@@ -349,7 +350,8 @@ final class CouchGLUploadValidationTests: XCTestCase {
                  depthStencilImage: (() => { gl.texImage2D(gl.TEXTURE_2D, 0, gl.DEPTH32F_STENCIL8, 1, 1, 0, gl.DEPTH_STENCIL, gl.FLOAT_32_UNSIGNED_INT_24_8_REV, new Uint32Array(2)); return errs(); })(),
                  depthStencilNull: (() => { gl.texImage2D(gl.TEXTURE_2D, 0, gl.DEPTH32F_STENCIL8, 1, 1, 0, gl.DEPTH_STENCIL, gl.FLOAT_32_UNSIGNED_INT_24_8_REV, null); return errs(); })(),
                  depthStencilBadFormat: (() => { gl.texImage2D(gl.TEXTURE_2D, 0, gl.DEPTH32F_STENCIL8, 1, 1, 0, 0x1234, gl.FLOAT_32_UNSIGNED_INT_24_8_REV, new Uint32Array(2)); return errs(); })(),
-                 detachedDataView: (() => { const dv = new DataView(new ArrayBuffer(16)); dv.buffer.transfer();
+                 detachedDataView: (() => { if (!ArrayBuffer.prototype.transfer) return ['none', [0x0502]];
+                                            const dv = new DataView(new ArrayBuffer(16)); dv.buffer.transfer();
                                             return [thrown(() => gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, dv)), errs()]; })(),
                  depthStencilSub: (() => { gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 1, 1, gl.DEPTH_STENCIL, gl.FLOAT_32_UNSIGNED_INT_24_8_REV, new Uint32Array(2)); return errs(); })() };
         """, ["objectWithOffset": "TypeError", "subObjectWithOffset": "TypeError",

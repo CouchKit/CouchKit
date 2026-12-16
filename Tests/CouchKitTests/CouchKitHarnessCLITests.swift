@@ -643,9 +643,13 @@ final class CouchKitHarnessCLITests: XCTestCase {
         if (CouchKit.setFrameRate(-1) !== null) throw new Error('expected setFrameRate(-1) to be refused');
         if (CouchKit.perf()?.fps !== 60) throw new Error('a refused request must not change the rate');
 
+        // Reset from 30: the next frame must step at 60 again.
+        if (CouchKit.setFrameRate(30) !== 30) throw new Error('expected setFrameRate(30) to return 30');
+        CouchKitHarness.step(1);
+        approx(recordedDeltas[4], 1000 / 30, 'setFrameRate(30) before reset');
         if (CouchKit.setFrameRate(0) !== 60) throw new Error('expected setFrameRate(0) to return 60');
         CouchKitHarness.step(1);
-        approx(recordedDeltas[4], 1000 / 60, 'setFrameRate(0) default 60fps');
+        approx(recordedDeltas[5], 1000 / 60, 'setFrameRate(0) restores 60fps from 30');
         if (CouchKit.perf()?.fps !== 60) throw new Error('expected perf().fps === 60 after setFrameRate(0)');
 
         // Verify measureProbe / budget also honors active setFrameRate(30)

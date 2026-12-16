@@ -166,7 +166,7 @@ public final class CouchGameViewController: GCEventViewController {
 
     public init(config: CouchCanvasConfig = .default, audioBridge: CouchAudioBridge? = nil, surface: CouchRenderSurface? = nil) {
         self.config = config
-        self.preferredFramesPerSecond = max(0, config.preferredFramesPerSecond)
+        self.preferredFramesPerSecond = CouchFrameRate.configured(config.preferredFramesPerSecond, displayMaximum: UIScreen.main.maximumFramesPerSecond).linkValue
         self.audioBridge = audioBridge
         self.surface = surface
         let server = CouchPadServer(config: config.padConfig)
@@ -316,30 +316,33 @@ public final class CouchGameViewController: GCEventViewController {
         jsCtx.setObject(setMenuExitsFn, forKeyedSubscript: "__CK_SET_MENU_EXITS" as NSString)
 
         // CouchKit.setFrameRate(fps): returns the rate applied, or 0 when refused (the shim maps 0 to null).
+        // 0 restores the startup value exactly (CouchFrameRate.configured). Off-main requests stay in call order.
         let displayMaximum = UIScreen.main.maximumFramesPerSecond
-        let configuredRate = max(0, config.preferredFramesPerSecond)
+        let startup = CouchFrameRate.configured(config.preferredFramesPerSecond, displayMaximum: displayMaximum)
+        let requests = CouchFrameRateRequests()
         let setFrameRateFn: @convention(block) (Double) -> Int = { [weak self] requested in
-            let applied: Int
+            let linkValue: Int
+            let reported: Int
             if requested == 0 {
-                applied = CouchFrameRate.resolve(Double(configuredRate > 0 ? configuredRate : displayMaximum), displayMaximum: displayMaximum) ?? 60
+                (linkValue, reported) = startup
             } else if let rate = CouchFrameRate.resolve(requested, displayMaximum: displayMaximum) {
-                applied = rate
+                (linkValue, reported) = (rate, rate)
             } else {
                 return 0
             }
-            let apply: @MainActor () -> Void = {
-                guard let self = self else { return }
-                self.preferredFramesPerSecond = applied
-                self.displayLink?.preferredFramesPerSecond = applied
-            }
-            if Thread.isMainThread {
-                MainActor.assumeIsolated(apply)
-            } else {
-                DispatchQueue.main.async {
-                    MainActor.assumeIsolated(apply)
+            requests.submit(
+                linkValue,
+                onMain: Thread.isMainThread,
+                enqueue: { drain in DispatchQueue.main.async(execute: drain) },
+                apply: { value in
+                    MainActor.assumeIsolated {
+                        guard let self = self else { return }
+                        self.preferredFramesPerSecond = value
+                        self.displayLink?.preferredFramesPerSecond = value
+                    }
                 }
-            }
-            return applied
+            )
+            return reported
         }
         jsCtx.setObject(setFrameRateFn, forKeyedSubscript: "__CK_SET_FRAME_RATE" as NSString)
 

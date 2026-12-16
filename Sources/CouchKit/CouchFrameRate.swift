@@ -1,3 +1,5 @@
+import Foundation
+
 /// Frame rates `CouchKit.setFrameRate` can apply: the even divisors of the display rate (15, 20, 30 and 60 on a
 /// 60 Hz panel), so every frame is held for the same number of refreshes.
 public enum CouchFrameRate {
@@ -16,5 +18,36 @@ public enum CouchFrameRate {
             let da = abs(Double(a) - requested), db = abs(Double(b) - requested)
             return da != db ? da < db : a > b
         }
+    }
+}
+
+extension CouchFrameRate {
+    /// The `CADisplayLink.preferredFramesPerSecond` a host starts with for a configured preference, and the rate it
+    /// reports for it. A positive preference snaps like a runtime request; zero keeps the display's native rate.
+    /// `setFrameRate(0)` restores exactly this.
+    public static func configured(_ preferred: Int, displayMaximum: Int) -> (linkValue: Int, reported: Int) {
+        let native = resolve(Double(displayMaximum > 0 ? displayMaximum : 60), displayMaximum: displayMaximum) ?? 60
+        guard preferred > 0 else { return (0, native) }
+        let rate = resolve(Double(preferred), displayMaximum: displayMaximum) ?? native
+        return (rate, rate)
+    }
+}
+
+/// Keeps `setFrameRate` requests in call order when some arrive off the main thread: every request records the
+/// latest value, and each apply (immediate or queued) installs whatever is latest at that moment.
+public final class CouchFrameRateRequests: @unchecked Sendable {
+    private let lock = NSLock()
+    private var latest: Int?
+
+    public init() {}
+
+    /// Records `linkValue` as the latest request, then applies it now (`onMain`) or through `enqueue`.
+    public func submit(_ linkValue: Int, onMain: Bool, enqueue: (@escaping () -> Void) -> Void, apply: @escaping (Int) -> Void) {
+        lock.lock(); latest = linkValue; lock.unlock()
+        let drain: () -> Void = { [self] in
+            lock.lock(); let value = latest; lock.unlock()
+            if let value { apply(value) }
+        }
+        if onMain { drain() } else { enqueue(drain) }
     }
 }

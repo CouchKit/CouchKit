@@ -574,7 +574,8 @@ setFrameRate(fps: number): number | null
 
 Sets the target frame rate at runtime and returns the rate applied. The request snaps to the nearest even divisor of the display rate, so every frame is held for the same number of refreshes: **15, 20, 30 or 60** on a 60 Hz TV (a 50 Hz output offers 25 and 50). Ties go to the higher rate (`45` → `60`), anything above the display maximum is capped (`120` → `60`), and anything between 0 and the lowest rate snaps up to it (`1` → `15`). An even 30 fps looks smoother than an uneven 40–60.
 
-- `setFrameRate(0)` restores the host's configured rate (`CouchCanvasConfig.preferredFramesPerSecond`, 60 by default) and returns it.
+- `setFrameRate(0)` restores the rate the host started with and returns it: `CouchCanvasConfig.preferredFramesPerSecond`, snapped the same way (so a configured `10` starts and resets at `15`), or the display's native rate when that is `0` (60 by default).
+- Calls made off the main thread are applied in call order; the last request always wins.
 - Negative, non-finite, or non-number values are refused: the call returns `null` and the rate is unchanged.
 - Without a native host (the browser player, `web-play.html`) the call returns `null` and frame scheduling stays with the browser.
 

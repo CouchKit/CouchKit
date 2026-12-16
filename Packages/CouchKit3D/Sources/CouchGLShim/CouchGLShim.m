@@ -244,6 +244,7 @@ typedef struct {
     uint32_t backed;   // attributes whose vertexAttrib*Pointer captured a buffer
     uint32_t buffer[COUCH_GL_MAX_ATTRIBS];
     uint32_t elementBuffer;
+    bool tracked;  // this slot has followed its VAO since creation; a slot that missed any of it fails draws closed
 } CouchGLVertexState;
 
 typedef struct CouchGLContext {
@@ -306,7 +307,9 @@ enum {
 };
 
 static CouchGLVertexState *vertex_state(CouchGLContext *c) {
-    return c->vertexArray < c->vertexStateCount ? &c->vertexStates[c->vertexArray] : NULL;
+    if (c->vertexArray >= c->vertexStateCount) return NULL;
+    CouchGLVertexState *v = &c->vertexStates[c->vertexArray];
+    return v->tracked ? v : NULL;
 }
 
 // A fresh (or reused) VAO name starts with GL's initial state: every attribute disabled, no buffers.
@@ -323,6 +326,7 @@ static void vertex_state_reset(CouchGLContext *c, uint32_t vao) {
         c->vertexStateCount = count;
     }
     memset(&c->vertexStates[vao], 0, sizeof(CouchGLVertexState));
+    c->vertexStates[vao].tracked = true;
 }
 
 static void track_bind_buffer(CouchGLContext *c, uint32_t target, uint32_t buffer) {
@@ -460,6 +464,10 @@ static inline float arg_f(JSContextRef ctx, size_t argc, const JSValueRef argv[]
     NativeScope scope_ __attribute__((cleanup(native_exit), unused)) = native_enter(C_); \
     gStats.calls++
 #define UNDEF return JSValueMakeUndefined(ctx)
+// WebGL 2 methods borrowed onto a WebGL 1 context (WebIDL's receiver check): GL ES 2 would ignore them while the
+// shim's vertex state followed them.
+#define WEBGL2_ONLY(fn) \
+    if (C_->version < 2) { throw_type_error(ctx, fn ": Illegal invocation", exc); UNDEF; }
 
 static char *arg_cstring(JSContextRef ctx, size_t argc, const JSValueRef argv[], size_t i, JSValueRef *exc) {
     if (i >= argc) return NULL;
@@ -909,9 +917,9 @@ static JSValueRef set_attrib_array(JSContextRef ctx, JSObjectRef self, size_t ar
     IDL_NUM(indexArg, 0);
     uint32_t index = idl_u32(indexArg);
     if (index >= C_->attribLimit) { raise_error(C_, COUCH_GL_INVALID_VALUE); UNDEF; }
-    CouchGLVertexState *v = vertex_state(C_);
     if (enable) canvas_native_webgl_enable_vertex_attrib_array(index, S);
     else canvas_native_webgl_disable_vertex_attrib_array(index, S);
+    CouchGLVertexState *v = vertex_state(C_);
     if (v) v->enabled = enable ? v->enabled | (1u << index) : v->enabled & ~(1u << index);
     UNDEF;
 }
@@ -938,6 +946,7 @@ static JSValueRef attrib_pointer(JSContextRef ctx, JSObjectRef self, size_t argc
                                  JSValueRef *exc, bool integer) {
     STATE();
     const char *fn = integer ? "vertexAttribIPointer" : "vertexAttribPointer";
+    if (integer) WEBGL2_ONLY("vertexAttribIPointer");
     size_t n = integer ? 5 : 6;
     if (!require_args(ctx, argc, n, fn, exc)) UNDEF;
     IDL_NUM(indexArg, 0); IDL_NUM(sizeArg, 1); IDL_NUM(typeArg, 2);
@@ -1408,8 +1417,9 @@ GLFN(drawArrays) {
 }
 GLFN(drawElements) {
     STATE();
-    uint32_t mode = ARGU(0), type = ARGU(2);
+    uint32_t mode = ARGU(0);
     int32_t count = ARGI(1);
+    uint32_t type = ARGU(2);
     intptr_t offset = ARGP(3);
     gStats.drawCalls++;
     if (draw_ready(C_, true)) canvas_native_webgl_draw_elements(mode, count, type, offset, S);
@@ -1465,12 +1475,14 @@ GLFN(readPixels) {
 
 GLFN(createVertexArray) {
     STATE();
+    WEBGL2_ONLY("createVertexArray");
     uint32_t vao = canvas_native_webgl2_create_vertex_array(S);
     vertex_state_reset(C_, vao);
     return wrap_object(ctx, gVertexArrayClass, vao);
 }
 GLFN(bindVertexArray) {
     STATE();
+    WEBGL2_ONLY("bindVertexArray");
     uint32_t vao = UNWRAP(0, gVertexArrayClass);
     canvas_native_webgl2_bind_vertex_array(vao, S);
     track_bind_vertex_array(C_, vao);
@@ -1478,10 +1490,12 @@ GLFN(bindVertexArray) {
 }
 GLFN(deleteVertexArray) {
     STATE();
+    WEBGL2_ONLY("deleteVertexArray");
     uint32_t vao = UNWRAP(0, gVertexArrayClass);
     canvas_native_webgl2_delete_vertex_array_with_vertex_array(vao, S);
     invalidate(ctx, argc, argv, 0, gVertexArrayClass);
     if (vao && vao == C_->vertexArray) C_->vertexArray = 0;  // GL reverts to the default VAO
+    if (vao && vao < C_->vertexStateCount) C_->vertexStates[vao].tracked = false;  // the name is free again
     UNDEF;
 }
 GLFN(drawArraysInstanced) {
@@ -1494,9 +1508,11 @@ GLFN(drawArraysInstanced) {
 }
 GLFN(drawElementsInstanced) {
     STATE();
-    uint32_t mode = ARGU(0), type = ARGU(2);
-    int32_t count = ARGI(1), instances = ARGI(4);
+    uint32_t mode = ARGU(0);
+    int32_t count = ARGI(1);
+    uint32_t type = ARGU(2);
     intptr_t offset = ARGP(3);
+    int32_t instances = ARGI(4);
     gStats.drawCalls++;
     if (draw_ready(C_, true)) canvas_native_webgl2_draw_elements_instanced(mode, count, type, offset, instances, S);
     UNDEF;
@@ -1736,6 +1752,7 @@ static void exec_batch_op(const CouchGLBatchOp *r, void *user) {
         }
         case COUCH_GL_OP_USE_PROGRAM: { OBJ(program, 0, COUCH_GL_HANDLE_PROGRAM); canvas_native_webgl_use_program(program, S); break; }
         case COUCH_GL_OP_BIND_VERTEX_ARRAY: {
+            if (c->version < 2) break;
             OBJ(vao, 0, COUCH_GL_HANDLE_VERTEX_ARRAY);
             canvas_native_webgl2_bind_vertex_array(vao, S);
             track_bind_vertex_array(c, vao);
@@ -2437,7 +2454,8 @@ JSObjectRef couch_gl_install(JSGlobalContextRef ctx, void *webglState, int versi
     atomic_init(&c->refs, 1);
     c->vertexStates = calloc(16, sizeof(CouchGLVertexState));
     c->vertexStateCount = c->vertexStates ? 16 : 0;
-    c->attribLimit = 16;  // the ES 2.0 / 3.0 minimum, if GL cannot say
+    if (c->vertexStates) c->vertexStates[0].tracked = true;
+    c->attribLimit = v >= 2 ? 16 : 8;  // the ES 3.0 / 2.0 minimum, if GL cannot say
     struct WebGLResult *maxAttribs = canvas_native_webgl_get_parameter(COUCH_GL_MAX_VERTEX_ATTRIBS, c->state);
     if (maxAttribs) {
         if (canvas_native_webgl_result_get_type(maxAttribs) == WebGLResultTypeI32) {

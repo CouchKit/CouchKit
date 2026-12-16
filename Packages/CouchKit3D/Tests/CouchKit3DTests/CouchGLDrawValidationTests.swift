@@ -188,8 +188,34 @@ final class CouchGLDrawValidationTests: XCTestCase {
         gl.disableVertexAttribArray(0);
         gl.deleteBuffer(buf);
         r.halfFloat = (() => { gl.bindBuffer(gl.ARRAY_BUFFER, fullScreenBuffer()); return p(0, 2, 0x140B, false, 0, 0); })();
+        r.negativeStride = p(0, 2, gl.FLOAT, false, -4, 0);
+        r.int = p(0, 1, gl.INT, false, 0, 0);
+        r.packedSize2 = p(0, 2, 0x8D9F, false, 0, 0);
+        r.packedSize4 = p(0, 4, 0x8368, false, 0, 0);
+        r.disablePastMax = (() => { gl.disableVertexAttribArray(max); return errs(); })();
+        r.disableArity = thrown(() => gl.disableVertexAttribArray());
+        // Rejected calls never give an attribute without a buffer one, even with ARRAY_BUFFER bound.
+        gl.bindBuffer(gl.ARRAY_BUFFER, null);
+        gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+        gl.bindBuffer(gl.ARRAY_BUFFER, fullScreenBuffer());
+        gl.enableVertexAttribArray(0);
+        p(0, 5, gl.FLOAT, false, 0, 0); p(0, 2, 0x1234, false, 0, 0); p(0, 2, gl.FLOAT, false, 256, 0);
+        p(0, 2, gl.FLOAT, false, 0, -4); p(0, 2, gl.FLOAT, false, 0, 2); p(0, 2, 0x8D9F, false, 0, 0);
+        if (gl.vertexAttribIPointer) { gl.vertexAttribIPointer(0, 2, gl.FLOAT, 0, 0); gl.vertexAttribIPointer(0, 5, gl.INT, 0, 0); errs(); }
+        r.rejectedStayUnbacked = drawn(() => gl.drawArrays(gl.TRIANGLES, 0, 3));
+        gl.disableVertexAttribArray(0);
+        // Arguments convert in order on the direct path, as on the batched one.
+        const order = (f) => { const log = []; const v = (i, x) => ({ valueOf() { log.push(i); return x; } });
+                               f(v); errs(); return log; };
+        r.drawElementsOrder = order(v => native.drawElements.call(gl, v(0, gl.TRIANGLES), v(1, 0), v(2, gl.UNSIGNED_SHORT), v(3, 0)));
+        r.batchedOrder = order(v => gl.drawElements(v(0, gl.TRIANGLES), v(1, 0), v(2, gl.UNSIGNED_SHORT), v(3, 0)));
         return r;
-        """, ["size5": [invalidValue], "size0": [invalidValue], "badType": [invalidEnum], "stride256": [invalidValue],
+        """, ["negativeStride": [invalidValue], "int": version == .webgl2 ? [Int]() : [invalidEnum],
+              "packedSize2": version == .webgl2 ? [invalidOperation] : [invalidEnum],
+              "packedSize4": version == .webgl2 ? [Int]() : [invalidEnum], "disablePastMax": [invalidValue],
+              "disableArity": "TypeError", "rejectedStayUnbacked": rejected,
+              "drawElementsOrder": [0, 1, 2, 3], "batchedOrder": [0, 1, 2, 3],
+              "size5": [invalidValue], "size0": [invalidValue], "badType": [invalidEnum], "stride256": [invalidValue],
               "negativeOffset": [invalidValue], "misalignedOffset": [invalidOperation],
               "misalignedStride": [invalidOperation], "indexPastMax": [invalidValue], "enablePastMax": [invalidValue],
               "arity": "TypeError", "enableArity": "TypeError", "offsetWithoutBuffer": [invalidOperation],
@@ -216,6 +242,22 @@ final class CouchGLDrawValidationTests: XCTestCase {
         checkElementBuffer()
         checkPointerValidation(.webgl1)
         checkPendingErrorsComeFirst()
+        // WebGL 2 vertex-state methods borrowed onto a WebGL 1 context throw, and leave its state alone.
+        expect("""
+        const g2 = WebGL2RenderingContext.prototype;
+        const r = { present: ['vertexAttribIPointer', 'createVertexArray', 'bindVertexArray', 'deleteVertexArray']
+                      .every(n => typeof g2[n] === 'function') };
+        fullScreenBuffer();
+        r.iPointer = thrown(() => g2.vertexAttribIPointer.call(native, 0, 2, gl.SHORT, 0, 0));
+        r.create = thrown(() => g2.createVertexArray.call(native));
+        r.bind = thrown(() => g2.bindVertexArray.call(native, null));
+        r.del = thrown(() => g2.deleteVertexArray.call(native, null));
+        gl.enableVertexAttribArray(0);
+        r.stillUnbacked = drawn(() => gl.drawArrays(gl.TRIANGLES, 0, 3));
+        gl.disableVertexAttribArray(0);
+        return r;
+        """, ["present": true, "iPointer": "TypeError", "create": "TypeError", "bind": "TypeError", "del": "TypeError",
+              "stillUnbacked": rejected])
     }
 
     func testDrawValidationOnWebGL2() throws {
@@ -268,9 +310,24 @@ final class CouchGLDrawValidationTests: XCTestCase {
         const c = gl.createVertexArray();
         gl.bindVertexArray(c);
         r.reused = drawn(() => gl.drawArrays(gl.TRIANGLES, 0, 3))[0];
+        // Deleting a VAO that is not bound leaves the bound one's state alone.
+        gl.enableVertexAttribArray(0);
+        r.cUnbacked = drawn(() => gl.drawArrays(gl.TRIANGLES, 0, 3));
+        gl.deleteVertexArray(b);
+        r.cAfterOtherDelete = drawn(() => gl.drawArrays(gl.TRIANGLES, 0, 3));
+        // A deleted VAO is not bound (the call is skipped), so c's state still applies.
+        gl.bindVertexArray(b); errs();
+        r.cStillBound = drawn(() => gl.drawArrays(gl.TRIANGLES, 0, 3));
+        // The direct (unbatched) VAO and instanced paths track the same state.
+        native.bindVertexArray.call(gl, null);
+        r.directDefault = drawn(() => native.drawElementsInstanced.call(gl, gl.TRIANGLES, 3, gl.UNSIGNED_SHORT, 0, 2));
+        native.bindVertexArray.call(gl, c);
+        r.directC = drawn(() => native.drawArraysInstanced.call(gl, gl.TRIANGLES, 0, 3, 2));
+        gl.disableVertexAttribArray(0);
         gl.bindVertexArray(null);
         return r;
-        """, ["inA": ok, "defaultNoIndices": rejected, "defaultUnbacked": rejected, "freshArrays": [Int](),
+        """, ["cUnbacked": rejected, "cAfterOtherDelete": rejected, "cStillBound": rejected, "directDefault": rejected, "directC": rejected,
+              "inA": ok, "defaultNoIndices": rejected, "defaultUnbacked": rejected, "freshArrays": [Int](),
               "freshElements": rejected, "backInA": ok, "instanced": ok, "instancedElements": ok,
               "unboundDelete": ok, "afterDelete": rejected, "afterDeleteInstanced": rejected, "reused": [Int]()])
     }
@@ -282,11 +339,28 @@ final class CouchGLDrawValidationTests: XCTestCase {
         gl.bindBuffer(gl.ARRAY_BUFFER, b);
         gl.bufferData(gl.ARRAY_BUFFER, new Int32Array(8), gl.STATIC_DRAW);
         const p = (...a) => { gl.vertexAttribIPointer(...a); return errs(); };
-        return {
+        const r = {
           float: p(1, 1, gl.FLOAT, 0, 0), half: p(1, 1, 0x140B, 0, 0), packed: p(1, 4, 0x8D9F, 0, 0),
           int: p(1, 1, gl.INT, 0, 0), arity: thrown(() => gl.vertexAttribIPointer(1, 1, gl.INT, 0)),
         };
-        """, ["float": [invalidEnum], "half": [invalidEnum], "packed": [invalidEnum], "int": [Int](), "arity": "TypeError"])
+        // A valid integer pointer gives the attribute a buffer; one with ARRAY_BUFFER null takes it away.
+        gl.bindBuffer(gl.ARRAY_BUFFER, null);
+        gl.vertexAttribIPointer(1, 1, gl.INT, 0, 0);
+        fullScreenBuffer();
+        gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+        gl.enableVertexAttribArray(0);
+        gl.enableVertexAttribArray(1);
+        r.unbacked = drawn(() => gl.drawArrays(gl.TRIANGLES, 0, 3));
+        gl.bindBuffer(gl.ARRAY_BUFFER, b);
+        gl.vertexAttribIPointer(1, 1, gl.INT, 0, 0);
+        r.backed = drawn(() => gl.drawArrays(gl.TRIANGLES, 0, 3))[0];
+        gl.bindBuffer(gl.ARRAY_BUFFER, null);
+        gl.vertexAttribIPointer(1, 1, gl.INT, 0, 0);
+        r.cleared = drawn(() => gl.drawArrays(gl.TRIANGLES, 0, 3));
+        gl.disableVertexAttribArray(0);
+        gl.disableVertexAttribArray(1);
+        return r;
+        """, ["unbacked": rejected, "backed": [Int](), "cleared": rejected, "float": [invalidEnum], "half": [invalidEnum], "packed": [invalidEnum], "int": [Int](), "arity": "TypeError"])
     }
 }
 #endif

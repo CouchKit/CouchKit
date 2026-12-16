@@ -162,6 +162,3195 @@
   const canvas = document.getElementById('game');
   canvas.focus();
 
+  // ---- Browser CouchDrawList fallback (matches native CouchCanvasEngine v1 semantics) ----
+  // BEGIN CouchKit shared Canvas2D
+  function createCanvasRuntime(callbacks, host, Queue) {
+    'use strict';
+    // ---- Color Parser ----
+    // CSS Color 4 subset: hex (#rgb, #rgba, #rrggbb, #rrggbbaa), rgb()/rgba() and hsl()/hsla() in comma or space
+    // syntax (with optional "/ alpha" and percentages), the 148 CSS named colors, and "transparent".
+    // Returns [r, g, b, a] (0-255) or null for an unparseable string (Canvas2D ignores such assignments).
+    const NAMED_COLORS = Object.create(null);
+    (
+      'aliceblue:f0f8ff antiquewhite:faebd7 aqua:00ffff aquamarine:7fffd4 azure:f0ffff beige:f5f5dc ' +
+      'bisque:ffe4c4 black:000000 blanchedalmond:ffebcd blue:0000ff blueviolet:8a2be2 brown:a52a2a ' +
+      'burlywood:deb887 cadetblue:5f9ea0 chartreuse:7fff00 chocolate:d2691e coral:ff7f50 ' +
+      'cornflowerblue:6495ed cornsilk:fff8dc crimson:dc143c cyan:00ffff darkblue:00008b darkcyan:008b8b ' +
+      'darkgoldenrod:b8860b darkgray:a9a9a9 darkgreen:006400 darkgrey:a9a9a9 darkkhaki:bdb76b ' +
+      'darkmagenta:8b008b darkolivegreen:556b2f darkorange:ff8c00 darkorchid:9932cc darkred:8b0000 ' +
+      'darksalmon:e9967a darkseagreen:8fbc8f darkslateblue:483d8b darkslategray:2f4f4f darkslategrey:2f4f4f ' +
+      'darkturquoise:00ced1 darkviolet:9400d3 deeppink:ff1493 deepskyblue:00bfff dimgray:696969 ' +
+      'dimgrey:696969 dodgerblue:1e90ff firebrick:b22222 floralwhite:fffaf0 forestgreen:228b22 ' +
+      'fuchsia:ff00ff gainsboro:dcdcdc ghostwhite:f8f8ff gold:ffd700 goldenrod:daa520 gray:808080 ' +
+      'green:008000 greenyellow:adff2f grey:808080 honeydew:f0fff0 hotpink:ff69b4 indianred:cd5c5c ' +
+      'indigo:4b0082 ivory:fffff0 khaki:f0e68c lavender:e6e6fa lavenderblush:fff0f5 lawngreen:7cfc00 ' +
+      'lemonchiffon:fffacd lightblue:add8e6 lightcoral:f08080 lightcyan:e0ffff lightgoldenrodyellow:fafad2 ' +
+      'lightgray:d3d3d3 lightgreen:90ee90 lightgrey:d3d3d3 lightpink:ffb6c1 lightsalmon:ffa07a ' +
+      'lightseagreen:20b2aa lightskyblue:87cefa lightslategray:778899 lightslategrey:778899 ' +
+      'lightsteelblue:b0c4de lightyellow:ffffe0 lime:00ff00 limegreen:32cd32 linen:faf0e6 magenta:ff00ff ' +
+      'maroon:800000 mediumaquamarine:66cdaa mediumblue:0000cd mediumorchid:ba55d3 mediumpurple:9370db ' +
+      'mediumseagreen:3cb371 mediumslateblue:7b68ee mediumspringgreen:00fa9a mediumturquoise:48d1cc ' +
+      'mediumvioletred:c71585 midnightblue:191970 mintcream:f5fffa mistyrose:ffe4e1 moccasin:ffe4b5 ' +
+      'navajowhite:ffdead navy:000080 oldlace:fdf5e6 olive:808000 olivedrab:6b8e23 orange:ffa500 ' +
+      'orangered:ff4500 orchid:da70d6 palegoldenrod:eee8aa palegreen:98fb98 paleturquoise:afeeee ' +
+      'palevioletred:db7093 papayawhip:ffefd5 peachpuff:ffdab9 peru:cd853f pink:ffc0cb plum:dda0dd ' +
+      'powderblue:b0e0e6 purple:800080 rebeccapurple:663399 red:ff0000 rosybrown:bc8f8f royalblue:4169e1 ' +
+      'saddlebrown:8b4513 salmon:fa8072 sandybrown:f4a460 seagreen:2e8b57 seashell:fff5ee sienna:a0522d ' +
+      'silver:c0c0c0 skyblue:87ceeb slateblue:6a5acd slategray:708090 slategrey:708090 snow:fffafa ' +
+      'springgreen:00ff7f steelblue:4682b4 tan:d2b48c teal:008080 thistle:d8bfd8 tomato:ff6347 ' +
+      'turquoise:40e0d0 violet:ee82ee wheat:f5deb3 white:ffffff whitesmoke:f5f5f5 yellow:ffff00 ' +
+      'yellowgreen:9acd32 ' +
+      ''
+    ).trim().split(' ').forEach((pair) => {
+      const i = pair.indexOf(':');
+      const h = parseInt(pair.slice(i + 1), 16);
+      NAMED_COLORS[pair.slice(0, i)] = [(h >> 16) & 255, (h >> 8) & 255, h & 255, 255];
+    });
+    NAMED_COLORS.transparent = [0, 0, 0, 0];
+    NAMED_COLORS.currentcolor = [0, 0, 0, 255];
+
+    // At most 128 KiB of UTF-16 keys, plus the fixed-size color values.
+    const MAX_COLOR_CACHE_ENTRIES = 512;
+    const MAX_COLOR_KEY_BYTES = 256;
+    const colorCache = Object.create(null);
+    let colorCacheSize = 0;
+    const HEX_RE = /^[0-9a-f]+$/;
+    const clamp01 = (v) => (v < 0 ? 0 : v > 1 ? 1 : v);
+
+    // One CSS <number> | <percentage> | none component; `pctScale` maps 100% to the component's range.
+    function cssNumber(tok, pctScale) {
+      if (tok === 'none') return 0;
+      if (!/^[-+]?(?:[0-9]*\.)?[0-9]+(?:e[-+]?[0-9]+)?%?$/.test(tok)) return NaN;
+      const n = parseFloat(tok);
+      if (!tok.endsWith('%')) return n;
+      return Number.isFinite(n) ? (n / 100) * pctScale : NaN;
+    }
+
+    function cssHue(tok) {
+      if (tok === 'none') return 0;
+      const m = tok.match(/^([-+]?(?:[0-9]*\.)?[0-9]+(?:e[-+]?[0-9]+)?)(deg|rad|grad|turn)?$/);
+      if (!m) return NaN;
+      const n = parseFloat(m[1]);
+      switch (m[2]) {
+        case 'rad': return n * 180 / Math.PI;
+        case 'grad': return n * 0.9;
+        case 'turn': return n * 360;
+        default: return n;
+      }
+    }
+
+    function splitColorArgs(body) {
+      let main = body, alpha = null;
+      if (body.indexOf(',') >= 0) {
+        const parts = body.split(',').map((p) => p.trim());
+        if (parts.includes('none')) return null;
+        if (parts.length === 4) alpha = parts.pop();
+        return parts.length === 3 && parts.every((p) => p.length) ? { parts, alpha } : null;
+      }
+      const slash = body.indexOf('/');
+      if (slash >= 0) {
+        main = body.slice(0, slash);
+        alpha = body.slice(slash + 1).trim();
+        if (!alpha) return null;
+      }
+      const parts = main.trim().split(/\s+/);
+      return parts.length === 3 ? { parts, alpha } : null;
+    }
+
+    function hslToRgb(h, s, l) {
+      h = ((h % 360) + 360) % 360;
+      s = clamp01(s);
+      l = clamp01(l);
+      const k = (n) => (n + h / 30) % 12;
+      const a = s * Math.min(l, 1 - l);
+      const f = (n) => l - a * Math.max(-1, Math.min(k(n) - 3, 9 - k(n), 1));
+      return [f(0) * 255, f(8) * 255, f(4) * 255];
+    }
+
+    function parseColorUncached(s) {
+      const named = NAMED_COLORS[s];
+      if (named) return named;
+      if (s[0] === '#') {
+        const hex = s.slice(1);
+        if (!HEX_RE.test(hex)) return null;
+        if (hex.length === 3 || hex.length === 4) {
+          const d = (i) => parseInt(hex[i] + hex[i], 16);
+          return [d(0), d(1), d(2), hex.length === 4 ? d(3) : 255];
+        }
+        if (hex.length === 6 || hex.length === 8) {
+          const d = (i) => parseInt(hex.slice(i, i + 2), 16);
+          return [d(0), d(2), d(4), hex.length === 8 ? d(6) : 255];
+        }
+        return null;
+      }
+      const fn = s.match(/^(rgba?|hsla?)\(\s*(.*?)\s*\)$/);
+      if (!fn) return null;
+      const args = splitColorArgs(fn[2]);
+      if (!args) return null;
+      let a = 1;
+      if (args.alpha !== null) {
+        a = cssNumber(args.alpha, 1);
+        if (Number.isNaN(a)) return null;
+      }
+      let rgb;
+      if (fn[1][0] === 'r') {
+        // Legacy commas require uniform RGB units. Alpha is independent.
+        if (fn[2].includes(',') && args.parts.some(p => p.endsWith('%') !== args.parts[0].endsWith('%'))) return null;
+        rgb = args.parts.map((p) => cssNumber(p, 255));
+      } else {
+        const h = cssHue(args.parts[0]);
+        const sat = cssNumber(args.parts[1], 1);
+        const lig = cssNumber(args.parts[2], 1);
+        // Modern syntax allows bare numbers on the 0-100 scale for saturation / lightness.
+        const scale = (tok, v) => (tok.endsWith('%') || tok === 'none' ? v : v / 100);
+        rgb = hslToRgb(h, scale(args.parts[1], sat), scale(args.parts[2], lig));
+        if (Number.isNaN(h) || Number.isNaN(sat) || Number.isNaN(lig)) return null;
+      }
+      if (rgb.some(Number.isNaN)) return null;
+      const c8 = (v) => Math.round(v < 0 ? 0 : v > 255 ? 255 : v);
+      return [c8(rgb[0]), c8(rgb[1]), c8(rgb[2]), Math.round(clamp01(a) * 255)];
+    }
+
+    function parseColor(str, cacheResult = true) {
+      if (typeof str !== 'string') return null;
+      if (str.length * 2 > MAX_COLOR_KEY_BYTES) return parseColorUncached(str.trim().toLowerCase());
+      const cached = colorCache[str];
+      if (cached !== undefined) return cached;
+      const res = parseColorUncached(str.trim().toLowerCase());
+      if (res && cacheResult && colorCacheSize < MAX_COLOR_CACHE_ENTRIES) {
+        colorCache[str] = res;
+        colorCacheSize++;
+      }
+      return res;
+    }
+
+    // Canvas2D color serialization: "#rrggbb" when opaque, otherwise "rgba(r, g, b, a)".
+    function serializeColor(c) {
+      if (c[3] === 255) {
+        return '#' + ((1 << 24) | (c[0] << 16) | (c[1] << 8) | c[2]).toString(16).slice(1);
+      }
+      let a = Math.round((c[3] / 255) * 100) / 100;
+      if (Math.round(a * 255) !== c[3]) a = Math.round((c[3] / 255) * 1000) / 1000;
+      return 'rgba(' + c[0] + ', ' + c[1] + ', ' + c[2] + ', ' + a + ')';
+    }
+
+    function parseFont(fontStr) {
+      const s = String(fontStr || '16px sans-serif');
+      let weight = 400;
+      const numW = s.match(/(?:^|\s)([1-9]00)(?=\s)/);
+      if (numW) {
+        weight = parseInt(numW[1], 10);
+      } else if (/\b(bold|bolder)\b/i.test(s)) {
+        weight = 700;
+      } else if (/\blighter\b/i.test(s)) {
+        weight = 300;
+      }
+      const italic = /\b(italic|oblique)\b/i.test(s);
+      const tabular = /\btabular-nums\b/i.test(s);
+      const sizeMatch = s.match(/([0-9.]+)\s*px/i);
+      const size = sizeMatch ? parseFloat(sizeMatch[1]) : 16;
+      let family = 'sans-serif';
+      if (sizeMatch) {
+        const rest = s.slice(sizeMatch.index + sizeMatch[0].length)
+          .replace(/^\s*\/\s*\S+/, '')
+          .replace(/\btabular-nums\b/ig, '')
+          .trim();
+        if (rest) family = rest;
+      }
+      return { family, size, weight, italic, tabular };
+    }
+
+    // CSS <length> parser for ctx.letterSpacing: accepts a bare 0 or a number followed by `px`.
+    // Returns the value in pixels, or NaN for anything else (invalid values leave the current spacing).
+    function parseLetterSpacing(v) {
+      const s = String(v).trim().toLowerCase();
+      if (s === '0' || s === '' || s === 'normal') return 0;
+      const m = /^([-+]?(?:[0-9]*\.)?[0-9]+(?:e[-+]?[0-9]+)?)px$/.exec(s);
+      return m ? parseFloat(m[1]) : NaN;
+    }
+
+    function domError(name, message) {
+      if (typeof host.DOMException === 'function') return new host.DOMException(message, name);
+      const e = new Error(message);
+      e.name = name;
+      return e;
+    }
+
+    const finite = (...v) => v.every(Number.isFinite);
+
+    // While a context records, its arguments must already be primitives of the expected type, so no user code
+    // (valueOf, toString, getters or Proxy traps) runs between beginDrawList() and endDrawList(). Spec letters:
+    // n number, N number or undefined, s string, S string, undefined or null, B boolean or undefined, . unchecked.
+    const RECORDED_KINDS = { n: 'a number', N: 'a number', s: 'a string', S: 'a string', b: 'a boolean', B: 'a boolean' };
+    function checkRecorded(command, spec) {
+      for (let i = 0; i < spec.length; i++) {
+        const k = spec[i], v = arguments[i + 2], t = typeof v;
+        if (k === '.' || (k === 'n' ? t === 'number' : k === 'N' ? t === 'number' || v === undefined :
+          k === 's' ? t === 'string' : k === 'S' ? t === 'string' || v == null :
+          k === 'b' ? t === 'boolean' : t === 'boolean' || v === undefined)) continue;
+        throw new TypeError(command + ': argument ' + (i + 1) + ' must be ' + RECORDED_KINDS[k] + ' while recording a draw list');
+      }
+    }
+    const SET_LINE_DASH_RECORDING = 'setLineDash: not allowed while recording a draw list; set the dash on the context that plays the list';
+    const ROUND_RECT_RADII = 'roundRect: radii must be one number while recording a draw list';
+    function rejectRecordedValue(name, kind) {
+      throw new TypeError(name + ': value must be ' + kind + ' while recording a draw list');
+    }
+
+    // ---- Argument conversion ----
+    // Out of line so primitive arguments stay on the inlined fast path. A conversion may run user code, which
+    // may itself draw, begin or end a recording; every call converts all its arguments before it sends or
+    // records anything, and decides between live and recorded from the state after conversion.
+    function toNumber(v) { return +v; }
+    function toInt(v) { return v | 0; }
+    function toText(v) { return String(v); }
+    const BEGIN_IN_PATH = 'beginDrawList: not allowed while this context is drawing a Path2D';
+
+    // ---- Gradients & Patterns ----
+    // Runtime gradients and patterns: recognized during recording without running Proxy traps.
+    const paintObjects = new WeakSet();
+    class CanvasGradientShim {
+      constructor(type, params) {
+        paintObjects.add(this);
+        this._type = type;
+        this._params = params;
+        this._stops = [];
+        this._ver = 0;
+      }
+      addColorStop(offset, color) {
+        const o = (typeof offset === 'number' ? offset : toNumber(offset));
+        color = (typeof color === 'string' ? color : toText(color));
+        if (!(o >= 0 && o <= 1)) throw domError('IndexSizeError', 'addColorStop: offset must be in [0, 1]');
+        const c = parseColor(color);
+        if (!c) throw domError('SyntaxError', 'addColorStop: invalid color ' + color);
+        this._stops.push(o, c[0], c[1], c[2], c[3]);
+        this._ver++;
+      }
+    }
+
+    const PATTERN_REPETITION = { repeat: 0, 'repeat-x': 1, 'repeat-y': 2, 'no-repeat': 3, '': 0 };
+    const patternRegistry = typeof host.FinalizationRegistry === 'function'
+      ? new host.FinalizationRegistry((pid) => { if (bridge.__CK_C_RELEASE_PATTERN) bridge.__CK_C_RELEASE_PATTERN(pid); })
+      : null;
+
+    const MAX_DRAW_LIST_PAYLOAD = 512 * 1024;
+    const MAX_DRAW_LIST_COMMANDS = 8192;
+    const MAX_DRAW_LIST_PATH_WORDS = 65536;
+    const MAX_ACTIVE_RECORDINGS = 16;
+    const MAX_LIVE_DRAW_LISTS = 64;
+
+    // Rebuild UTF-16 units so even a short slice cannot pin its parent in a snapshot.
+    function copyDrawListString(s) {
+      let copy = '';
+      const units = [];
+      for (let i = 0; i < s.length; i++) {
+        units.push(s.charCodeAt(i));
+        if (units.length === 4096) {
+          copy += String.fromCharCode(...units);
+          units.length = 0;
+        }
+      }
+      return copy + String.fromCharCode(...units);
+    }
+
+    const drawListRegistry = typeof host.FinalizationRegistry === 'function'
+      ? new host.FinalizationRegistry((lid) => { if (bridge.__CK_C_DRAW_LIST_RELEASE) bridge.__CK_C_DRAW_LIST_RELEASE(lid); })
+      : null;
+    const drawListWarned = Object.create(null);
+    function warnDrawListUnsupported(feature) {
+      if (drawListWarned[feature]) return;
+      drawListWarned[feature] = true;
+      if (host.console && typeof host.console.warn === 'function') {
+        host.console.warn('[CouchKit] DrawList v1 ignores ' + feature + ' during beginDrawList()..endDrawList()');
+      }
+    }
+
+    // A list handle's state lives here, keyed by the handle the runtime made. Every entry point looks the
+    // handle up without reading its properties, so copies and Proxies are rejected without running a trap.
+    const drawLists = new WeakMap();
+    function listState(handle, command) {
+      const state = drawLists.get(handle);
+      if (state === undefined) throw new TypeError(command + ': ' + NOT_A_DRAW_LIST);
+      return state;
+    }
+    const NOT_A_DRAW_LIST = 'argument must be a CouchDrawList returned by endDrawList()';
+    // Only endDrawList() holds the token, so `new list.constructor(...)` cannot mint a handle.
+    const LIST_TOKEN = Object.freeze({});
+    class CouchDrawListShim {
+      constructor(token, lid, commandCount) {
+        if (token !== LIST_TOKEN) throw new TypeError('Illegal constructor');
+        drawLists.set(this, { id: lid, commandCount: commandCount | 0, disposed: false });
+        if (drawListRegistry) drawListRegistry.register(this, lid, this);
+      }
+      get commandCount() { return listState(this, 'commandCount').commandCount; }
+      get disposed() { return listState(this, 'disposed').disposed; }
+      dispose() {
+        const state = listState(this, 'dispose');
+        if (state.disposed) return;
+        state.disposed = true;
+        if (drawListRegistry) drawListRegistry.unregister(this);
+        if (bridge.__CK_C_DRAW_LIST_RELEASE) bridge.__CK_C_DRAW_LIST_RELEASE(state.id);
+      }
+    }
+
+    class CanvasPatternShim {
+      constructor(pid) {
+        paintObjects.add(this);
+        this._pid = pid;
+        // The pattern's local transform ([a, b, c, d, e, f]). Identity by default; _syncPaint re-sends it
+        // alongside the native paint whenever `_ver` has changed since the last sync.
+        this._tx = IDENTITY_2D.slice();
+        this._ver = 0;
+        if (patternRegistry) patternRegistry.register(this, pid);
+      }
+      // setTransform(matrix?): accepts a DOMMatrix / DOMMatrixReadOnly / {a, b, c, d, e, f}. A missing or
+      // non-finite matrix resets to identity, as in browsers.
+      setTransform(m) {
+        let next;
+        if (m === undefined || m === null) {
+          next = IDENTITY_2D.slice();
+        } else if (typeof m === 'object') {
+          next = matrixArgs(m);
+          if (!finite(...next)) next = IDENTITY_2D.slice();
+        } else {
+          return;
+        }
+        const cur = this._tx;
+        if (cur[0] === next[0] && cur[1] === next[1] && cur[2] === next[2] &&
+            cur[3] === next[3] && cur[4] === next[4] && cur[5] === next[5]) return;
+        this._tx = next;
+        this._ver++;
+      }
+    }
+
+    // ---- DOMMatrix / DOMMatrixReadOnly (2D) ----
+    // Matrices are stored as [a, b, c, d, e, f]; 3D components read back as identity. A 2D matrix maps
+    // (x, y) to (a*x + c*y + e, b*x + d*y + f), and m.multiply(n) applies n first.
+    const RAD_PER_DEG = Math.PI / 180;
+    const IDENTITY_2D = [1, 0, 0, 1, 0, 0];
+
+    function matrixArgs(m) {
+      const pick = (k, alt, dflt) => (m[k] !== undefined ? +m[k] : m[alt] !== undefined ? +m[alt] : dflt);
+      return [pick('a', 'm11', 1), pick('b', 'm12', 0), pick('c', 'm21', 0), pick('d', 'm22', 1), pick('e', 'm41', 0), pick('f', 'm42', 0)];
+    }
+
+    function mul2d(m, n) {
+      return [
+        m[0] * n[0] + m[2] * n[1], m[1] * n[0] + m[3] * n[1],
+        m[0] * n[2] + m[2] * n[3], m[1] * n[2] + m[3] * n[3],
+        m[0] * n[4] + m[2] * n[5] + m[4], m[1] * n[4] + m[3] * n[5] + m[5],
+      ];
+    }
+
+    function invert2d(m) {
+      const det = m[0] * m[3] - m[1] * m[2];
+      if (det === 0 || !Number.isFinite(det)) return [NaN, NaN, NaN, NaN, NaN, NaN];
+      return [m[3] / det, -m[1] / det, -m[2] / det, m[0] / det, (m[2] * m[5] - m[3] * m[4]) / det, (m[1] * m[4] - m[0] * m[5]) / det];
+    }
+
+    // CSS <transform-list> subset accepted by the DOMMatrix string constructor and setMatrixValue().
+    function cssLengthPx(tok) {
+      const m = /^([-+]?(?:[0-9]*\.)?[0-9]+(?:e[-+]?[0-9]+)?)(px)?$/.exec(tok);
+      return m ? parseFloat(m[1]) : NaN;
+    }
+    function cssAngleRad(tok) {
+      const deg = cssHue(tok);
+      return deg * RAD_PER_DEG;
+    }
+    function parseTransformList(str) {
+      const s = String(str).trim().toLowerCase();
+      if (s === '' || s === 'none') return IDENTITY_2D.slice();
+      const re = /\s*([a-z0-9]+)\(\s*([^()]*?)\s*\)\s*/y;
+      let m = IDENTITY_2D.slice();
+      let pos = 0;
+      while (pos < s.length) {
+        re.lastIndex = pos;
+        const fn = re.exec(s);
+        if (!fn) throw domError('SyntaxError', 'DOMMatrix: invalid transform list ' + str);
+        pos = re.lastIndex;
+        const args = fn[2] === '' ? [] : fn[2].split(/\s*,\s*|\s+/);
+        const n = (i, f, dflt) => (args[i] === undefined ? dflt : f(args[i]));
+        let t;
+        switch (fn[1]) {
+          case 'matrix': t = args.length === 6 ? args.map(Number) : null; break;
+          case 'translate': t = [1, 0, 0, 1, n(0, cssLengthPx), n(1, cssLengthPx, 0)]; break;
+          case 'translatex': t = [1, 0, 0, 1, n(0, cssLengthPx), 0]; break;
+          case 'translatey': t = [1, 0, 0, 1, 0, n(0, cssLengthPx)]; break;
+          case 'scale': { const x = n(0, Number); t = [x, 0, 0, n(1, Number, x), 0, 0]; break; }
+          case 'scalex': t = [n(0, Number), 0, 0, 1, 0, 0]; break;
+          case 'scaley': t = [1, 0, 0, n(0, Number), 0, 0]; break;
+          case 'rotate': { const r = n(0, cssAngleRad); t = [Math.cos(r), Math.sin(r), -Math.sin(r), Math.cos(r), 0, 0]; break; }
+          case 'skew': t = [1, Math.tan(n(1, cssAngleRad, 0)), Math.tan(n(0, cssAngleRad)), 1, 0, 0]; break;
+          case 'skewx': t = [1, 0, Math.tan(n(0, cssAngleRad)), 1, 0, 0]; break;
+          case 'skewy': t = [1, Math.tan(n(0, cssAngleRad)), 0, 1, 0, 0]; break;
+          default: t = null;
+        }
+        if (!t || args.length === 0 || !finite(...t)) throw domError('SyntaxError', 'DOMMatrix: invalid transform list ' + str);
+        m = mul2d(m, t);
+      }
+      return m;
+    }
+
+    function matrixInit(init) {
+      if (init === undefined) return IDENTITY_2D.slice();
+      if (typeof init === 'string') return parseTransformList(init);
+      if (init !== null && typeof init === 'object') {
+        if (Array.isArray(init) || ArrayBuffer.isView(init)) {
+          const v = Array.from(init, Number);
+          if (v.length === 6) return v;
+          if (v.length === 16) return [v[0], v[1], v[4], v[5], v[12], v[13]];
+          throw new TypeError('DOMMatrix: sequence must have 6 or 16 elements');
+        }
+        return matrixArgs(init);
+      }
+      throw new TypeError('DOMMatrix: unsupported initializer');
+    }
+
+    class DOMMatrixReadOnlyShim {
+      constructor(init) { this._m = matrixInit(init); }
+      static fromMatrix(other) { return new this(other === undefined ? undefined : matrixArgs(other)); }
+      static fromFloat32Array(arr) { return new this(Array.from(arr)); }
+      static fromFloat64Array(arr) { return new this(Array.from(arr)); }
+
+      get a() { return this._m[0]; }
+      get b() { return this._m[1]; }
+      get c() { return this._m[2]; }
+      get d() { return this._m[3]; }
+      get e() { return this._m[4]; }
+      get f() { return this._m[5]; }
+      get m11() { return this._m[0]; }
+      get m12() { return this._m[1]; }
+      get m21() { return this._m[2]; }
+      get m22() { return this._m[3]; }
+      get m41() { return this._m[4]; }
+      get m42() { return this._m[5]; }
+      get m13() { return 0; }
+      get m14() { return 0; }
+      get m23() { return 0; }
+      get m24() { return 0; }
+      get m31() { return 0; }
+      get m32() { return 0; }
+      get m33() { return 1; }
+      get m34() { return 0; }
+      get m43() { return 0; }
+      get m44() { return 1; }
+      get is2D() { return true; }
+      get isIdentity() {
+        const m = this._m;
+        return m[0] === 1 && m[1] === 0 && m[2] === 0 && m[3] === 1 && m[4] === 0 && m[5] === 0;
+      }
+
+      translate(tx, ty) { return new DOMMatrixShim(this._m).translateSelf(tx, ty); }
+      scale(sx, sy, sz, ox, oy) { return new DOMMatrixShim(this._m).scaleSelf(sx, sy, sz, ox, oy); }
+      scaleNonUniform(sx, sy) { return new DOMMatrixShim(this._m).scaleSelf(sx === undefined ? 1 : sx, sy === undefined ? 1 : sy); }
+      rotate(rx, ry, rz) { return new DOMMatrixShim(this._m).rotateSelf(rx, ry, rz); }
+      rotateFromVector(x, y) { return new DOMMatrixShim(this._m).rotateFromVectorSelf(x, y); }
+      skewX(sx) { return new DOMMatrixShim(this._m).skewXSelf(sx); }
+      skewY(sy) { return new DOMMatrixShim(this._m).skewYSelf(sy); }
+      multiply(other) { return new DOMMatrixShim(this._m).multiplySelf(other); }
+      flipX() { return new DOMMatrixShim(mul2d(this._m, [-1, 0, 0, 1, 0, 0])); }
+      flipY() { return new DOMMatrixShim(mul2d(this._m, [1, 0, 0, -1, 0, 0])); }
+      inverse() { return new DOMMatrixShim(this._m).invertSelf(); }
+      transformPoint(p) {
+        const m = this._m;
+        const x = p && p.x !== undefined ? +p.x : 0;
+        const y = p && p.y !== undefined ? +p.y : 0;
+        const z = p && p.z !== undefined ? +p.z : 0;
+        const w = p && p.w !== undefined ? +p.w : 1;
+        return { x: m[0] * x + m[2] * y + m[4] * w, y: m[1] * x + m[3] * y + m[5] * w, z, w };
+      }
+      toFloat32Array() { return Float32Array.from(this._column16()); }
+      toFloat64Array() { return Float64Array.from(this._column16()); }
+      _column16() {
+        const m = this._m;
+        return [m[0], m[1], 0, 0, m[2], m[3], 0, 0, 0, 0, 1, 0, m[4], m[5], 0, 1];
+      }
+      toString() { return 'matrix(' + this._m.join(', ') + ')'; }
+      toJSON() {
+        const o = { is2D: true, isIdentity: this.isIdentity };
+        ['a', 'b', 'c', 'd', 'e', 'f', 'm11', 'm12', 'm13', 'm14', 'm21', 'm22', 'm23', 'm24', 'm31', 'm32', 'm33', 'm34', 'm41', 'm42', 'm43', 'm44']
+          .forEach((k) => { o[k] = this[k]; });
+        return o;
+      }
+    }
+
+    class DOMMatrixShim extends DOMMatrixReadOnlyShim {
+      translateSelf(tx, ty) {
+        this._m = mul2d(this._m, [1, 0, 0, 1, +tx || 0, +ty || 0]);
+        return this;
+      }
+      scaleSelf(sx, sy, sz, ox, oy) {
+        const x = sx === undefined ? 1 : +sx;
+        const y = sy === undefined ? x : +sy;
+        const tx = +ox || 0, ty = +oy || 0;
+        this._m = mul2d(mul2d(mul2d(this._m, [1, 0, 0, 1, tx, ty]), [x, 0, 0, y, 0, 0]), [1, 0, 0, 1, -tx, -ty]);
+        return this;
+      }
+      // Angles in degrees. With one argument it is the Z rotation (the only one a 2D matrix can hold).
+      rotateSelf(rx, ry, rz) {
+        const deg = ry === undefined && rz === undefined ? +rx || 0 : +rz || 0;
+        const r = deg * RAD_PER_DEG, cs = Math.cos(r), sn = Math.sin(r);
+        this._m = mul2d(this._m, [cs, sn, -sn, cs, 0, 0]);
+        return this;
+      }
+      rotateFromVectorSelf(x, y) {
+        const r = Math.atan2(+y || 0, +x || 0);
+        this._m = mul2d(this._m, [Math.cos(r), Math.sin(r), -Math.sin(r), Math.cos(r), 0, 0]);
+        return this;
+      }
+      skewXSelf(sx) {
+        this._m = mul2d(this._m, [1, 0, Math.tan((+sx || 0) * RAD_PER_DEG), 1, 0, 0]);
+        return this;
+      }
+      skewYSelf(sy) {
+        this._m = mul2d(this._m, [1, Math.tan((+sy || 0) * RAD_PER_DEG), 0, 1, 0, 0]);
+        return this;
+      }
+      multiplySelf(other) {
+        this._m = mul2d(this._m, other === undefined ? IDENTITY_2D : matrixArgs(other));
+        return this;
+      }
+      preMultiplySelf(other) {
+        this._m = mul2d(other === undefined ? IDENTITY_2D : matrixArgs(other), this._m);
+        return this;
+      }
+      invertSelf() {
+        this._m = invert2d(this._m);
+        return this;
+      }
+      setMatrixValue(str) {
+        this._m = parseTransformList(str);
+        return this;
+      }
+    }
+    ['a', 'b', 'c', 'd', 'e', 'f'].forEach((k, i) => {
+      const set = function (v) { this._m[i] = +v; };
+      Object.defineProperty(DOMMatrixShim.prototype, k, { get() { return this._m[i]; }, set, configurable: true });
+      Object.defineProperty(DOMMatrixShim.prototype, ['m11', 'm12', 'm21', 'm22', 'm41', 'm42'][i],
+        { get() { return this._m[i]; }, set, configurable: true });
+    });
+
+    // ---- Path2D ----
+    // Recorded path commands replayed into the context's native path at fill/stroke/clip time, so they pick up
+    // the current transform exactly as Canvas2D specifies. `new Path2D(svgPathData)` parses SVG path strings.
+    function roundRectRadii(radii) {
+      let list = radii === undefined ? [0] : (typeof radii === 'object' && radii !== null && typeof radii[Symbol.iterator] === 'function') ? Array.from(radii) : [radii];
+      if (list.length < 1 || list.length > 4) throw new RangeError('roundRect: radii must have 1 to 4 entries');
+      list = list.map((r) => (r !== null && typeof r === 'object' ? +r.x : +r));
+      return list;
+    }
+
+    // A Path2D's operations live only here, keyed by the Path2D the runtime made, so copies, addPath, drawing
+    // and recording read runtime-owned arrays and never a property of a user object. Any other object, including
+    // a Proxy or Object.create() of a Path2D, has no operations of its own.
+    const pathOps = new WeakMap();
+    // Live drawing and path building accept what main accepted: any object that is an instanceof Path2D uses
+    // the operations of the Path2D its PATH_SELF property names, so a Proxy or Object.create() of a Path2D
+    // draws like the original. Recording never uses this lookup.
+    const PATH_SELF = Symbol('Path2D');
+    function livePathOps(a) {
+      const ops = pathOps.get(a);
+      if (ops !== undefined) return ops;
+      if (a === null || (typeof a !== 'object' && typeof a !== 'function') || !(a instanceof Path2DShim)) return undefined;
+      const own = pathOps.get(a[PATH_SELF]);
+      if (own === undefined) throw new TypeError('Path2D: the object has no path data');
+      return own;
+    }
+    class Path2DShim {
+      constructor(src) {
+        const from = livePathOps(src);
+        pathOps.set(this, from ? from.slice() : []);
+        Object.defineProperty(this, PATH_SELF, { value: this });
+        if (typeof src === 'string') parseSvgPath(this, src);
+      }
+      addPath(path, m) {
+        const other = livePathOps(path);
+        if (!other) throw new TypeError('Path2D.addPath: argument is not a Path2D');
+        const ops = livePathOps(this);
+        if (!ops) throw new TypeError('Path2D.addPath: receiver is not a Path2D');
+        if (m && typeof m === 'object') {
+          const args = matrixArgs(m);
+          if (!finite(...args)) return;
+          ops.push(['addPath', args, other.slice()]);
+        } else {
+          for (let i = 0, n = other.length; i < n; i++) ops.push(other[i]);
+        }
+      }
+    }
+    // A Path2D keeps each call's arguments as given and the context converts them when the path is used, as
+    // on main. While recording, every argument of the path must already be a primitive of the expected type,
+    // the same rule the context's own methods apply.
+    const PATH2D_RECORDED = { moveTo: 'nn', lineTo: 'nn', closePath: '', quadraticCurveTo: 'nnnn',
+      bezierCurveTo: 'nnnnnn', arcTo: 'nnnnn', arc: 'nnnnnB', ellipse: 'nnnnnnNB', rect: 'nnnn', roundRect: 'nnnn' };
+    Object.keys(PATH2D_RECORDED).forEach((name) => {
+      Path2DShim.prototype[name] = function (...args) {
+        if ((name === 'arc' || name === 'arcTo') && negative(args[name === 'arc' ? 2 : 4])) {
+          throw domError('IndexSizeError', name + ': negative radius');
+        }
+        if (name === 'ellipse' && (negative(args[2]) || negative(args[3]))) throw domError('IndexSizeError', 'ellipse: negative radius');
+        const ops = livePathOps(this);
+        if (!ops) throw new TypeError('Path2D.' + name + ': receiver is not a Path2D');
+        ops.push([name, args]);
+      };
+    });
+    const negative = v => (typeof v === 'number' ? v : toNumber(v)) < 0;
+    function checkRecordedPath(ctx, command, ops) {
+      for (let i = 0; i < ops.length; i++) {
+        const op = ops[i], name = op[0], a = op[1];
+        if (name === 'addPath') {
+          checkRecordedPath(ctx, command, op[2]);
+          continue;
+        }
+        checkRecorded(command + ': Path2D ' + name, PATH2D_RECORDED[name], a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]);
+        if (name === 'roundRect' && a[4] !== undefined) {
+          if (typeof a[4] !== 'number') throw new TypeError(ROUND_RECT_RADII);
+          if (a[4] < 0) throw new RangeError('roundRect: negative radius');
+        }
+      }
+    }
+
+    // ---- SVG path data ----
+    // Full SVG path grammar: M L H V C S Q T A Z in absolute and relative forms, implicit command repetition
+    // (extra moveto pairs become linetos), compact numbers ("1.5.5", "1e-3") and packed arc flags ("a1 1 0 01 5 5").
+    // Parsing stops at the first error and keeps the segments before it, as SVG specifies.
+    const SVG_ARG_COUNT = { m: 2, l: 2, h: 1, v: 1, c: 6, s: 4, q: 4, t: 2, a: 7, z: 0 };
+    const SVG_NUMBER_RE = /[-+]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][-+]?[0-9]+)?/y;
+
+    // Endpoint-to-center arc conversion (SVG 2 implementation notes, B.2.4), emitted as one ellipse() segment.
+    function svgArc(path, x1, y1, rx, ry, rotDeg, large, sweep, x2, y2) {
+      if (x1 === x2 && y1 === y2) return;
+      rx = Math.abs(rx);
+      ry = Math.abs(ry);
+      if (rx === 0 || ry === 0) { path.lineTo(x2, y2); return; }
+      const phi = (rotDeg % 360) * RAD_PER_DEG, cs = Math.cos(phi), sn = Math.sin(phi);
+      const hx = (x1 - x2) / 2, hy = (y1 - y2) / 2;
+      const x1p = cs * hx + sn * hy, y1p = -sn * hx + cs * hy;
+      const lambda = (x1p * x1p) / (rx * rx) + (y1p * y1p) / (ry * ry);
+      if (lambda > 1) { const k = Math.sqrt(lambda); rx *= k; ry *= k; }
+      const rx2 = rx * rx, ry2 = ry * ry;
+      const den = rx2 * y1p * y1p + ry2 * x1p * x1p;
+      let coef = Math.sqrt(Math.max(0, (rx2 * ry2 - den) / den));
+      if (large === sweep) coef = -coef;
+      const cxp = (coef * rx * y1p) / ry, cyp = (-coef * ry * x1p) / rx;
+      const cx = cs * cxp - sn * cyp + (x1 + x2) / 2, cy = sn * cxp + cs * cyp + (y1 + y2) / 2;
+      const ux = (x1p - cxp) / rx, uy = (y1p - cyp) / ry;
+      const vx = (-x1p - cxp) / rx, vy = (-y1p - cyp) / ry;
+      const start = Math.atan2(uy, ux);
+      let delta = Math.atan2(ux * vy - uy * vx, ux * vx + uy * vy);
+      if (!sweep && delta > 0) delta -= 2 * Math.PI;
+      else if (sweep && delta < 0) delta += 2 * Math.PI;
+      path.ellipse(cx, cy, rx, ry, phi, start, start + delta, !sweep);
+    }
+
+    function parseSvgPath(path, d) {
+      const n = d.length;
+      let i = 0;
+      const isWsp = (ch) => ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f';
+      const skipWsp = () => { while (i < n && isWsp(d[i])) i++; };
+      const number = () => {
+        SVG_NUMBER_RE.lastIndex = i;
+        const m = SVG_NUMBER_RE.exec(d);
+        if (!m) return NaN;
+        i = SVG_NUMBER_RE.lastIndex;
+        return parseFloat(m[0]);
+      };
+      const flag = () => {
+        const ch = d[i];
+        if (ch !== '0' && ch !== '1') return NaN;
+        i++;
+        return ch === '1';
+      };
+      // Current point, subpath start, and the last cubic / quadratic control points (for S / T reflection).
+      let x = 0, y = 0, sx = 0, sy = 0, cx2 = 0, cy2 = 0, qx = 0, qy = 0;
+      let cmd = '', prev = '';
+      const args = [0, 0, 0, 0, 0, 0, 0];
+      for (;;) {
+        skipWsp();
+        if (i >= n) return;
+        const ch = d[i];
+        if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')) {
+          const lc = ch.toLowerCase();
+          if (SVG_ARG_COUNT[lc] === undefined || (cmd === '' && lc !== 'm')) return;
+          cmd = ch;
+          i++;
+        } else if (cmd === '' || cmd === 'z' || cmd === 'Z') {
+          return;
+        }
+        const lc = cmd.toLowerCase();
+        const rel = cmd === lc;
+        const count = SVG_ARG_COUNT[lc];
+        for (let k = 0; k < count; k++) {
+          skipWsp();
+          if (k > 0 && d[i] === ',') { i++; skipWsp(); }
+          const v = lc === 'a' && (k === 3 || k === 4) ? flag() : number();
+          if (typeof v === 'number' && Number.isNaN(v)) return;
+          args[k] = v;
+        }
+        const ox = rel ? x : 0, oy = rel ? y : 0;
+        switch (lc) {
+          case 'm':
+            x = sx = args[0] + ox; y = sy = args[1] + oy;
+            path.moveTo(x, y);
+            cmd = rel ? 'l' : 'L';
+            break;
+          case 'l':
+            x = args[0] + ox; y = args[1] + oy;
+            path.lineTo(x, y);
+            break;
+          case 'h':
+            x = args[0] + ox;
+            path.lineTo(x, y);
+            break;
+          case 'v':
+            y = args[0] + oy;
+            path.lineTo(x, y);
+            break;
+          case 'c':
+            cx2 = args[2] + ox; cy2 = args[3] + oy;
+            path.bezierCurveTo(args[0] + ox, args[1] + oy, cx2, cy2, x = args[4] + ox, y = args[5] + oy);
+            break;
+          case 's': {
+            const r = prev === 'c' || prev === 's';
+            const c1x = r ? 2 * x - cx2 : x, c1y = r ? 2 * y - cy2 : y;
+            cx2 = args[0] + ox; cy2 = args[1] + oy;
+            path.bezierCurveTo(c1x, c1y, cx2, cy2, x = args[2] + ox, y = args[3] + oy);
+            break;
+          }
+          case 'q':
+            qx = args[0] + ox; qy = args[1] + oy;
+            path.quadraticCurveTo(qx, qy, x = args[2] + ox, y = args[3] + oy);
+            break;
+          case 't': {
+            const r = prev === 'q' || prev === 't';
+            qx = r ? 2 * x - qx : x; qy = r ? 2 * y - qy : y;
+            path.quadraticCurveTo(qx, qy, x = args[0] + ox, y = args[1] + oy);
+            break;
+          }
+          case 'a': {
+            const x2 = args[5] + ox, y2 = args[6] + oy;
+            svgArc(path, x, y, args[0], args[1], args[2], args[3], args[4], x2, y2);
+            x = x2; y = y2;
+            break;
+          }
+          default: // 'z'
+            path.closePath();
+            x = sx; y = sy;
+        }
+        prev = lc;
+        skipWsp();
+        if (d[i] === ',' && lc !== 'z') i++;
+      }
+    }
+
+    const COMPOSITE_OPS = Object.create(null);
+    [
+      'source-over', 'lighter', 'destination-out', 'source-in', 'source-out', 'source-atop', 'destination-over',
+      'destination-in', 'destination-atop', 'copy', 'xor', 'multiply', 'screen', 'overlay', 'darken', 'lighten',
+      'color-dodge', 'color-burn', 'hard-light', 'soft-light', 'difference', 'exclusion', 'hue', 'saturation',
+      'color', 'luminosity',
+    ].forEach((name, i) => { COMPOSITE_OPS[name] = i; });
+    const LINE_CAPS = { butt: 0, round: 1, square: 2 };
+    const LINE_JOINS = { miter: 0, round: 1, bevel: 2 };
+    const TEXT_ALIGNS = { start: 0, left: 0, center: 1, right: 2, end: 2 };
+    const TEXT_BASELINES = { alphabetic: 0, top: 1, hanging: 1, middle: 2, bottom: 3, ideographic: 3 };
+
+    // ---- CSS filter lists (ctx.filter) ----
+    // Encodes a <filter-value-list> as [opcode, amount]* pairs for __CK_C_SET_FILTER, with amounts validated and
+    // clamped (blur in px, hue-rotate in radians). Identity functions are dropped, so 'none', 'blur(0)' or
+    // 'brightness(1)' encode as [] and leave the native filter off. Returns null for an invalid or unsupported list.
+    const FILTER_OPCODES = Object.create(null);
+    ['blur', 'brightness', 'contrast', 'grayscale', 'saturate', 'sepia', 'hue-rotate', 'invert', 'opacity']
+      .forEach((name, i) => { FILTER_OPCODES[name] = i; });
+    const FILTER_DEFAULT = [0, 1, 1, 1, 1, 1, 0, 1, 1];
+    const FILTER_IDENTITY = [0, 1, 1, 0, 1, 0, 0, 0, 1];
+    const FILTER_CLAMPED = [false, false, false, true, false, true, false, true, true];
+    const FILTER_FN_RE = /\s*([a-z-]+)\(\s*([^()]*?)\s*\)\s*/y;
+    const filterCache = Object.create(null);
+    let filterCacheSize = 0;
+
+    function parseFilterUncached(s) {
+      if (s === 'none') return [];
+      if (s === '') return null;
+      const out = [];
+      let pos = 0;
+      while (pos < s.length) {
+        FILTER_FN_RE.lastIndex = pos;
+        const m = FILTER_FN_RE.exec(s);
+        if (!m) return null;
+        pos = FILTER_FN_RE.lastIndex;
+        const op = FILTER_OPCODES[m[1]];
+        if (op === undefined) return null;
+        const arg = m[2];
+        let v;
+        if (arg === '') v = FILTER_DEFAULT[op];
+        else if (op === 0) v = arg === '0' ? 0 : /px$/.test(arg) ? cssLengthPx(arg) : NaN;
+        else if (op === 6) v = arg === '0' || /[a-z]$/.test(arg) ? cssHue(arg) * RAD_PER_DEG : NaN;
+        else v = cssNumber(arg, 1);
+        if (!Number.isFinite(v) || (op !== 6 && v < 0)) return null;
+        if (FILTER_CLAMPED[op] && v > 1) v = 1;
+        if (v !== FILTER_IDENTITY[op]) out.push(op, v);
+      }
+      return out;
+    }
+
+    function parseFilter(str) {
+      const cached = filterCache[str];
+      if (cached !== undefined) return cached || null;
+      const res = parseFilterUncached(str.trim().toLowerCase());
+      if (filterCacheSize < 128) {
+        filterCache[str] = res || false;
+        filterCacheSize++;
+      }
+      return res;
+    }
+
+    // ---- TextMetrics ----
+    // `width` is measured eagerly (hot path); glyph-bounds metrics are computed on first access with the
+    // font / textAlign / textBaseline that were current when measureText() was called.
+    const TEXT_METRIC_INDEX = {
+      actualBoundingBoxLeft: 1, actualBoundingBoxRight: 2, actualBoundingBoxAscent: 3, actualBoundingBoxDescent: 4,
+      fontBoundingBoxAscent: 5, fontBoundingBoxDescent: 6, emHeightAscent: 5, emHeightDescent: 6,
+    };
+    class TextMetricsShim {
+      constructor(ctx, text, width) {
+        this.width = width;
+        this._ctx = ctx;
+        this._text = text;
+        this._font = ctx._font;
+        this._align = ctx._textAlign;
+        this._baseline = ctx._textBaseline;
+        this._m = null;
+      }
+      _metrics() {
+        if (this._m) return this._m;
+        const ctx = this._ctx;
+        if (!bridge.__CK_C_MEASURE_TEXT_EX) {
+          this._m = [this.width, 0, this.width, 0, 0, 0, 0];
+        } else if (ctx._font === this._font && ctx._textAlign === this._align && ctx._textBaseline === this._baseline) {
+          this._m = bridge.__CK_C_MEASURE_TEXT_EX(ctx._id, this._text);
+        } else {
+          ctx.save();
+          ctx.font = this._font;
+          ctx.textAlign = this._align;
+          ctx.textBaseline = this._baseline;
+          this._m = bridge.__CK_C_MEASURE_TEXT_EX(ctx._id, this._text);
+          ctx.restore();
+        }
+        return this._m;
+      }
+      get alphabeticBaseline() { return 0; }
+      get hangingBaseline() { return 0; }
+      get ideographicBaseline() { return 0; }
+    }
+    Object.keys(TEXT_METRIC_INDEX).forEach((name) => {
+      Object.defineProperty(TextMetricsShim.prototype, name, {
+        get() { return this._metrics()[TEXT_METRIC_INDEX[name]]; },
+      });
+    });
+
+    // ---- Path command queue ----
+    // Path building is most of a HUD's native calls, and every JS-to-native call is costly under JavaScriptCore's
+    // interpreter (tvOS has no JIT). Path calls queue here as [opcode, canvasId, args...] and cross in one
+    // __CK_C_PATH_BATCH call. Every other native canvas function flushes the queue first, so native calls still
+    // run in program order. Opcodes and arities must match pathBatchFn in CouchCanvasBridge.swift.
+    const PATH_OPS = { begin: 1, moveTo: 2, lineTo: 3, close: 4, quadTo: 5, bezierTo: 6, arcTo: 7, rect: 8,
+      arc: 9, ellipse: 10, roundRect: 11, roundRect4: 12 };
+    const PATH_SIZES = [0, 2, 4, 4, 2, 6, 8, 7, 6, 8, 10, 7, 10];
+    const PQ_CAP = 8192;
+    const PQ = new Queue(PQ_CAP);
+    let pqLen = 0;
+    const pathBatchNative = callbacks.__CK_C_PATH_BATCH;
+    function pqFlush() {
+      if (pqLen === 0) return;
+      const n = pqLen;
+      pqLen = 0;
+      pathBatchNative(PQ, n);
+    }
+    function pqReserve(op, id) {
+      const n = PATH_SIZES[op];
+      if (pqLen + n > PQ_CAP) pqFlush();
+      const at = pqLen;
+      pqLen = at + n;
+      PQ[at] = op;
+      PQ[at + 1] = id;
+      return at;
+    }
+    const bridge = Object.create(null);
+    for (const name of Object.getOwnPropertyNames(callbacks)) {
+      if (!name.startsWith('__CK_C_')) continue;
+      const native = callbacks[name];
+      if (typeof native !== 'function') continue;
+      if (!pathBatchNative || name === '__CK_C_PATH_BATCH' ||
+          name === '__CK_C_DRAW_LIST_RELEASE' || name === '__CK_C_RELEASE_PATTERN') {
+        bridge[name] = native;
+        continue;
+      }
+      bridge[name] = function (a, b, c, d, e, f, g, h, i, j, k) {
+        if (pqLen !== 0) pqFlush();
+        return native(a, b, c, d, e, f, g, h, i, j, k);
+      };
+    }
+
+    // Hot methods flush inline and call the original bridge at its actual arity.
+    const setFill = callbacks.__CK_C_SET_FILL, setStroke = callbacks.__CK_C_SET_STROKE;
+    const fillRectNative = callbacks.__CK_C_FILL_RECT, strokeRectNative = callbacks.__CK_C_STROKE_RECT;
+    const strokeNative = callbacks.__CK_C_STROKE, fillNative = callbacks.__CK_C_FILL;
+
+    const drawImageNative = callbacks.__CK_C_DRAW_IMG;
+    // A generation belongs to a particular backing store. Only the runtime can bind
+    // a handle to it. Revocation also covers aliases and frozen public handles.
+    // Recording and replay look sources up here only: a WeakMap lookup runs no user code.
+    const sources = new WeakMap();
+    // Live drawImage fast path. Canvases, their contexts and loaded images carry a frozen record under this
+    // symbol. A record counts only on its owner, so copies, inherited lookups and Proxies fall back to the
+    // WeakMap, which holds runtime handles only. Records hold a slot, never an ID, and the runtime alone
+    // writes slotIds.
+    const SOURCE = Symbol('CouchKit source');
+    const slotIds = [0];
+    const freeSlots = [];
+    const slotRegistry = typeof host.FinalizationRegistry === 'function'
+      ? new host.FinalizationRegistry((slot) => { slotIds[slot] = 0; freeSlots.push(slot); })
+      : null;
+    function newSourceSlot(owner) {
+      const slot = freeSlots.length ? freeSlots.pop() : slotIds.length;
+      slotIds[slot] = 0;
+      if (slotRegistry) slotRegistry.register(owner, slot);
+      return slot;
+    }
+    // `size` supplies live width and height for implicit drawImage sizes.
+    function markSource(owner, slot, size) {
+      Object.defineProperty(owner, SOURCE, { value: Object.freeze({ owner, slot, size }) });
+    }
+    // An image element has its own slot, which shows the loaded image it currently displays. Eviction clears the
+    // slot of every element still showing that image; an element that was collected is skipped, because its slot
+    // may already belong to another source.
+    const elementImages = new WeakMap();
+    const weakRef = typeof host.WeakRef === 'function' ? (o) => new host.WeakRef(o) : (o) => ({ deref: () => o });
+    function bindElementSource(element) {
+      markSource(element, newSourceSlot(element), element);
+    }
+    function linkElementSource(element, image) {
+      const slot = element[SOURCE].slot;
+      const previous = elementImages.get(element);
+      if (previous) previous.elements.delete(slot);
+      const entry = image ? sources.get(image) : undefined;
+      if (entry && entry.elements && entry.id) {
+        entry.elements.set(slot, weakRef(element));
+        elementImages.set(element, entry);
+        slotIds[slot] = entry.id;
+      } else {
+        elementImages.delete(element);
+        slotIds[slot] = 0;
+      }
+    }
+    // An ImageBitmap shares the source of the canvas that holds its pixels. The caller keeps that canvas
+    // alive for as long as the bitmap, so the slot cannot be recycled; emptying the canvas revokes both.
+    function bindBitmapSource(bitmap, canvas) {
+      markSource(bitmap, canvas[SOURCE].slot, bitmap);
+      const token = sources.get(canvas);
+      if (token) sources.set(bitmap, token);
+    }
+
+    // ---- CanvasRenderingContext2D ----
+    class Canvas2DShim {
+      constructor(canvas, id) {
+        this.canvas = canvas;
+        this._id = id;
+        this._stack = [];
+        this._depth = 0;
+        this._recordingDrawList = false;
+        // Nonzero while a Path2D is being drawn live: its stashed path must be unstashed live.
+        this._pathDepth = 0;
+        this._preRecordSnap = null;
+        this._preRecordStack = null;
+        this._preRecordDepth = 0;
+        this._initState();
+      }
+
+      // Resizing a canvas resets its context state (the native side resets its GState and aborts any
+      // active draw-list recorder inside __CK_C_RESIZE).
+      _resetForResize() {
+        this._recordingDrawList = false;
+        this._preRecordSnap = null;
+        this._preRecordStack = null;
+        this._preRecordDepth = 0;
+        this._depth = 0;
+        this._stack.length = 0;
+        this._initState();
+      }
+
+      _initState() {
+        this._fillSolid = this._strokeSolid = '#000000';
+        this._fillStyle = '#000000';
+        this._fillVer = -1;
+        this._strokeStyle = '#000000';
+        this._strokeVer = -1;
+        this._lineWidth = 1;
+        this._globalAlpha = 1;
+        this._globalCompositeOperation = 'source-over';
+        this._imageSmoothingEnabled = false;
+        this._imageSmoothingQuality = 'low';
+        this._font = '16px sans-serif';
+        this._textAlign = 'start';
+        this._textBaseline = 'alphabetic';
+        this._lineCap = 'butt';
+        this._lineJoin = 'miter';
+        this._miterLimit = 10;
+        this._lineDash = [];
+        this._lineDashOffset = 0;
+        this._shadowBlur = 0;
+        this._shadowColor = 'rgba(0, 0, 0, 0)';
+        this._shadowOffsetX = 0;
+        this._shadowOffsetY = 0;
+        this._direction = 'inherit';
+        this._filter = 'none';
+        this._letterSpacing = '0px';
+        this._fontVariantNumeric = 'normal';
+      }
+
+      // fillStyle / strokeStyle: colors go straight to native; gradients and patterns become native paint state,
+      // re-sent lazily if a gradient gained color stops after assignment.
+      _setPaint(v, isStroke) {
+        if (!(v instanceof CanvasGradientShim || v instanceof CanvasPatternShim)) return;
+        // instanceof can run a Proxy trap that begins a recording; recording takes no gradient or pattern.
+        if (this._recordingDrawList) {
+          warnDrawListUnsupported('gradients and patterns');
+          return;
+        }
+        // Swift keeps the last solid channels when installing a gradient or pattern.
+        if (isStroke) {
+          if (typeof this._strokeStyle === 'string') this._strokeSolid = this.strokeStyle;
+          this._strokeStyle = v;
+        } else {
+          if (typeof this._fillStyle === 'string') this._fillSolid = this.fillStyle;
+          this._fillStyle = v;
+        }
+        this._syncPaint(isStroke);
+      }
+
+      _rejectPaint(name, v) {
+        if (!paintObjects.has(v)) rejectRecordedValue(name, 'a color string, CanvasGradient or CanvasPattern');
+        warnDrawListUnsupported('gradients and patterns');
+      }
+
+      _syncPaint(isStroke) {
+        const v = isStroke ? this._strokeStyle : this._fillStyle;
+        if (v instanceof CanvasGradientShim) {
+          bridge.__CK_C_SET_PAINT_GRADIENT(this._id, isStroke, v._type === 'radial' ? 1 : 0, v._params, v._stops);
+        } else if (v instanceof CanvasPatternShim) {
+          bridge.__CK_C_SET_PAINT_PATTERN(this._id, isStroke, v._pid, v._tx);
+        } else {
+          return;
+        }
+        if (isStroke) this._strokeVer = v._ver; else this._fillVer = v._ver;
+      }
+
+      _prepFill() {
+        const v = this._fillStyle;
+        if (typeof v !== 'string' && v._ver !== this._fillVer) this._syncPaint(false);
+      }
+
+      _prepStroke() {
+        const v = this._strokeStyle;
+        if (typeof v !== 'string' && v._ver !== this._strokeVer) this._syncPaint(true);
+      }
+
+      get fillStyle() { const v = this._fillStyle; return typeof v === 'string' ? serializeColor(parseColor(v, !this._recordingDrawList)) : v; }
+      set fillStyle(v) {
+        if (!this._id) return;
+        if (typeof v !== 'string') {
+          if (this._recordingDrawList) return this._rejectPaint('fillStyle', v);
+          return this._setPaint(v, false);
+        }
+        const recording = this._recordingDrawList;
+        if (recording && this._payloadLeft < 0) return;
+        const c = parseColor(v, !recording);
+        if (!c) return;
+        if (recording) {
+          if (!this._canRecord()) return;
+          v = this._payloadString(v);
+          if (v === null) return;
+        }
+        this._fillStyle = v;
+        this._fillVer = -1;
+        if (pqLen !== 0) pqFlush();
+        setFill(this._id, c[0], c[1], c[2], c[3]);
+      }
+
+      get strokeStyle() { const v = this._strokeStyle; return typeof v === 'string' ? serializeColor(parseColor(v, !this._recordingDrawList)) : v; }
+      set strokeStyle(v) {
+        if (!this._id) return;
+        if (typeof v !== 'string') {
+          if (this._recordingDrawList) return this._rejectPaint('strokeStyle', v);
+          return this._setPaint(v, true);
+        }
+        const recording = this._recordingDrawList;
+        if (recording && this._payloadLeft < 0) return;
+        const c = parseColor(v, !recording);
+        if (!c) return;
+        if (recording) {
+          if (!this._canRecord()) return;
+          v = this._payloadString(v);
+          if (v === null) return;
+        }
+        this._strokeStyle = v;
+        this._strokeVer = -1;
+        if (pqLen !== 0) pqFlush();
+        setStroke(this._id, c[0], c[1], c[2], c[3]);
+      }
+
+      get lineWidth() { return this._lineWidth; }
+      set lineWidth(v) {
+        if (this._recordingDrawList && typeof v !== 'number') rejectRecordedValue('lineWidth', 'a number');
+        const n = (typeof v === 'number' ? v : toNumber(v));
+        if (!this._id) return;
+        if (!(n > 0) || n === Infinity) return;
+        if (this._recordingDrawList && !this._canRecord()) return;
+        this._lineWidth = n;
+        bridge.__CK_C_SET_LW(this._id, n);
+      }
+
+      get globalAlpha() { return this._globalAlpha; }
+      set globalAlpha(v) {
+        if (this._recordingDrawList && typeof v !== 'number') rejectRecordedValue('globalAlpha', 'a number');
+        const n = (typeof v === 'number' ? v : toNumber(v));
+        if (!this._id) return;
+        if (!(n >= 0 && n <= 1)) return;
+        if (this._recordingDrawList && !this._canRecord()) return;
+        this._globalAlpha = n;
+        bridge.__CK_C_SET_ALPHA(this._id, n);
+      }
+
+      get globalCompositeOperation() { return this._globalCompositeOperation; }
+      set globalCompositeOperation(v) {
+        if (this._recordingDrawList && typeof v !== 'string') rejectRecordedValue('globalCompositeOperation', 'a string');
+        v = (typeof v === 'string' ? v : toText(v));
+        if (!this._id) return;
+        const op = COMPOSITE_OPS[v];
+        if (op === undefined) return;
+        if (this._recordingDrawList && !this._canRecord()) return;
+        this._globalCompositeOperation = this._snapshotString(v);
+        bridge.__CK_C_SET_COMP(this._id, op);
+      }
+
+      get imageSmoothingEnabled() { return this._imageSmoothingEnabled; }
+      set imageSmoothingEnabled(v) {
+        if (this._recordingDrawList && typeof v !== 'boolean') rejectRecordedValue('imageSmoothingEnabled', 'a boolean');
+        if (this._recordingDrawList && !this._canRecord()) return;
+        this._imageSmoothingEnabled = !!v; bridge.__CK_C_SET_SMOOTH(this._id, this._imageSmoothingEnabled); }
+
+      get imageSmoothingQuality() { return this._imageSmoothingQuality; }
+      set imageSmoothingQuality(v) {
+        if (this._recordingDrawList && typeof v !== 'string') rejectRecordedValue('imageSmoothingQuality', 'a string');
+        if (v === 'low' || v === 'medium' || v === 'high') this._imageSmoothingQuality = this._snapshotString(v); }
+
+      get font() { return this._font; }
+      set font(v) {
+        if (this._recordingDrawList && typeof v !== 'string') rejectRecordedValue('font', 'a string');
+        let font = (typeof v === 'string' ? v : toText(v));
+        if (!this._id) return;
+        const f = parseFont(font);
+        if (this._recordingDrawList) {
+          if (!this._canRecord()) return;
+          if (!this._reservePayload(f.family.length * 2)) return;
+          // Bound uncharged shorthand in snapshots even for arbitrarily padded inputs.
+          if (font.length > f.family.length + 64) {
+            font = (f.italic ? 'italic ' : '') + (f.tabular ? 'tabular-nums ' : '') +
+              f.weight + ' ' + f.size + 'px ' + f.family;
+          }
+          font = copyDrawListString(font);
+        }
+        this._font = font;
+        if (bridge.__CK_C_SET_FONT) bridge.__CK_C_SET_FONT(this._id, f.family, f.size, f.weight, f.italic);
+        if (bridge.__CK_C_SET_TABULAR_NUMS) {
+          bridge.__CK_C_SET_TABULAR_NUMS(this._id, f.tabular || this._fontVariantNumeric === 'tabular-nums', true);
+        }
+      }
+
+      get fontVariantNumeric() { return this._fontVariantNumeric; }
+      set fontVariantNumeric(v) {
+        if (this._recordingDrawList && typeof v !== 'string') rejectRecordedValue('fontVariantNumeric', 'a string');
+        const s = (v ? (typeof v === 'string' ? v : toText(v)) : '').trim().toLowerCase();
+        if (!this._id) return;
+        if (s !== 'normal' && s !== 'tabular-nums') return;
+        if (this._recordingDrawList && !this._canRecord()) return;
+        this._fontVariantNumeric = this._snapshotString(s);
+        if (bridge.__CK_C_SET_TABULAR_NUMS) {
+          const f = parseFont(this._font);
+          bridge.__CK_C_SET_TABULAR_NUMS(this._id, f.tabular || s === 'tabular-nums');
+        }
+      }
+
+      get textAlign() { return this._textAlign; }
+      set textAlign(v) {
+        if (this._recordingDrawList && typeof v !== 'string') rejectRecordedValue('textAlign', 'a string');
+        if (!this._id) return;
+        const m = TEXT_ALIGNS[v];
+        if (m === undefined || !Object.prototype.hasOwnProperty.call(TEXT_ALIGNS, v)) return;
+        if (this._recordingDrawList) {
+          // A conversion above began a recording: the value must already have been a string.
+          if (typeof v !== 'string') rejectRecordedValue('textAlign', 'a string');
+          if (!this._canRecord()) return;
+          v = this._snapshotString(v);
+        }
+        this._textAlign = v;
+        if (bridge.__CK_C_SET_TEXT_ALIGN) bridge.__CK_C_SET_TEXT_ALIGN(this._id, m);
+      }
+
+      get textBaseline() { return this._textBaseline; }
+      set textBaseline(v) {
+        if (this._recordingDrawList && typeof v !== 'string') rejectRecordedValue('textBaseline', 'a string');
+        if (!this._id) return;
+        const m = TEXT_BASELINES[v];
+        if (m === undefined || !Object.prototype.hasOwnProperty.call(TEXT_BASELINES, v)) return;
+        if (this._recordingDrawList) {
+          // A conversion above began a recording: the value must already have been a string.
+          if (typeof v !== 'string') rejectRecordedValue('textBaseline', 'a string');
+          if (!this._canRecord()) return;
+          v = this._snapshotString(v);
+        }
+        this._textBaseline = v;
+        if (bridge.__CK_C_SET_TEXT_BASELINE) bridge.__CK_C_SET_TEXT_BASELINE(this._id, m);
+      }
+
+      get lineCap() { return this._lineCap; }
+      set lineCap(v) {
+        if (this._recordingDrawList && typeof v !== 'string') rejectRecordedValue('lineCap', 'a string');
+        if (!this._id) return;
+        const m = LINE_CAPS[v];
+        if (m === undefined || !Object.prototype.hasOwnProperty.call(LINE_CAPS, v)) return;
+        if (this._recordingDrawList) {
+          // A conversion above began a recording: the value must already have been a string.
+          if (typeof v !== 'string') rejectRecordedValue('lineCap', 'a string');
+          if (!this._canRecord()) return;
+          v = this._snapshotString(v);
+        }
+        this._lineCap = v;
+        if (bridge.__CK_C_SET_LINE_CAP) bridge.__CK_C_SET_LINE_CAP(this._id, m);
+      }
+
+      get lineJoin() { return this._lineJoin; }
+      set lineJoin(v) {
+        if (this._recordingDrawList && typeof v !== 'string') rejectRecordedValue('lineJoin', 'a string');
+        if (!this._id) return;
+        const m = LINE_JOINS[v];
+        if (m === undefined || !Object.prototype.hasOwnProperty.call(LINE_JOINS, v)) return;
+        if (this._recordingDrawList) {
+          // A conversion above began a recording: the value must already have been a string.
+          if (typeof v !== 'string') rejectRecordedValue('lineJoin', 'a string');
+          if (!this._canRecord()) return;
+          v = this._snapshotString(v);
+        }
+        this._lineJoin = v;
+        if (bridge.__CK_C_SET_LINE_JOIN) bridge.__CK_C_SET_LINE_JOIN(this._id, m);
+      }
+
+      get miterLimit() { return this._miterLimit; }
+      set miterLimit(v) {
+        if (this._recordingDrawList && typeof v !== 'number') rejectRecordedValue('miterLimit', 'a number');
+        const n = (typeof v === 'number' ? v : toNumber(v));
+        if (!this._id) return;
+        if (!(n > 0) || n === Infinity) return;
+        if (this._recordingDrawList && !this._canRecord()) return;
+        this._miterLimit = n;
+        bridge.__CK_C_SET_MITER(this._id, n);
+      }
+
+      _canRecord(cmds = 1, words = 0) {
+        return typeof bridge.__CK_C_DRAW_LIST_CAN_RECORD !== 'function' || !!bridge.__CK_C_DRAW_LIST_CAN_RECORD(this._id, cmds, words);
+      }
+
+      _snapshotString(str) {
+        return this._recordingDrawList ? copyDrawListString(str) : str;
+      }
+
+      _payloadString(str) {
+        return this._reservePayload(str.length * 2) ? copyDrawListString(str) : null;
+      }
+
+      // Charge before crossing the bridge, including strings retained in JS save snapshots.
+      _reservePayload(bytes) {
+        if (bytes <= this._payloadLeft) {
+          this._payloadLeft -= bytes;
+          return true;
+        }
+        if (this._payloadLeft >= 0) bridge.__CK_C_DRAW_LIST_OVERFLOW(this._id);
+        this._payloadLeft = -1;
+        return false;
+      }
+
+      // A list replays with the dash pattern of the context that plays it, so dashes cannot be recorded.
+      setLineDash(segments) {
+        if (this._recordingDrawList) throw new TypeError(SET_LINE_DASH_RECORDING);
+        if (segments == null || typeof segments[Symbol.iterator] !== 'function') {
+          throw new TypeError('setLineDash: argument must be an iterable of numbers');
+        }
+        const values = [];
+        for (const value of segments) values.push(Number(value));
+        if (this._recordingDrawList) throw new TypeError(SET_LINE_DASH_RECORDING);
+        const list = [];
+        let valid = true;
+        for (let i = 0; i < values.length; i++) {
+          const n = values[i];
+          if (!(n >= 0) || !Number.isFinite(n)) valid = false;
+          if (valid) list.push(n);
+        }
+        if (!valid || !this._id) return;
+        const even = list.length % 2 ? list.concat(list) : list;
+        if (even.length > 65536) return;
+        this._lineDash = even;
+        bridge.__CK_C_SET_DASH(this._id, this._lineDash);
+      }
+      getLineDash() { return this._lineDash.slice(); }
+
+      get lineDashOffset() { return this._lineDashOffset; }
+      set lineDashOffset(v) {
+        if (this._recordingDrawList && typeof v !== 'number') rejectRecordedValue('lineDashOffset', 'a number');
+        const n = (typeof v === 'number' ? v : toNumber(v));
+        if (!this._id) return;
+        if (!Number.isFinite(n)) return;
+        if (this._recordingDrawList && !this._canRecord()) return;
+        this._lineDashOffset = n;
+        bridge.__CK_C_SET_DASH_OFFSET(this._id, n);
+      }
+
+      _syncShadow() {
+        const c = parseColor(this._shadowColor) || [0, 0, 0, 0];
+        bridge.__CK_C_SET_SHADOW(this._id, this._shadowBlur, this._shadowOffsetX, this._shadowOffsetY, c[0], c[1], c[2], c[3]);
+      }
+
+      get shadowBlur() { return this._shadowBlur; }
+      set shadowBlur(v) {
+        if (this._recordingDrawList && typeof v !== 'number') rejectRecordedValue('shadowBlur', 'a number');
+        const n = (typeof v === 'number' ? v : toNumber(v));
+        if (!this._id) return;
+        if (this._recordingDrawList) { warnDrawListUnsupported('shadows'); return; }
+        if (!(n >= 0) || n === Infinity) return;
+        this._shadowBlur = n;
+        this._syncShadow();
+      }
+
+      get shadowColor() { return serializeColor(parseColor(this._shadowColor) || [0, 0, 0, 0]); }
+      set shadowColor(v) {
+        if (this._recordingDrawList) {
+          if (typeof v !== 'string') rejectRecordedValue('shadowColor', 'a string');
+          warnDrawListUnsupported('shadows');
+          return;
+        }
+        if (typeof v !== 'string' || !parseColor(v)) return;
+        this._shadowColor = v;
+        this._syncShadow();
+      }
+
+      get shadowOffsetX() { return this._shadowOffsetX; }
+      set shadowOffsetX(v) {
+        if (this._recordingDrawList && typeof v !== 'number') rejectRecordedValue('shadowOffsetX', 'a number');
+        const n = (typeof v === 'number' ? v : toNumber(v));
+        if (!this._id) return;
+        if (this._recordingDrawList) { warnDrawListUnsupported('shadows'); return; }
+        if (!Number.isFinite(n)) return;
+        this._shadowOffsetX = n;
+        this._syncShadow();
+      }
+
+      get shadowOffsetY() { return this._shadowOffsetY; }
+      set shadowOffsetY(v) {
+        if (this._recordingDrawList && typeof v !== 'number') rejectRecordedValue('shadowOffsetY', 'a number');
+        const n = (typeof v === 'number' ? v : toNumber(v));
+        if (!this._id) return;
+        if (this._recordingDrawList) { warnDrawListUnsupported('shadows'); return; }
+        if (!Number.isFinite(n)) return;
+        this._shadowOffsetY = n;
+        this._syncShadow();
+      }
+
+      // Reads back exactly as assigned; unparseable or unsupported filter lists are ignored.
+      get filter() { return this._filter; }
+      set filter(v) {
+        if (this._recordingDrawList && typeof v !== 'string') rejectRecordedValue('filter', 'a string');
+        const s = (typeof v === 'string' ? v : toText(v));
+        if (!this._id) return;
+        if (this._recordingDrawList) {
+          if (s.trim().toLowerCase() !== 'none') warnDrawListUnsupported('filter');
+          return;
+        }
+        if (s === this._filter) return;
+        const encoded = parseFilter(s);
+        if (!encoded) return;
+        this._filter = s;
+        if (bridge.__CK_C_SET_FILTER) bridge.__CK_C_SET_FILTER(this._id, encoded);
+      }
+
+      // Stored for API compatibility; not rendered.
+      get direction() { return this._direction; }
+      set direction(v) {
+        if (this._recordingDrawList && typeof v !== 'string') rejectRecordedValue('direction', 'a string');
+        if (v === 'ltr' || v === 'rtl' || v === 'inherit') this._direction = this._snapshotString(v); }
+      // Accepts a CSS length (bare 0 or `<n>px`); invalid values leave the current spacing unchanged.
+      get letterSpacing() { return this._letterSpacing; }
+      set letterSpacing(v) {
+        if (this._recordingDrawList && typeof v !== 'string') rejectRecordedValue('letterSpacing', 'a string');
+        const px = parseLetterSpacing((typeof v === 'string' ? v : toText(v)));
+        if (!this._id) return;
+        if (!Number.isFinite(px)) return;
+        if (this._recordingDrawList && !this._canRecord()) return;
+        this._letterSpacing = px === 0 ? '0px' : px + 'px';
+        if (bridge.__CK_C_SET_LETTER_SPACING) bridge.__CK_C_SET_LETTER_SPACING(this._id, px);
+      }
+
+      _writeStateTo(snap) {
+        snap._fillSolid = this._fillSolid;
+        snap._strokeSolid = this._strokeSolid;
+        snap._fillStyle = this._fillStyle;
+        snap._fillVer = this._fillVer;
+        snap._strokeStyle = this._strokeStyle;
+        snap._strokeVer = this._strokeVer;
+        snap._lineWidth = this._lineWidth;
+        snap._globalAlpha = this._globalAlpha;
+        snap._globalCompositeOperation = this._globalCompositeOperation;
+        snap._imageSmoothingEnabled = this._imageSmoothingEnabled;
+        snap._imageSmoothingQuality = this._imageSmoothingQuality;
+        snap._font = this._font;
+        snap._textAlign = this._textAlign;
+        snap._textBaseline = this._textBaseline;
+        snap._lineCap = this._lineCap;
+        snap._lineJoin = this._lineJoin;
+        snap._miterLimit = this._miterLimit;
+        snap._lineDash = this._lineDash;
+        snap._lineDashOffset = this._lineDashOffset;
+        snap._shadowBlur = this._shadowBlur;
+        snap._shadowColor = this._shadowColor;
+        snap._shadowOffsetX = this._shadowOffsetX;
+        snap._shadowOffsetY = this._shadowOffsetY;
+        snap._direction = this._direction;
+        snap._filter = this._filter;
+        snap._letterSpacing = this._letterSpacing;
+        snap._fontVariantNumeric = this._fontVariantNumeric;
+      }
+
+      _readStateFrom(snap) {
+        this._fillSolid = snap._fillSolid;
+        this._strokeSolid = snap._strokeSolid;
+        this._fillStyle = snap._fillStyle;
+        this._fillVer = snap._fillVer;
+        this._strokeStyle = snap._strokeStyle;
+        this._strokeVer = snap._strokeVer;
+        this._lineWidth = snap._lineWidth;
+        this._globalAlpha = snap._globalAlpha;
+        this._globalCompositeOperation = snap._globalCompositeOperation;
+        this._imageSmoothingEnabled = snap._imageSmoothingEnabled;
+        this._imageSmoothingQuality = snap._imageSmoothingQuality;
+        this._font = snap._font;
+        this._textAlign = snap._textAlign;
+        this._textBaseline = snap._textBaseline;
+        this._lineCap = snap._lineCap;
+        this._lineJoin = snap._lineJoin;
+        this._miterLimit = snap._miterLimit;
+        this._lineDash = snap._lineDash;
+        this._lineDashOffset = snap._lineDashOffset;
+        this._shadowBlur = snap._shadowBlur;
+        this._shadowColor = snap._shadowColor;
+        this._shadowOffsetX = snap._shadowOffsetX;
+        this._shadowOffsetY = snap._shadowOffsetY;
+        this._direction = snap._direction;
+        this._filter = snap._filter;
+        this._letterSpacing = snap._letterSpacing;
+        this._fontVariantNumeric = snap._fontVariantNumeric;
+      }
+
+      // Snapshots every JS-side state property (unrolled for monomorphic access); the native side keeps a
+      // parallel GState stack.
+      save() {
+        // Only retain snapshots for saves accepted by the bounded native recorder.
+        if (this._recordingDrawList) {
+          if (this._depth >= MAX_DRAW_LIST_COMMANDS) return;
+          if (!bridge.__CK_C_DRAW_LIST_SAVE(this._id)) return;
+        }
+        let snap = this._stack[this._depth];
+        if (!snap) {
+          snap = {};
+          this._stack[this._depth] = snap;
+        }
+        this._writeStateTo(snap);
+        this._depth++;
+        if (!this._recordingDrawList) bridge.__CK_C_SAVE(this._id);
+      }
+      restore() {
+        if (this._recordingDrawList && !this._canRecord(1, 0)) return;
+        if (this._depth === 0) {
+          // Still forward during draw-list recording so the list can balance or safely ignore it at replay.
+          if (this._recordingDrawList) bridge.__CK_C_RESTORE(this._id);
+          return;
+        }
+        this._depth--;
+        const snap = this._stack[this._depth];
+        this._readStateFrom(snap);
+        snap._fillStyle = snap._strokeStyle = null;
+        bridge.__CK_C_RESTORE(this._id);
+      }
+      // __CK_C_RESTORE restores font + letter-spacing on the native side alongside the rest of the GState.
+      reset() {
+        if (this._recordingDrawList) {
+          warnDrawListUnsupported('reset()');
+          return;
+        }
+        this._depth = 0;
+        this._stack.length = 0;
+        this._initState();
+        if (bridge.__CK_C_RESET) bridge.__CK_C_RESET(this._id);
+      }
+
+      _restoreAfterDrawList() {
+        this._recordingDrawList = false;
+        if (this._preRecordSnap) {
+          this._readStateFrom(this._preRecordSnap);
+          this._preRecordSnap = null;
+        }
+        if (this._preRecordStack) {
+          this._stack = this._preRecordStack;
+          this._depth = this._preRecordDepth;
+          this._preRecordStack = null;
+          this._preRecordDepth = 0;
+        }
+      }
+
+      beginDrawList() {
+        if (this._recordingDrawList) {
+          throw new Error('beginDrawList: already recording on this context');
+        }
+        if (this._pathDepth !== 0) throw new TypeError(BEGIN_IN_PATH);
+        if (typeof bridge.__CK_C_DRAW_LIST_BEGIN !== 'function') return;
+        if (!this._id && this.canvas && !this.canvas._isMain && typeof bridge.__CK_C_CREATE === 'function') {
+          const freshId = bridge.__CK_C_CREATE(0);
+          canvasIds.set(this.canvas, freshId);
+          this._id = freshId;
+        }
+        const snap = {};
+        this._writeStateTo(snap);
+        this._preRecordSnap = snap;
+        this._preRecordStack = this._stack;
+        this._preRecordDepth = this._depth;
+        this._stack = [];
+        this._depth = 0;
+        if (typeof this._fillStyle !== 'string') { this._fillStyle = '#000000'; this._fillVer = -1; }
+        if (typeof this._strokeStyle !== 'string') { this._strokeStyle = '#000000'; this._strokeVer = -1; }
+        this._shadowBlur = 0;
+        this._shadowColor = 'rgba(0, 0, 0, 0)';
+        this._shadowOffsetX = 0;
+        this._shadowOffsetY = 0;
+        this._filter = 'none';
+        if (!bridge.__CK_C_DRAW_LIST_BEGIN(this._id, this)) {
+          this._restoreAfterDrawList();
+          throw new Error('beginDrawList: this canvas cannot record (it is already recording, or ' +
+            MAX_ACTIVE_RECORDINGS + ' recordings are open)');
+        }
+        this._payloadLeft = MAX_DRAW_LIST_PAYLOAD;
+        this._recordingDrawList = true;
+      }
+
+      endDrawList() {
+        if (!this._recordingDrawList) return null;
+        let meta = null;
+        try {
+          if (typeof bridge.__CK_C_DRAW_LIST_END === 'function') {
+            meta = bridge.__CK_C_DRAW_LIST_END(this._id);
+          }
+        } finally {
+          this._restoreAfterDrawList();
+        }
+        if (!meta || !(meta[0] > 0) || !(meta[1] > 0)) return null;
+        return new CouchDrawListShim(LIST_TOKEN, meta[0], meta[1]);
+      }
+
+      drawList(list, dx, dy) {
+        const state = listState(list, 'drawList');
+        if (this._recordingDrawList) {
+          warnDrawListUnsupported('nested drawList()');
+          return;
+        }
+        const ox = dx === undefined ? 0 : (typeof dx === 'number' ? dx : toNumber(dx));
+        const oy = dy === undefined ? 0 : (typeof dy === 'number' ? dy : toNumber(dy));
+        if (this._recordingDrawList) {
+          warnDrawListUnsupported('nested drawList()');
+          return;
+        }
+        if (!this._id || state.disposed || typeof bridge.__CK_C_DRAW_LIST_PLAY !== 'function') return;
+        if (!Number.isFinite(ox) || !Number.isFinite(oy)) return;
+        bridge.__CK_C_DRAW_LIST_PLAY(this._id, state.id, ox, oy);
+      }
+      getContextAttributes() {
+        return { alpha: true, colorSpace: 'srgb', desynchronized: false, willReadFrequently: false };
+      }
+
+      translate(x, y) {
+        if (this._recordingDrawList) checkRecorded('translate', 'nn', x, y);
+        x = (typeof x === 'number' ? x : toNumber(x)); y = (typeof y === 'number' ? y : toNumber(y));
+        if (this._id) bridge.__CK_C_TRANSLATE(this._id, x || 0, y || 0);
+      }
+      scale(x, y) {
+        if (this._recordingDrawList) checkRecorded('scale', 'nn', x, y);
+        x = (typeof x === 'number' ? x : toNumber(x)); y = (typeof y === 'number' ? y : toNumber(y));
+        if (this._id) bridge.__CK_C_SCALE(this._id, x, y);
+      }
+      rotate(a) {
+        if (this._recordingDrawList) checkRecorded('rotate', 'n', a);
+        a = (typeof a === 'number' ? a : toNumber(a));
+        if (this._id) bridge.__CK_C_ROTATE(this._id, a || 0);
+      }
+      transform(a, b, c, d, e, f) {
+        if (this._recordingDrawList) checkRecorded('transform', 'nnnnnn', a, b, c, d, e, f);
+        a = (typeof a === 'number' ? a : toNumber(a)); b = (typeof b === 'number' ? b : toNumber(b)); c = (typeof c === 'number' ? c : toNumber(c)); d = (typeof d === 'number' ? d : toNumber(d)); e = (typeof e === 'number' ? e : toNumber(e)); f = (typeof f === 'number' ? f : toNumber(f));
+        if (!finite(a, b, c, d, e, f)) return;
+        if (this._id) bridge.__CK_C_TRANSFORM(this._id, a, b, c, d, e, f);
+      }
+      setTransform(a, b, c, d, e, f) {
+        if (this._recordingDrawList && a != null) checkRecorded('setTransform', 'nnnnnn', a, b, c, d, e, f);
+        let m;
+        if (arguments.length === 0 || a === undefined || a === null) m = [1, 0, 0, 1, 0, 0];
+        else if (typeof a === 'object') m = matrixArgs(a);
+        else m = [(typeof a === 'number' ? a : toNumber(a)), (typeof b === 'number' ? b : toNumber(b)), (typeof c === 'number' ? c : toNumber(c)), (typeof d === 'number' ? d : toNumber(d)), (typeof e === 'number' ? e : toNumber(e)), (typeof f === 'number' ? f : toNumber(f))];
+        if (!finite(...m)) return;
+        if (this._id) bridge.__CK_C_SET_TRANSFORM(this._id, m[0], m[1], m[2], m[3], m[4], m[5]);
+      }
+      resetTransform() { bridge.__CK_C_SET_TRANSFORM(this._id, 1, 0, 0, 1, 0, 0); }
+      getTransform() { return new DOMMatrixShim(bridge.__CK_C_GET_TRANSFORM(this._id)); }
+
+      createRadialGradient(x0, y0, r0, x1, y1, r1) {
+        if (this._recordingDrawList) checkRecorded('createRadialGradient', 'nnnnnn', x0, y0, r0, x1, y1, r1);
+        const p = [(typeof x0 === 'number' ? x0 : toNumber(x0)), (typeof y0 === 'number' ? y0 : toNumber(y0)), (typeof r0 === 'number' ? r0 : toNumber(r0)), (typeof x1 === 'number' ? x1 : toNumber(x1)), (typeof y1 === 'number' ? y1 : toNumber(y1)), (typeof r1 === 'number' ? r1 : toNumber(r1))];
+        if (!finite(...p)) throw new TypeError('createRadialGradient: non-finite argument');
+        if (p[2] < 0 || p[5] < 0) throw domError('IndexSizeError', 'createRadialGradient: negative radius');
+        return new CanvasGradientShim('radial', p);
+      }
+      createLinearGradient(x0, y0, x1, y1) {
+        if (this._recordingDrawList) checkRecorded('createLinearGradient', 'nnnn', x0, y0, x1, y1);
+        const p = [(typeof x0 === 'number' ? x0 : toNumber(x0)), (typeof y0 === 'number' ? y0 : toNumber(y0)), (typeof x1 === 'number' ? x1 : toNumber(x1)), (typeof y1 === 'number' ? y1 : toNumber(y1))];
+        if (!finite(...p)) throw new TypeError('createLinearGradient: non-finite argument');
+        return new CanvasGradientShim('linear', p);
+      }
+      createPattern(image, repetition) {
+        const recording = this._recordingDrawList;
+        if (recording) checkRecorded('createPattern', '.S', image, repetition);
+        const key = repetition === null || repetition === undefined ? '' : (typeof repetition === 'string' ? repetition : toText(repetition));
+        if (!Object.prototype.hasOwnProperty.call(PATTERN_REPETITION, key)) {
+          throw domError('SyntaxError', 'createPattern: invalid repetition ' + key);
+        }
+        const rep = PATTERN_REPETITION[key];
+        const token = sources.get(image);
+        if (!token || !bridge.__CK_C_CREATE_PATTERN) return null;
+        if (!recording) {
+          const src = token.canvas || image;
+          if (!(src.width > 0 && src.height > 0)) return null;
+        }
+        const id = token.id;
+        if (!id || !this._id || sources.get(image) !== token) return null;
+        const pid = bridge.__CK_C_CREATE_PATTERN(id, rep, this._id);
+        return pid ? new CanvasPatternShim(pid) : null;
+      }
+
+      clearRect(x, y, w, h) {
+        if (this._recordingDrawList) checkRecorded('clearRect', 'nnnn', x, y, w, h);
+        x = (typeof x === 'number' ? x : toNumber(x)); y = (typeof y === 'number' ? y : toNumber(y)); w = (typeof w === 'number' ? w : toNumber(w)); h = (typeof h === 'number' ? h : toNumber(h));
+        if (this._id) bridge.__CK_C_CLEAR_RECT(this._id, x || 0, y || 0, w || 0, h || 0);
+      }
+      fillRect(x, y, w, h) {
+        if (this._recordingDrawList) {
+          checkRecorded('fillRect', 'nnnn', x, y, w, h);
+          if (!this._id) return;
+          if (typeof this._fillStyle !== 'string') this._prepFill();
+          if (pqLen !== 0) pqFlush();
+          fillRectNative(this._id, x || 0, y || 0, w || 0, h || 0);
+          return;
+        }
+        if (this._id && typeof this._fillStyle !== 'string') this._prepFill();
+        const nx = (typeof x === 'number' ? x : toNumber(x)) || 0, ny = (typeof y === 'number' ? y : toNumber(y)) || 0, nw = (typeof w === 'number' ? w : toNumber(w)) || 0, nh = (typeof h === 'number' ? h : toNumber(h)) || 0;
+        if (!this._id) return;
+        if (pqLen !== 0) pqFlush();
+        fillRectNative(this._id, nx, ny, nw, nh);
+      }
+      strokeRect(x, y, w, h) {
+        if (this._recordingDrawList) {
+          checkRecorded('strokeRect', 'nnnn', x, y, w, h);
+          if (!this._id) return;
+          if (typeof this._strokeStyle !== 'string') this._prepStroke();
+          if (pqLen !== 0) pqFlush();
+          strokeRectNative(this._id, x || 0, y || 0, w || 0, h || 0);
+          return;
+        }
+        if (this._id && typeof this._strokeStyle !== 'string') this._prepStroke();
+        const nx = (typeof x === 'number' ? x : toNumber(x)) || 0, ny = (typeof y === 'number' ? y : toNumber(y)) || 0, nw = (typeof w === 'number' ? w : toNumber(w)) || 0, nh = (typeof h === 'number' ? h : toNumber(h)) || 0;
+        if (!this._id) return;
+        if (pqLen !== 0) pqFlush();
+        strokeRectNative(this._id, nx, ny, nw, nh);
+      }
+
+      beginPath() {
+        if (!this._id) return;
+        pqReserve(PATH_OPS.begin, this._id);
+      }
+      moveTo(x, y) {
+        if (this._recordingDrawList) checkRecorded('moveTo', 'nn', x, y);
+        const nx = (typeof x === 'number' ? x : toNumber(x)), ny = (typeof y === 'number' ? y : toNumber(y));
+        if (!this._id) return;
+        if (pqLen > PQ_CAP - 4) pqFlush();
+        const q = pqLen;
+        pqLen = q + 4;
+        PQ[q] = PATH_OPS.moveTo; PQ[q + 1] = this._id;
+        PQ[q + 2] = nx; PQ[q + 3] = ny;
+      }
+      lineTo(x, y) {
+        if (this._recordingDrawList) checkRecorded('lineTo', 'nn', x, y);
+        const nx = (typeof x === 'number' ? x : toNumber(x)), ny = (typeof y === 'number' ? y : toNumber(y));
+        if (!this._id) return;
+        if (pqLen > PQ_CAP - 4) pqFlush();
+        const q = pqLen;
+        pqLen = q + 4;
+        PQ[q] = PATH_OPS.lineTo; PQ[q + 1] = this._id;
+        PQ[q + 2] = nx; PQ[q + 3] = ny;
+      }
+      closePath() {
+        if (!this._id) return;
+        pqReserve(PATH_OPS.close, this._id);
+      }
+      quadraticCurveTo(cpx, cpy, x, y) {
+        if (this._recordingDrawList) checkRecorded('quadraticCurveTo', 'nnnn', cpx, cpy, x, y);
+        const ncpx = (typeof cpx === 'number' ? cpx : toNumber(cpx)), ncpy = (typeof cpy === 'number' ? cpy : toNumber(cpy)), nx = (typeof x === 'number' ? x : toNumber(x)), ny = (typeof y === 'number' ? y : toNumber(y));
+        if (!this._id) return;
+        const q = pqReserve(PATH_OPS.quadTo, this._id);
+        PQ[q + 2] = ncpx; PQ[q + 3] = ncpy; PQ[q + 4] = nx; PQ[q + 5] = ny;
+      }
+      bezierCurveTo(cp1x, cp1y, cp2x, cp2y, x, y) {
+        if (this._recordingDrawList) checkRecorded('bezierCurveTo', 'nnnnnn', cp1x, cp1y, cp2x, cp2y, x, y);
+        const n1x = (typeof cp1x === 'number' ? cp1x : toNumber(cp1x)), n1y = (typeof cp1y === 'number' ? cp1y : toNumber(cp1y)), n2x = (typeof cp2x === 'number' ? cp2x : toNumber(cp2x)), n2y = (typeof cp2y === 'number' ? cp2y : toNumber(cp2y)), nx = (typeof x === 'number' ? x : toNumber(x)), ny = (typeof y === 'number' ? y : toNumber(y));
+        if (!this._id) return;
+        const q = pqReserve(PATH_OPS.bezierTo, this._id);
+        PQ[q + 2] = n1x; PQ[q + 3] = n1y;
+        PQ[q + 4] = n2x; PQ[q + 5] = n2y; PQ[q + 6] = nx; PQ[q + 7] = ny;
+      }
+      arcTo(x1, y1, x2, y2, r) {
+        if (this._recordingDrawList) checkRecorded('arcTo', 'nnnnn', x1, y1, x2, y2, r);
+        if ((typeof r === 'number' ? r : toNumber(r)) < 0) throw domError('IndexSizeError', 'arcTo: negative radius');
+        const nx1 = (typeof x1 === 'number' ? x1 : toNumber(x1)), ny1 = (typeof y1 === 'number' ? y1 : toNumber(y1)), nx2 = (typeof x2 === 'number' ? x2 : toNumber(x2)), ny2 = (typeof y2 === 'number' ? y2 : toNumber(y2)), nr = (typeof r === 'number' ? r : toNumber(r));
+        if (!this._id) return;
+        const q = pqReserve(PATH_OPS.arcTo, this._id);
+        PQ[q + 2] = nx1; PQ[q + 3] = ny1;
+        PQ[q + 4] = nx2; PQ[q + 5] = ny2; PQ[q + 6] = nr;
+      }
+      rect(x, y, w, h) {
+        if (this._recordingDrawList) checkRecorded('rect', 'nnnn', x, y, w, h);
+        const nx = (typeof x === 'number' ? x : toNumber(x)), ny = (typeof y === 'number' ? y : toNumber(y)), nw = (typeof w === 'number' ? w : toNumber(w)), nh = (typeof h === 'number' ? h : toNumber(h));
+        if (!this._id) return;
+        const q = pqReserve(PATH_OPS.rect, this._id);
+        PQ[q + 2] = nx; PQ[q + 3] = ny; PQ[q + 4] = nw; PQ[q + 5] = nh;
+      }
+      roundRect(x, y, w, h, radii) {
+        let list;
+        if (this._recordingDrawList) {
+          checkRecorded('roundRect', 'nnnn', x, y, w, h);
+          if (radii !== undefined && typeof radii !== 'number') throw new TypeError(ROUND_RECT_RADII);
+          list = [radii === undefined ? 0 : radii];
+        } else {
+          list = typeof radii === 'number' ? [radii] : radii === undefined ? [0] : roundRectRadii(radii);
+        }
+        if (!finite((typeof x === 'number' ? x : toNumber(x)), (typeof y === 'number' ? y : toNumber(y)),
+          (typeof w === 'number' ? w : toNumber(w)), (typeof h === 'number' ? h : toNumber(h)), ...list)) return;
+        if (list.some((r) => r < 0)) throw new RangeError('roundRect: negative radius');
+        const nx = (typeof x === 'number' ? x : toNumber(x)), ny = (typeof y === 'number' ? y : toNumber(y)), nw = (typeof w === 'number' ? w : toNumber(w)), nh = (typeof h === 'number' ? h : toNumber(h));
+        if (!this._id) return;
+        if (list.length === 1) {
+          const q = pqReserve(PATH_OPS.roundRect, this._id);
+          PQ[q + 2] = nx; PQ[q + 3] = ny;
+          PQ[q + 4] = nw; PQ[q + 5] = nh; PQ[q + 6] = list[0];
+          return;
+        }
+        const [a, b, c, d] = list;
+        // Expansion: [tl/br, tr/bl], [tl, tr/bl, br], [tl, tr, br, bl].
+        const corners = list.length === 2 ? [a, b, a, b] : list.length === 3 ? [a, b, c, b] : [a, b, c, d];
+        const q = pqReserve(PATH_OPS.roundRect4, this._id);
+        PQ[q + 2] = nx; PQ[q + 3] = ny; PQ[q + 4] = nw; PQ[q + 5] = nh;
+        PQ[q + 6] = corners[0]; PQ[q + 7] = corners[1]; PQ[q + 8] = corners[2]; PQ[q + 9] = corners[3];
+      }
+      arc(cx, cy, r, sa, ea, ccw) {
+        if (this._recordingDrawList) checkRecorded('arc', 'nnnnnB', cx, cy, r, sa, ea, ccw);
+        if ((typeof r === 'number' ? r : toNumber(r)) < 0) throw domError('IndexSizeError', 'arc: negative radius');
+        const ncx = (typeof cx === 'number' ? cx : toNumber(cx)) || 0, ncy = (typeof cy === 'number' ? cy : toNumber(cy)) || 0, nr = (typeof r === 'number' ? r : toNumber(r)), nsa = (typeof sa === 'number' ? sa : toNumber(sa)) || 0, nea = (typeof ea === 'number' ? ea : toNumber(ea)) || 0;
+        if (!this._id) return;
+        const q = pqReserve(PATH_OPS.arc, this._id);
+        PQ[q + 2] = ncx; PQ[q + 3] = ncy; PQ[q + 4] = nr || 0;
+        PQ[q + 5] = nsa; PQ[q + 6] = nea; PQ[q + 7] = ccw ? 1 : 0;
+      }
+      ellipse(cx, cy, rx, ry, rot, sa, ea, ccw) {
+        if (this._recordingDrawList) checkRecorded('ellipse', 'nnnnnnNB', cx, cy, rx, ry, rot, sa, ea, ccw);
+        if ((typeof rx === 'number' ? rx : toNumber(rx)) < 0 || (typeof ry === 'number' ? ry : toNumber(ry)) < 0) {
+          throw domError('IndexSizeError', 'ellipse: negative radius');
+        }
+        const ncx = (typeof cx === 'number' ? cx : toNumber(cx)), ncy = (typeof cy === 'number' ? cy : toNumber(cy)), nrx = (typeof rx === 'number' ? rx : toNumber(rx)), nry = (typeof ry === 'number' ? ry : toNumber(ry));
+        const nrot = (typeof rot === 'number' ? rot : toNumber(rot)) || 0, nsa = (typeof sa === 'number' ? sa : toNumber(sa)) || 0, nea = ea === undefined ? Math.PI * 2 : (typeof ea === 'number' ? ea : toNumber(ea));
+        if (!this._id) return;
+        const q = pqReserve(PATH_OPS.ellipse, this._id);
+        PQ[q + 2] = ncx; PQ[q + 3] = ncy; PQ[q + 4] = nrx; PQ[q + 5] = nry;
+        PQ[q + 6] = nrot; PQ[q + 7] = nsa; PQ[q + 8] = nea; PQ[q + 9] = ccw ? 1 : 0;
+      }
+
+      // Runs `draw` against `ops` (a Path2D's commands) without disturbing the current path, or directly when
+      // no path is given. A live path converts its arguments as it is replayed, as on main.
+      _withPath(ops, draw) {
+        if (!ops) { draw(); return; }
+        bridge.__CK_C_PATH_STASH(this._id);
+        this._pathDepth++;
+        try {
+          replayPath(this, ops);
+          draw();
+        } finally {
+          this._pathDepth--;
+          bridge.__CK_C_PATH_UNSTASH(this._id);
+        }
+      }
+
+      // _withPath for fill and stroke, without allocating a closure per call.
+      _paintPath(ops, paint, rule) {
+        if (this._recordingDrawList) {
+          const need = countRecordedPath(ops);
+          if (!this._canRecord(need[0] + 3, need[1])) return;
+        }
+        bridge.__CK_C_PATH_STASH(this._id);
+        this._pathDepth++;
+        try {
+          replayPath(this, ops);
+          paint(this._id, rule);
+        } finally {
+          this._pathDepth--;
+          bridge.__CK_C_PATH_UNSTASH(this._id);
+        }
+      }
+
+      // The operations of a live Path2D argument, or null when the argument is not a path.
+      _pathArg(command, a) {
+        return livePathOps(a) || null;
+      }
+
+      // While recording, a Path2D is recognized by its WeakMap entry and the fill rule must be a string.
+      _recordedPath(command, a, b) {
+        if (a !== null && (typeof a === 'object' || typeof a === 'function')) {
+          const ops = pathOps.get(a);
+          if (!ops) throw new TypeError(command + ': argument 1 must be a Path2D or a fill rule string while recording a draw list');
+          checkRecorded(command, '.S', a, b);
+          checkRecordedPath(this, command, ops);
+          return ops;
+        }
+        checkRecorded(command, 'S', a);
+        return null;
+      }
+
+      fill(a, b) {
+        const path = this._recordingDrawList ? this._recordedPath('fill', a, b) : this._pathArg('fill', a);
+        const rule = (path ? b : a) === 'evenodd' ? 1 : 0;
+        if (!this._id) return;
+        if (typeof this._fillStyle !== 'string') this._prepFill();
+        if (path) this._paintPath(path, bridge.__CK_C_FILL, rule);
+        else {
+          if (pqLen !== 0) pqFlush();
+          fillNative(this._id, rule);
+        }
+      }
+      stroke(path) {
+        let ops;
+        if (this._recordingDrawList) {
+          ops = path == null ? null : pathOps.get(path);
+          if (ops === undefined) throw new TypeError('stroke: argument 1 must be a Path2D while recording a draw list');
+          if (ops) checkRecordedPath(this, 'stroke', ops);
+        } else {
+          ops = path ? this._pathArg('stroke', path) : null;
+        }
+        if (!this._id) return;
+        if (typeof this._strokeStyle !== 'string') this._prepStroke();
+        if (ops) this._paintPath(ops, bridge.__CK_C_STROKE);
+        else {
+          pqFlush();
+          strokeNative(this._id);
+        }
+      }
+      clip(a, b) {
+        const path = this._recordingDrawList ? this._recordedPath('clip', a, b) : this._pathArg('clip', a);
+        const rule = (path ? b : a) === 'evenodd' ? 1 : 0;
+        if (!this._id) return;
+        if (this._recordingDrawList) {
+          warnDrawListUnsupported('clip()');
+          return;
+        }
+        this._withPath(path, () => bridge.__CK_C_CLIP(this._id, rule));
+      }
+      isPointInPath(a, b, c, d) {
+        if (this._recordingDrawList) return false;
+        const path = this._pathArg('isPointInPath', a);
+        const px = path ? b : a, py = path ? c : b;
+        const x = (typeof px === 'number' ? px : toNumber(px)), y = (typeof py === 'number' ? py : toNumber(py));
+        const rule = (path ? d : c) === 'evenodd' ? 1 : 0;
+        if (this._recordingDrawList || !this._id) return false;
+        let hit = false;
+        this._withPath(path, () => { hit = !!bridge.__CK_C_IS_POINT_IN_PATH(this._id, x, y, rule); });
+        return hit;
+      }
+      isPointInStroke(a, b, c) {
+        if (this._recordingDrawList) return false;
+        const path = this._pathArg('isPointInStroke', a);
+        const px = path ? b : a, py = path ? c : b;
+        const x = (typeof px === 'number' ? px : toNumber(px)), y = (typeof py === 'number' ? py : toNumber(py));
+        if (this._recordingDrawList || !this._id) return false;
+        let hit = false;
+        this._withPath(path, () => { hit = !!bridge.__CK_C_IS_POINT_IN_STROKE(this._id, x, y); });
+        return hit;
+      }
+
+      // maxWidth: when given, <= 0 / NaN draws nothing; otherwise text wider than maxWidth is squeezed to fit.
+      fillText(text, x, y, maxWidth) {
+        if (this._recordingDrawList) checkRecorded('fillText', 'snnN', text, x, y, maxWidth);
+        let mw = -1;
+        if (maxWidth !== undefined) {
+          mw = (typeof maxWidth === 'number' ? maxWidth : toNumber(maxWidth));
+          if (!(mw > 0)) return;
+        }
+        if (this._id && typeof this._fillStyle !== 'string') this._prepFill();
+        const s = (typeof text === 'string' ? text : toText(text)), nx = (typeof x === 'number' ? x : toNumber(x)) || 0, ny = (typeof y === 'number' ? y : toNumber(y)) || 0;
+        if (!this._id) return;
+        if (this._recordingDrawList && !this._canRecord()) return;
+        const str = this._recordingDrawList ? this._payloadString(s) : s;
+        if (str !== null && bridge.__CK_C_FILL_TEXT) bridge.__CK_C_FILL_TEXT(this._id, str, nx, ny, mw);
+      }
+      strokeText(text, x, y, maxWidth) {
+        if (this._recordingDrawList) checkRecorded('strokeText', 'snnN', text, x, y, maxWidth);
+        let mw = -1;
+        if (maxWidth !== undefined) {
+          mw = (typeof maxWidth === 'number' ? maxWidth : toNumber(maxWidth));
+          if (!(mw > 0)) return;
+        }
+        if (this._id && typeof this._strokeStyle !== 'string') this._prepStroke();
+        const s = (typeof text === 'string' ? text : toText(text)), nx = (typeof x === 'number' ? x : toNumber(x)) || 0, ny = (typeof y === 'number' ? y : toNumber(y)) || 0;
+        if (!this._id) return;
+        if (this._recordingDrawList && !this._canRecord()) return;
+        const str = this._recordingDrawList ? this._payloadString(s) : s;
+        if (str !== null && bridge.__CK_C_STROKE_TEXT) bridge.__CK_C_STROKE_TEXT(this._id, str, nx, ny, mw);
+      }
+      measureText(text) {
+        if (this._recordingDrawList) checkRecorded('measureText', 's', text);
+        const s = (typeof text === 'string' ? text : toText(text));
+        const w = !this._id ? 0 : bridge.__CK_C_MEASURE_TEXT ? bridge.__CK_C_MEASURE_TEXT(this._id, s) : s.length * 8;
+        return new TextMetricsShim(this, s, w);
+      }
+
+      // Kept under V8's inlining budget. Runtime sources use their own record; anything else, and every
+      // recording, takes _drawImageSlow. Conversion can start a recording, so recheck before drawing.
+      drawImage(src, a, b, c, d, e, f, g, h) {
+        const n = arguments.length;
+        let r;
+        if (!this._recordingDrawList && typeof a === 'number' && typeof b === 'number' && src != null &&
+            (r = src[SOURCE]) !== undefined && r.owner === src) {
+          if (n === 5 ? typeof c === 'number' && typeof d === 'number' : n === 3) {
+            // Unguarded for speed: a width or height getter runs before anything is sent, and the one command
+            // that follows goes wholly live or wholly into a recording.
+            const size = r.size, w = +size.width, height = +size.height, dst = this._id, id = slotIds[r.slot];
+            if (n === 3) { c = w; d = height; }
+            if (id && dst) {
+              if (pqLen !== 0) pqFlush();
+              drawImageNative(dst, id, 0, 0, w, height, a, b, c, d, n);
+            }
+            return;
+          }
+          if (n === 9 && typeof c === 'number' && typeof d === 'number' && typeof e === 'number' &&
+              typeof f === 'number' && typeof g === 'number' && typeof h === 'number') {
+            const dst = this._id, id = slotIds[r.slot];
+            if (id && dst) {
+              if (pqLen !== 0) pqFlush();
+              drawImageNative(dst, id, a, b, c, d, e, f, g, h);
+            }
+            return;
+          }
+        }
+        this._drawImageSlow(src, n, a, b, c, d, e, f, g, h);
+      }
+
+      _drawImageSlow(src, n, a, b, c, d, e, f, g, h) {
+        if (this._recordingDrawList) return this._recordImage(src, n, a, b, c, d, e, f, g, h);
+        if (n === 5) {
+          a = (typeof a === 'number' ? a : toNumber(a)); b = (typeof b === 'number' ? b : toNumber(b)); c = (typeof c === 'number' ? c : toNumber(c)); d = (typeof d === 'number' ? d : toNumber(d));
+        } else if (n === 9) {
+          a = (typeof a === 'number' ? a : toNumber(a)); b = (typeof b === 'number' ? b : toNumber(b)); c = (typeof c === 'number' ? c : toNumber(c)); d = (typeof d === 'number' ? d : toNumber(d)); e = (typeof e === 'number' ? e : toNumber(e)); f = (typeof f === 'number' ? f : toNumber(f)); g = (typeof g === 'number' ? g : toNumber(g)); h = (typeof h === 'number' ? h : toNumber(h));
+        } else if (n === 3) {
+          a = (typeof a === 'number' ? a : toNumber(a)); b = (typeof b === 'number' ? b : toNumber(b));
+        } else return;
+        if (this._recordingDrawList) return this._recordImage(src, n, a, b, c, d, e, f, g, h);
+        const token = sources.get(src);
+        if (!token) return;
+        const id = token.id;
+        if (n === 9) {
+          if (!id || !this._id) return;
+          if (pqLen !== 0) pqFlush();
+          drawImageNative(this._id, id, a, b, c, d, e, f, g, h);
+          return;
+        }
+        const size = token.canvas || src;
+        const w = +size.width, height = +size.height;
+        if (sources.get(src) !== token || token.id !== id || !id || !this._id) return;
+        if (this._recordingDrawList) return this._recordImage(src, n, a, b, c, d, e, f, g, h);
+        if (pqLen !== 0) pqFlush();
+        drawImageNative(this._id, id, 0, 0, w, height, a, b, n === 3 ? w : c, n === 3 ? height : d, n);
+      }
+
+      // Recording reads the source through the WeakMap and never reads user getters: replay resolves
+      // implicit canvas sizes from the live source, and explicit Image dimensions from its private slot.
+      _recordImage(src, n, a, b, c, d, e, f, g, h) {
+        if (n !== 3 && n !== 5 && n !== 9) return;
+        checkRecorded('drawImage', n === 3 ? '.nn' : n === 5 ? '.nnnn' : '.nnnnnnnn', src, a, b, c, d, e, f, g, h);
+        const token = sources.get(src);
+        const id = token ? token.id : 0;
+        if (!id || !this._id) return;
+        if (pqLen !== 0) pqFlush();
+        if (n === 9) drawImageNative(this._id, id, a, b, c, d, e, f, g, h, 9);
+        else if (token.dims) {
+          const wd = Object.getOwnPropertyDescriptor(src, 'width');
+          const hd = Object.getOwnPropertyDescriptor(src, 'height');
+          const w = wd && 'value' in wd && typeof wd.value === 'number' ? wd.value : token.dims.w;
+          const h2 = hd && 'value' in hd && typeof hd.value === 'number' ? hd.value : token.dims.h;
+          drawImageNative(this._id, id, 0, 0, w, h2, a, b, n === 5 ? c : w, n === 5 ? d : h2, 9);
+        } else drawImageNative(this._id, id, 0, 0, 0, 0, a, b, n === 5 ? c : 0, n === 5 ? d : 0, n);
+      }
+
+      createImageData(w, h) {
+        if (w && typeof w === 'object') { h = w.height; w = w.width; }
+        return { width: w, height: h, data: new Uint8ClampedArray(w * h * 4) };
+      }
+      getImageData(x, y, w, h) {
+        if (this._recordingDrawList) checkRecorded('getImageData', 'nnnn', x, y, w, h);
+        const data = new Uint8ClampedArray(w * h * 4);
+        const ix = x | 0, iy = y | 0, iw = w | 0, ih = h | 0;
+        const result = this._id && bridge.__CK_C_GET_IMG(this._id, data, ix, iy, iw, ih);
+        // The browser bridge returns ImageData; the native bridge fills `data` and returns a boolean.
+        if (result && typeof result === 'object') return result;
+        return { width: w, height: h, data };
+      }
+      putImageData(imgData, dx, dy, dirtyX, dirtyY, dirtyW, dirtyH) {
+        if (this._recordingDrawList) {
+          warnDrawListUnsupported('putImageData()');
+          return;
+        }
+        const sw = imgData.width | 0, sh = imgData.height | 0;
+        const dX = dirtyX !== undefined ? (dirtyX | 0) : 0;
+        const dY = dirtyY !== undefined ? (dirtyY | 0) : 0;
+        const dW = dirtyW !== undefined ? (dirtyW | 0) : sw;
+        const dH = dirtyH !== undefined ? (dirtyH | 0) : sh;
+        const data = imgData.data;
+        dx = dx | 0; dy = dy | 0;
+        if (this._recordingDrawList) {
+          warnDrawListUnsupported('putImageData()');
+          return;
+        }
+        if (this._id) bridge.__CK_C_PUT_IMG(this._id, data, sw, sh, dx, dy, dX, dY, dW, dH);
+      }
+    }
+
+    // Hosts without __CK_C_PATH_BATCH (or with COUCHKIT_PATH_BATCH=0) send each path call straight to native.
+    if (!pathBatchNative) {
+      const direct = [null, bridge.__CK_C_BEGIN_PATH, bridge.__CK_C_MOVE_TO, bridge.__CK_C_LINE_TO,
+        bridge.__CK_C_CLOSE_PATH, bridge.__CK_C_QUAD_TO, bridge.__CK_C_BEZIER_TO, bridge.__CK_C_ARC_TO,
+        bridge.__CK_C_RECT, bridge.__CK_C_ARC, bridge.__CK_C_ELLIPSE, bridge.__CK_C_ROUND_RECT, bridge.__CK_C_ROUND_RECT4];
+      for (const name of ['beginPath', 'moveTo', 'lineTo', 'closePath', 'quadraticCurveTo', 'bezierCurveTo',
+        'arcTo', 'rect', 'roundRect', 'arc', 'ellipse']) {
+        const encode = Canvas2DShim.prototype[name];
+        Canvas2DShim.prototype[name] = function (a, b, c, d, e, f, g, h) {
+          encode.call(this, a, b, c, d, e, f, g, h);
+          if (!pqLen) return;
+          const op = PQ[0];
+          pqLen = 0;
+          direct[op](PQ[1], PQ[2], PQ[3], PQ[4], PQ[5], PQ[6], PQ[7], PQ[8], PQ[9]);
+        };
+      }
+    }
+
+
+    // Path2D replay calls these captured methods, never properties of the context object.
+    const PATH_OP_BY_NAME = {
+      moveTo: PATH_OPS.moveTo, lineTo: PATH_OPS.lineTo, closePath: PATH_OPS.close,
+      quadraticCurveTo: PATH_OPS.quadTo, bezierCurveTo: PATH_OPS.bezierTo,
+      arcTo: PATH_OPS.arcTo, rect: PATH_OPS.rect, roundRect: PATH_OPS.roundRect,
+      arc: PATH_OPS.arc, ellipse: PATH_OPS.ellipse,
+    };
+    function countRecordedPath(ops) {
+      let cmds = 0, words = 0, qLen = 0;
+      function flush() { if (qLen > 0) { cmds++; qLen = 0; } }
+      function walk(list) {
+        for (let i = 0; i < list.length; i++) {
+          const op = list[i], name = op[0];
+          if (name === 'addPath') {
+            flush();
+            cmds += 2;
+            walk(op[2]);
+            flush();
+            cmds += 1;
+            continue;
+          }
+          if (name === 'roundRect') {
+            const a = op[1], r = a[4] === undefined ? 0 : a[4];
+            if (!finite(a[0], a[1], a[2], a[3], r)) continue;
+          }
+          const sz = PATH_SIZES[PATH_OP_BY_NAME[name]];
+          if (!pathBatchNative) {
+            cmds++;
+            words += sz - 1;
+          } else {
+            if (qLen + sz > PQ_CAP) flush();
+            qLen += sz;
+            words += sz - 1;
+          }
+        }
+      }
+      walk(ops);
+      flush();
+      return [cmds, words];
+    }
+    const contextMethods = Object.create(null);
+    for (const name of ['save', 'restore', 'transform'].concat(Object.keys(PATH2D_RECORDED))) {
+      contextMethods[name] = Canvas2DShim.prototype[name];
+    }
+    function replayPath(ctx, ops) {
+      for (let i = 0; i < ops.length; i++) {
+        const op = ops[i];
+        if (op[0] === 'addPath') {
+          const m = op[1];
+          contextMethods.save.call(ctx);
+          try {
+            contextMethods.transform.call(ctx, m[0], m[1], m[2], m[3], m[4], m[5]);
+            replayPath(ctx, op[2]);
+          } finally {
+            contextMethods.restore.call(ctx);
+          }
+        } else {
+          contextMethods[op[0]].apply(ctx, op[1]);
+        }
+      }
+    }
+
+    // ---- Canvas Element ----
+    const canvasIds = new WeakMap();
+    class CanvasElementShim {
+      constructor(isMain) {
+        this._isMain = !!isMain;
+        canvasIds.set(this, bridge.__CK_C_CREATE(this._isMain ? 1 : 0));
+        markSource(this, newSourceSlot(this), this);
+        this._width = 0;
+        this._height = 0;
+        this._ctx = null;
+        this.style = {};
+      }
+      get _id() { return canvasIds.get(this); }
+      _syncSource() {
+        const current = sources.get(this);
+        const id = canvasIds.get(this);
+        if (this._width > 0 && this._height > 0 && id) {
+          if (current) return;
+          const token = { id, canvas: this };
+          sources.set(this, token);
+          if (this._ctx) sources.set(this._ctx, token);
+          slotIds[this[SOURCE].slot] = id;
+        } else if (current) {
+          current.id = 0;
+          sources.delete(this);
+          if (this._ctx) sources.delete(this._ctx);
+          slotIds[this[SOURCE].slot] = 0;
+        }
+      }
+      _syncResize() {
+        if (this._width > 0 && this._height > 0) {
+          if (!this._id && !this._isMain) {
+            canvasIds.set(this, bridge.__CK_C_CREATE(0));
+            if (this._ctx) this._ctx._id = this._id;
+          }
+          bridge.__CK_C_RESIZE(this._id, this._width, this._height);
+        } else if (this._width <= 0 && this._height <= 0) {
+          if (this._id) bridge.__CK_C_RESIZE(this._id, 0, 0);
+          if (!this._isMain) {
+            canvasIds.set(this, 0);
+            if (this._ctx) this._ctx._id = 0;
+          }
+        } else if (this._id) {
+          bridge.__CK_C_RESIZE(this._id, this._width, this._height);
+        }
+        this._syncSource();
+        if (this._ctx) this._ctx._resetForResize();
+      }
+      // Like the DOM, reject receivers the runtime did not create (for example Object.create(canvas)): they
+      // must not allocate an ID or rebind the original's context.
+      get width() { return this._width; }
+      set width(v) {
+        if (!canvasIds.has(this)) throw new TypeError('Illegal invocation');
+        this._width = (typeof v === 'number' ? v | 0 : toInt(v));
+        this._syncResize();
+      }
+      get height() { return this._height; }
+      set height(v) {
+        if (!canvasIds.has(this)) throw new TypeError('Illegal invocation');
+        this._height = (typeof v === 'number' ? v | 0 : toInt(v));
+        this._syncResize();
+      }
+      getContext(kind) {
+        if (!canvasIds.has(this)) throw new TypeError('Illegal invocation');
+        if (kind !== '2d') return null;
+        if (!this._ctx) {
+          this._ctx = new Canvas2DShim(this, this._id);
+          markSource(this._ctx, this[SOURCE].slot, this);
+          const token = sources.get(this);
+          if (token) sources.set(this._ctx, token);
+        }
+        return this._ctx;
+      }
+      toDataURL(type, quality) {
+        const mime = type === undefined ? 'image/png' : (typeof type === 'string' ? type : toText(type));
+        const q = quality === undefined ? -1 : (typeof quality === 'number' ? quality : toNumber(quality));
+        const id = sources.get(this)?.id;
+        if (!id || typeof bridge.__CK_C_TO_DATA_URL !== 'function') return 'data:,';
+        return bridge.__CK_C_TO_DATA_URL(id, mime, q);
+      }
+    }
+
+    // Browser bridge counterpart of pathBatchFn. Each contiguous canvas run
+    // excludes the routing IDs from its recorded word count.
+    function visitPathRuns(q, length, visit) {
+      const names = ['', 'beginPath', 'moveTo', 'lineTo', 'closePath', 'quadraticCurveTo',
+        'bezierCurveTo', 'arcTo', 'rect', 'arc', 'ellipse', 'roundRect', 'roundRect'];
+      let id, words = 0, ops = [];
+      for (let i = 0; i < length;) {
+        const op = q[i], next = q[i + 1], end = i + PATH_SIZES[op];
+        // Skip invalid routing IDs in incoming batches.
+        if (next) {
+          if (next !== id && words) {
+            visit(id, ops, words);
+            ops = [];
+            words = 0;
+          }
+          id = next;
+          q[i + 1] = 0; // Release the browser canvas reference after decoding.
+          const args = q.slice(i + 2, end);
+          if (op === PATH_OPS.roundRect4) args.push(args.splice(4));
+          ops.push([names[op], args]);
+          words += PATH_SIZES[op] - 1;
+        }
+        i = end;
+      }
+      if (words) visit(id, ops, words);
+    }
+
+    // Browser storage implements the same atomic append contract as CouchDrawListRecorder.
+    class CommandBuffer {
+      constructor() {
+        this.commands = [];
+        this.pathWords = 0;
+        this.overflowed = false;
+      }
+      append(command, words = 0) {
+        if (this.commands.length >= MAX_DRAW_LIST_COMMANDS || this.pathWords + words > MAX_DRAW_LIST_PATH_WORDS) this.overflowed = true;
+        if (this.overflowed) return false;
+        this.pathWords += words;
+        this.commands.push(command);
+        return true;
+      }
+    }
+
+    // `state` is the context model that records (web-play passes it for browser contexts).
+    function drawPadBadge(ctx, x, y, r, button, style, state = ctx) {
+      if (!ctx) return;
+      if (state && state._recordingDrawList) checkRecorded('drawPadBadge', 'nnNSS', x, y, r, button, style);
+      x = (typeof x === 'number' ? x : toNumber(x)); y = (typeof y === 'number' ? y : toNumber(y));
+      const st = (style ? (typeof style === 'string' ? style : toText(style)) : 'xbox').toLowerCase();
+      const btn = (button ? (typeof button === 'string' ? button : toText(button)) : 'A').toUpperCase();
+      const rad = Math.max(6, (r ? (typeof r === 'number' ? r : toNumber(r)) : 0) || 12);
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(x, y, rad, 0, Math.PI * 2);
+      if (st === 'ps') {
+        ctx.fillStyle = '#262930';
+        ctx.fill();
+        ctx.strokeStyle = 'rgba(255,255,255,0.28)';
+        ctx.lineWidth = Math.max(1, rad * 0.11);
+        ctx.stroke();
+        const k = rad * 0.45;
+        ctx.lineWidth = Math.max(1.5, rad * 0.16);
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        if (btn === 'A' || btn === 'CROSS' || btn === 'X_PS') {
+          ctx.strokeStyle = '#6da8ff';
+          ctx.beginPath(); ctx.moveTo(x - k, y - k); ctx.lineTo(x + k, y + k); ctx.moveTo(x + k, y - k); ctx.lineTo(x - k, y + k); ctx.stroke();
+        } else if (btn === 'B' || btn === 'CIRCLE') {
+          ctx.strokeStyle = '#ff6b6b';
+          ctx.beginPath(); ctx.arc(x, y, k * 1.05, 0, Math.PI * 2); ctx.stroke();
+        } else if (btn === 'X' || btn === 'SQUARE') {
+          ctx.strokeStyle = '#e58ad8';
+          ctx.strokeRect(x - k, y - k, k * 2, k * 2);
+        } else {
+          ctx.strokeStyle = '#5ee0c4';
+          ctx.beginPath(); ctx.moveTo(x, y - k * 1.05); ctx.lineTo(x + k * 1.05, y + k * 0.9); ctx.lineTo(x - k * 1.05, y + k * 0.9); ctx.closePath(); ctx.stroke();
+        }
+      } else {
+        const colors = st === 'xbox'
+          ? { A: '#3ab54a', B: '#e0483e', X: '#2d7ff9', Y: '#e8b931' }
+          : st === 'nintendo'
+          ? { A: '#e0483e', B: '#e8b931', X: '#2d7ff9', Y: '#3ab54a' }
+          : { A: '#2c2f36', B: '#2c2f36', X: '#2c2f36', Y: '#2c2f36' };
+        ctx.fillStyle = colors[btn] || '#2c2f36';
+        ctx.fill();
+        ctx.strokeStyle = 'rgba(255,255,255,0.32)';
+        ctx.lineWidth = Math.max(1, rad * 0.11);
+        ctx.stroke();
+        if (st === 'siri' && (btn === 'A' || btn === 'SELECT')) {
+          ctx.fillStyle = '#ffffff';
+          ctx.beginPath();
+          ctx.arc(x, y, rad * 0.38, 0, Math.PI * 2);
+          ctx.fill();
+        } else if (st === 'siri' && (btn === 'X' || btn === 'PLAY' || btn === 'PLAYPAUSE')) {
+          const k = rad * 0.44;
+          ctx.fillStyle = '#ffffff';
+          ctx.beginPath();
+          ctx.moveTo(x - k * 0.65, y - k);
+          ctx.lineTo(x + k * 0.95, y);
+          ctx.lineTo(x - k * 0.65, y + k);
+          ctx.closePath();
+          ctx.fill();
+        } else if (st === 'siri' && (btn === 'MENU' || btn === 'BACK')) {
+          const k = rad * 0.44;
+          ctx.strokeStyle = '#ffffff';
+          ctx.lineWidth = Math.max(1.5, rad * 0.16);
+          ctx.lineCap = 'round';
+          ctx.lineJoin = 'round';
+          ctx.beginPath();
+          ctx.moveTo(x + k * 0.45, y - k);
+          ctx.lineTo(x - k * 0.55, y);
+          ctx.lineTo(x + k * 0.45, y + k);
+          ctx.stroke();
+        } else {
+          const fontScale = btn.length >= 4 ? 0.58 : btn.length > 2 ? 0.72 : 1.15;
+          ctx.fillStyle = '#ffffff';
+          ctx.font = 'bold ' + Math.max(8, Math.round(rad * fontScale)) + 'px sans-serif';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(btn, x, y + 0.5, rad * 1.68);
+        }
+      }
+      ctx.restore();
+    }
+
+    function drawQR(ctx, text, x, y, size, darkColor, lightColor) {
+      // Ignored while recording, before any argument conversion.
+      if (ctx && ctx._recordingDrawList) {
+        warnDrawListUnsupported('CouchKit.drawQR()');
+        return false;
+      }
+      text = text ? (typeof text === 'string' ? text : toText(text)) : ''; x = (typeof x === 'number' ? x : toNumber(x)) || 0; y = (typeof y === 'number' ? y : toNumber(y)) || 0; size = (size ? (typeof size === 'number' ? size : toNumber(size)) : 0) || 120;
+      if (!ctx || !ctx._id || typeof bridge.__CK_C_DRAW_QR !== 'function') return false;
+      if (ctx._recordingDrawList) {
+        warnDrawListUnsupported('CouchKit.drawQR()');
+        return false;
+      }
+      const d = parseColor(darkColor || '#111111') || [17, 17, 17, 255];
+      const l = parseColor(lightColor || '#ffffff') || [255, 255, 255, 255];
+      const darkRGB = ((d[0] & 0xff) << 16) | ((d[1] & 0xff) << 8) | (d[2] & 0xff);
+      const lightRGB = ((l[0] & 0xff) << 16) | ((l[1] & 0xff) << 8) | (l[2] & 0xff);
+      return !!bridge.__CK_C_DRAW_QR(ctx._id, text, x, y, size, darkRGB, lightRGB);
+    }
+
+    function loadFont(path) {
+      if (!bridge.__CK_C_LOAD_FONT || typeof path !== 'string') return null;
+      return bridge.__CK_C_LOAD_FONT(path) || null;
+    }
+
+    function loadedImageId() {
+      const record = this[SOURCE];
+      return record ? slotIds[record.slot] : 0;
+    }
+
+    const imageCache = Object.create(null);
+    const imageCacheOrder = [];
+    const MAX_CACHED_IMAGES = 64;
+
+    // `raw` decodes without colorspace conversion (WebGL's UNPACK_COLORSPACE_CONVERSION_WEBGL = NONE); `needsRaw` on
+    // the result says whether that differs from the converted pixels.
+    function loadImageFromDataUrl(dataUrl, raw) {
+      if (!dataUrl || typeof dataUrl !== 'string') return null;
+      const key = raw ? '\u0000raw:' + dataUrl : dataUrl;
+      if (imageCache[key]) {
+        const idx = imageCacheOrder.indexOf(key);
+        if (idx >= 0) { imageCacheOrder.splice(idx, 1); imageCacheOrder.push(key); }
+        return imageCache[key].image;
+      }
+      if (typeof bridge.__CK_C_LOAD_IMAGE !== 'function') return null;
+      const meta = bridge.__CK_C_LOAD_IMAGE(dataUrl, !!raw);
+      if (!meta || meta.length < 3 || !meta[0]) return null;
+      // All aliases read the same revocable ID, even if the public image is frozen.
+      const entry = { id: meta[0], elements: new Map() };
+      entry.image = {
+        width: meta[1] | 0,
+        height: meta[2] | 0,
+        complete: true,
+        needsRaw: !!meta[3],
+      };
+      // One shared getter keeps every loaded image on the same hidden class.
+      Object.defineProperty(entry.image, '_id', { get: loadedImageId, enumerable: true });
+      entry.slot = newSourceSlot(entry.image);
+      slotIds[entry.slot] = entry.id;
+      markSource(entry.image, entry.slot, entry.image);
+      sources.set(entry.image, entry);
+      imageCache[key] = entry;
+      imageCacheOrder.push(key);
+      while (imageCacheOrder.length > MAX_CACHED_IMAGES) {
+        const oldKey = imageCacheOrder.shift();
+        const old = imageCache[oldKey];
+        delete imageCache[oldKey];
+        const id = old.id;
+        old.id = 0;
+        slotIds[old.slot] = 0;
+        old.elements.forEach((ref, slot) => { if (ref.deref()) slotIds[slot] = 0; });
+        old.elements.clear();
+        if (typeof bridge.__CK_C_RESIZE === 'function') bridge.__CK_C_RESIZE(id, 0, 0);
+      }
+      return entry.image;
+    }
+
+    return { bridge, sources, Canvas2DShim, CanvasElementShim, CanvasGradientShim, CanvasPatternShim,
+      Path2DShim, DOMMatrixReadOnlyShim, DOMMatrixShim, drawPadBadge, drawQR, loadFont, loadImageFromDataUrl,
+      CommandBuffer, visitPathRuns, flushPaths: pqFlush, bindBitmapSource, bindElementSource, linkElementSource,
+      domError, MAX_ACTIVE_RECORDINGS, MAX_LIVE_DRAW_LISTS, MAX_DRAW_LIST_COMMANDS, MAX_DRAW_LIST_PATH_WORDS };
+  }
+  // END CouchKit shared Canvas2D
+
+  let browserCanvas;
+  if (typeof CanvasRenderingContext2D !== 'undefined' && !CanvasRenderingContext2D.prototype.beginDrawList) {
+    const proto = CanvasRenderingContext2D.prototype;
+    const NativePath = globalThis.Path2D;
+    const origMethods = Object.create(null);
+    const origProps = Object.create(null);
+    const elements = new WeakMap();
+    const contexts = new WeakMap();
+    const lists = new Map();
+    let nextList = 1;
+    let activeRecordings = 0;
+    const identity = () => [1, 0, 0, 1, 0, 0];
+    const matrix = m => [m.a, m.b, m.c, m.d, m.e, m.f];
+    const readProp = (ctx, name) => origProps[name]?.get?.call(ctx);
+    const writeProp = (ctx, name, value) => origProps[name]?.set?.call(ctx, value);
+
+    function mulMat(m, a, b, c, d, e, f) {
+      return [
+        m[0] * a + m[2] * b,
+        m[1] * a + m[3] * b,
+        m[0] * c + m[2] * d,
+        m[1] * c + m[3] * d,
+        m[0] * e + m[2] * f + m[4],
+        m[1] * e + m[3] * f + m[5],
+      ];
+    }
+
+    function toDOMMatrix(m) {
+      if (typeof DOMMatrix === 'function') {
+        const d = new DOMMatrix();
+        d.a = m[0]; d.b = m[1]; d.c = m[2]; d.d = m[3]; d.e = m[4]; d.f = m[5];
+        return d;
+      }
+      return { a: m[0], b: m[1], c: m[2], d: m[3], e: m[4], f: m[5], m11: m[0], m12: m[1], m21: m[2], m22: m[3], m41: m[4], m42: m[5] };
+    }
+
+    function invertMat(m) {
+      const det = m[0] * m[3] - m[1] * m[2];
+      if (!Number.isFinite(det) || det === 0) return null;
+      return [
+        m[3] / det,
+        -m[1] / det,
+        -m[2] / det,
+        m[0] / det,
+        (m[2] * m[5] - m[3] * m[4]) / det,
+        (m[1] * m[4] - m[0] * m[5]) / det,
+      ];
+    }
+
+    function isIdentityMat(m) {
+      return m[0] === 1 && m[1] === 0 && m[2] === 0 && m[3] === 1 && m[4] === 0 && m[5] === 0;
+    }
+
+    function point(m, x, y) {
+      return [m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]];
+    }
+
+    // Keep one continuous path in list coordinates. addPath starts a new subpath,
+    // so use it only for independent shapes and the final mapping to the paint CTM.
+    function appendEllipse(rt, x, y, rx, ry, angle, start, end, ccw) {
+      const c = Math.cos(angle), s = Math.sin(angle);
+      const tm = mulMat(rt.rel, rx*c, rx*s, -ry*s, ry*c, x, y);
+      const a = tm[0], b = tm[1], d = tm[2], e = tm[3], cx = tm[4], cy = tm[5];
+      const at = t => [cx + a*Math.cos(t) + d*Math.sin(t), cy + b*Math.cos(t) + e*Math.sin(t)];
+      if (!rt.current) rt.start = at(start);
+      rt.current = at((ccw ? start - end : end - start) >= 2*Math.PI ? start : end);
+      // Rotate the parameter axes until the transformed radius vectors are orthogonal.
+      const shift = Math.atan2(2*(a*d + b*e), a*a + b*b - d*d - e*e) / 2;
+      const u = Math.cos(shift), v = Math.sin(shift);
+      const vx = a*u + d*v, vy = b*u + e*v;
+      const sign = a*e - b*d < 0 ? -1 : 1;
+      rt.path.ellipse(cx, cy, Math.hypot(vx, vy), Math.hypot(d*u - a*v, e*u - b*v),
+        Math.atan2(vy, vx), sign*(start - shift), sign*(end - shift), sign < 0 ? !ccw : ccw);
+    }
+
+    function appendArcTo(rt, x, y, x2, y2, r) {
+      if (!rt.current) return appendPath(rt, 'moveTo', [x, y]);
+      const pt = point(invertMat(rt.rel), rt.current[0], rt.current[1]);
+      const px = pt[0], py = pt[1];
+      const ax = px - x, ay = py - y, bx = x2 - x, by = y2 - y;
+      const cross = ax*by - ay*bx;
+      if (!r || !cross) return appendPath(rt, 'lineTo', [x, y]);
+      const distance = r / Math.tan(Math.atan2(Math.abs(cross), ax*bx + ay*by) / 2);
+      const length = Math.hypot(ax, ay);
+      const nx = -ay * Math.sign(cross) / length, ny = ax * Math.sign(cross) / length;
+      const cx = x + distance*ax/length + r*nx, cy = y + distance*ay/length + r*ny;
+      const t = distance / Math.hypot(bx, by);
+      appendEllipse(rt, cx, cy, r, r, 0, Math.atan2(-ny, -nx),
+        Math.atan2(y + t*by - cy, x + t*bx - cx), cross > 0);
+    }
+
+    function appendPath(rt, name, args) {
+      const m = rt.rel;
+      if (!rt.path) return;
+      if (name === 'closePath') {
+        rt.path.closePath();
+        rt.current = rt.start;
+        return;
+      }
+      if (m[0]*m[3] === m[1]*m[2]) return;
+      if (name === 'arcTo') return appendArcTo(rt, args[0], args[1], args[2], args[3], args[4]);
+      if (name === 'ellipse') return appendEllipse(rt, args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7]);
+      if (name === 'arc') {
+        return appendEllipse(rt, args[0], args[1], args[2], args[2], 0, args[3], args[4], args[5]);
+      }
+      if (name === 'rect' || name === 'roundRect') {
+        const shape = new NativePath();
+        shape[name].apply(shape, args);
+        rt.path.addPath(shape, toDOMMatrix(m));
+        rt.current = rt.start = point(m, args[0], args[1]);
+        return;
+      }
+      if (args.length === 2) {
+        const p0 = point(m, args[0], args[1]);
+        if (name === 'moveTo' || !rt.current) rt.start = p0;
+        rt.current = p0;
+        rt.path[name](p0[0], p0[1]);
+      } else if (args.length === 4) {
+        const p0 = point(m, args[0], args[1]), p1 = point(m, args[2], args[3]);
+        if (!rt.current) rt.start = p0;
+        rt.current = p1;
+        rt.path[name](p0[0], p0[1], p1[0], p1[1]);
+      } else if (args.length === 6) {
+        const p0 = point(m, args[0], args[1]), p1 = point(m, args[2], args[3]), p2 = point(m, args[4], args[5]);
+        if (!rt.current) rt.start = p0;
+        rt.current = p2;
+        rt.path[name](p0[0], p0[1], p1[0], p1[1], p2[0], p2[1]);
+      }
+    }
+
+    function resetImplicitPath(rt) {
+      rt.path = NativePath ? new NativePath() : null;
+      rt.current = rt.start = null;
+    }
+
+    function resolveImplicitPathForCurrentCTM(rt) {
+      if (!rt.current) return null;
+      if (isIdentityMat(rt.rel)) return rt.path;
+      const inv = invertMat(rt.rel);
+      if (!inv) return null;
+      const mapped = new NativePath();
+      mapped.addPath(rt.path, toDOMMatrix(inv));
+      return mapped;
+    }
+
+    function pathState() {
+      const rt = { rel: identity(), relStack: null, depth: 0, baseAlpha: 1 };
+      resetImplicitPath(rt);
+      return rt;
+    }
+
+    function paint(ctx, rt, name, rule) {
+      const path = rt && resolveImplicitPathForCurrentCTM(rt);
+      if (rt && !path) return;
+      if (name === 'stroke') {
+        if (path) origMethods.stroke.call(ctx, path);
+        else origMethods.stroke.call(ctx);
+      } else {
+        const r = rule ? 'evenodd' : 'nonzero';
+        if (path) origMethods[name].call(ctx, path, r);
+        else origMethods[name].call(ctx, r);
+      }
+    }
+
+    // Checks only runtime state: the generation still owns the source and is live. Image generations read
+    // pixel availability through the captured HTMLImageElement getters, never the element's own properties.
+    function callDrawImage(ctx, src, args) {
+      const n = args.length;
+      if (n === 2) origMethods.drawImage.call(ctx, src, args[0], args[1]);
+      else if (n === 4) origMethods.drawImage.call(ctx, src, args[0], args[1], args[2], args[3]);
+      else origMethods.drawImage.call(ctx, src, args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7]);
+    }
+    function drawImage(ctx, src, generation, args) {
+      if (runtime.sources.get(elements.get(src) || src) !== generation || !generation.id) return;
+      callDrawImage(ctx, src, args);
+    }
+    // Like native, a recorded image keeps the pixels it had when it was recorded: replay draws the resource's
+    // own copy even after the element is given another src, and skips it once the image cache evicts it.
+    function drawRecordedImage(ctx, resource, args) {
+      const pixels = pixelCopies.get(resource);
+      if (!resource._id || !pixels || !decoded(pixels)) return;
+      callDrawImage(ctx, pixels, args);
+    }
+
+    function allFiniteArgs(args) {
+      for (let i = 0; i < args.length; i++) {
+        if (typeof args[i] === 'number' && !Number.isFinite(args[i])) return false;
+      }
+      return true;
+    }
+
+    function runPath(ctx, rt, ops) {
+      for (let i = 0; i < ops.length; i++) {
+        const entry = ops[i], name = entry[0], args = entry[1];
+        if (!rt) origMethods[name]?.apply(ctx, args);
+        else if (name === 'beginPath') resetImplicitPath(rt);
+        else if (allFiniteArgs(args)) appendPath(rt, name, args);
+      }
+    }
+
+    function replay(ctx, commands, ox, oy) {
+      const rt = pathState();
+      rt.baseAlpha = readProp(ctx, 'globalAlpha');
+      origMethods.save.call(ctx);
+      try {
+        if (typeof readProp(ctx, 'fillStyle') !== 'string') {
+          writeProp(ctx, 'fillStyle', model(ctx)._fillSolid);
+        }
+        if (typeof readProp(ctx, 'strokeStyle') !== 'string') {
+          writeProp(ctx, 'strokeStyle', model(ctx)._strokeSolid);
+        }
+        writeProp(ctx, 'shadowBlur', 0);
+        writeProp(ctx, 'shadowColor', 'rgba(0, 0, 0, 0)');
+        writeProp(ctx, 'shadowOffsetX', 0);
+        writeProp(ctx, 'shadowOffsetY', 0);
+        writeProp(ctx, 'filter', 'none');
+        if (ox || oy) origMethods.translate.call(ctx, ox, oy);
+        const base = origMethods.getTransform.call(ctx);
+        for (let i = 0; i < commands.length; i++) {
+          const cmd = commands[i], name = cmd[0];
+          switch (name) {
+            case 'path': runPath(ctx, rt, cmd[1]); break;
+            case 'stash':
+              rt.stash = [rt.path, rt.current, rt.start];
+              resetImplicitPath(rt);
+              break;
+            case 'unstash':
+              rt.path = rt.stash[0]; rt.current = rt.stash[1]; rt.start = rt.stash[2];
+              break;
+            case 'fill': paint(ctx, rt, name, cmd[1]); break;
+            case 'stroke': paint(ctx, rt, name); break;
+            case 'style': {
+              const prop = cmd[1], val = cmd[2];
+              writeProp(ctx, prop, prop === 'globalAlpha' ? val * rt.baseAlpha : val);
+              break;
+            }
+            case 'drawImage': drawImage(ctx, cmd[1], cmd[2], cmd[3]); break;
+            case 'image': drawRecordedImage(ctx, cmd[1], cmd[2]); break;
+            case 'save':
+              origMethods.save.call(ctx);
+              rt.relStack = { prev: rt.relStack, rel: rt.rel };
+              rt.depth++;
+              break;
+            case 'restore':
+              if (rt.depth) {
+                origMethods.restore.call(ctx);
+                rt.rel = rt.relStack.rel;
+                rt.relStack = rt.relStack.prev;
+                rt.depth--;
+              }
+              break;
+            case 'setTransform': {
+              const m = cmd[1];
+              origMethods.setTransform.call(ctx, base);
+              origMethods.transform.call(ctx, m[0], m[1], m[2], m[3], m[4], m[5]);
+              rt.rel = m;
+              break;
+            }
+            case 'transform': {
+              const m = cmd[1];
+              origMethods.transform.call(ctx, m[0], m[1], m[2], m[3], m[4], m[5]);
+              rt.rel = mulMat(rt.rel, m[0], m[1], m[2], m[3], m[4], m[5]);
+              break;
+            }
+            default: {
+              const args = cmd[1];
+              if (allFiniteArgs(args)) origMethods[name]?.apply(ctx, args);
+            }
+          }
+        }
+      } finally {
+        while (rt.depth-- > 0) origMethods.restore.call(ctx);
+        origMethods.restore.call(ctx);
+      }
+    }
+
+    // Canvas handles remain reachable through the element or a pending path batch.
+    // Recorded tuples contain only snapshots and explicit drawImage sources.
+    function submit(id, name, args) {
+      if (!id) return;
+      if (id.rec) return id.rec.append([name, args]);
+      return origMethods[name]?.apply(id.ctx, args);
+    }
+
+    function style(id, name) {
+      if (!id) return;
+      const value = id.model[name];
+      if (id.rec) return id.rec.append(['style', name, value]);
+      writeProp(id.ctx, name, value);
+    }
+
+    function transform(id, m, reset = false) {
+      if (!id || !m.every(Number.isFinite)) return;
+      const next = prev => reset ? m : mulMat(prev, ...m);
+      if (id.rec) {
+        if (id.rec.append([reset ? 'setTransform' : 'transform', m])) id.rec.matrix = next(id.rec.matrix);
+      } else {
+        if (id.explicit) id.explicit.rel = next(id.explicit.rel);
+        if (reset) origMethods.setTransform.call(id.ctx, toDOMMatrix(m));
+        else origMethods.transform.call(id.ctx, ...m);
+      }
+    }
+
+    const createElement = document.createElement.bind(document);
+    let scratch;
+    function measure(id, text) {
+      if (!id.rec) return origMethods.measureText.call(id.ctx, text);
+      if (!scratch) scratch = getContext.call(createElement('canvas'), '2d');
+      for (const prop of ['font', 'letterSpacing', 'fontVariantNumeric', 'textAlign', 'textBaseline']) {
+        writeProp(scratch, prop, id.model[prop]);
+      }
+      return origMethods.measureText.call(scratch, text);
+    }
+
+    function hit(id, name, args) {
+      if (id.explicit) {
+        const path = resolveImplicitPathForCurrentCTM(id.explicit);
+        if (!path) return false;
+        args.unshift(path);
+      }
+      return origMethods[name].apply(id.ctx, args);
+    }
+
+    const callbacks = {
+      __CK_C_CREATE() { return {}; },
+      __CK_C_DRAW_QR() { return false; },
+      __CK_C_LOAD_FONT() { return null; },
+      // The DOM loads pixels asynchronously. Cache the resource identity
+      // independently of mutable Image elements that can be assigned a new src.
+      __CK_C_LOAD_IMAGE() { return [{ image: true }, 0, 0]; },
+      __CK_C_RESIZE(id) {
+        if (id.image) id.expired = true;
+        else if (id.rec) { id.rec = null; activeRecordings--; }
+      },
+      __CK_C_TO_DATA_URL(id, type, quality) { return toDataURL.call(id.source, type, quality); },
+      __CK_C_DRAW_LIST_BEGIN(id, state) {
+        // beginDrawList can allocate a fresh handle for a previously freed canvas.
+        if (!id.ctx) bind(state.canvas, state.canvas.browserContext);
+        if (id.rec || activeRecordings >= runtime.MAX_ACTIVE_RECORDINGS) return false;
+        activeRecordings++;
+        const rec = id.rec = new runtime.CommandBuffer();
+        rec.matrix = matrix(origMethods.getTransform.call(id.ctx));
+        rec.stack = [];
+        return true;
+      },
+      __CK_C_DRAW_LIST_OVERFLOW(id) { id.rec.overflowed = true; },
+      __CK_C_DRAW_LIST_CAN_RECORD(id, cmds, words) {
+        if (!id || !id.rec || id.rec.overflowed) return false;
+        const needCmds = cmds === undefined ? 1 : cmds;
+        const needWords = words === undefined ? 0 : words;
+        if (!(needCmds >= 0) || !(needWords >= 0)) return false;
+        if (needCmds > runtime.MAX_DRAW_LIST_COMMANDS - id.rec.commands.length ||
+            needWords > runtime.MAX_DRAW_LIST_PATH_WORDS - id.rec.pathWords) {
+          id.rec.overflowed = true;
+          return false;
+        }
+        return true;
+      },
+      __CK_C_DRAW_LIST_END(id) {
+        const commands = id.rec.commands;
+        id.rec = null;
+        activeRecordings--;
+        // List keys cross into game code as numbers; past 2^53 they would no longer be exact.
+        if (!commands.length || lists.size >= runtime.MAX_LIVE_DRAW_LISTS || nextList >= 2 ** 53) return null;
+        const key = nextList++;
+        lists.set(key, commands);
+        return [key, commands.length];
+      },
+      __CK_C_DRAW_LIST_RELEASE(key) { lists.delete(key); },
+      __CK_C_DRAW_LIST_PLAY(id, key, x, y) { if (id && !id.rec && lists.has(key)) replay(id.ctx, lists.get(key), x, y); },
+      __CK_C_PATH_BATCH(q, length) {
+        runtime.visitPathRuns(q, length, (id, ops, words) => {
+          if (id.rec) id.rec.append(['path', ops], words);
+          else runPath(id.ctx, id.explicit, ops);
+        });
+      },
+      __CK_C_PATH_STASH(id) {
+        if (id.rec) id.rec.append(['stash']);
+        else id.explicit = pathState();
+      },
+      __CK_C_PATH_UNSTASH(id) {
+        if (id.rec) id.rec.append(['unstash']);
+        else id.explicit = null;
+      },
+      __CK_C_FILL(id, rule) {
+        if (id.rec) id.rec.append(['fill', rule]);
+        else paint(id.ctx, id.explicit, 'fill', rule);
+      },
+      __CK_C_STROKE(id) {
+        if (id.rec) id.rec.append(['stroke']);
+        else paint(id.ctx, id.explicit, 'stroke');
+      },
+      __CK_C_CLIP(id, rule) { paint(id.ctx, id.explicit, 'clip', rule); },
+      __CK_C_IS_POINT_IN_PATH(id, x, y, rule) {
+        return hit(id, 'isPointInPath', [x, y, rule ? 'evenodd' : 'nonzero']);
+      },
+      __CK_C_IS_POINT_IN_STROKE(id, x, y) { return hit(id, 'isPointInStroke', [x, y]); },
+      __CK_C_DRAW_LIST_SAVE(id) {
+        if (!id.rec.append(['save'])) return false;
+        id.rec.stack.push(id.rec.matrix);
+        return true;
+      },
+      __CK_C_SAVE(id) {
+        if (id.explicit) id.explicit.relStack = { prev: id.explicit.relStack, rel: id.explicit.rel };
+        origMethods.save.call(id.ctx);
+      },
+      __CK_C_RESTORE(id) {
+        if (id.rec) {
+          if (id.rec.append(['restore']) && id.rec.stack.length) id.rec.matrix = id.rec.stack.pop();
+        } else {
+          if (id.explicit && id.explicit.relStack) {
+            id.explicit.rel = id.explicit.relStack.rel;
+            id.explicit.relStack = id.explicit.relStack.prev;
+          }
+          origMethods.restore.call(id.ctx);
+        }
+      },
+      __CK_C_RESET(id) { origMethods.reset?.call(id.ctx); },
+      __CK_C_TRANSLATE(id, x, y) { transform(id, [1, 0, 0, 1, x, y]); },
+      __CK_C_SCALE(id, x, y) { transform(id, [x, 0, 0, y, 0, 0]); },
+      __CK_C_ROTATE(id, a) { transform(id, [Math.cos(a), Math.sin(a), -Math.sin(a), Math.cos(a), 0, 0]); },
+      __CK_C_TRANSFORM(id, a, b, c, d, e, f) { transform(id, [a, b, c, d, e, f]); },
+      __CK_C_SET_TRANSFORM(id, a, b, c, d, e, f) { transform(id, [a, b, c, d, e, f], true); },
+      __CK_C_GET_TRANSFORM(id) { return id.rec ? id.rec.matrix : matrix(origMethods.getTransform.call(id.ctx)); },
+      __CK_C_SET_DASH(id, dash) { submit(id, 'setLineDash', [dash]); },
+      __CK_C_SET_FONT(id) { style(id, 'font'); },
+      __CK_C_SET_TABULAR_NUMS(id, enabled, pairedWithFont) {
+        // The native recorder folds this into the preceding font command.
+        if (!pairedWithFont) style(id, 'fontVariantNumeric');
+      },
+      __CK_C_SET_SHADOW(id) {
+        for (const name of ['shadowBlur', 'shadowColor', 'shadowOffsetX', 'shadowOffsetY']) style(id, name);
+      },
+      __CK_C_MEASURE_TEXT(id, text) { return measure(id, text).width; },
+      __CK_C_MEASURE_TEXT_EX(id, text) {
+        const m = measure(id, text);
+        return [m.width, m.actualBoundingBoxLeft, m.actualBoundingBoxRight, m.actualBoundingBoxAscent,
+          m.actualBoundingBoxDescent, m.fontBoundingBoxAscent, m.fontBoundingBoxDescent];
+      },
+      __CK_C_CREATE_PATTERN(src, rep, destination) {
+        return origMethods.createPattern.call(destination.ctx, src.source, ['repeat', 'repeat-x', 'repeat-y', 'no-repeat'][rep]);
+      },
+      __CK_C_SET_PAINT_PATTERN(id, stroke, pattern, m) {
+        pattern.setTransform?.(toDOMMatrix(m));
+        writeProp(id.ctx, stroke ? 'strokeStyle' : 'fillStyle', pattern);
+      },
+      __CK_C_SET_PAINT_GRADIENT(id, stroke, radial, params, stops) {
+        const make = radial ? origMethods.createRadialGradient : origMethods.createLinearGradient;
+        const gradient = make.call(id.ctx, ...params);
+        for (let i = 0; i < stops.length; i += 5) {
+          gradient.addColorStop(stops[i], 'rgba(' + stops.slice(i+1, i+4).join(',') + ',' + stops[i+4]/255 + ')');
+        }
+        writeProp(id.ctx, stroke ? 'strokeStyle' : 'fillStyle', gradient);
+      },
+      __CK_C_DRAW_IMG(id, src, sx, sy, sw, sh, dx, dy, dw, dh, sizing) {
+        const source = src.source;
+        const gen = runtime.sources.get(elements.get(source) || source);
+        if (gen?.id !== src) return;
+        const args = sizing === 3 ? [dx, dy] : sizing === 5 ? [dx, dy, dw, dh] :
+          [sx, sy, sw, sh, dx, dy, dw, dh];
+        if (!id.rec) drawImage(id.ctx, source, gen, args);
+        else if (gen.resource) id.rec.append(['image', gen.resource, args]);
+        else id.rec.append(['drawImage', source, gen, args]);
+      },
+      __CK_C_GET_IMG(id, data, x, y, w, h) { return origMethods.getImageData.call(id.ctx, x, y, w, h); },
+      __CK_C_PUT_IMG(id, data, w, h, x, y, sx, sy, sw, sh) {
+        origMethods.putImageData.call(id.ctx, new ImageData(data, w, h), x, y, sx, sy, sw, sh);
+      },
+    };
+    for (const [key, name] of Object.entries({
+      FILL: 'fillStyle', STROKE: 'strokeStyle', ALPHA: 'globalAlpha', COMP: 'globalCompositeOperation',
+      LW: 'lineWidth', LINE_CAP: 'lineCap', LINE_JOIN: 'lineJoin', MITER: 'miterLimit',
+      DASH_OFFSET: 'lineDashOffset', SMOOTH: 'imageSmoothingEnabled', FILTER: 'filter',
+      LETTER_SPACING: 'letterSpacing', TEXT_ALIGN: 'textAlign', TEXT_BASELINE: 'textBaseline',
+    })) callbacks['__CK_C_SET_' + key] = id => style(id, name);
+    for (const [key, name] of [['FILL', 'fill'], ['STROKE', 'stroke'], ['CLEAR', 'clear']]) {
+      callbacks['__CK_C_' + key + '_RECT'] = (id, ...args) => submit(id, name + 'Rect', args.slice(0, 4));
+      if (key !== 'CLEAR') callbacks['__CK_C_' + key + '_TEXT'] = (id, text, x, y, width) =>
+        submit(id, name + 'Text', width === -1 ? [text, x, y] : [text, x, y, width]);
+    }
+
+    // The native bridge ignores calls to a freed canvas (ID zero).
+    // Keep the call itself so it still flushes pending path commands.
+    for (const [name, fn] of Object.entries(callbacks)) {
+      if (name === '__CK_C_CREATE') continue;
+      callbacks[name] = function (id, a, b, c, d, e, f, g, h, i, j) {
+        if (id !== 0) return fn(id, a, b, c, d, e, f, g, h, i, j);
+        if (name === '__CK_C_GET_TRANSFORM') return identity();
+        if (name === '__CK_C_MEASURE_TEXT_EX') return [0, 0, 0, 0, 0, 0, 0];
+        return 0;
+      };
+    }
+    // Browser canvas IDs are objects. The same word layout fits a regular array.
+    const runtime = createCanvasRuntime(callbacks, globalThis, Array);
+    // Route explicit paths (including SVG and constructor copies) through
+    // the very same encoder as implicit paths. NativePath is for rendering only.
+    globalThis.Path2D = runtime.Path2DShim;
+    // Native layout validation updates the developer overlay across the canvas bridge.
+    const inlineLayouts = new Set();
+    const phaseNames = new Set();
+    browserCanvas = {
+      drawPadBadge(ctx, x, y, r, button, style) {
+        return runtime.drawPadBadge(ctx, x, y, r, button, style, contexts.has(ctx) ? model(ctx) : null);
+      },
+      layoutChanged(phases) {
+        inlineLayouts.clear();
+        phaseNames.clear();
+        if (phases && typeof phases === 'object' && !Array.isArray(phases)) {
+          for (const name of Object.keys(phases)) phaseNames.add(name);
+        }
+        runtime.flushPaths();
+      },
+      inlineLayout(target, layout) {
+        const phase = typeof layout === 'string';
+        if (phase ? !phaseNames.has(layout) :
+            !layout || typeof layout !== 'object' || Array.isArray(layout)) return;
+        if (target < 0) inlineLayouts.clear();
+        if (phase) inlineLayouts.delete(target);
+        else inlineLayouts.add(target);
+        runtime.flushPaths();
+      },
+      revalidateLayouts(hasLayout) {
+        if (hasLayout || inlineLayouts.size) runtime.flushPaths();
+      },
+      loadFont: runtime.loadFont,
+      loadImage(url) {
+        const resource = runtime.loadImageFromDataUrl(url);
+        if (!resource) return null;
+        const img = new Image();
+        bindImage(img, resource, url);
+        if (imageSrc?.set) imageSrc.set.call(img, url);
+        else img.src = url;
+        return img;
+      },
+      drawQR(ctx, ...args) { return runtime.drawQR(ctx && model(ctx), ...args); },
+    };
+    const imageProto = typeof HTMLImageElement !== 'undefined' ? HTMLImageElement.prototype : null;
+    const naturalWidth = imageProto && Object.getOwnPropertyDescriptor(imageProto, 'naturalWidth')?.get;
+    const naturalHeight = imageProto && Object.getOwnPropertyDescriptor(imageProto, 'naturalHeight')?.get;
+    // Decoded pixels, read through the getters captured at startup so no user code runs.
+    const decoded = img => !naturalWidth || !naturalHeight ||
+      (naturalWidth.call(img) > 0 && naturalHeight.call(img) > 0);
+    const pixelCopies = new WeakMap();
+    const ImageElement = globalThis.Image;
+    function bindImage(img, resource, url) {
+      const previous = runtime.sources.get(img);
+      if (previous && previous.resource === resource) return;
+      if (!resource) {
+        runtime.sources.delete(img);
+        return;
+      }
+      if (!pixelCopies.has(resource)) {
+        const pixels = new ImageElement();
+        setImageSrc.call(pixels, url);
+        pixelCopies.set(resource, pixels);
+      }
+      const handle = { source: img };
+      runtime.sources.set(img, {
+        resource, url,
+        get id() {
+          return decoded(img) && resource._id && runtime.sources.get(img) === this ? handle : 0;
+        },
+      });
+    }
+    const imageSrc = typeof HTMLImageElement !== 'undefined' &&
+      Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, 'src');
+    const setImageSrc = imageSrc?.set || function (url) { this.src = url; };
+    if (imageSrc?.configurable && imageSrc.set) {
+      Object.defineProperty(HTMLImageElement.prototype, 'src', {
+        ...imageSrc,
+        set(value) {
+          const url = value == null ? '' : String(value);
+          // The DOM accessors reject receivers that are not image elements, before anything is registered.
+          // DOM src reads back an absolute URL, even when assigned a relative path.
+          const current = imageSrc.get?.call(this);
+          imageSrc.set.call(this, url);
+          const previous = runtime.sources.get(this);
+          const key = previous && current === url ? previous.url : url;
+          bindImage(this, runtime.loadImageFromDataUrl(key), key);
+        },
+      });
+    }
+    // Bitmaps from createImageBitmap are runtime sources, as on native. A closed bitmap reports zero width through
+    // the intrinsic getter, which revokes live draws, patterns and recorded draws.
+    const nativeCreateImageBitmap = typeof globalThis.createImageBitmap === 'function' ? globalThis.createImageBitmap : null;
+    const bitmapWidth = typeof ImageBitmap !== 'undefined' && Object.getOwnPropertyDescriptor(ImageBitmap.prototype, 'width')?.get;
+    const promiseThen = Promise.prototype.then;
+    function bindBitmap(bitmap) {
+      if (!bitmapWidth || typeof bitmap !== 'object' || bitmap === null) return bitmap;
+      const handle = { source: bitmap };
+      runtime.sources.set(bitmap, {
+        get id() { return bitmapWidth.call(bitmap) > 0 && runtime.sources.get(bitmap) === this ? handle : 0; },
+      });
+      return bitmap;
+    }
+    if (nativeCreateImageBitmap) {
+      globalThis.createImageBitmap = function (...args) {
+        return promiseThen.call(nativeCreateImageBitmap.apply(this, args), bindBitmap);
+      };
+    }
+    const cProto = HTMLCanvasElement.prototype;
+    const width = Object.getOwnPropertyDescriptor(cProto, 'width');
+    const height = Object.getOwnPropertyDescriptor(cProto, 'height');
+    const toDataURL = cProto.toDataURL;
+    const getContext = cProto.getContext;
+    function element(canvas) {
+      let el = elements.get(canvas);
+      if (!el) {
+        el = new runtime.CanvasElementShim(canvas.id === 'game');
+        el._width = canvas.width;
+        el._height = canvas.height;
+        el._syncSource();
+        el._id.source = canvas;
+        elements.set(canvas, el);
+      }
+      return el;
+    }
+    function bind(el, ctx) {
+      contexts.set(ctx, el);
+      if (!el._id) return;
+      el._id.source = ctx.canvas;
+      el._id.ctx = ctx;
+      el._id.model = el.getContext('2d');
+    }
+    function model(ctx) {
+      const el = element(ctx.canvas);
+      if (el._id?.ctx !== ctx) {
+        el.browserContext = ctx;
+        bind(el, ctx);
+      }
+      return el.getContext('2d');
+    }
+    const main = document.getElementById?.('game');
+    if (main instanceof HTMLCanvasElement) element(main);
+    document.createElement = function (...args) {
+      const node = createElement(...args);
+      if (node instanceof HTMLCanvasElement) {
+        // New offscreen canvases start at 0 × 0 on the native host.
+        width.set.call(node, 0);
+        height.set.call(node, 0);
+        element(node);
+      }
+      return node;
+    };
+    cProto.getContext = function (...args) {
+      const ctx = getContext.apply(this, args);
+      if (ctx instanceof CanvasRenderingContext2D) model(ctx);
+      return ctx;
+    };
+    if (toDataURL) cProto.toDataURL = function (...args) { return elements.get(this)?.toDataURL(...args) ?? 'data:,'; };
+
+    const styles = new Map();
+    function isolate(ctx) {
+      const own = [];
+      for (const [name, wrapper] of styles) {
+        const desc = Object.getOwnPropertyDescriptor(ctx, name);
+        if (!desc && origProps[name]?.configurable !== false) continue;
+        if (desc && !desc.configurable) throw new TypeError('beginDrawList: cannot isolate ' + name);
+        own.push([name, desc, wrapper]);
+      }
+      for (const [name, , wrapper] of own) Object.defineProperty(ctx, name, wrapper);
+      return own;
+    }
+    function detach(ctx) {
+      for (const [name, desc] of ctx.__ckDrawListRec) {
+        if (desc) Object.defineProperty(ctx, name, desc);
+        else delete ctx[name];
+      }
+      delete ctx.__ckDrawListRec;
+    }
+    // Native flushes queued paths before a resize resets the canvas, so flush before the DOM resets drawing
+    // state. The DOM setter rejects receivers that are not canvases before any element is registered. A
+    // revived canvas gets a new handle, which is bound to the context before any command can use it.
+    for (const axis of ['width', 'height']) {
+      const desc = Object.getOwnPropertyDescriptor(cProto, axis);
+      Object.defineProperty(cProto, axis, {
+        ...desc,
+        set(value) {
+          runtime.flushPaths();
+          desc.set.call(this, value);
+          const el = element(this);
+          const ctx = el.browserContext;
+          el[axis] = desc.get.call(this);
+          if (ctx?.__ckDrawListRec) detach(ctx);
+          if (el._id) {
+            el._id.source = this;
+            if (ctx) bind(el, ctx);
+          }
+        },
+      });
+    }
+
+    const shared = runtime.Canvas2DShim.prototype;
+    for (const name of Object.getOwnPropertyNames(shared)) {
+      if (name === 'constructor' || name.startsWith('_')) continue;
+      const desc = Object.getOwnPropertyDescriptor(shared, name);
+      if (desc.set) {
+        const original = origProps[name] = Object.getOwnPropertyDescriptor(proto, name);
+        const wrapper = {
+          configurable: true, enumerable: original?.enumerable ?? true,
+          get() { return model(this)[name]; },
+          set(value) {
+            const state = model(this);
+            state[name] = value;
+            if (!state._recordingDrawList && (name === 'direction' || name === 'imageSmoothingQuality')) {
+              writeProp(this, name, state[name]);
+            }
+          },
+        };
+        styles.set(name, wrapper);
+        if (original?.configurable !== false) Object.defineProperty(proto, name, wrapper);
+        continue;
+      }
+      origMethods[name] = proto[name];
+      if (name === 'createImageData' || name === 'getContextAttributes') continue;
+      proto[name] = function (...args) {
+        const state = model(this);
+        if (name === 'beginDrawList' && !state._recordingDrawList) {
+          this.__ckDrawListRec = isolate(this);
+          try { return state.beginDrawList(); }
+          catch (error) { detach(this); throw error; }
+        }
+        if (name === 'endDrawList') {
+          try { return state.endDrawList(); }
+          finally { if (this.__ckDrawListRec) detach(this); }
+        }
+        if (name === 'drawImage' || name === 'createPattern') args[0] = elements.get(args[0]) || contexts.get(args[0]) || args[0];
+        return state[name].apply(state, args);
+      };
+    }
+  }
+
   // Keyboard modal boundaries in embedded mode (Shift+Escape closes; Tab cycles to parent modal controls).
   window.addEventListener('keydown', (e) => {
     if (!window.parent || window.parent === window) return;
@@ -1678,6 +4867,7 @@
         secureContext: mode === 'relay' || mode === 'localTls',
         relay: relayUrl ? Object.freeze({ url: relayUrl }) : null,
       });
+      browserCanvas?.revalidateLayouts(activePadConfig?.kind === 'layout');
       return activeTransportConfig;
     },
     config() {
@@ -1685,6 +4875,7 @@
     },
     setPadHTML(html) {
       activePadConfig = { kind: 'html', html: String(html || '') };
+      browserCanvas?.layoutChanged();
       setActivePadMode('html');
       postPadConfigToParent();
     },
@@ -1695,6 +4886,7 @@
       }
       if (!parsed || typeof parsed !== 'object') parsed = {};
       activePadConfig = { kind: 'layout', spec: parsed };
+      browserCanvas?.layoutChanged(parsed.phases);
       setActivePadMode('layout');
       postPadConfigToParent();
     },
@@ -1705,12 +4897,18 @@
       if (typeof payload === 'string') {
         try { payloadObj = JSON.parse(payload); } catch (_) { payloadObj = payload; }
       }
+      let delivered;
       if (opts && typeof opts === 'object' && 'occupant' in opts) {
         const occupant = opts.occupant;
         if (target < 0 || typeof occupant !== 'number' || !(occupant > 0)) return false;
-        return virtualPadServer.sendTo(target, payloadObj, occupant);
+        delivered = virtualPadServer.sendTo(target, payloadObj, occupant);
+      } else {
+        delivered = virtualPadServer.sendTo(target, payloadObj);
       }
-      return virtualPadServer.sendTo(target, payloadObj);
+      if (delivered && payloadObj?.couchLayout != null) {
+        browserCanvas?.inlineLayout(target, payloadObj.couchLayout);
+      }
+      return delivered;
     },
     padOccupant(slot) {
       const target = padSendTarget(slot);
@@ -1737,8 +4935,9 @@
     unlockAchievement() {},
     showGameCenter() {},
     perf() { return null; },
-    loadFont() { return null; },
+    loadFont(path) { return browserCanvas?.loadFont(path) ?? null; },
     loadImage(dataUrl) {
+      if (browserCanvas) return browserCanvas.loadImage(dataUrl);
       const img = new Image();
       img.src = String(dataUrl || '');
       return img;
@@ -1753,61 +4952,10 @@
         return null;
       }
     },
-    drawQR() {
-      // Browser single-screen mode has no native QR encoder or LAN pad server.
-      return false;
+    drawQR(...args) {
+      return browserCanvas?.drawQR(...args) ?? false;
     },
-    drawPadBadge(ctx, x, y, r, button, style) {
-      if (!ctx) return;
-      const st = String(style || 'xbox').toLowerCase();
-      const btn = String(button || 'A').toUpperCase();
-      const rad = Math.max(6, +r || 12);
-      ctx.save();
-      ctx.beginPath();
-      ctx.arc(x, y, rad, 0, Math.PI * 2);
-      if (st === 'ps') {
-        ctx.fillStyle = '#262930';
-        ctx.fill();
-        ctx.strokeStyle = 'rgba(255,255,255,0.28)';
-        ctx.lineWidth = Math.max(1, rad * 0.11);
-        ctx.stroke();
-        const k = rad * 0.45;
-        ctx.lineWidth = Math.max(1.5, rad * 0.16);
-        ctx.lineCap = 'round';
-        ctx.lineJoin = 'round';
-        if (btn === 'A' || btn === 'CROSS' || btn === 'X_PS') {
-          ctx.strokeStyle = '#6da8ff';
-          ctx.beginPath(); ctx.moveTo(x - k, y - k); ctx.lineTo(x + k, y + k); ctx.moveTo(x + k, y - k); ctx.lineTo(x - k, y + k); ctx.stroke();
-        } else if (btn === 'B' || btn === 'CIRCLE') {
-          ctx.strokeStyle = '#ff6b6b';
-          ctx.beginPath(); ctx.arc(x, y, k * 1.05, 0, Math.PI * 2); ctx.stroke();
-        } else if (btn === 'X' || btn === 'SQUARE') {
-          ctx.strokeStyle = '#e58ad8';
-          ctx.strokeRect(x - k, y - k, k * 2, k * 2);
-        } else {
-          ctx.strokeStyle = '#5ee0c4';
-          ctx.beginPath(); ctx.moveTo(x, y - k * 1.05); ctx.lineTo(x + k * 1.05, y + k * 0.9); ctx.lineTo(x - k * 1.05, y + k * 0.9); ctx.closePath(); ctx.stroke();
-        }
-      } else {
-        const colors = st === 'xbox'
-          ? { A: '#3ab54a', B: '#e0483e', X: '#2d7ff9', Y: '#e8b931' }
-          : st === 'nintendo'
-          ? { A: '#e0483e', B: '#e8b931', X: '#2d7ff9', Y: '#3ab54a' }
-          : { A: '#2c2f36', B: '#2c2f36', X: '#2c2f36', Y: '#2c2f36' };
-        ctx.fillStyle = colors[btn] || '#2c2f36';
-        ctx.fill();
-        ctx.strokeStyle = 'rgba(255,255,255,0.32)';
-        ctx.lineWidth = Math.max(1, rad * 0.11);
-        ctx.stroke();
-        const glyph = st === 'siri' ? (btn === 'A' ? '●' : btn === 'X' ? '▶' : btn === 'MENU' ? '‹' : btn) : btn;
-        ctx.fillStyle = '#ffffff';
-        ctx.font = 'bold ' + Math.round(rad * 1.15) + 'px sans-serif';
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'middle';
-        ctx.fillText(glyph, x, y + 0.5);
-      }
-      ctx.restore();
-    },
+    drawPadBadge(...args) { return browserCanvas?.drawPadBadge(...args); },
     playTone(freq, durationMs, wave, volume, endFreq, opts) {
       const dur = Math.max(0.01, Math.min(2.0, (+durationMs || 100) / 1000));
       const vol = Math.max(0, Math.min(1, volume !== undefined ? +volume : 0.25));

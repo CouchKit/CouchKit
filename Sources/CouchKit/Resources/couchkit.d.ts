@@ -46,12 +46,32 @@ type CouchPadButton =
   | 'CROSS' | 'CIRCLE' | 'SQUARE' | 'TRIANGLE' | 'X_PS'
   | (string & {});
 
-/** An image decoded by the native canvas engine; drawable with `ctx.drawImage`. */
+/**
+ * Runtime-owned image handle. `drawImage` and `createPattern` accept only images, image bitmaps, canvases
+ * and contexts that the runtime created. A copy, a spread, an `Object.create` derivative, a Proxy or a plain object
+ * with an `_id` draws nothing and creates no pattern.
+ */
 interface CouchImage {
+  /** Becomes zero on native cache eviction. An evicted image cannot be drawn or used as a pattern. */
   readonly _id: number;
   readonly width: number;
   readonly height: number;
   readonly complete: true;
+}
+
+/**
+ * Opaque handle to a recorded static native Canvas2D display list (`ctx.beginDrawList()` / `ctx.endDrawList()`).
+ * Replayed in a single JS→native crossing via `ctx.drawList(list, dx?, dy?)`. Handles are recognized by
+ * identity: the members throw a `TypeError` on any object that `endDrawList()` did not return, and the
+ * constructor throws `TypeError: Illegal constructor`.
+ */
+interface CouchDrawList {
+  /** Number of recorded native draw commands (`1`–`8192`). */
+  readonly commandCount: number;
+  /** True after `dispose()` has been called. */
+  readonly disposed: boolean;
+  /** Release native storage immediately (idempotent; `FinalizationRegistry` is a backstop). */
+  dispose(): void;
 }
 
 /** Player profile sent from a phone pad (`couchkit:profile` message). */
@@ -738,7 +758,7 @@ interface CouchKitAPI {
     darkColor?: string,
     lightColor?: string,
   ): boolean;
-  /** Decode a `data:` URL into a drawable image. Results are cached per URL. */
+  /** Decode a `data:` URL into a drawable image. The 64-entry URL cache invalidates evicted handles. */
   loadImage(dataUrl: string): CouchImage | null;
   /** Read a UTF-8 text file that sits next to the game script, or null if missing. */
   loadText(filename: string): string | null;
@@ -768,6 +788,8 @@ interface CouchKitAPI {
    * @param r Radius in pixels, default 12 (minimum 6).
    * @param button Default `'A'`.
    * @param style Default `'xbox'`.
+   * Arguments after `style` are ignored. While `ctx` is recording, the arguments follow the
+   * `beginDrawList()` primitive rule.
    */
   drawPadBadge(
     ctx: CanvasRenderingContext2D,
@@ -940,4 +962,69 @@ interface CanvasFillStrokeStyles {
 interface CanvasTextDrawingStyles {
   /** Supported natively by `CouchCanvasEngine` (`'tabular-nums'` keeps clocks/scores fixed-width). */
   fontVariantNumeric: 'normal' | 'tabular-nums' | (string & {});
+}
+
+interface CanvasRenderingContext2D {
+  /**
+   * Begin capture-only recording of static Canvas2D commands on this context.
+   * No pixels are mutated during recording, and outer context state is restored at `endDrawList()`.
+   * While recording, arguments must already be primitives of the expected type, image sources must be
+   * runtime-created, `setLineDash` is not allowed, and `roundRect` radii must be a single number. Outside the
+   * subset the call throws `TypeError` and records nothing. This is a documented limit, not a security boundary.
+   * In detail, every argument must already be a primitive of the expected type: a number,
+   * a string, a boolean, or `undefined` for an optional argument. Any other value makes the command
+   * throw a `TypeError` that names the command, and the command records nothing and charges nothing.
+   * Exceptions: runtime `Path2D` objects, runtime-created image sources, and gradients or patterns, which
+   * log a warning and are ignored. Every argument stored in a `Path2D` must be a primitive of the expected
+   * type when a recording context draws it, or the draw throws a `TypeError` and records nothing.
+   * No array is accepted: `setLineDash` throws `TypeError: setLineDash: not allowed while recording a draw
+   * list; set the dash on the context that plays the list`, and `roundRect` radii (on the context or in a
+   * `Path2D`) must be one number, or it throws `TypeError: roundRect: radii must be one number while
+   * recording a draw list`.
+   * `putImageData`, `drawQR`, nested `drawList`, `isPointInPath` and `isPointInStroke` are ignored
+   * while recording without reading their arguments. Live contexts convert arguments as before.
+   * Recorded `drawImage` reads current pixels and resolves omitted dimensions at replay.
+   * Replay draws the pixels an image had when it was recorded, even after its `src` changes.
+   * Eviction invalidates it.
+   * Throws an `Error` if this context is already recording or 16 recordings are already open, and
+   * `TypeError: beginDrawList: not allowed while this context is drawing a Path2D` when called from an argument
+   * conversion inside a `Path2D` fill, stroke or clip on this context. A recording begun from any other argument
+   * conversion takes the rest of that call, or the call throws a `TypeError` and records nothing.
+   * A recording context draws only `Path2D` objects the runtime created; live contexts draw other `Path2D`
+   * look-alikes (a Proxy or `Object.create()` derivative) as before.
+   * In web-play, throws a `TypeError` before capture if a style property cannot be isolated.
+   * v1 excludes gradients, patterns, shadows, `filter`, and `clip()` (ignored safely during recording).
+   */
+  beginDrawList(): void;
+  /**
+   * Finish capture-only recording and return an opaque `CouchDrawList` handle, or `null` when not recording,
+   * when zero commands were recorded, or when the 64-live-list cap is exceeded.
+   * Recording stops atomically on exceeding `8192` commands, `65536` path words or 512 KiB of combined
+   * text, resolved font family and solid-color payload. Strings cost two bytes per UTF-16 unit.
+   * Invalid colors cost nothing. Comma-separated RGB channels must use uniform units. Comma-separated
+   * RGB and HSL reject `none`, including for alpha. Live and recording contexts share the same
+   * 8192-word path queue on native and in web-play. Layout validation flushes the queue. Creating a
+   * pattern from an unsized canvas returns null without flushing. Later commands are ignored after overflow.
+   */
+  endDrawList(): CouchDrawList | null;
+  /**
+   * Replay a recorded `CouchDrawList` in a single native call, optionally shifted by `(dx, dy)` in user space.
+   * Preserves all caller context state (`save`/`restore` stack, styles, transforms, and current path) and
+   * respects the caller's active transform, clip, and `globalAlpha`. Replay uses the last solid fill
+   * and stroke colors under gradients or patterns. A recorded stroke uses the line dash of the context that
+   * plays it. A disposed list or nested replay is ignored.
+   * Throws `TypeError: drawList: argument must be a CouchDrawList returned by endDrawList()` for any other
+   * value, including a `Proxy` or `Object.create` copy of a list; the value is never read.
+   */
+  drawList(list: CouchDrawList, dx?: number, dy?: number): void;
+  /**
+   * Throws `TypeError: setLineDash: not allowed while recording a draw list; set the dash on the context that
+   * plays the list` while this context is recording. A recorded list strokes with the player's dash.
+   */
+  setLineDash(segments: number[]): void;
+  /**
+   * While recording, `radii` must be one number or omitted. Arrays and objects throw
+   * `TypeError: roundRect: radii must be one number while recording a draw list` before they are read.
+   */
+  roundRect(x: number, y: number, w: number, h: number, radii?: number | DOMPointInit | (number | DOMPointInit)[]): void;
 }

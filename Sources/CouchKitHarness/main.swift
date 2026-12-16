@@ -515,7 +515,7 @@ private final class HarnessHost {
             return url.path
         }
         let budgetJS: @convention(block) (String, Int, Double, Double) -> Bool = { [weak self] name, frames, maxAvg, maxPeak in
-            guard let self = self else { return false }
+            guard let self, self.activeProbeStartTiming == nil else { return false }
             let rep = self.measureProbe(name: name, warmup: 0, measure: max(1, frames), budgetAvg: maxAvg > 0 ? maxAvg : nil, budgetMax: maxPeak > 0 ? maxPeak : nil, snapshotName: nil, assertExpr: nil)
             self.reports.append(rep)
             return rep.passed

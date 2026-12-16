@@ -152,7 +152,7 @@ if (!CouchKitHarness.budget('menu-scroll', 30, 10, 40)) console.error('menu over
 | `setPadMeta(slot, opts)` | Update `{ connected?, index?, id?, remote?, isMicroGamepad?, style? }` on `slot` (0–3) and refresh metadata. |
 | `dispatchKey(type, key, code)` | Dispatch a `keydown`/`keyup` event `{ type, key, code, repeat: false }` |
 | `snapshot(name)` | Step one frame and write `<out-dir>/<name>`. Returns the path, or `''` without `--out-dir`. |
-| `budget(name, frames, maxAvgMs, maxPeakMs)` | Measure `frames` frames as a probe. Pass `0` to skip a limit. Returns `passed`. |
+| `budget(name, frames, maxAvgMs, maxPeakMs)` | Measure `frames` frames as a probe. Pass `0` to skip a limit. Returns `passed`. During a measured tick, nested calls return `false` without running or recording another probe. |
 
 ### Output
 

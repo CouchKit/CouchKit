@@ -919,49 +919,52 @@ extension CouchCanvasEngine {
         // zeroed the 11th parameter (lb) under JSC, turning ivory/white QR backgrounds neon yellow.
         let drawQRFn: @convention(block) (Int, String, Double, Double, Double, Int, Int) -> Bool = {
             [weak self] id, text, x, y, size, darkRGB, lightRGB in
-            let dr = (darkRGB >> 16) & 0xFF
-            let dg = (darkRGB >> 8) & 0xFF
-            let db = darkRGB & 0xFF
-            let lr = (lightRGB >> 16) & 0xFF
-            let lg = (lightRGB >> 8) & 0xFF
-            let lb = lightRGB & 0xFF
-            guard let cv = self?.canvas(for: id), let c = cv.ctx,
-                  !text.isEmpty, size > 0,
-                  let data = text.data(using: .utf8),
-                  let qrFilter = CIFilter(name: "CIQRCodeGenerator") else { return false }
-            qrFilter.setValue(data, forKey: "inputMessage")
-            qrFilter.setValue("M", forKey: "inputCorrectionLevel")
-            guard let rawQR = qrFilter.outputImage else { return false }
+            guard let self else { return false }
+            return self.measureRaster {
+                let dr = (darkRGB >> 16) & 0xFF
+                let dg = (darkRGB >> 8) & 0xFF
+                let db = darkRGB & 0xFF
+                let lr = (lightRGB >> 16) & 0xFF
+                let lg = (lightRGB >> 8) & 0xFF
+                let lb = lightRGB & 0xFF
+                guard let cv = self.canvas(for: id), let c = cv.ctx,
+                      !text.isEmpty, size > 0,
+                      let data = text.data(using: .utf8),
+                      let qrFilter = CIFilter(name: "CIQRCodeGenerator") else { return false }
+                qrFilter.setValue(data, forKey: "inputMessage")
+                qrFilter.setValue("M", forKey: "inputCorrectionLevel")
+                guard let rawQR = qrFilter.outputImage else { return false }
 
-            let colored: CIImage
-            if let falseColor = CIFilter(name: "CIFalseColor") {
-                falseColor.setValue(rawQR, forKey: kCIInputImageKey)
-                falseColor.setValue(CIColor(red: CGFloat(dr) / 255.0, green: CGFloat(dg) / 255.0, blue: CGFloat(db) / 255.0), forKey: "inputColor0")
-                falseColor.setValue(CIColor(red: CGFloat(lr) / 255.0, green: CGFloat(lg) / 255.0, blue: CGFloat(lb) / 255.0), forKey: "inputColor1")
-                colored = falseColor.outputImage ?? rawQR
-            } else {
-                colored = rawQR
+                let colored: CIImage
+                if let falseColor = CIFilter(name: "CIFalseColor") {
+                    falseColor.setValue(rawQR, forKey: kCIInputImageKey)
+                    falseColor.setValue(CIColor(red: CGFloat(dr) / 255.0, green: CGFloat(dg) / 255.0, blue: CGFloat(db) / 255.0), forKey: "inputColor0")
+                    falseColor.setValue(CIColor(red: CGFloat(lr) / 255.0, green: CGFloat(lg) / 255.0, blue: CGFloat(lb) / 255.0), forKey: "inputColor1")
+                    colored = falseColor.outputImage ?? rawQR
+                } else {
+                    colored = rawQR
+                }
+
+                guard let cgImg = ciContext.createCGImage(colored, from: colored.extent) else { return false }
+                cv.ensureBackSynced()
+                c.saveGState()
+                c.interpolationQuality = .none
+                c.setAllowsAntialiasing(false)
+                c.setShouldAntialias(false)
+                // Draw quiet-zone background + crisp pixel-exact QR modules
+                let pad = max(4.0, (size * 0.08).rounded())
+                c.setFillColor(red: CGFloat(lr) / 255.0, green: CGFloat(lg) / 255.0, blue: CGFloat(lb) / 255.0, alpha: 1.0)
+                c.fill(CGRect(x: x, y: y, width: size, height: size))
+                let inner = size - pad * 2.0
+                c.translateBy(x: CGFloat(x + pad), y: CGFloat(y + pad + inner))
+                c.scaleBy(x: 1, y: -1)
+                c.draw(cgImg, in: CGRect(x: 0, y: 0, width: inner, height: inner))
+                c.restoreGState()
+                c.setAllowsAntialiasing(cv.state.smooth)
+                c.setShouldAntialias(cv.state.smooth)
+                cv.markDirty()
+                return true
             }
-
-            guard let cgImg = ciContext.createCGImage(colored, from: colored.extent) else { return false }
-            cv.ensureBackSynced()
-            c.saveGState()
-            c.interpolationQuality = .none
-            c.setAllowsAntialiasing(false)
-            c.setShouldAntialias(false)
-            // Draw quiet-zone background + crisp pixel-exact QR modules
-            let pad = max(4.0, (size * 0.08).rounded())
-            c.setFillColor(red: CGFloat(lr) / 255.0, green: CGFloat(lg) / 255.0, blue: CGFloat(lb) / 255.0, alpha: 1.0)
-            c.fill(CGRect(x: x, y: y, width: size, height: size))
-            let inner = size - pad * 2.0
-            c.translateBy(x: CGFloat(x + pad), y: CGFloat(y + pad + inner))
-            c.scaleBy(x: 1, y: -1)
-            c.draw(cgImg, in: CGRect(x: 0, y: 0, width: inner, height: inner))
-            c.restoreGState()
-            c.setAllowsAntialiasing(cv.state.smooth)
-            c.setShouldAntialias(cv.state.smooth)
-            cv.markDirty()
-            return true
         }
         jsCtx.setObject(drawQRFn, forKeyedSubscript: "__CK_C_DRAW_QR" as NSString)
 

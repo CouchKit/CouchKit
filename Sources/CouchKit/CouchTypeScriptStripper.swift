@@ -1600,7 +1600,8 @@ private struct Stripper {
                         hint: "Parenthesize the cast: `(x \(tok.text) T) < y`."
                     )
                 }
-                if cur.precededByNewline && (["[", "(", ".", "?."].contains(cur.text) || cur.kind == .templateNoSub || cur.kind == .templateHead) {
+                let castsPostfixUpdate = prev.text == "++" || prev.text == "--"
+                if cur.precededByNewline && !castsPostfixUpdate && (["[", "(", ".", "?."].contains(cur.text) || cur.kind == .templateNoSub || cur.kind == .templateHead) {
                     throw unsupported(
                         cur,
                         feature: "a line starting with `\(cur.text)` after `\(tok.text) Type`",
@@ -1654,8 +1655,18 @@ private struct Stripper {
     /// i.e. the "type" after `as`/`satisfies` swallowed a comparison.
     private func spanIsTypeSyntax(_ start: Int, _ end: Int) -> Bool {
         guard start < end else { return true }
+        var computedKeyDepth = 0
         for i in start..<end {
             let t = tokens[i]
+            if t.kind == .punct && t.text == "[" && i > start && (tokens[i - 1].text == "{" || tokens[i - 1].text == ",") {
+                computedKeyDepth += 1
+                continue
+            }
+            if computedKeyDepth > 0 {
+                if t.kind == .punct && t.text == "[" { computedKeyDepth += 1 }
+                if t.kind == .punct && t.text == "]" { computedKeyDepth -= 1 }
+                continue
+            }
             if t.kind == .regex { return false }
             guard t.kind == .punct else { continue }
             let next = i + 1 < tokens.count ? tokens[i + 1] : t
@@ -1779,7 +1790,9 @@ private struct Stripper {
                     idx += 1
                     // `typeof a.b.c` or `typeof import(...)`
                     if cur.kind == .ident {
+                        let isImport = cur.text == "import"
                         idx += 1
+                        if isImport && cur.text == "(" { skipBalancedParens() }
                         while cur.text == "." && peek(1).kind == .ident { idx += 2 }
                     }
                     expectType = false

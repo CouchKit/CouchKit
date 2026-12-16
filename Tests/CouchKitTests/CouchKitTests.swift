@@ -515,41 +515,33 @@ final class CouchKitTests: XCTestCase {
     }
     #endif
 
-    func testSetFrameRateShimForwardsValidNonNegativeNumbersOnly() throws {
+    func testSetFrameRateShimReturnsAppliedRateOrNull() throws {
         let (ctx, engine) = try makeContext()
         var jsException: String?
         ctx.exceptionHandler = { _, exc in jsException = exc?.toString() }
-        // Without a native hook installed, setFrameRate must be a safe no-op.
-        withExtendedLifetime(engine) {
-            ctx.evaluateScript("CouchKit.setFrameRate(30); CouchKit.setFrameRate(60);")
+        // Without a native hook installed, setFrameRate is a safe no-op that reports null.
+        let withoutHost = withExtendedLifetime(engine) {
+            ctx.evaluateScript("CouchKit.setFrameRate(30) === null && CouchKit.setFrameRate(0) === null")?.toBool()
         }
+        XCTAssertEqual(withoutHost, true)
         XCTAssertNil(jsException, "setFrameRate without native hook should not throw: \(jsException ?? "")")
 
-        var recorded: [Int] = []
-        let setFrameRateFn: @convention(block) (Int) -> Void = { fps in
-            recorded.append(fps)
+        var recorded: [Double] = []
+        let setFrameRateFn: @convention(block) (Double) -> Int = { requested in
+            recorded.append(requested)
+            return requested == 0 ? 60 : (CouchFrameRate.resolve(requested, displayMaximum: 60) ?? 0)
         }
         ctx.setObject(setFrameRateFn, forKeyedSubscript: "__CK_SET_FRAME_RATE" as NSString)
 
-        withExtendedLifetime(engine) {
+        let results = withExtendedLifetime(engine) {
             ctx.evaluateScript("""
-            CouchKit.setFrameRate(30);
-            CouchKit.setFrameRate(60);
-            CouchKit.setFrameRate(0);
-            CouchKit.setFrameRate(0.49);
-            CouchKit.setFrameRate(0.5);
-            CouchKit.setFrameRate(59.6);
-            CouchKit.setFrameRate(-1);
-            CouchKit.setFrameRate(NaN);
-            CouchKit.setFrameRate(Infinity);
-            CouchKit.setFrameRate(1001);
-            CouchKit.setFrameRate(null);
-            CouchKit.setFrameRate(undefined);
-            CouchKit.setFrameRate('60');
-            """)
+            JSON.stringify([30, 60, 0, 0.49, 45, 24, 29.97, 1001, -1, NaN, Infinity, null, undefined, '60']
+              .map((fps) => CouchKit.setFrameRate(fps)))
+            """)?.toString()
         }
         XCTAssertNil(jsException, "setFrameRate with native hook should not throw: \(jsException ?? "")")
-        XCTAssertEqual(recorded, [30, 60, 0, 0, 1, 60])
+        XCTAssertEqual(results, "[30,60,60,15,60,20,30,60,null,null,null,null,null,null]")
+        XCTAssertEqual(recorded, [30, 60, 0, 0.49, 45, 24, 29.97, 1001], "the shim forwards only finite, non-negative numbers")
     }
 
     #if os(macOS)
@@ -598,19 +590,22 @@ final class CouchKitTests: XCTestCase {
         var observedRates: [Int] = []
         host.onFrameRateChange = { fps in observedRates.append(fps) }
 
-        host.jsCtx.evaluateScript("CouchKit.setFrameRate(60);")
+        XCTAssertEqual(host.jsCtx.evaluateScript("CouchKit.setFrameRate(60)")?.toInt32(), 60)
         XCTAssertEqual(host.targetFramesPerSecond, 60)
         XCTAssertEqual(host.tickIntervalSeconds, 1.0 / 60.0, accuracy: 1e-9)
 
-        host.jsCtx.evaluateScript("CouchKit.setFrameRate(240);")
-        XCTAssertEqual(host.targetFramesPerSecond, 120, "FPS above 120 should clamp to 120 in preview")
+        XCTAssertEqual(host.jsCtx.evaluateScript("CouchKit.setFrameRate(240)")?.toInt32(), 60)
+        XCTAssertEqual(host.targetFramesPerSecond, 60, "requests above the display rate cap at 60 in preview")
 
-        host.jsCtx.evaluateScript("CouchKit.setFrameRate(0);")
-        XCTAssertEqual(host.targetFramesPerSecond, 60, "FPS 0 should restore 60 fps default")
+        XCTAssertEqual(host.jsCtx.evaluateScript("CouchKit.setFrameRate(0)")?.toInt32(), 60)
+        XCTAssertEqual(host.targetFramesPerSecond, 60, "0 restores the 60 fps default")
 
-        host.jsCtx.evaluateScript("CouchKit.setFrameRate(24);")
-        XCTAssertEqual(host.targetFramesPerSecond, 24)
-        XCTAssertEqual(observedRates, [60, 120, 60, 24])
+        XCTAssertEqual(host.jsCtx.evaluateScript("CouchKit.setFrameRate(24)")?.toInt32(), 20)
+        XCTAssertEqual(host.targetFramesPerSecond, 20, "24 snaps to the nearest even divisor, 20")
+
+        XCTAssertEqual(host.jsCtx.evaluateScript("CouchKit.setFrameRate(-5) === null")?.toBool(), true)
+        XCTAssertEqual(host.targetFramesPerSecond, 20, "a refused request leaves the rate unchanged")
+        XCTAssertEqual(observedRates, [60, 20])
 
         // Failed reload calling setFrameRate before throwing must not leak into live host.
         try """
@@ -618,7 +613,7 @@ final class CouchKitTests: XCTestCase {
         throw new Error('broken reload');
         """.write(to: scriptURL, atomically: true, encoding: .utf8)
         XCTAssertFalse(host.reload())
-        XCTAssertEqual(host.targetFramesPerSecond, 24)
+        XCTAssertEqual(host.targetFramesPerSecond, 20)
 
         // Clean reload without setFrameRate resets back to 60 fps default.
         try """

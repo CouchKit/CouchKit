@@ -315,12 +315,22 @@ public final class CouchGameViewController: GCEventViewController {
         }
         jsCtx.setObject(setMenuExitsFn, forKeyedSubscript: "__CK_SET_MENU_EXITS" as NSString)
 
-        let setFrameRateFn: @convention(block) (Int) -> Void = { [weak self] fps in
-            guard fps >= 0 else { return }
+        // CouchKit.setFrameRate(fps): returns the rate applied, or 0 when refused (the shim maps 0 to null).
+        let displayMaximum = UIScreen.main.maximumFramesPerSecond
+        let configuredRate = max(0, config.preferredFramesPerSecond)
+        let setFrameRateFn: @convention(block) (Double) -> Int = { [weak self] requested in
+            let applied: Int
+            if requested == 0 {
+                applied = CouchFrameRate.resolve(Double(configuredRate > 0 ? configuredRate : displayMaximum), displayMaximum: displayMaximum) ?? 60
+            } else if let rate = CouchFrameRate.resolve(requested, displayMaximum: displayMaximum) {
+                applied = rate
+            } else {
+                return 0
+            }
             let apply: @MainActor () -> Void = {
                 guard let self = self else { return }
-                self.preferredFramesPerSecond = fps
-                self.displayLink?.preferredFramesPerSecond = fps
+                self.preferredFramesPerSecond = applied
+                self.displayLink?.preferredFramesPerSecond = applied
             }
             if Thread.isMainThread {
                 MainActor.assumeIsolated(apply)
@@ -329,6 +339,7 @@ public final class CouchGameViewController: GCEventViewController {
                     MainActor.assumeIsolated(apply)
                 }
             }
+            return applied
         }
         jsCtx.setObject(setFrameRateFn, forKeyedSubscript: "__CK_SET_FRAME_RATE" as NSString)
 

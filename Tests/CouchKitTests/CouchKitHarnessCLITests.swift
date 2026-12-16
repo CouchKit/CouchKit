@@ -634,13 +634,16 @@ final class CouchKitHarnessCLITests: XCTestCase {
         approx(recordedDeltas[2], 1000 / 60, 'setFrameRate(60)');
         if (CouchKit.perf()?.fps !== 60) throw new Error('expected perf().fps === 60');
 
-        // Clamp check (> 120 clamps to 120 -> ~8.33 ms) and reset via 0 (~16.67 ms)
-        CouchKit.setFrameRate(500);
+        // Snap check: 24 snaps to 20 fps (50 ms), requests above 60 cap at 60, and 0 resets (~16.67 ms)
+        if (CouchKit.setFrameRate(24) !== 20) throw new Error('expected setFrameRate(24) to return 20');
         CouchKitHarness.step(1);
-        if (CouchKit.perf()?.fps !== 120) throw new Error('expected clamped target of 120 fps');
-        approx(recordedDeltas[3], 1000 / 120, 'setFrameRate(500) clamped to 120');
+        if (CouchKit.perf()?.fps !== 20) throw new Error('expected snapped target of 20 fps');
+        approx(recordedDeltas[3], 1000 / 20, 'setFrameRate(24) snapped to 20');
+        if (CouchKit.setFrameRate(500) !== 60) throw new Error('expected setFrameRate(500) to cap at 60');
+        if (CouchKit.setFrameRate(-1) !== null) throw new Error('expected setFrameRate(-1) to be refused');
+        if (CouchKit.perf()?.fps !== 60) throw new Error('a refused request must not change the rate');
 
-        CouchKit.setFrameRate(0);
+        if (CouchKit.setFrameRate(0) !== 60) throw new Error('expected setFrameRate(0) to return 60');
         CouchKitHarness.step(1);
         approx(recordedDeltas[4], 1000 / 60, 'setFrameRate(0) default 60fps');
         if (CouchKit.perf()?.fps !== 60) throw new Error('expected perf().fps === 60 after setFrameRate(0)');

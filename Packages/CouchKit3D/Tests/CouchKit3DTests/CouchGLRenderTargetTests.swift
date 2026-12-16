@@ -368,7 +368,7 @@ final class CouchGLRenderTargetTests: XCTestCase {
         const badIterTA = Object.defineProperty(new Float32Array(4), Symbol.iterator, { get() { throw new RangeError(); } });
         const badElemArr = [0, 0, 0, 0];
         Object.defineProperty(badElemArr, 2, { get() { throw new RangeError(); } });
-        const strLenList = { 0: 0, 1: 1, 2: 0, 3: 1, length: '4', [Symbol.iterator]() { return [][Symbol.iterator](); } };
+        const strLenList = { 0: 0, 1: 1, 2: 0, 3: 1, length: '4', [Symbol.iterator]: Array.prototype.values };
         const origSym = globalThis.Symbol;
         globalThis.Symbol = null;
         gl.clearBufferfv(gl.COLOR, 0, strLenList);

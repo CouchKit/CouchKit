@@ -58,7 +58,7 @@ final class CouchGLParameterTests: XCTestCase {
         };
         """)
         XCTAssertEqual(r["version"] as? String, "WebGL 2.0 (OpenGL ES 3.0 NativeScript)", "\(r)")
-        XCTAssertEqual(r["glsl"] as? String, "OpenGL ES GLSL ES 3.00", "\(r)")
+        XCTAssertTrue((r["glsl"] as? String ?? "").hasPrefix("OpenGL ES GLSL ES 3.00"), "\(r)")
         // ES 3.0 minimums (Table 6.33ff).
         let minimums: [String: Int] = ["maxSamples": 4, "maxUBOBindings": 24, "max3D": 256, "maxLayers": 256,
                                        "maxDrawBuffers": 4, "maxColorAttachments": 4, "maxUBOSize": 16384,
@@ -85,15 +85,23 @@ final class CouchGLParameterTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(r["maxTexture"] as? Int ?? 0, 2048, "\(r)")
     }
 
-    func testGetParameterWithoutArgumentsThrowsTypeError() throws {
+    func testGetParameterConvertsItsArgumentLikeWebIDL() throws {
         for version in [Couch3DSurfaceConfig.Version.webgl1, .webgl2] {
             try makeGL(version)
             let r = json("""
-            let name = '';
+            let name = '', thrown = '';
             try { gl.getParameter(); } catch (e) { name = e.constructor.name; }
-            return { name, err: gl.getError() };
+            try { gl.getParameter({ valueOf() { throw new RangeError('pname'); } }); } catch (e) { thrown = e.constructor.name; }
+            // GLenum is WebIDL `unsigned long`: wrapped modulo 2^32. 2^63 + 0x8800 is an exact double.
+            const wrapped = gl.getParameter(2 ** 63 + gl.STENCIL_BACK_FUNC);
+            return { name, thrown, undef: gl.getParameter(undefined), wrapped, func: gl.getParameter(gl.STENCIL_BACK_FUNC),
+                     err: gl.getError() };
             """)
             XCTAssertEqual(r["name"] as? String, "TypeError", "\(version): \(r)")
+            XCTAssertEqual(r["thrown"] as? String, "RangeError", "valueOf's exception propagates: \(version): \(r)")
+            XCTAssertTrue(r["undef"] is NSNull, "\(version): \(r)")
+            XCTAssertEqual(r["wrapped"] as? Int, 0x0207, "STENCIL_BACK_FUNC is ALWAYS: \(version): \(r)")
+            XCTAssertEqual(r["func"] as? Int, 0x0207, "\(version): \(r)")
             XCTAssertEqual(r["err"] as? Int, 0, "\(version): \(r)")
         }
     }

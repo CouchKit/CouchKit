@@ -1280,7 +1280,8 @@ GLFN(getError) {
 GLFN(getParameter) {
     STATE();
     if (!require_args(ctx, argc, 1, "getParameter", exc)) return JSValueMakeNull(ctx);
-    uint32_t pname = ARGU(0);
+    IDL_NUM(pnameArg, 0);
+    uint32_t pname = idl_u32(pnameArg);
     return take_result(ctx, C_->version >= 2 ? canvas_native_webgl2_get_parameter(pname, S)
                                              : canvas_native_webgl_get_parameter(pname, S), exc);
 }

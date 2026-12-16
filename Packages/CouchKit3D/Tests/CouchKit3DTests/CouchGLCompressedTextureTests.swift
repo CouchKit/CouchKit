@@ -69,9 +69,9 @@ final class CouchGLCompressedTextureMathTests: XCTestCase {
         XCTAssertEqual(couch_gl_compressed_byte_length(etc1RGB, allExts, false, true, 0, 0, 0, 4, 4, 1, &bytes), invalidOperation)
         XCTAssertEqual(couch_gl_compressed_byte_length(etc1RGB, allExts, true, false, 0, 0, 0, 4, 4, 1, &bytes), invalidOperation)
 
-        // PVRTC disallows 3D, non-zero sub offsets, and non-POT dimensions
+        // PVRTC disallows 3D, non-zero sub offsets (INVALID_VALUE), and non-POT dimensions
         XCTAssertEqual(couch_gl_compressed_byte_length(pvrtc4BPP, allExts, true, false, 0, 0, 0, 8, 8, 1, &bytes), invalidOperation)
-        XCTAssertEqual(couch_gl_compressed_byte_length(pvrtc4BPP, allExts, false, true, 4, 0, 0, 8, 8, 1, &bytes), invalidOperation)
+        XCTAssertEqual(couch_gl_compressed_byte_length(pvrtc4BPP, allExts, false, true, 4, 0, 0, 8, 8, 1, &bytes), invalidValue)
         XCTAssertEqual(couch_gl_compressed_byte_length(pvrtc4BPP, allExts, false, false, 0, 0, 0, 12, 8, 1, &bytes), invalidValue)
         XCTAssertEqual(couch_gl_compressed_byte_length(pvrtc4BPP, allExts, false, false, 0, 0, 0, 0, 8, 1, &bytes), invalidValue)
 
@@ -203,7 +203,12 @@ final class CouchGLCompressedTextureTests: XCTestCase {
         r.arity = thrown(() => gl.getExtension());
         const etc = gl.getExtension('WEBGL_compressed_texture_etc');
         const etcLower = gl.getExtension('webgl_compressed_texture_etc');
-        r.sameObj = etc !== null && etc === etcLower;
+        // Embedded NUL must not match; prototype pollution on Object.prototype must not spoof cached extensions.
+        r.nulRejected = gl.getExtension('WEBGL_compressed_texture_etc\\0extra') === null;
+        Object.prototype.__ckExt_etc = { fake: true };
+        const etcAfterPollute = gl.getExtension('WEBGL_compressed_texture_etc');
+        delete Object.prototype.__ckExt_etc;
+        r.sameObj = etc !== null && etc === etcLower && etc === etcAfterPollute && !etc.fake;
         r.etcConst = etc.COMPRESSED_RGB8_ETC2 === 0x9274 && etc.COMPRESSED_RGBA8_ETC2_EAC === 0x9278;
         const fmts = Array.from(gl.getParameter(gl.COMPRESSED_TEXTURE_FORMATS));
         r.afterEtc = fmts.length === 10 && fmts.includes(0x9274);
@@ -218,7 +223,7 @@ final class CouchGLCompressedTextureTests: XCTestCase {
         r.errs = errs();
         return r;
         """, ["hasEtc": true, "initFormats": none, "otherNull": true, "arity": "TypeError",
-              "sameObj": true, "etcConst": true, "afterEtc": true, "astcOk": true, "errs": none])
+              "nulRejected": true, "sameObj": true, "etcConst": true, "afterEtc": true, "astcOk": true, "errs": none])
     }
 
     func testETC2UploadSubImage3DArrayAndPBO() throws {
@@ -260,17 +265,27 @@ final class CouchGLCompressedTextureTests: XCTestCase {
         // View while PBO bound -> INVALID_OPERATION
         gl.compressedTexImage2D(gl.TEXTURE_2D, 0, etc.COMPRESSED_RGB8_ETC2, 4, 4, 0, ETC2_RED);
         r.viewWithPbo = errs();
-        // PBO upload at offset 8
-        gl.compressedTexImage2D(gl.TEXTURE_2D, 0, etc.COMPRESSED_RGB8_ETC2, 4, 4, 0, 8, 8);
+        // PBO upload at offset 8 (also test numeric string / valueOf PBO overload and undersized PBO)
+        gl.compressedTexImage2D(gl.TEXTURE_2D, 0, etc.COMPRESSED_RGB8_ETC2, 4, 4, 0, '8', { valueOf() { return 8; } });
         r.pbo2d = errs();
         gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
         r.pxBlue = px(4, 4);
+        gl.compressedTexImage2D(gl.TEXTURE_2D, 0, etc.COMPRESSED_RGB8_ETC2, 4, 4, 0, 4, 0);
+        r.pboUndersized = errs();
         gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, null);
         // PBO overload with no PBO bound -> INVALID_OPERATION
         gl.compressedTexImage2D(gl.TEXTURE_2D, 0, etc.COMPRESSED_RGB8_ETC2, 4, 4, 0, 8, 0);
         r.pboWithoutBuf = errs();
+        // DataView upload with byteOffset + srcOffset
+        const dvBuf = new ArrayBuffer(24);
+        new Uint8Array(dvBuf).set(ETC2_RED, 12);
+        const dv = new DataView(dvBuf, 4, 16);
+        gl.compressedTexImage2D(gl.TEXTURE_2D, 0, etc.COMPRESSED_RGB8_ETC2, 4, 4, 0, dv, 8, 8);
+        r.dataViewUpload = errs();
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+        r.pxDataView = px(4, 4);
 
-        // 2D Array texture via compressedTexImage3D + compressedTexSubImage3D
+        // 2D Array texture via compressedTexImage3D + compressedTexSubImage3D (view + non-zero offset PBO)
         const ta = gl.createTexture();
         gl.bindTexture(gl.TEXTURE_2D_ARRAY, ta);
         gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
@@ -280,8 +295,15 @@ final class CouchGLCompressedTextureTests: XCTestCase {
         twoLayers.set(ETC2_BLUE, 8);
         gl.compressedTexImage3D(gl.TEXTURE_2D_ARRAY, 0, etc.COMPRESSED_RGB8_ETC2, 4, 4, 2, 0, twoLayers);
         r.upload3d = errs();
-        gl.compressedTexSubImage3D(gl.TEXTURE_2D_ARRAY, 0, 0, 0, 1, 4, 4, 1, etc.COMPRESSED_RGB8_ETC2, ETC2_GREEN);
+        // Non-zero offset 3D PBO sub-image upload replacing layer 1 with green
+        const pbo3d = gl.createBuffer();
+        gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, pbo3d);
+        const pbo3dData = new Uint8Array(16);
+        pbo3dData.set(ETC2_GREEN, 8);
+        gl.bufferData(gl.PIXEL_UNPACK_BUFFER, pbo3dData, gl.STATIC_DRAW);
+        gl.compressedTexSubImage3D(gl.TEXTURE_2D_ARRAY, 0, 0, 0, 1, 4, 4, 1, etc.COMPRESSED_RGB8_ETC2, 8, 8);
         r.sub3d = errs();
+        gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, null);
         const progArr = makeBlit('array');
         gl.uniform1f(gl.getUniformLocation(progArr, 'uLayer'), 0);
         gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
@@ -294,7 +316,8 @@ final class CouchGLCompressedTextureTests: XCTestCase {
         """, ["beforeExt": [invalidEnum], "upload2d": none, "pxRed": [255, 2, 2, 255],
               "sub2d": none, "pxGreen": [2, 255, 2, 255],
               "viewWithPbo": [invalidOperation], "pbo2d": none, "pxBlue": [2, 2, 255, 255],
-              "pboWithoutBuf": [invalidOperation],
+              "pboUndersized": [invalidValue], "pboWithoutBuf": [invalidOperation],
+              "dataViewUpload": none, "pxDataView": [255, 2, 2, 255],
               "upload3d": none, "sub3d": none, "layers": [[255, 2, 2, 255], [2, 255, 2, 255]]])
     }
 
@@ -338,12 +361,22 @@ final class CouchGLCompressedTextureTests: XCTestCase {
           (gl.compressedTexImage2D(gl.TEXTURE_2D, 0, etc.COMPRESSED_RGB8_ETC2, 4, 4, 1, ETC2_RED), errs()),
           (gl.compressedTexImage2D(gl.TEXTURE_2D, 0, etc.COMPRESSED_RGB8_ETC2, 4, 4, 0, ETC2_RED, 2, 8), errs()),
           (gl.compressedTexImage2D(gl.TEXTURE_2D, 0, etc.COMPRESSED_RGB8_ETC2, 4, 4, 0, ETC2_RED, -1, 0), errs()),
+          (gl.compressedTexImage2D(gl.TEXTURE_2D, 0, etc.COMPRESSED_RGB8_ETC2, 4, 4, 0, ETC2_RED, 4294967296, 0), errs()),
+          (gl.compressedTexImage2D(gl.TEXTURE_2D, 0, etc.COMPRESSED_RGB8_ETC2, 4, 4, 0, ETC2_RED, -4294967296, 0), errs()),
         ];
         r.unaligned = (gl.compressedTexSubImage2D(gl.TEXTURE_2D, 0, 2, 0, 4, 4, etc.COMPRESSED_RGB8_ETC2, ETC2_RED), errs());
         r.badTarget = [
           (gl.compressedTexImage2D(gl.TEXTURE_3D, 0, etc.COMPRESSED_RGB8_ETC2, 4, 4, 0, ETC2_RED), errs()),
           (gl.compressedTexImage3D(gl.TEXTURE_2D, 0, etc.COMPRESSED_RGB8_ETC2, 4, 4, 1, 0, ETC2_RED), errs()),
         ];
+        // ETC2 does not support TEXTURE_3D (only TEXTURE_2D_ARRAY)
+        const t3d = gl.createTexture();
+        gl.bindTexture(gl.TEXTURE_3D, t3d);
+        r.etcOn3d = (gl.compressedTexImage3D(gl.TEXTURE_3D, 0, etc.COMPRESSED_RGB8_ETC2, 4, 4, 1, 0, ETC2_RED), errs());
+        // Unbound texture -> INVALID_OPERATION
+        gl.bindTexture(gl.TEXTURE_2D, null);
+        r.unbound = (gl.compressedTexImage2D(gl.TEXTURE_2D, 0, etc.COMPRESSED_RGB8_ETC2, 4, 4, 0, ETC2_RED), errs());
+        gl.bindTexture(gl.TEXTURE_2D, t);
         r.typeErrors = [
           thrown(() => gl.compressedTexImage2D(gl.TEXTURE_2D, 0, etc.COMPRESSED_RGB8_ETC2, 4, 4, 0, {})),
           thrown(() => gl.compressedTexImage2D(gl.TEXTURE_2D, 0, etc.COMPRESSED_RGB8_ETC2, 4, 4, 0, null)),
@@ -354,9 +387,11 @@ final class CouchGLCompressedTextureTests: XCTestCase {
           thrown(() => gl.compressedTexSubImage3D(gl.TEXTURE_2D_ARRAY, 0, 0, 0, 0, 4, 4, 1, etc.COMPRESSED_RGB8_ETC2)),
         ];
         return r;
-        """, ["badSize": [[invalidValue], [invalidValue], [invalidValue], [invalidValue], [invalidValue]],
+        """, ["badSize": Array(repeating: [invalidValue], count: 7),
               "unaligned": [invalidOperation],
               "badTarget": [[invalidEnum], [invalidEnum]],
+              "etcOn3d": [invalidOperation],
+              "unbound": [invalidOperation],
               "typeErrors": Array(repeating: "TypeError", count: 7)])
     }
 
@@ -365,22 +400,31 @@ final class CouchGLCompressedTextureTests: XCTestCase {
         let other = Couch3DSurface(config: Couch3DSurfaceConfig(version: .webgl1, antialias: false))
         let otherHost = UIView(frame: CGRect(x: 0, y: 0, width: 8, height: 8))
         other.mount(in: otherHost)
-        let otherCtx = JSContext()!
+        let otherCtx = JSContext(virtualMachine: ctx.virtualMachine)!
         other.install(into: otherCtx)
         try XCTSkipIf(other.activeVersion != .webgl1, "no WebGL 1 context")
         ctx.setObject(otherCtx.evaluateScript("gl")!, forKeyedSubscript: "gl1" as NSString)
         expect("""
         const native = Object.getPrototypeOf(gl);
         const native1 = Object.getPrototypeOf(gl1);
+        const t1 = gl1.createTexture();
+        gl1.bindTexture(gl1.TEXTURE_2D, t1);
+        gl1.compressedTexImage2D(gl1.TEXTURE_2D, 0, 0x9274, 4, 4, 0, ETC2_RED);
+        const w1Unenabled = gl1.getError();
+        // WebGL 1 rejects PBO numeric overload with TypeError
+        const w1PboTypeErr = thrown(() => gl1.compressedTexImage2D(gl1.TEXTURE_2D, 0, 0x9274, 4, 4, 0, 8, 0));
         return {
           absent: [typeof gl1.compressedTexImage3D, typeof gl1.compressedTexSubImage3D],
           present: [typeof gl1.compressedTexImage2D, typeof gl1.compressedTexSubImage2D],
+          w1Unenabled,
+          w1PboTypeErr,
           refused: [
             thrown(() => (native.compressedTexImage3D || gl.compressedTexImage3D).apply(native1, [gl.TEXTURE_2D_ARRAY, 0, 0x9274, 4, 4, 1, 0, ETC2_RED])),
             thrown(() => (native.compressedTexSubImage3D || gl.compressedTexSubImage3D).apply(native1, [gl.TEXTURE_2D_ARRAY, 0, 0, 0, 0, 4, 4, 1, 0x9274, ETC2_RED])),
           ],
         };
         """, ["absent": ["undefined", "undefined"], "present": ["function", "function"],
+              "w1Unenabled": invalidEnum, "w1PboTypeErr": "TypeError",
               "refused": ["TypeError", "TypeError"]])
         withExtendedLifetime((other, otherHost, otherCtx)) {}
     }

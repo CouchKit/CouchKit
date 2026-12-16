@@ -18,7 +18,19 @@ export default {
     scene.background = new THREE.Color(0x101218);
     const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
 
-    const makeTex = (data, format) => {
+    const hasEtc = renderer.extensions.has('WEBGL_compressed_texture_etc');
+    const hasAstc = renderer.extensions.has('WEBGL_compressed_texture_astc');
+
+    const makeFallback = (rgba) => {
+      const tex = new THREE.DataTexture(new Uint8Array(rgba), 1, 1, THREE.RGBAFormat);
+      tex.minFilter = tex.magFilter = THREE.NearestFilter;
+      tex.generateMipmaps = false;
+      tex.needsUpdate = true;
+      return tex;
+    };
+
+    const makeTex = (supported, data, format, fallbackRGBA) => {
+      if (!supported) return makeFallback(fallbackRGBA);
       const tex = new THREE.CompressedTexture([{ data, width: 4, height: 4 }], 4, 4, format);
       tex.minFilter = tex.magFilter = THREE.NearestFilter;
       tex.generateMipmaps = false;
@@ -27,10 +39,10 @@ export default {
     };
 
     const specs = [
-      [-0.5, 0.5, makeTex(ETC2_RED, THREE.RGB_ETC2_Format)],
-      [0.5, 0.5, makeTex(ETC2_GREEN, THREE.RGB_ETC2_Format)],
-      [-0.5, -0.5, makeTex(astcSolid(255, 0, 255, 255), THREE.RGBA_ASTC_4x4_Format)],
-      [0.5, -0.5, makeTex(astcSolid(0, 255, 128, 255), THREE.RGBA_ASTC_4x4_Format)],
+      [-0.5, 0.5, makeTex(hasEtc, ETC2_RED, THREE.RGB_ETC2_Format, [255, 2, 2, 255])],
+      [0.5, 0.5, makeTex(hasEtc, ETC2_GREEN, THREE.RGB_ETC2_Format, [2, 255, 2, 255])],
+      [-0.5, -0.5, makeTex(hasAstc, astcSolid(255, 0, 255, 255), THREE.RGBA_ASTC_4x4_Format, [255, 0, 255, 255])],
+      [0.5, -0.5, makeTex(hasAstc, astcSolid(0, 255, 128, 255), THREE.RGBA_ASTC_4x4_Format, [0, 255, 128, 255])],
     ];
 
     for (const [x, y, map] of specs) {

@@ -8,7 +8,7 @@
 # (e.g. any-a8). Tiers:
 #   smoke  (~2 min per TV, every PR iteration) golden frames vs the browser reference, 0 GL/JS errors, 30 s frame
 #          timing against the budget in Tools/DeviceTest/scenes.json
-#   merge  (~15 min per TV, once per stack tip) smoke + perf A/B against --base (interleaved, 2 × 60 s per arm,
+#   merge  (~20 min per TV, once per stack tip) smoke + perf A/B against --base (interleaved, 2 × 60 s per arm,
 #          p95 within +2%) + a 5.5 min create/delete GL memory soak
 #   soak   (45 min per TV, nightly) the memory soak only, long, with a liveness line every 5 min
 # Host checks (all tiers unless --no-host): CouchKit3D simulator tests under ASan+UBSan, and macOS tests under

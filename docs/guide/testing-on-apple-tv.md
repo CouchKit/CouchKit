@@ -7,7 +7,7 @@ The simulator and `swift test` can't tell you whether a change holds 60 fps on a
 - **Hardware:** a Mac with Xcode, and an Apple TV paired with it for development (see [Apple TV Setup](./apple-tv-setup)). Any model works.
   - The Apple TV HD (A8) is the slowest model CouchKit supports, so it is the one that catches performance regressions.
   - If you have several models, run on all of them.
-- **Signing:** your Apple Developer team in `Tools/DeviceTest/tvos/Config/Local.xcconfig`. Copy `Local.xcconfig.example` and fill in your team ID and a bundle ID prefix. The file is gitignored; never commit it.
+- **Signing:** your Apple Developer team in `Tools/DeviceTest/tvos/Config/Local.xcconfig`. Copy `Local.xcconfig.example` and set `DEVELOPMENT_TEAM` to your team ID, which you can find in Xcode under Settings → Accounts, or on the Membership page at developer.apple.com. Set `BUNDLE_ID_PREFIX` only if Xcode says the default bundle ID is unavailable. The file is gitignored; never commit it.
 - **Software:**
   - Node 22+; `npm ci` runs on first use.
   - Google Chrome, for the browser reference frames. Set `CHROME=` to use another binary.
@@ -17,12 +17,12 @@ The simulator and `swift test` can't tell you whether a change holds 60 fps on a
 
 ```bash
 scripts/device-test/run-all --device "Living Room"            # smoke: ~2 min per TV, run it on every iteration
-scripts/device-test/run-all --device "Living Room" --tier merge   # before merge: ~15 min per TV
+scripts/device-test/run-all --device "Living Room" --tier merge   # before merge: ~20 min per TV
 ```
 
 `--device` takes the TV's name or UDID, as `xcrun devicectl list devices` shows them. Separate several TVs with commas; they run in parallel.
 
-When it finishes, it prints `report.md`. Paste that into the PR's **Device tests** section. The PR template has the section, and a GitHub check verifies that it's there and well formed; the check doesn't run anything itself. It fails when a TV's result is `FAIL`: fix the gate, or, if the failure is a known runtime bug, list it in `scenes.json` with its issue.
+When it finishes, it prints `report.md`. The file and each TV's bundle are written under `~/.local/state/couchkit/device-test/<time>/`, or the directory you pass with `--out`. Paste that into the PR's **Device tests** section. The PR template has the section, and a GitHub check verifies that it's there and well formed; the check doesn't run anything itself. It fails when a TV's result is `FAIL`: fix the gate, or, if the failure is a known runtime bug, list it in `scenes.json` with its issue.
 
 ## The tiers
 
@@ -75,7 +75,7 @@ scripts/device-test/report merge ~/runs/a/*/bundle.json ~/runs/b/*/bundle.json -
 
 ## Shared TVs
 
-If several people or agents share TVs, set `DEVICE_LOCK` to a lock tool that has a `device-lock exec --device <tv> --holder <name> -- <command>` interface and a `tvctl` next to it that wraps `devicectl`. Every TV session then holds that TV's lock while it runs, and waits in line when the TV is busy. `DEVICE_LOCK_WAIT_SEC` sets how long to wait; the default is 3600. `DEVICE_LOCK_PRIORITY` is passed as `--priority` if set; the soak tier uses `soak` when it's unset, so nightly soaks yield to PR runs. Unset, the kit calls `devicectl` directly.
+If several people or agents share TVs, set `DEVICE_LOCK` to a lock tool that has a `device-lock exec --device <tv> --holder <name> -- <command>` interface and a `tvctl` next to it that wraps `devicectl`. Every TV session then holds that TV's lock while it runs, and waits in line when the TV is busy. `DEVICE_LOCK_WAIT_SEC` sets how long to wait; the default is 3600. `DEVICE_LOCK_PRIORITY` is passed as `--priority` if set; the soak tier uses `soak` when it's unset, so nightly soaks yield to PR runs. With `DEVICE_LOCK` set, `--device` takes the lock's names for the TVs, or a class such as `any-a8` for whichever TV of that class is free, instead of devicectl names. Unset, the kit calls `devicectl` directly.
 
 ## Adding a scene
 

@@ -413,6 +413,10 @@ final class CouchGLShaderQueryNativeTests: XCTestCase {
           offsetHuge: up(new Uint8Array(15), 1e19),
           offsetNegative: up(new Uint8Array(15), -1),
           offsetNaN: up(new Uint8Array(15), NaN),
+          offsetTwo64: up(new Uint8Array(15), 2 ** 64),
+          offsetWrapsNegative: up(new Uint8Array(17), -(2 ** 64) + 2),
+          detachedDataView: (() => { const ab = new ArrayBuffer(16), dv = new DataView(ab); ab.transfer(); return up(dv); })(),
+          detachedTyped: (() => { const ab = new ArrayBuffer(16), v = new Uint8Array(ab); ab.transfer(); return up(v); })(),
           subarray: up(new Uint8Array(20).subarray(5)),
           nullPixels: up(null),
           undefinedPixels: up(undefined),
@@ -427,15 +431,17 @@ final class CouchGLShaderQueryNativeTests: XCTestCase {
           bgra: err(() => gl.texSubImage3D(gl.TEXTURE_3D, 0, 0, 0, 0, 1, 1, 1, 0x80E1, gl.UNSIGNED_BYTE, new Uint8Array(4))),
           overflow: err(() => gl.texSubImage3D(gl.TEXTURE_3D, 0, 0, 0, 0, 2147483647, 2147483647, 2147483647, gl.RGBA, gl.FLOAT, new Float32Array(4))),
           negative: err(() => gl.texSubImage3D(gl.TEXTURE_3D, 0, 0, 0, 0, -1, 1, 1, gl.RED, gl.UNSIGNED_BYTE, new Uint8Array(4))),
+          storageBadLevels: err(() => { const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_3D, t); gl.texStorage3D(gl.TEXTURE_3D, 0, gl.R8, 1, 1, 1); }),
           after: gl.getError(),
         };
         """)
         expect(result, [
             "storage": 0, "exact": 0, "clamped": 0, "short": 1282, "shortByOffset": 1282, "offsetAtEnd": 0,
-            "offsetPastEnd": 1282, "offsetHuge": 1282, "offsetNegative": 1282, "offsetNaN": 0, "subarray": 0,
+            "offsetPastEnd": 1282, "offsetHuge": 1282, "offsetNegative": 1282, "offsetNaN": 0,
+            "offsetTwo64": 0, "offsetWrapsNegative": 0, "detachedDataView": 1282, "detachedTyped": 1282, "subarray": 0,
             "nullPixels": 1281, "undefinedPixels": 1281, "dataView": 1282, "wrongView": 1282, "int8": 1282,
             "arrayBuffer": "TypeError", "imageSource": "TypeError", "arity": "TypeError", "numberWith12": "TypeError",
-            "depthStencilRev": 1280, "bgra": 1280, "overflow": 1282, "negative": 1281, "after": 0,
+            "depthStencilRev": 1280, "bgra": 1280, "overflow": 1282, "negative": 1281, "storageBadLevels": 1281, "after": 0,
         ])
     }
 
@@ -449,8 +455,7 @@ final class CouchGLShaderQueryNativeTests: XCTestCase {
         gl.bindTexture(gl.TEXTURE_3D, tex);
         gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
         gl.texStorage3D(gl.TEXTURE_3D, 1, gl.R16F, 2, 2, 2);
-        gl.texStorage3D(gl.TEXTURE_3D, 1, gl.R16F, 2, 2, 2);
-        drainErrors();
+        const storageErr = gl.getError();
         const up = (src, off) => { gl.texSubImage3D(gl.TEXTURE_3D, 0, 0, 0, 0, 2, 2, 2, gl.RED, gl.HALF_FLOAT, src, off); return gl.getError(); };
         const f32 = gl.createTexture();
         gl.bindTexture(gl.TEXTURE_3D, f32);
@@ -458,9 +463,9 @@ final class CouchGLShaderQueryNativeTests: XCTestCase {
         const upF = (src, off) => { gl.texSubImage3D(gl.TEXTURE_3D, 0, 0, 0, 0, 2, 2, 2, gl.RED, gl.FLOAT, src, off); return gl.getError(); };
         const fExact = upF(new Float32Array(11), 3), fShort = upF(new Float32Array(10), 3);
         gl.bindTexture(gl.TEXTURE_3D, tex);
-        return { exact: up(new Uint16Array(10), 2), short: up(new Uint16Array(9), 2), fExact, fShort };
+        return { storageErr, exact: up(new Uint16Array(10), 2), short: up(new Uint16Array(9), 2), fExact, fShort };
         """)
-        expect(result, ["exact": 0, "short": 1282, "fExact": 0, "fShort": 1282])
+        expect(result, ["storageErr": 0, "exact": 0, "short": 1282, "fExact": 0, "fShort": 1282])
     }
 
     func testTexSubImage3DPixelUnpackBuffer() throws {
@@ -506,10 +511,22 @@ final class CouchGLShaderQueryNativeTests: XCTestCase {
         gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
         gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
         const premultiplyView = up(new Uint8Array(15));
+        gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, pbo);
+        const premultiplyPbo = up(0);
+        gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, null);
         gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
-        return { flipView, flipPbo, premultiplyView, cleared: up(new Uint8Array(15)) };
+        gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 2);
+        const flipTwo = up(new Uint8Array(15));
+        gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0);
+        gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, -1);
+        const premultiplyMinusOne = up(new Uint8Array(15));
+        const flagValue = gl.getParameter(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL);
+        gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+        return { flipView, flipPbo, premultiplyView, premultiplyPbo, flipTwo, premultiplyMinusOne, flagValue,
+                 cleared: up(new Uint8Array(15)) };
         """)
-        expect(result, ["flipView": 1282, "flipPbo": 1282, "premultiplyView": 1282, "cleared": 0])
+        expect(result, ["flipView": 1282, "flipPbo": 1282, "premultiplyView": 1282, "premultiplyPbo": 1282,
+                        "flipTwo": 1282, "premultiplyMinusOne": 1282, "flagValue": 1, "cleared": 0])
     }
 
     /// Errors keep GL's order: a GL error raised before a shim error is reported first.

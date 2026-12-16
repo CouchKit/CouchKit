@@ -127,8 +127,11 @@ bool couch_gl_borrow_bytes(JSContextRef ctx, JSValueRef value, CouchGLBytes *out
     if (is_data_view(ctx, obj, exc)) {
         JSValueRef buffer = get_prop(ctx, obj, "buffer", exc);
         if (!buffer || JSValueGetTypedArrayType(ctx, buffer, exc) != kJSTypedArrayTypeArrayBuffer) return false;
+        if (exc && *exc) return false;
         double offset = get_number_prop(ctx, obj, "byteOffset", exc);
+        if (exc && *exc) return false;
         double length = get_number_prop(ctx, obj, "byteLength", exc);
+        if (exc && *exc) return false;
         if (!(offset >= 0) || !(length >= 0)) return false;
         JSObjectRef bufObj = (JSObjectRef)buffer;
         const uint8_t *base = JSObjectGetArrayBufferBytesPtr(ctx, bufObj, exc);
@@ -701,10 +704,9 @@ static int32_t idl_i32(double d) { return (int32_t)idl_u32(d); }
 // is only compared against an array length (< 2^53), so anything at or past 2^53 saturates.
 static uint64_t idl_u64(double d) {
     if (!isfinite(d)) return 0;
-    double t = trunc(d);
-    if (t == 0) return 0;
-    if (t < 0) return fmod(-t, 18446744073709551616.0) == 0 ? 0 : UINT64_MAX;
-    return t >= 9007199254740992.0 ? UINT64_MAX : (uint64_t)t;
+    double m = fmod(trunc(d), 18446744073709551616.0);
+    if (m < 0) m += 18446744073709551616.0;
+    return m >= 9007199254740992.0 ? UINT64_MAX : (uint64_t)m;
 }
 // `GLintptr` (long long): wrapped modulo 2^64 into the signed range.
 static int64_t idl_i64(double d) {
@@ -893,8 +895,11 @@ GLFN(texParameterf) { STATE(); canvas_native_webgl_tex_parameterf(ARGU(0), ARGU(
 GLFN(generateMipmap) { STATE(); canvas_native_webgl_generate_mipmap(ARGU(0), S); UNDEF; }
 GLFN(pixelStorei) {
     STATE();
+    uint32_t pname = ARGU(0);
     int32_t param = (argc > 1 && JSValueIsBoolean(ctx, argv[1])) ? (int32_t)JSValueToBoolean(ctx, argv[1]) : ARGI(1);
-    canvas_native_webgl_pixel_storei(ARGU(0), param, S);
+    // WebGL treats any non-zero GLint as true for the boolean flags; CanvasNative only stores `param == 1`.
+    if (pname == COUCH_GL_UNPACK_FLIP_Y_WEBGL || pname == COUCH_GL_UNPACK_PREMULTIPLY_ALPHA_WEBGL) param = param != 0;
+    canvas_native_webgl_pixel_storei(pname, param, S);
     UNDEF;
 }
 
@@ -1150,18 +1155,20 @@ GLFN(texSubImage3D) {
     if (C_->unpackBuffer) { raise_error(C_, COUCH_GL_INVALID_OPERATION); UNDEF; }
     if (type == COUCH_GL_FLOAT_32_UNSIGNED_INT_24_8_REV) { raise_error(C_, COUCH_GL_INVALID_ENUM); UNDEF; }
     if (nullish) { raise_error(C_, COUCH_GL_INVALID_VALUE); UNDEF; }
-    // Borrowed last: the conversions above can run script that detaches or resizes the buffer.
-    CouchGLBytes b;
-    if (!couch_gl_borrow_bytes(ctx, src, &b, exc)) {
-        if (!(exc && *exc)) raise_error(C_, COUCH_GL_INVALID_OPERATION);  // detached, or a shadowed DataView range
-        UNDEF;
-    }
     size_t needed = 0;
     uint32_t err = couch_gl_unpack_byte_length(format, type, w, h, d, unpack_alignment(S), &needed);
     if (err) { raise_error(C_, err); UNDEF; }
-    if (b.isDataView || !couch_gl_view_matches_type(b.type, type)) { raise_error(C_, COUCH_GL_INVALID_OPERATION); UNDEF; }
+    // A DataView reports kJSTypedArrayTypeNone; it is rejected here without reading its (possibly throwing) getters.
+    if (!couch_gl_view_matches_type(JSValueGetTypedArrayType(ctx, src, NULL), type)) { raise_error(C_, COUCH_GL_INVALID_OPERATION); UNDEF; }
     if (unpack_flag(S, COUCH_GL_UNPACK_FLIP_Y_WEBGL) || unpack_flag(S, COUCH_GL_UNPACK_PREMULTIPLY_ALPHA_WEBGL)) {
         raise_error(C_, COUCH_GL_INVALID_OPERATION);
+        UNDEF;
+    }
+    // Borrowed last: the conversions above can run script that detaches or resizes the buffer. A detached
+    // typed array borrows as zero bytes and fails the length check below.
+    CouchGLBytes b;
+    if (!couch_gl_borrow_bytes(ctx, src, &b, exc)) {
+        if (!(exc && *exc)) raise_error(C_, COUCH_GL_INVALID_OPERATION);
         UNDEF;
     }
     size_t es = element_size(b.type), count = b.byteLength / es;
@@ -1169,7 +1176,8 @@ GLFN(texSubImage3D) {
     size_t available = (count - (size_t)srcOffset) * es;
     if (needed > available) { raise_error(C_, COUCH_GL_INVALID_OPERATION); UNDEF; }
     const uint8_t *bytes = b.bytes ? (const uint8_t *)b.bytes + (size_t)srcOffset * es : NULL;
-    canvas_native_webgl2_tex_sub_image3d(target, level, x, y, z, w, h, d, format, type, NONNULL(bytes), available, S);
+    // `needed`, not `available`: CanvasNative copies the whole slice it is given.
+    canvas_native_webgl2_tex_sub_image3d(target, level, x, y, z, w, h, d, format, type, NONNULL(bytes), needed, S);
     UNDEF;
 }
 GLFN(uniform1ui) { STATE(); canvas_native_webgl2_uniform1ui(UNWRAP_LOC(0), ARGU(1), S); UNDEF; }

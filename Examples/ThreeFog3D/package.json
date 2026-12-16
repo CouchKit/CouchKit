@@ -3,7 +3,8 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "esbuild src/main.js --bundle --format=iife --target=safari15 --minify --outfile=build/threefog3d.js"
+    "build": "esbuild src/main.js --bundle --format=iife --target=safari15 --minify --outfile=build/threefog3d.js",
+    "build:check": "esbuild src/ubo-check.js --bundle --format=iife --target=safari15 --outfile=build/ubo-check.js"
   },
   "devDependencies": {
     "esbuild": "0.28.2",

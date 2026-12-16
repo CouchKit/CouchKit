@@ -31,6 +31,11 @@ Because of this `path: "../.."` dependency, `CouchKit3D` **cannot be added direc
   ```bash
   swift test --package-path Packages/CouchKit3D -q
   ```
+- The CanvasNative-backed WebGL binding tests (shader queries, 3D texture uploads) run on a tvOS Simulator:
+  ```bash
+  cd Packages/CouchKit3D
+  xcodebuild test -scheme CouchKit3D -destination 'platform=tvOS Simulator,name=Apple TV 4K (4th generation)'
+  ```
 
 ## Documentation
 

@@ -5,6 +5,7 @@
 #                `$DEVICE_LOCK exec --device <tv> --holder <name> -- ...`, and the `tvctl` next to it
 #                wraps devicectl. Unset: devicectl is called directly (one person, one TV).
 #   DEVICE_LOCK_WAIT_SEC  how long to wait for a busy TV (default 3600).
+#   DEVICE_LOCK_PRIORITY  queue priority passed to the lock (run-all uses `soak` for the soak tier when unset).
 #   CHROME       Chrome binary for the browser reference (default: /Applications/Google Chrome.app).
 
 DT_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
@@ -24,7 +25,8 @@ dt_devicectl() {
 dt_with_tv() {
   local tv=$1; shift
   if [[ -n "${DEVICE_LOCK:-}" ]]; then
-    "$DEVICE_LOCK" exec --device "$tv" --holder "device-test-$$" --wait-sec "${DEVICE_LOCK_WAIT_SEC:-3600}" -- "$@"
+    "$DEVICE_LOCK" exec --device "$tv" --holder "device-test-$$" --wait-sec "${DEVICE_LOCK_WAIT_SEC:-3600}" \
+      ${DEVICE_LOCK_PRIORITY:+--priority "$DEVICE_LOCK_PRIORITY"} -- "$@"
   else
     DEVICE_LOCK_DEVICE=$tv "$@"
   fi

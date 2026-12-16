@@ -73,7 +73,7 @@ scripts/device-test/report merge ~/runs/a/*/bundle.json ~/runs/b/*/bundle.json -
 
 ## Shared TVs
 
-If several people or agents share TVs, set `DEVICE_LOCK` to a lock tool that has a `device-lock exec --device <tv> --holder <name> -- <command>` interface and a `tvctl` next to it that wraps `devicectl`. Every TV session then holds that TV's lock while it runs, and waits in line when the TV is busy. `DEVICE_LOCK_WAIT_SEC` sets how long to wait; the default is 3600. Unset, the kit calls `devicectl` directly.
+If several people or agents share TVs, set `DEVICE_LOCK` to a lock tool that has a `device-lock exec --device <tv> --holder <name> -- <command>` interface and a `tvctl` next to it that wraps `devicectl`. Every TV session then holds that TV's lock while it runs, and waits in line when the TV is busy. `DEVICE_LOCK_WAIT_SEC` sets how long to wait; the default is 3600. `DEVICE_LOCK_PRIORITY` is passed as `--priority` if set; the soak tier uses `soak` when it's unset, so nightly soaks yield to PR runs. Unset, the kit calls `devicectl` directly.
 
 ## Adding a scene
 

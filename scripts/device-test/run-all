@@ -42,6 +42,7 @@ if [[ "$TIER" == merge ]]; then
   BASE=${BASE:-$(git -C "$DT_ROOT" merge-base HEAD origin/main)}
   BASE_SHA=$(git -C "$DT_ROOT" rev-parse "$BASE^{commit}")
 fi
+[[ "$TIER" == soak ]] && export DEVICE_LOCK_PRIORITY=${DEVICE_LOCK_PRIORITY:-soak}
 echo "device-test $TIER: $DEVICES → $OUT"
 
 dt_build_js

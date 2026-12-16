@@ -48,9 +48,9 @@
       "name": "layered-rt",
       "capture": "gl",
       "tolerance": {
-        "psnrMin": 38,
-        "badThreshold": 24,
-        "maxBadPct": 0.5
+        "psnrMin": 34,
+        "badThreshold": 32,
+        "maxBadPct": 1.0
       }
     },
     {

@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdatomic.h>
+#include <dispatch/dispatch.h>
 
 #if __has_include(<CanvasNative/canvas_native.h>)
 #define COUCH_GL_HAS_CANVAS_NATIVE 1
@@ -90,6 +91,12 @@ static JSValueRef get_prop(JSContextRef ctx, JSObjectRef obj, const char *name, 
 static double get_number_prop(JSContextRef ctx, JSObjectRef obj, const char *name, JSValueRef *exc) {
     JSValueRef v = get_prop(ctx, obj, name, exc);
     if (!v || !JSValueIsNumber(ctx, v)) return NAN;
+    return JSValueToNumber(ctx, v, exc);
+}
+
+static double get_length_prop(JSContextRef ctx, JSObjectRef obj, JSValueRef *exc) {
+    JSValueRef v = get_prop(ctx, obj, "length", exc);
+    if ((exc && *exc) || !v) return NAN;
     return JSValueToNumber(ctx, v, exc);
 }
 
@@ -1771,6 +1778,7 @@ GLFN(bindFramebuffer) {
 GLFN(deleteFramebuffer) {
     STATE();
     uint32_t fb = UNWRAP(0, gFramebufferClass);
+    if (canvas_native_webgl_get_is_context_lost(S)) UNDEF;
     bool wasDraw = fb && C_->drawFramebuffer == fb, wasRead = fb && C_->readFramebuffer == fb;
     canvas_native_webgl_delete_framebuffer(fb, S);
     track_delete_framebuffer(C_, fb);
@@ -2266,23 +2274,31 @@ GLFN(copyTexSubImage3D) {
     UNDEF;
 }
 
-// Whether `v` can convert as a WebIDL sequence here: an array, a typed array, or an iterable with a `length` (a Set or
-// a generator is iterable but not read by index, so it is not accepted). Anything else is a TypeError for the caller.
-static bool is_list_like(JSContextRef ctx, JSValueRef v, JSValueRef *exc) {
+#define SYMBOL_ITERATOR_KEY "__ckSymbolIterator"
+
+// Whether `v` can convert as a WebIDL sequence here: an iterable object with a `length` (a Set or a generator is
+// iterable but not read by index, so it is not accepted). Anything else is a TypeError for the caller.
+static bool is_list_like(JSContextRef ctx, JSObjectRef self, JSValueRef v, JSValueRef *exc) {
     if (!JSValueIsObject(ctx, v)) return false;
+    JSObjectRef obj = (JSObjectRef)v;
+    static JSStringRef iterPropKey, lengthKey;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        iterPropKey = JSStringCreateWithUTF8CString(SYMBOL_ITERATOR_KEY);
+        lengthKey = JSStringCreateWithUTF8CString("length");
+    });
+    JSObjectRef gl = native_gl_object(ctx, self);
+    JSValueRef iterSym = gl ? JSObjectGetProperty(ctx, gl, iterPropKey, NULL) : NULL;
+    if (!iterSym || JSValueIsUndefined(ctx, iterSym)) return false;
+    JSValueRef iterFn = JSObjectGetPropertyForKey(ctx, obj, iterSym, exc);
+    if (exc && *exc) return false;
+    if (!iterFn || !JSValueIsObject(ctx, iterFn) || !JSObjectIsFunction(ctx, (JSObjectRef)iterFn)) return false;
     if (JSValueIsArray(ctx, v)) return true;
     JSTypedArrayType t = JSValueGetTypedArrayType(ctx, v, exc);
     if (exc && *exc) return false;
-    if (t == kJSTypedArrayTypeArrayBuffer) return false;
-    if (t != kJSTypedArrayTypeNone) return true;
-    static JSStringRef script;
-    if (!script) script = JSStringCreateWithUTF8CString("return typeof o[Symbol.iterator] === 'function' && 'length' in o;");
-    static JSStringRef param;
-    if (!param) param = JSStringCreateWithUTF8CString("o");
-    JSObjectRef check = JSObjectMakeFunction(ctx, NULL, 1, &param, script, NULL, 1, exc);
-    if (!check) return false;
-    JSValueRef r = JSObjectCallAsFunction(ctx, check, NULL, 1, &v, exc);
-    return r && JSValueToBoolean(ctx, r);
+    if (t != kJSTypedArrayTypeNone && t != kJSTypedArrayTypeArrayBuffer) return true;
+    JSValueRef lengthVal = JSValueMakeString(ctx, lengthKey);
+    return JSObjectHasPropertyForKey(ctx, obj, lengthVal, exc);
 }
 
 // clearBuffer*v values: a typed array of the function's own type is read in place; anything else converts as a
@@ -2303,12 +2319,14 @@ static bool clear_matches_color_buffer(CouchGLContext *C_, ClearKind kind, int32
     glGetIntegerv(GL_DRAW_BUFFER0 + drawBuffer, &attachment);
     if (attachment == GL_NONE) return true;  // nothing to clear
     if (!C_->drawFramebuffer) return kind == CLEAR_FLOAT;
+    if (glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) return true;  // let GL raise INVALID_FRAMEBUFFER_OPERATION
     glGetFramebufferAttachmentParameteriv(GL_DRAW_FRAMEBUFFER, (GLenum)attachment, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &type);
     if (type == GL_NONE) return true;
     glGetFramebufferAttachmentParameteriv(GL_DRAW_FRAMEBUFFER, (GLenum)attachment, GL_FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE, &component);
     switch (component) {
         case GL_INT: return kind == CLEAR_INT;
         case GL_UNSIGNED_INT: return kind == CLEAR_UINT;
+        case GL_NONE: return true;  // incomplete attachment: let GL raise INVALID_FRAMEBUFFER_OPERATION
         default: return kind == CLEAR_FLOAT;  // FLOAT, UNSIGNED_NORMALIZED, SIGNED_NORMALIZED
     }
 #else
@@ -2332,24 +2350,24 @@ static JSValueRef clear_buffer_v(JSContextRef ctx, JSObjectRef self, size_t argc
     uint32_t buffer = idl_u32(n[0]);
     int32_t drawBuffer = idl_i32(n[1]);
     JSValueRef values = argv[2];
-    if (!is_list_like(ctx, values, exc)) {
+    static const JSTypedArrayType own[] = { kJSTypedArrayTypeFloat32Array, kJSTypedArrayTypeInt32Array, kJSTypedArrayTypeUint32Array };
+    JSTypedArrayType t = JSValueGetTypedArrayType(ctx, values, exc);
+    if (exc && *exc) UNDEF;
+    bool typed = t == own[kind];
+    if (!typed && !is_list_like(ctx, self, values, exc)) {
         if (exc && *exc) UNDEF;
         snprintf(msg, sizeof(msg), "%s: parameter 3 is not of type '%s'.", fn,
                  kind == CLEAR_FLOAT ? "Float32List" : kind == CLEAR_INT ? "Int32List" : "Uint32List");
         throw_type_error(ctx, msg, exc);
         UNDEF;
     }
-    static const JSTypedArrayType own[] = { kJSTypedArrayTypeFloat32Array, kJSTypedArrayTypeInt32Array, kJSTypedArrayTypeUint32Array };
-    JSTypedArrayType t = JSValueGetTypedArrayType(ctx, values, exc);
-    if (exc && *exc) UNDEF;
     // A sequence converts every element (each ToNumber may run script), then srcOffset, as WebIDL orders them.
     ClearValues v = {0};
     size_t count = 0;
     double offsetArg = 0, stackElems[16], *elems = stackElems;
-    bool typed = t == own[kind];
     if (!typed) {
         JSObjectRef obj = (JSObjectRef)values;
-        double len = get_number_prop(ctx, obj, "length", exc);
+        double len = get_length_prop(ctx, obj, exc);
         if (exc && *exc) UNDEF;
         count = len > 0 && len <= (double)(1 << 24) ? (size_t)len : 0;
         if (count > 16 && !(elems = malloc(count * sizeof(double)))) { raise_error(C_, COUCH_GL_OUT_OF_MEMORY); UNDEF; }
@@ -2426,14 +2444,14 @@ static JSValueRef invalidate_framebuffer(JSContextRef ctx, JSObjectRef self, siz
     double targetArg;
     if (!idl_number(ctx, argc, argv, 0, &targetArg, exc)) UNDEF;
     uint32_t target = idl_u32(targetArg);
-    if (!is_list_like(ctx, argv[1], exc)) {
+    if (!is_list_like(ctx, self, argv[1], exc)) {
         if (exc && *exc) UNDEF;
         snprintf(msg, sizeof(msg), "%s: parameter 2 is not iterable.", fn);
         throw_type_error(ctx, msg, exc);
         UNDEF;
     }
     JSObjectRef list = (JSObjectRef)argv[1];
-    double len = get_number_prop(ctx, list, "length", exc);
+    double len = get_length_prop(ctx, list, exc);
     if (exc && *exc) UNDEF;
     if (len > 4096) { raise_error(C_, COUCH_GL_INVALID_VALUE); UNDEF; }  // far past any framebuffer's attachments
     size_t count = len > 0 ? (size_t)len : 0;
@@ -3781,6 +3799,17 @@ JSObjectRef couch_gl_install(JSGlobalContextRef ctx, void *webglState, int versi
         JSObjectSetProperty(ctx, gl, key, reader,
                             kJSPropertyAttributeReadOnly | kJSPropertyAttributeDontEnum | kJSPropertyAttributeDontDelete, NULL);
         JSStringRelease(key);
+    }
+    // Capture Symbol.iterator before game scripts can shadow global Symbol.
+    JSValueRef symCtor = get_prop(ctx, JSContextGetGlobalObject(ctx), "Symbol", NULL);
+    if (symCtor && JSValueIsObject(ctx, symCtor)) {
+        JSValueRef iterSym = get_prop(ctx, (JSObjectRef)symCtor, "iterator", NULL);
+        if (iterSym && !JSValueIsUndefined(ctx, iterSym)) {
+            JSStringRef key = JSStringCreateWithUTF8CString(SYMBOL_ITERATOR_KEY);
+            JSObjectSetProperty(ctx, gl, key, iterSym,
+                                kJSPropertyAttributeReadOnly | kJSPropertyAttributeDontEnum | kJSPropertyAttributeDontDelete, NULL);
+            JSStringRelease(key);
+        }
     }
 
     publish_constructor(ctx, "WebGLRenderingContext", gGL1Class, 1);

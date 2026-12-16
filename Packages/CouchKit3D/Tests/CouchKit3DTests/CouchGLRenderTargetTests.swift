@@ -89,7 +89,7 @@ final class CouchGLRenderTargetTests: XCTestCase {
         return data.flatMap { String(data: $0, encoding: .utf8) } ?? "\(value)"
     }
 
-    private let invalidEnum = 0x0500, invalidValue = 0x0501, invalidOperation = 0x0502
+    private let invalidEnum = 0x0500, invalidValue = 0x0501, invalidOperation = 0x0502, invalidFramebufferOperation = 0x0506
     private let none: [Int] = []
 
     func testWebGL1HasOnlyTheCoreCopies() throws {
@@ -112,9 +112,12 @@ final class CouchGLRenderTargetTests: XCTestCase {
         fboWith(t);
         r.texel00 = px(0, 0);
         r.texel33 = px(3, 3);
-        // WebGL 1 has only FRAMEBUFFER; the copy still reads the bound framebuffer afterwards.
+        // WebGL 1 has only FRAMEBUFFER; check both batched and direct (unbatched) bindFramebuffer.
+        const nativeBind = Object.getPrototypeOf(gl).bindFramebuffer;
         r.webgl2Targets = [(gl.bindFramebuffer(0x8CA8 /* READ_FRAMEBUFFER */, null), errs()),
-                           (gl.bindFramebuffer(0x8CA9 /* DRAW_FRAMEBUFFER */, null), errs())];
+                           (gl.bindFramebuffer(0x8CA9 /* DRAW_FRAMEBUFFER */, null), errs()),
+                           (nativeBind.call(gl, 0x8CA8 /* READ_FRAMEBUFFER */, null), errs()),
+                           (nativeBind.call(gl, 0x8CA9 /* DRAW_FRAMEBUFFER */, null), errs())];
         r.arity = [thrown(() => gl.copyTexImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 0, 0, 4, 4)),
                    thrown(() => gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 0, 0, 1))];
         gl.bindFramebuffer(gl.FRAMEBUFFER, null);
@@ -122,7 +125,7 @@ final class CouchGLRenderTargetTests: XCTestCase {
         """, ["webgl2Only": Array(repeating: "undefined", count: 8), "copyImage": none,
               "sizedInWebGL1": [invalidEnum], "copySub": none, "texel00": [0, 0, 255, 255],
               "texel33": [255, 0, 0, 255], "arity": ["TypeError", "TypeError"],
-              "webgl2Targets": [[invalidEnum], [invalidEnum]]])
+              "webgl2Targets": [[invalidEnum], [invalidEnum], [invalidEnum], [invalidEnum]]])
     }
 
     func testCopyTexSubImageRejectsFeedbackLoops() throws {
@@ -200,16 +203,26 @@ final class CouchGLRenderTargetTests: XCTestCase {
             r.badTarget = (gl.framebufferTextureLayer(gl.TEXTURE_2D, gl.COLOR_ATTACHMENT0, t, 0, 0), errs());
             r.conversionOrder = thrown(() => gl.framebufferTextureLayer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, 5,
                                                                         { valueOf() { throw new RangeError(); } }, 0));
-            // A negative zoffset is GL's INVALID_VALUE, not a feedback loop; 2D targets are not 3D targets.
+            // A negative zoffset is GL's INVALID_VALUE, not a feedback loop; 2D targets are not 3D targets
+            // (bind and attach a TEXTURE_2D so copy_is_feedback would falsely trigger without the target check).
             gl.framebufferTextureLayer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, t, 0, 0);
-            r.copyArgs = [(gl.copyTexSubImage3D(gl.\(target), 0, 0, 0, -1, 0, 0, 1, 1), errs()),
-                          (gl.copyTexSubImage3D(gl.TEXTURE_2D, 0, 0, 0, 0, 0, 0, 1, 1), errs()),
-                          (gl.copyTexSubImage2D(gl.\(target), 0, 0, 0, 0, 0, 1, 1), errs())];
+            const copyNeg = (gl.copyTexSubImage3D(gl.\(target), 0, 0, 0, -1, 0, 0, 1, 1), errs());
+            const t2d = makeTex(gl.TEXTURE_2D, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, 4);
+            gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t2d, 0);
+            const copy2dOn3d = (gl.copyTexSubImage3D(gl.TEXTURE_2D, 0, 0, 0, 0, 0, 0, 1, 1), errs());
+            gl.framebufferTextureLayer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, t, 0, 0);
+            gl.bindTexture(gl.\(target), t);
+            const copy3dOn2d = (gl.copyTexSubImage2D(gl.\(target), 0, 0, 0, 0, 0, 1, 1), errs());
+            gl.deleteTexture(t2d);
+            r.copyArgs = [copyNeg, copy2dOn3d, copy3dOn2d];
             gl.deleteTexture(t);
             gl.framebufferTextureLayer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, t, 0, 0);
             r.deleted = errs();
             gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-            r.onCanvas = [(gl.framebufferTextureLayer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, null, 0, 0), errs()), px(0, 0).length];
+            r.onCanvas = [(gl.framebufferTextureLayer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, null, 0, 0), errs()),
+                          (gl.framebufferTextureLayer(gl.TEXTURE_2D, gl.COLOR_ATTACHMENT0, null, 0, 0), errs()),
+                          gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE,
+                          (px(0, 0), errs())];
             gl.deleteFramebuffer(fb);
             return r;
             """, ["status": true, "cleared": none, "otherLayer": none, "sameLayer": [invalidOperation],
@@ -218,7 +231,8 @@ final class CouchGLRenderTargetTests: XCTestCase {
                   "detach": [none, true], "badLayer": [[invalidValue], [invalidValue], none],
                   "types": ["TypeError", "TypeError", "TypeError", "TypeError"], "deleted": [invalidOperation],
                   "badTarget": [invalidEnum], "conversionOrder": "TypeError",
-                  "copyArgs": [[invalidValue], [invalidEnum], [invalidEnum]], "onCanvas": [[invalidOperation], 4]])
+                  "copyArgs": [[invalidValue], [invalidEnum], [invalidEnum]],
+                  "onCanvas": [[invalidOperation], [invalidEnum], true, none]])
         }
     }
 
@@ -338,9 +352,9 @@ final class CouchGLRenderTargetTests: XCTestCase {
           drawn(() => { gl.clearBufferfi(gl.DEPTH_STENCIL, 0, 0.25, 3); depthLess(); }),
           drawn(() => { gl.clearBufferfi(gl.DEPTH_STENCIL, 0, 0.75, 3); stencilEq(3)(); gl.enable(gl.DEPTH_TEST); }),
           errs()];
-        // fv clears COLOR or DEPTH, iv COLOR or STENCIL, uiv only COLOR.
-        r.kindEnums = [(gl.clearBufferfv(gl.STENCIL, 0, [1]), errs()), (gl.clearBufferiv(gl.DEPTH, 0, [1]), errs()),
-                       (gl.clearBufferuiv(gl.DEPTH, 0, [1]), errs()), (gl.clearBufferuiv(gl.STENCIL, 0, [1]), errs())];
+        // fv clears COLOR or DEPTH, iv COLOR or STENCIL, uiv only COLOR. Empty [] ensures INVALID_ENUM beats INVALID_VALUE.
+        r.kindEnums = [(gl.clearBufferfv(gl.STENCIL, 0, []), errs()), (gl.clearBufferiv(gl.DEPTH, 0, []), errs()),
+                       (gl.clearBufferuiv(gl.DEPTH, 0, []), errs()), (gl.clearBufferuiv(gl.STENCIL, 0, []), errs())];
         r.empty = [(gl.clearBufferfv(gl.COLOR, 0, new Float32Array(0)), errs()),
                    (gl.clearBufferfv(gl.DEPTH, 0, new Float32Array(0)), errs())];
         // More than 16 elements converts through the heap.
@@ -349,6 +363,33 @@ final class CouchGLRenderTargetTests: XCTestCase {
         r.heapSequence = [errs(), px()];
         r.notLists = [thrown(() => gl.clearBufferfv(gl.COLOR, 0, {})), thrown(() => gl.clearBufferfv(gl.COLOR, 0, new ArrayBuffer(16))),
                       thrown(() => gl.clearBufferfv(gl.COLOR, 0, new DataView(new ArrayBuffer(16))))];
+        // Throwing Symbol.iterator on arrays/mismatched typed arrays, throwing element getters, string length, shadowed Symbol.
+        const badIterArr = Object.defineProperty([0, 0, 0, 0], Symbol.iterator, { get() { throw new RangeError(); } });
+        const badIterTA = Object.defineProperty(new Float32Array(4), Symbol.iterator, { get() { throw new RangeError(); } });
+        const badElemArr = [0, 0, 0, 0];
+        Object.defineProperty(badElemArr, 2, { get() { throw new RangeError(); } });
+        const strLenList = { 0: 0, 1: 1, 2: 0, 3: 1, length: '4', [Symbol.iterator]() { return [][Symbol.iterator](); } };
+        const origSym = globalThis.Symbol;
+        globalThis.Symbol = null;
+        gl.clearBufferfv(gl.COLOR, 0, strLenList);
+        const shadowedOk = [errs(), px()];
+        globalThis.Symbol = origSym;
+        r.iterEdges = [thrown(() => gl.clearBufferfv(gl.COLOR, 0, badIterArr)),
+                       thrown(() => gl.clearBufferiv(gl.COLOR, 0, badIterTA)),
+                       thrown(() => gl.clearBufferfv(gl.COLOR, 0, badElemArr)),
+                       shadowedOk];
+        // Incomplete FBO (unallocated texture attached) must raise INVALID_FRAMEBUFFER_OPERATION, not INVALID_OPERATION.
+        const fbInc = gl.createFramebuffer();
+        const tInc = gl.createTexture();
+        gl.bindTexture(gl.TEXTURE_2D, tInc);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, fbInc);
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tInc, 0);
+        const incAttachErrs = errs();
+        gl.clearBufferiv(gl.COLOR, 0, [1, 2, 3, 4]);
+        r.incompleteFbo = [incAttachErrs, errs()];
+        gl.deleteTexture(tInc);
+        gl.deleteFramebuffer(fbInc);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
         gl.clearBufferfv(gl.DEPTH, 0, []);
         r.depthShort = errs();
         gl.clearBufferfv(gl.COLOR, 1, [1, 0, 0, 1]);
@@ -360,10 +401,10 @@ final class CouchGLRenderTargetTests: XCTestCase {
         r.defaultFv = [errs(), px()];
         r.defaultInt = [(gl.clearBufferiv(gl.COLOR, 0, [1, 0, 0, 1]), errs()),
                         (gl.clearBufferuiv(gl.COLOR, 0, [1, 0, 0, 1]), errs())];
-        // The canvas's other draw buffers are NONE (nothing to clear); out-of-range ones are INVALID_VALUE.
+        // The canvas's other draw buffers are NONE (nothing to clear); out-of-range ones are INVALID_VALUE (even for iv).
         r.defaultDrawBuffers = [(gl.clearBufferiv(gl.COLOR, 1, [1, 0, 0, 1]), errs()),
-                                (gl.clearBufferfv(gl.COLOR, -1, [1, 0, 0, 1]), errs()),
-                                (gl.clearBufferfv(gl.COLOR, 1 << 20, [1, 0, 0, 1]), errs())];
+                                (gl.clearBufferiv(gl.COLOR, -1, [1, 0, 0, 1]), errs()),
+                                (gl.clearBufferiv(gl.COLOR, 1 << 20, [1, 0, 0, 1]), errs())];
         // Deleting the bound framebuffer falls back to the canvas, in WebGL and in GL.
         gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
         gl.deleteFramebuffer(fb);
@@ -387,6 +428,8 @@ final class CouchGLRenderTargetTests: XCTestCase {
               "kindEnums": [[invalidEnum], [invalidEnum], [invalidEnum], [invalidEnum]],
               "empty": [[invalidValue], [invalidValue]], "heapSequence": [none, [0, 255, 0, 255]],
               "notLists": ["TypeError", "TypeError", "TypeError"],
+              "iterEdges": ["RangeError", "RangeError", "RangeError", [none, [0, 255, 0, 255]]],
+              "incompleteFbo": [none, [invalidFramebufferOperation]],
               "unusedDrawBuffer": none,
               "defaultFv": [none, [255, 0, 0, 255]], "defaultInt": [[invalidOperation], [invalidOperation]],
               "defaultDrawBuffers": [none, [invalidValue], [invalidValue]],
@@ -421,17 +464,22 @@ final class CouchGLRenderTargetTests: XCTestCase {
         r.huge = errs();
         gl.invalidateFramebuffer(gl.DRAW_FRAMEBUFFER, new Array(20).fill(gl.DEPTH_STENCIL_ATTACHMENT));
         r.heap = errs();
+        const badInvElem = [gl.COLOR_ATTACHMENT0];
+        Object.defineProperty(badInvElem, 0, { get() { throw new RangeError(); } });
+        const badInvIter = Object.defineProperty([gl.COLOR_ATTACHMENT0], Symbol.iterator, { get() { throw new RangeError(); } });
         r.types = [thrown(() => gl.invalidateFramebuffer(gl.FRAMEBUFFER, {})),
                    thrown(() => gl.invalidateFramebuffer(gl.FRAMEBUFFER, new ArrayBuffer(8))),
                    thrown(() => gl.invalidateFramebuffer(gl.FRAMEBUFFER, 5)),
                    thrown(() => gl.invalidateFramebuffer(gl.FRAMEBUFFER)),
-                   thrown(() => gl.invalidateSubFramebuffer(gl.FRAMEBUFFER, [], 0, 0, 1))];
+                   thrown(() => gl.invalidateSubFramebuffer(gl.FRAMEBUFFER, [], 0, 0, 1)),
+                   thrown(() => gl.invalidateFramebuffer(gl.FRAMEBUFFER, badInvElem)),
+                   thrown(() => gl.invalidateFramebuffer(gl.FRAMEBUFFER, badInvIter))];
         gl.bindFramebuffer(gl.FRAMEBUFFER, null);
         gl.deleteFramebuffer(fb);
         return r;
         """, ["defaultNames": none, "defaultAttachment": [invalidEnum], "fboAttachments": [none, none, none, none],
               "fboNames": [invalidEnum], "split": none, "negativeSize": [invalidValue], "huge": [invalidValue],
-              "heap": none, "types": ["TypeError", "TypeError", "TypeError", "TypeError", "TypeError"]])
+              "heap": none, "types": ["TypeError", "TypeError", "TypeError", "TypeError", "TypeError", "RangeError", "RangeError"]])
     }
 }
 #endif

@@ -307,9 +307,10 @@ private final class HarnessHost {
         }
         let noopHapticMs: @convention(block) (Int, Int) -> Void = { _, _ in }
         let noopHapticKind: @convention(block) (String, Int) -> Void = { _, _ in }
-        let setFrameRateFn: @convention(block) (Int) -> Void = { [weak self] fps in
-            guard let self = self, fps >= 0 else { return }
-            self.targetFramesPerSecond = fps == 0 ? 60 : min(max(fps, 1), 120)
+        let setFrameRateFn: @convention(block) (Double) -> Int = { [weak self] requested in
+            guard let self = self, let applied = requested == 0 ? 60 : CouchFrameRate.resolve(requested, displayMaximum: 60) else { return 0 }
+            self.targetFramesPerSecond = applied
+            return applied
         }
         let perfFn: @convention(block) () -> [String: Double] = { [weak self] in
             let m = self?.engine.metrics()

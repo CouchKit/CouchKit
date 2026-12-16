@@ -295,7 +295,7 @@ The counters are maintained incrementally, so `perf()` is O(1) and safe to call 
 2. **Gate before deploying.** Run `couchkit-harness` with budgets of `--budget-avg 12 --budget-max 45`. The 60 fps frame is 16.67 ms, which leaves headroom for present and system work.
 3. **Run the harness in Release too** (`swift run -c release couchkit-harness …`). Measurements from a Debug harness are not comparable to device numbers.
 4. **Don't rebuild offscreen canvases or gradients every frame.** Cache them, and release them with `width = height = 0`.
-5. **Drop to 30 fps for heavy live effects.** If a scene has to run `filter` or large `shadowBlur` draws every frame and misses the budget, set `CouchCanvasConfig(preferredFramesPerSecond: 30)` at launch — or call `CouchKit.setFrameRate(30)` dynamically for that scene (`CouchKit.setFrameRate(0)` restores the native / 60 fps rate) — instead of shipping 60 fps hitches.
+5. **Drop to 30 fps for heavy live effects.** If a scene has to run `filter` or large `shadowBlur` draws every frame and misses the budget, set `CouchCanvasConfig(preferredFramesPerSecond: 30)` at launch — or call `CouchKit.setFrameRate(30)` dynamically for that scene (rates snap to 15, 20, 30 or 60; `CouchKit.setFrameRate(0)` restores the configured rate) — instead of shipping 60 fps hitches.
 6. **Check keyframes after visual changes.** The harness writes 16:9 PNGs to `--out-dir`.
 
 The `Templates/DownstreamGame/` scripts enforce rules 1–3. See [CLI & CI](/reference/cli-and-ci#downstream-game-template).

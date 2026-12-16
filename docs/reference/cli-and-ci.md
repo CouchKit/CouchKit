@@ -28,7 +28,7 @@ swift run couchkit-preview <game.js|game.ts> \
 
 **Interactive mode**
 
-- A resizable 1280×720 window uses a `Timer` that defaults to 60 Hz. `CouchKit.setFrameRate(fps)` changes the target interval to `1000 / targetFps` ms. Preview and harness clamp the rounded rate to 1–120 fps, with a rounded zero restoring 60 fps.
+- A resizable 1280×720 window uses a `Timer` that defaults to 60 Hz. `CouchKit.setFrameRate(fps)` changes the target interval to `1000 / targetFps` ms. Preview and harness snap the request to 15, 20, 30 or 60 fps like a 60 Hz Apple TV, and `0` restores 60 fps.
 - The pad server starts, and about 300 ms later `CouchKit Phone Pad URL: …` is printed.
 - Audio plays through `CouchAudioEngine`.
 - Gamepad position 0 is the keyboard, with `Gamepad.index` set to `maxSeats` (like a tvOS hardware gamepad). The keyboard reserves one seat, so up to `maxSeats − 1` phones join and fill the following positions. Each phone's `Gamepad.index` is its server seat, the same number `onPadMessage`, `sendToPad`, and `getPadProfile` use, exactly as on tvOS.

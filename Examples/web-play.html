@@ -1498,7 +1498,7 @@
       }
       virtualPadServer.haptic(kindOrMs, targetSlot);
     },
-    setFrameRate() {}, // Browser controls requestAnimationFrame timing.
+    setFrameRate() { return null; }, // Browser controls requestAnimationFrame timing; no native host applies a rate.
     setMenuExitsApp() {},
     setPadHTML(html) {
       activePadConfig = { kind: 'html', html: String(html || '') };

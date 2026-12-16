@@ -569,15 +569,20 @@ Field meanings are in [Rendering & Performance](/guide/rendering-and-perf#teleme
 #### `setFrameRate(fps)`
 
 ```ts
-setFrameRate(fps: number): void
+setFrameRate(fps: number): number | null
 ```
 
-Sets the target frame rate at runtime (`fps` is rounded to the nearest integer; negative, non-finite, or `> 1000` values are ignored). A rounded value of `0` restores the display's native refresh rate (60 fps in preview and harness). For example, `0.49` resets the rate and `0.5` requests 1 fps.
+Sets the target frame rate at runtime and returns the rate applied. The request snaps to the nearest even divisor of the display rate, so every frame is held for the same number of refreshes: **15, 20, 30 or 60** on a 60 Hz TV (a 50 Hz output offers 25 and 50). Ties go to the higher rate (`45` → `60`), anything above the display maximum is capped (`120` → `60`), and anything between 0 and the lowest rate snaps up to it (`1` → `15`). An even 30 fps looks smoother than an uneven 40–60.
 
-- **tvOS:** updates `CADisplayLink.preferredFramesPerSecond` on the main thread.
-- **`couchkit-preview`:** updates the tick timer interval (clamped to `1–120` fps, or `60` fps when `0`) and resets to `60` fps across live reloads unless the reloaded script calls `setFrameRate` again.
-- **Browser player** (`web-play.html`) accepts the call and leaves frame scheduling to the browser.
-- **`couchkit-harness`:** updates the synthetic `requestAnimationFrame` / `performance.now()` step interval (`1000 / fps` ms, clamped to `1–120` fps, or `1000 / 60` ms when `0`).
+- `setFrameRate(0)` restores the host's configured rate (`CouchCanvasConfig.preferredFramesPerSecond`, 60 by default) and returns it.
+- Negative, non-finite, or non-number values are refused: the call returns `null` and the rate is unchanged.
+- Without a native host (the browser player, `web-play.html`) the call returns `null` and frame scheduling stays with the browser.
+
+Where it applies:
+
+- **tvOS:** updates `CADisplayLink.preferredFramesPerSecond` on the main thread, capped at `UIScreen.main.maximumFramesPerSecond`.
+- **`couchkit-preview`:** updates the tick timer interval with the same snapping (60 Hz display), and resets to `60` fps across live reloads unless the reloaded script calls `setFrameRate` again.
+- **`couchkit-harness`:** updates the synthetic `requestAnimationFrame` / `performance.now()` step interval (`1000 / fps` ms) with the same snapping.
 
 ## `CouchPadLayoutSpec`
 

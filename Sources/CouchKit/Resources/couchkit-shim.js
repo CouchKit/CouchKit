@@ -2007,10 +2007,10 @@
       }
     },
     setFrameRate(fps) {
-      if (typeof fps !== 'number' || !Number.isFinite(fps) || fps < 0 || fps > 1000) return;
-      if (typeof global.__CK_SET_FRAME_RATE === 'function') {
-        global.__CK_SET_FRAME_RATE(Math.round(fps));
-      }
+      if (typeof fps !== 'number' || !Number.isFinite(fps) || fps < 0) return null;
+      if (typeof global.__CK_SET_FRAME_RATE !== 'function') return null;
+      var applied = global.__CK_SET_FRAME_RATE(fps);
+      return typeof applied === 'number' && applied > 0 ? applied : null;
     },
     setPadHTML(html) {
       if (typeof global.__CK_PAD_SET_HTML === 'function') {

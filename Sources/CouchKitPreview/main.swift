@@ -57,8 +57,9 @@ final class PreviewHost {
     private(set) var headlessNowMs: Double = 0.0
     var onFrameRateChange: ((Int) -> Void)?
 
-    static func effectiveFramesPerSecond(_ fps: Int) -> Int {
-        fps == 0 ? 60 : min(max(fps, 1), 120)
+    /// The rate preview runs at for a `setFrameRate` request (0 restores 60), or nil when the request is refused.
+    static func effectiveFramesPerSecond(_ requested: Double) -> Int? {
+        requested == 0 ? 60 : CouchFrameRate.resolve(requested, displayMaximum: 60)
     }
 
     var tickIntervalSeconds: Double {
@@ -498,10 +499,10 @@ final class PreviewHost {
             performOrBuffer { self?.menuExitsApp = exits }
         }
         jsCtx.setObject(setMenuExitsFn, forKeyedSubscript: "__CK_SET_MENU_EXITS" as NSString)
-        let setFrameRateFn: @convention(block) (Int) -> Void = { [weak self] fps in
-            guard fps >= 0 else { return }
-            let effective = Self.effectiveFramesPerSecond(fps)
+        let setFrameRateFn: @convention(block) (Double) -> Int = { [weak self] requested in
+            guard let effective = Self.effectiveFramesPerSecond(requested) else { return 0 }
             performOrBuffer { self?.applyTargetFrameRate(effective) }
+            return effective
         }
         jsCtx.setObject(setFrameRateFn, forKeyedSubscript: "__CK_SET_FRAME_RATE" as NSString)
         CouchJSBridge.installMaxPads(into: jsCtx, count: padCount)
@@ -1140,7 +1141,7 @@ private func runPreviewGUI(host: PreviewHost, title: String, resolvedScript: Str
     var timer: Timer?
     let scheduleTickTimer: (Int) -> Void = { fps in
         timer?.invalidate()
-        let interval = 1.0 / Double(PreviewHost.effectiveFramesPerSecond(fps))
+        let interval = 1.0 / Double(fps > 0 ? fps : 60)
         let next = Timer.scheduledTimer(
             timeInterval: interval,
             target: tickTarget,

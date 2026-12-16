@@ -44,6 +44,9 @@ public struct CouchPadConfig: Sendable {
     /// Pad transport mode. Defaults to `.lan` (LAN-only HTTP/WebSocket). Opt into `.relay(...)` or `.localTls`
     /// when a layout uses widgets that require a browser Secure Context.
     public var transport: CouchPadTransport
+    /// Disables Nagle's algorithm on phone sockets so small pad frames (pongs, haptics, messages) go out at once
+    /// instead of waiting for the previous segment's ACK.
+    public var tcpNoDelay: Bool
 
     public static let defaultMaxSeats = 4
     public static let seatRange = 1...16
@@ -78,7 +81,8 @@ public struct CouchPadConfig: Sendable {
         ],
         maxSeats: Int = CouchPadConfig.defaultMaxSeats,
         seatHoldSeconds: TimeInterval = CouchPadConfig.defaultSeatHoldSeconds,
-        transport: CouchPadTransport = .lan
+        transport: CouchPadTransport = .lan,
+        tcpNoDelay: Bool = true
     ) {
         self.queueLabel = queueLabel
         self.logTag = logTag
@@ -92,6 +96,7 @@ public struct CouchPadConfig: Sendable {
         self.maxSeats = Self.clampSeats(maxSeats)
         self.seatHoldSeconds = max(0, seatHoldSeconds)
         self.transport = transport
+        self.tcpNoDelay = tcpNoDelay
     }
 
     public static let `default` = CouchPadConfig()
@@ -226,6 +231,7 @@ public final class CouchPadServer: @unchecked Sendable {
     private let queue: DispatchQueue
     private let lock = NSLock()
     private var slots: [CouchPadState]
+    private var seatTelemetry: [CouchPadSeatTelemetry]
     private var slotConns: [NWConnection?]
     /// Token of each seat's holder: the connected phone, or the phone the empty seat is reserved for.
     private var slotTokens: [String]
@@ -276,6 +282,7 @@ public final class CouchPadServer: @unchecked Sendable {
         self.maxSeats = seats
         self._transport = config.transport
         self.slots = Array(repeating: CouchPadState(), count: seats)
+        self.seatTelemetry = Array(repeating: CouchPadSeatTelemetry(), count: seats)
         self.slotConns = Array(repeating: nil, count: seats)
         self.slotTokens = Array(repeating: "", count: seats)
         self.slotOccupants = Array(repeating: 0, count: seats)
@@ -487,7 +494,9 @@ public final class CouchPadServer: @unchecked Sendable {
     private func startHTTP(port: UInt16?, generation: UInt64) {
         let requestedPort: UInt16? = (port == 0) ? nil : port
         do {
-            let params = NWParameters.tcp
+            let tcp = NWProtocolTCP.Options()
+            tcp.noDelay = config.tcpNoDelay
+            let params = NWParameters(tls: nil, tcp: tcp)
             params.allowLocalEndpointReuse = true
             let l: NWListener
             if let p = requestedPort, let nwPort = NWEndpoint.Port(rawValue: p) {
@@ -699,6 +708,7 @@ public final class CouchPadServer: @unchecked Sendable {
         if let c = conn { connToSlot.removeValue(forKey: ObjectIdentifier(c)) }
         slotConns[i] = nil
         slots[i] = CouchPadState()
+        seatTelemetry[i] = CouchPadSeatTelemetry()
         activeCount = max(0, activeCount - 1)
         let tok = slotTokens[i]
         if !tok.isEmpty { tokenToSlot[tok] = (i, now) }
@@ -715,6 +725,7 @@ public final class CouchPadServer: @unchecked Sendable {
             slotOccupants[i] = nextOccupant
         }
         slots[i] = CouchPadState(slot: i, connected: true, name: name, lastSeen: now)
+        seatTelemetry[i] = CouchPadSeatTelemetry()
         slotConns[i] = conn
         slotTokens[i] = token
         if !token.isEmpty { tokenToSlot[token] = (i, now) }
@@ -1267,9 +1278,12 @@ public final class CouchPadServer: @unchecked Sendable {
         if kind == "ping" {
             let now = CFAbsoluteTimeGetCurrent()
             lock.lock()
-            if let s = connToSlot[ObjectIdentifier(conn)] { slots[s].lastSeen = now }
+            if let s = connToSlot[ObjectIdentifier(conn)] {
+                slots[s].lastSeen = now
+                if let rtt = (obj["r"] as? NSNumber)?.doubleValue { seatTelemetry[s].recordRTT(ms: rtt) }
+            }
             lock.unlock()
-            sendWSText("{\"t\":\"pong\"}", to: conn)
+            sendWSText(Self.pongText(for: obj), to: conn)
             return true
         }
         if kind == "m" {
@@ -1301,6 +1315,7 @@ public final class CouchPadServer: @unchecked Sendable {
         let rx = (obj["rx"] as? Double) ?? 0
         let ry = (obj["ry"] as? Double) ?? 0
         let b = (obj["b"] as? Int) ?? 0
+        let sentAt = (obj["c"] as? NSNumber)?.doubleValue
 
         lock.lock()
         guard let slotIdx = connToSlot[ObjectIdentifier(conn)] else {
@@ -1320,8 +1335,21 @@ public final class CouchPadServer: @unchecked Sendable {
         slots[slotIdx].ry = max(-1, min(1, ry))
         slots[slotIdx].buttonsMask = b
         slots[slotIdx].lastSeen = now
+        seatTelemetry[slotIdx].recordSample(mask: b, sentAtMs: sentAt, now: now)
         lock.unlock()
         return true
+    }
+
+    /// `pong` echoes a ping's sequence number (`q`) and send stamp (`c`), so the phone can time the round trip.
+    static func pongText(for ping: [String: Any]) -> String {
+        var out = "{\"t\":\"pong\""
+        if let q = (ping["q"] as? NSNumber)?.doubleValue, q.isFinite, q.rounded() == q, abs(q) <= 9_007_199_254_740_991 {
+            out += ",\"q\":\(Int64(q))"
+        }
+        if let c = (ping["c"] as? NSNumber)?.doubleValue, c.isFinite {
+            out += ",\"c\":\(c)"
+        }
+        return out + "}"
     }
 
     public func sendHaptic(ms: Int, slot: Int? = nil) {
@@ -1346,7 +1374,10 @@ public final class CouchPadServer: @unchecked Sendable {
         }
     }
 
-    public func activePads() -> [Int: CouchPadState] {
+    /// Connected seats. With `frame`, a frame's first call consumes each seat's short-tap latch and every call in that
+    /// frame reports the same buttons: a press released since the previous frame still reads as down, once. Without
+    /// `frame`, latched presses are included but stay latched.
+    public func activePads(frame: UInt64? = nil) -> [Int: CouchPadState] {
         lock.lock()
         if activeCount == 0 {
             lock.unlock()
@@ -1356,13 +1387,26 @@ public final class CouchPadServer: @unchecked Sendable {
         let stale = evictStaleLocked(now: now)
         var active: [Int: CouchPadState] = [:]
         if activeCount > 0 {
-            for pad in slots where pad.connected {
+            for var pad in slots where pad.connected {
+                if let frame {
+                    pad.buttonsMask = seatTelemetry[pad.slot].buttons(forFrame: frame, now: now)
+                } else {
+                    pad.buttonsMask = seatTelemetry[pad.slot].heldMask | seatTelemetry[pad.slot].risenMask
+                }
                 active[pad.slot] = pad
             }
         }
         lock.unlock()
         for c in stale { c.cancel() }
         return active
+    }
+
+    /// Latency and input-delivery figures for each connected seat, ordered by slot.
+    public func seatStats() -> [CouchPadSeatStats] {
+        lock.lock()
+        defer { lock.unlock() }
+        guard activeCount > 0 else { return [] }
+        return slots.filter(\.connected).map { seatTelemetry[$0.slot].stats(slot: $0.slot) }
     }
 
     private static func htmlEscape(_ s: String) -> String {
@@ -1460,7 +1504,7 @@ public final class CouchPadServer: @unchecked Sendable {
     const now = performance.now();
     if (!force && mx === lastMx && my === lastMy && mask === lastMask && (now - lastSentAt) < 1000) return;
     lastMx = mx; lastMy = my; lastMask = mask; lastSentAt = now;
-    ws.send(JSON.stringify({ t: 's', mx, my, rx: 0, ry: 0, b: mask, n: 'Phone' }));
+    ws.send(JSON.stringify({ t: 's', mx, my, rx: 0, ry: 0, b: mask, n: 'Phone', c: Math.round(now * 10) / 10 }));
   }
   const activeBtns = new Map();
   function setBit(b, on) { if (on) mask |= (1 << b); else mask &= ~(1 << b); }

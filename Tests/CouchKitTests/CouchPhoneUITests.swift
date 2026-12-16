@@ -63,7 +63,7 @@ final class CouchPhoneUITests: XCTestCase {
         XCTAssertTrue(result.output.contains("ALL PASS"), result.output)
         let passed = result.output.split(separator: "\n").filter { $0.hasPrefix("PASS ") }
         for scenario in ["mount injects CSS", "joystick", "twin-stick", "tilt:", "hold-to-confirm", "bettingBar stepper",
-                         "locked orientation", "auto orientation", "couchLayout", "button haptic:false"] {
+                         "locked orientation", "auto orientation", "couchLayout", "button haptic:false", "ping latency"] {
             XCTAssertTrue(passed.contains { $0.contains(scenario) }, "harness did not pass a \(scenario) scenario")
         }
     }
@@ -1123,6 +1123,44 @@ async function test(name, fn) {
     assert.strictEqual(ranSecure, true);
     assert.strictEqual(byClass(ui4.el, 'cpu-cap-error').length, 0);
     ui4.destroy();
+  });
+
+  await test('ping latency: stamped pings, pong round trip, reported back, shown in the top bar; samples stamped', () => {
+    const env = makeEnv();
+    const ui = env.CouchPhone.mount(env.doc.body, { center: { type: 'text', text: 'x' } });
+    const ws = seated(env);
+    const rtt = one(ui.el, 'cpu-rtt');
+    assert.ok(rtt.classList.contains('cpu-none'), 'hidden before a round trip');
+    assert.strictEqual(ui.conn.latency().rttMs, null);
+    env.clock.advance(1500);
+    const pings = ws.sent.filter((m) => m.t === 'ping');
+    assert.ok(pings.length >= 1, 'pinged');
+    const p = pings[pings.length - 1];
+    assert.ok(Number.isInteger(p.q) && p.q > 0, 'sequence number');
+    assert.ok(p.c <= env.clock.now() && p.c > env.clock.now() - 1500, 'send stamp');
+    assert.strictEqual(p.r, undefined, 'no rtt to report yet');
+    env.clock.advance(30);
+    const expected = env.clock.now() - p.c;
+    ws.recv({ t: 'pong', q: p.q, c: p.c });
+    const l = ui.conn.latency();
+    assert.strictEqual(l.rttMs, expected);
+    assert.strictEqual(l.rttP95Ms, expected);
+    assert.strictEqual(l.count, 1);
+    assert.strictEqual(rtt.textContent, Math.round(expected) + ' ms');
+    assert.ok(!rtt.classList.contains('cpu-none'), 'shown after a round trip');
+    ws.recv({ t: 'pong' });
+    ws.recv({ t: 'pong', q: p.q + 5, c: 0 });
+    assert.strictEqual(ui.conn.latency().count, 1, 'bare and future pongs are not timed');
+    ws.sent.length = 0;
+    env.clock.advance(1500);
+    const next = ws.sent.filter((m) => m.t === 'ping').pop();
+    assert.strictEqual(next.q, p.q + 1);
+    assert.strictEqual(next.r, expected, 'reports the last round trip');
+    ws.sent.length = 0;
+    ui.conn.send({ t: 's', mx: 0, my: 0, rx: 0, ry: 0, b: 1 });
+    const sample = ws.sent.filter((m) => m.t === 's').pop();
+    assert.strictEqual(sample.c, env.clock.now(), 'sample carries its send time');
+    ui.destroy();
   });
 
   const failed = results.filter((r) => !r.ok);

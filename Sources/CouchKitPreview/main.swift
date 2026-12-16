@@ -470,7 +470,7 @@ final class PreviewHost {
             dst.initialize(repeating: 0.0, count: padCount * 23)
 
             // Position 0 is the local keyboard (or phones first when simulating Siri Remote, matching tvOS).
-            let remotes = self.remoteServer.activePads()
+            let remotes = self.remoteServer.activePads(frame: self.siriNavFrameSeq)
             let layout = CouchLocalPadLayout(
                 remotes: remotes,
                 maxSeats: padCount,
@@ -557,6 +557,10 @@ final class PreviewHost {
             return effective
         }
         jsCtx.setObject(setFrameRateFn, forKeyedSubscript: "__CK_SET_FRAME_RATE" as NSString)
+        let padStatsFn: @convention(block) () -> [[String: Double]] = { [weak self] in
+            self?.remoteServer.seatStats().map(\.jsValue) ?? []
+        }
+        jsCtx.setObject(padStatsFn, forKeyedSubscript: "__CK_PAD_STATS" as NSString)
         CouchJSBridge.installMaxPads(into: jsCtx, count: padCount)
         CouchJSBridge.installPadURL(into: jsCtx) { [weak self, weak staged] in
             guard let self, let staged else { return "" }

@@ -2735,6 +2735,9 @@
     perf() {
       return typeof global.__CK_PERF === 'function' ? global.__CK_PERF() : null;
     },
+    padStats() {
+      return typeof global.__CK_PAD_STATS === 'function' ? global.__CK_PAD_STATS() : [];
+    },
     drawPadBadge(ctx, x, y, r, button, style) {
       if (!ctx) return;
       const st = String(style || 'xbox').toLowerCase();

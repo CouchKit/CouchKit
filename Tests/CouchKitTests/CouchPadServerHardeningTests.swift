@@ -47,6 +47,7 @@ final class CouchPadServerHardeningTests: XCTestCase {
         let queue = DispatchQueue(label: "test.raw.tcp.\(UUID().uuidString)")
         var settled = false
         var didConnect = false
+        var waits: [String] = []
         conn.stateUpdateHandler = { state in
             guard !settled else { return }
             switch state {
@@ -58,19 +59,27 @@ final class CouchPadServerHardeningTests: XCTestCase {
                 settled = true
                 didConnect = false
                 ready.fulfill()
-            case .waiting:
+            case .waiting(let error):
                 if !expectSuccess {
                     settled = true
                     didConnect = false
                     ready.fulfill()
+                } else {
+                    // Network.framework parks a connection in .waiting on a transient error (for example a refused
+                    // connect on a loaded CI runner) and only retries when the path changes, which loopback never
+                    // does. Retry ourselves so one transient error can't hang the test.
+                    waits.append("\(error)")
+                    queue.asyncAfter(deadline: .now() + 0.1) { if !settled { conn.restart() } }
                 }
             default:
                 break
             }
         }
         conn.start(queue: queue)
-        wait(for: [ready], timeout: 3.0)
-        return (conn, didConnect)
+        wait(for: [ready], timeout: expectSuccess ? 10.0 : 3.0)
+        let waited = queue.sync { waits }
+        if !waited.isEmpty { print("connectRawTCP to \(port) waited \(waited.count)×: \(waited.joined(separator: ", "))") }
+        return (conn, queue.sync { didConnect })
     }
 
     private func connectRawTCPReady(port: UInt16) throws -> NWConnection {

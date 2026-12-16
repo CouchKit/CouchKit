@@ -5,7 +5,8 @@ import CouchKit3D
 
 /// The Apple TV app of the device test kit (scripts/device-test): runs one scene of src/scenes per launch.
 /// Launch arguments: `-dt_scene <name>`, `-dt_mode golden|screen|perf|soak` (default golden) and, for perf and
-/// soak, `-dt_seconds <n>` to override scenes.json. `-dt_run <token>` is echoed in the report as `run`, so the host
+/// soak, `-dt_seconds <n>` to override scenes.json. `-dt_mode padload` takes `-dt_pad_seats <n>` (the phones to wait
+/// for; the pad server gets at least that many seats) and `-dt_nodelay 0|1` (TCP_NODELAY on phone sockets, default 1). `-dt_run <token>` is echoed in the report as `run`, so the host
 /// can tell this launch's report from one an earlier launch left behind. The drawing buffer is always 960 pixels wide (960×540 on a
 /// 1080p UI), the size of the browser reference.
 @main
@@ -16,8 +17,13 @@ final class DeviceTestAppDelegate: UIResponder, UIApplicationDelegate {
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
     ) -> Bool {
+        let defaults = UserDefaults.standard
+        let padSeats = max(0, defaults.integer(forKey: "dt_pad_seats"))
         var pad = CouchPadConfig.default
         pad.pageTitle = "DeviceTest"
+        pad.maxSeats = CouchPadConfig.clampSeats(max(pad.maxSeats, padSeats + 1))
+        if defaults.object(forKey: "dt_nodelay") != nil { pad.tcpNoDelay = defaults.bool(forKey: "dt_nodelay") }
+        NSLog("[DeviceTest] pad seats %d nodelay %d", pad.maxSeats, pad.tcpNoDelay ? 1 : 0)
         let cfg = CouchCanvasConfig(
             scriptResource: "devicetest",
             logTag: "DeviceTest",
@@ -29,7 +35,6 @@ final class DeviceTestAppDelegate: UIResponder, UIApplicationDelegate {
             preferredFramesPerSecond: 60,
             padConfig: pad
         )
-        let defaults = UserDefaults.standard
         let scene = defaults.string(forKey: "dt_scene") ?? ""
         let mode = defaults.string(forKey: "dt_mode") ?? "golden"
         // A frame or report left by an earlier launch must never be mistaken for this one's.
@@ -51,7 +56,7 @@ final class DeviceTestAppDelegate: UIResponder, UIApplicationDelegate {
             config: cfg,
             audioBridge: nil,
             surface: DeviceTestHost(surface: surface, scene: scene, mode: mode, seconds: defaults.double(forKey: "dt_seconds"),
-                                   run: defaults.string(forKey: "dt_run") ?? "")
+                                   run: defaults.string(forKey: "dt_run") ?? "", padSeats: padSeats, noDelay: pad.tcpNoDelay)
         )
         win.makeKeyAndVisible()
         self.window = win
@@ -60,6 +65,7 @@ final class DeviceTestAppDelegate: UIResponder, UIApplicationDelegate {
 }
 
 /// Forwards to `Couch3DSurface` and publishes `DeviceTestHost` to the script: `scene`, `mode`, `seconds`, `run`, `model`,
+/// `padSeats`, `noDelay`,
 /// `log(text)`, `report(json)` (→ `Library/Caches/<scene>.<mode>.json`), `savePixels(name, w, h, bottomUpRGBA)`
 /// (→ `<name>.png`), `ready()` (logs `DT ready`, the cue for a screen capture) and `done()` (logs `DT done`, exits).
 @MainActor
@@ -69,13 +75,17 @@ final class DeviceTestHost: CouchRenderSurface {
     private let mode: String
     private let seconds: Double
     private let run: String
+    private let padSeats: Int
+    private let noDelay: Bool
 
-    init(surface: Couch3DSurface, scene: String, mode: String, seconds: Double, run: String) {
+    init(surface: Couch3DSurface, scene: String, mode: String, seconds: Double, run: String, padSeats: Int, noDelay: Bool) {
         self.surface = surface
         self.scene = scene
         self.mode = mode
         self.seconds = seconds
         self.run = run
+        self.padSeats = padSeats
+        self.noDelay = noDelay
     }
 
     func mount(in container: UIView) { surface.mount(in: container) }
@@ -108,6 +118,8 @@ final class DeviceTestHost: CouchRenderSurface {
         host.setObject(mode, forKeyedSubscript: "mode" as NSString)
         host.setObject(seconds, forKeyedSubscript: "seconds" as NSString)
         host.setObject(run, forKeyedSubscript: "run" as NSString)
+        host.setObject(padSeats, forKeyedSubscript: "padSeats" as NSString)
+        host.setObject(noDelay, forKeyedSubscript: "noDelay" as NSString)
         let log: @convention(block) (String) -> Void = { NSLog("[DeviceTest] %@", $0) }
         host.setObject(log, forKeyedSubscript: "log" as NSString)
         host.setObject(Self.machine, forKeyedSubscript: "model" as NSString)

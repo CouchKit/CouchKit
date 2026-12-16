@@ -94,7 +94,7 @@ The reply is `ok` with the seat, or `full` (after which the server sends a WebSo
 ### `s`: gamepad state
 
 ```json
-{ "t": "s", "mx": -0.42, "my": 0, "rx": 0, "ry": 0, "b": 4097, "n": "Ada" }
+{ "t": "s", "mx": -0.42, "my": 0, "rx": 0, "ry": 0, "b": 4097, "n": "Ada", "c": 18342.6 }
 ```
 
 | Field | Type | Description |
@@ -103,8 +103,11 @@ The reply is `ok` with the seat, or `full` (after which the server sends a WebSo
 | `rx`, `ry` | number | Right stick → `axes[2]`, `axes[3]` |
 | `b` | integer | Button bitmask. Bit `i` → `buttons[i]` for `i` in 0–16. |
 | `n` | string | Updates the display name. Omitting `n` on an `s` frame resets the display name to `"Phone"`. |
+| `c` | number | Optional. The phone's clock when it sent the frame, in ms (`performance.now()`). The TV uses it only for arrival jitter in `CouchKit.padStats()`; the two clocks don't need to agree. |
 
 There is no reply. An `s` frame from an unseated connection is dropped.
+
+A press that starts and ends between two frames is not lost. The server latches each button's rising edge until a frame reads the seat, so that frame sees the button down once.
 
 `CouchPhone.mount` sends `s` when its merged state changes, at most every 16 ms, and immediately on button presses and releases.
 
@@ -135,10 +138,16 @@ The shim normalizes it into `CouchPadProfile`: `name` ≤ 18, `emoji` ≤ 8, `co
 ### `ping`
 
 ```json
-{ "t": "ping" }
+{ "t": "ping", "q": 42, "c": 18342.6, "r": 23.4 }
 ```
 
-Refreshes seat liveness and replies `{"t":"pong"}`, seated or not. `CouchPhone` pings every 1.5 s.
+Refreshes seat liveness and replies with a `pong`, seated or not. `CouchPhone` pings every 1.5 s. All fields are optional:
+
+| Field | Description |
+|---|---|
+| `q` | Sequence number, echoed in the `pong` |
+| `c` | Sender clock in ms, echoed in the `pong`. The sender subtracts it from the time the `pong` arrives to get the round trip. |
+| `r` | The sender's last round trip in ms. The TV keeps it for `CouchKit.padStats()`. |
 
 ### `bye`
 
@@ -156,7 +165,7 @@ Empties the seat immediately and closes the connection. Sent by `conn.close()`. 
 | `{"t":"full"}` | A `hi` found no seat; the server then sends a close frame and closes the connection |
 | `{"t":"m","d":<payload>}` | `CouchKit.sendToPad(slot, payload, opts?)` |
 | `{"t":"h","ms":N}` | `CouchKit.haptic(kindOrMs, slot?)` (targeted seat or broadcast) |
-| `{"t":"pong"}` | Reply to `ping` |
+| `{"t":"pong","q":N,"c":T}` | Reply to `ping`; `q` and `c` are echoed when the ping had them |
 
 `d` is spliced in verbatim from the game's JSON text. `CouchPhone` clamps `h.ms` to 1–120 (default 15), triggers `navigator.vibrate` where supported (e.g. Android Chrome over LAN HTTP), and otherwise falls back to a Web Audio micro-thud plus a 110 ms `.cpu-haptic-flash` accent ring unless `hapticOnPulse: false`.
 

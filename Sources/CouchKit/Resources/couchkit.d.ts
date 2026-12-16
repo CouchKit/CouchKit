@@ -90,6 +90,43 @@ interface CouchPerfMetrics {
   readonly totalCanvasMB?: number;
   readonly surfaceWaitCount?: number;
   readonly surfaceFallbackCount?: number;
+  /** Phone seats connected. The `pad*` fields below are present only while at least one is. */
+  readonly padSeats?: number;
+  /** Samples per second, summed over seats. */
+  readonly padSamplesPerSec?: number;
+  /** Worst seat's p95 age of its newest sample when a frame polled it, in ms. */
+  readonly padSampleAgeP95Ms?: number;
+  /** Worst seat's p95 arrival delay beyond its fastest recent sample, in ms. */
+  readonly padTransitJitterP95Ms?: number;
+  /** Worst seat's p95 round-trip time, as its phone measured it, in ms. */
+  readonly padRttP95Ms?: number;
+  /** Short taps the latch delivered, summed over seats. */
+  readonly padTapsLatched?: number;
+  /** Repeat taps merged within one frame, summed over seats. */
+  readonly padTapsMerged?: number;
+}
+
+/** Latency and input-delivery figures for one phone seat (`CouchKit.padStats()`). Times are in ms; a field is
+ * missing until it has been measured. */
+interface CouchPadSeatStats {
+  readonly slot: number;
+  /** Samples received since the phone took the seat. */
+  readonly samples: number;
+  readonly samplesPerSecond: number;
+  /** Age of the seat's newest sample when a frame polled it. */
+  readonly sampleAgeP50Ms?: number;
+  readonly sampleAgeP95Ms?: number;
+  /** Arrival delay beyond the fastest recent sample: network queueing and head-of-line stalls. */
+  readonly transitJitterP50Ms?: number;
+  readonly transitJitterP95Ms?: number;
+  readonly transitJitterMaxMs?: number;
+  /** Round trip the phone timed with ping/pong and reported. */
+  readonly rttP50Ms?: number;
+  readonly rttP95Ms?: number;
+  /** Presses released before the next frame. The short-tap latch shows each one as down for one frame. */
+  readonly tapsLatched: number;
+  /** Extra presses of a button that was already pressed and released in the same frame. Those merge into one. */
+  readonly tapsMerged: number;
 }
 
 /** Built-in procedural foley preset names for `CouchKit.playFoley`. */
@@ -722,6 +759,9 @@ interface CouchKitAPI {
 
   /** Frame timing from the native host, or null when unavailable. */
   perf(): CouchPerfMetrics | null;
+  /** Latency figures for each connected phone seat, ordered by slot; empty when none is connected or the host has
+   * no pad server. */
+  padStats(): CouchPadSeatStats[];
 
   /**
    * Draw a controller-style button badge centered at (x, y).

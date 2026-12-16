@@ -2,10 +2,11 @@
  * couchkit-phone.js — zero-dependency phone-side micro-SDK for CouchKit Apple TV games.
  * Served by CouchPadServer at GET /couchkit-phone.js. Exposes window.CouchPhone.
  *
- * Wire protocol (phone -> TV):  {t:'hi', n, tok}  {t:'ping'}  {t:'m', ...custom, tok}
+ * Wire protocol (phone -> TV):  {t:'hi', n, tok}  {t:'ping', q, c, r}  {t:'m', ...custom, tok}
+ *   ping: q = sequence, c = send time (performance.now ms), r = last measured round trip ms
  *   profile push:               {t:'m', type:'couchkit:profile', name, emoji, color, photo, tok}
  *   (photo is the avatar data URL; the TV shim's CouchKit profile handler consumes this shape)
- * Wire protocol (TV -> phone):  {t:'ok', slot}  {t:'full'}  {t:'m', d}  {t:'h', ms}  {t:'pong'}
+ * Wire protocol (TV -> phone):  {t:'ok', slot}  {t:'full'}  {t:'m', d}  {t:'h', ms}  {t:'pong', q, c} (ping's q/c echoed)
  *
  * CouchPhone.mount(root, spec) builds a declarative controller UI (joystick, tilt, buttons, dpad,
  * cardTray, bettingBar, choices, buzzer, prompt) on top of connect(); see the section below.
@@ -371,6 +372,7 @@
     var ws = null, seat = 0, announcedSeat = 0, status = 'idle', attempt = 0, closed = false, superseded = false, gotFull = false;
     var reconnectTimer = 0, profileTimer = 0, pingTimer = 0;
     var lastRx = 0, pongSeen = false;
+    var pingSeq = 0, lastRtt = -1, rtts = [];
 
     function isHiddenTab() {
       return typeof document !== 'undefined' && document.visibilityState === 'hidden';
@@ -468,6 +470,15 @@
         emit('onHaptic', ms, api, pulsed);
       } else if (msg.t === 'pong') {
         pongSeen = true;
+        if (typeof msg.q === 'number' && msg.q <= pingSeq && typeof msg.c === 'number' && isFinite(msg.c)) {
+          var rtt = now() - msg.c;
+          if (rtt >= 0 && rtt < 60000) {
+            lastRtt = rtt;
+            rtts.push(rtt);
+            if (rtts.length > 32) rtts.shift();
+            emit('onLatency', latency(), api);
+          }
+        }
       }
     }
 
@@ -517,12 +528,25 @@
       };
     }
 
+    function ping() {
+      var msg = { t: 'ping', q: ++pingSeq, c: now() };
+      if (lastRtt >= 0) msg.r = Math.round(lastRtt * 10) / 10;
+      rawSend(msg);
+    }
+
+    function latency() {
+      if (!rtts.length) return { rttMs: null, rttP50Ms: null, rttP95Ms: null, count: 0 };
+      var sorted = rtts.slice().sort(function (a, b) { return a - b; });
+      var pick = function (p) { return sorted[Math.min(sorted.length - 1, Math.max(0, Math.ceil(p * sorted.length) - 1))]; };
+      return { rttMs: lastRtt, rttP50Ms: pick(0.5), rttP95Ms: pick(0.95), count: rtts.length };
+    }
+
     function tick() {
       if (closed || superseded || isHiddenTab() || !ws) return;
       if (ws.readyState === 1) {
         // iOS Safari can resurrect a zombie socket after screen lock; only trust pong-based liveness once seen.
         if (pongSeen && now() - lastRx > deadAfter) { dropAndReconnect(0, status === 'full'); return; }
-        rawSend({ t: 'ping' });
+        ping();
       } else if (ws.readyState === 0 && now() - lastRx > deadAfter) {
         dropAndReconnect(0, status === 'full');
       }
@@ -532,7 +556,7 @@
       if (closed || isHiddenTab()) return;
       superseded = false;
       if (!ws || ws.readyState > 1) { attempt = 0; open(status === 'full'); return; }
-      if (ws.readyState === 1) rawSend({ t: 'ping' });
+      if (ws.readyState === 1) ping();
     }
 
     function onVisibility() { revive(); }
@@ -550,8 +574,11 @@
         var msg = assign({}, obj);
         if (!msg.t) msg.t = 'm';
         if (msg.t === 'm' && tagToken && msg.tok === undefined) msg.tok = tok;
+        // Samples carry their send time so the TV can measure arrival jitter (CouchKit.padStats()).
+        if (msg.t === 's' && msg.c === undefined) msg.c = Math.round(now() * 10) / 10;
         return rawSend(msg);
       },
+      latency: latency,
       sendProfile: function (partial) {
         if (partial) saveProfile(partial);
         return pushProfile();
@@ -625,6 +652,7 @@
     '.cpu-dot{flex:0 0 auto;width:8px;height:8px;border-radius:50%;background:#ff5d6c;transition:background .2s,box-shadow .2s}',
     '.cpu-dot.cpu-on{background:#5ef08a;box-shadow:0 0 8px rgba(94,240,138,.8)}',
     '.cpu-seat{font-weight:800;color:var(--cpu-acc)}',
+    '.cpu-rtt{font-size:11px;font-variant-numeric:tabular-nums;opacity:.55}',
     '.cpu-title{flex:1 1 auto;min-width:0;text-align:center;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:rgba(242,244,248,.82)}',
     '.cpu-chip{flex:0 0 auto;display:inline-flex;align-items:center;justify-content:center;min-height:28px;padding:0 12px;border-radius:999px;border:1px solid rgba(255,255,255,.14);background:rgba(255,255,255,.06);color:rgba(242,244,248,.82);font-size:11px;font-weight:700;letter-spacing:.12em;cursor:pointer}',
     '.cpu-chip:active{background:rgba(255,255,255,.16)}',
@@ -1943,12 +1971,14 @@
     var rootEl = h('div', 'cpu-root');
     var topBar = h('div', 'cpu-top');
     var dotEl = h('span', 'cpu-dot'), seatEl = h('span', 'cpu-seat', 'P–'), titleEl = h('span', 'cpu-title');
+    var rttEl = h('span', 'cpu-rtt cpu-none');
     var recenterBtn = h('div', 'cpu-chip cpu-recenter cpu-none', 'RECENTER');
     var gripBtn = h('div', 'cpu-chip cpu-grip cpu-none');
     var stage = h('div', 'cpu-stage');
     var overlay = h('div', 'cpu-rotate'), overlayText = h('div', 'cpu-rotate-text');
     topBar.appendChild(dotEl);
     topBar.appendChild(seatEl);
+    topBar.appendChild(rttEl);
     topBar.appendChild(titleEl);
     topBar.appendChild(recenterBtn);
     topBar.appendChild(gripBtn);
@@ -2220,6 +2250,13 @@
       setClass(dotEl, 'cpu-on', st === 'seated');
       dotEl.setAttribute('data-status', String(st));
       if (st === 'full') seatEl.textContent = 'FULL';
+      if (st !== 'seated') setClass(rttEl, 'cpu-none', true);
+    }
+
+    function renderLatency(l) {
+      if (!l || l.rttMs == null) return;
+      rttEl.textContent = Math.round(l.rttMs) + ' ms';
+      setClass(rttEl, 'cpu-none', false);
     }
 
     function renderSeat(seat) {
@@ -2283,6 +2320,7 @@
         safeCall(connOpts.onHaptic, ms, c, vibrated);
       },
       onState: function (st, c) { renderStatus(st); safeCall(connOpts.onState, st, c); },
+      onLatency: function (l, c) { renderLatency(l); safeCall(connOpts.onLatency, l, c); },
       onSeat: function (seat, c) { renderSeat(seat); flushState(true); safeCall(connOpts.onSeat, seat, c); }
     }));
     if (!ownsConn && typeof conn.state === 'function') {

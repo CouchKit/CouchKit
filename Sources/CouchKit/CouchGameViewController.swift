@@ -257,7 +257,7 @@ public final class CouchGameViewController: GCEventViewController {
             guard let self = self else { return [:] }
             let canvas = self.canvasEngine.metrics()
             let timing = self.canvasEngine.frameTiming()
-            return [
+            var out: [String: Double] = [
                 "fps": self.perfLastFps,
                 "avgTickMs": self.perfLastAvgTickMs,
                 "maxTickMs": self.perfLastMaxTickMs,
@@ -271,8 +271,14 @@ public final class CouchGameViewController: GCEventViewController {
                 "surfaceWaitCount": Double(timing.surfaceWaitCount),
                 "surfaceFallbackCount": Double(timing.surfaceFallbackCount),
             ]
+            out.merge(CouchPadSeatStats.perfFields(self.remoteServer.seatStats())) { _, pad in pad }
+            return out
         }
         jsCtx.setObject(perfFn, forKeyedSubscript: "__CK_PERF" as NSString)
+        let padStatsFn: @convention(block) () -> [[String: Double]] = { [weak self] in
+            self?.remoteServer.seatStats().map(\.jsValue) ?? []
+        }
+        jsCtx.setObject(padStatsFn, forKeyedSubscript: "__CK_PAD_STATS" as NSString)
 
         CouchJSBridge.installNow(into: jsCtx) { [weak self] in
             guard let self = self else { return 0 }

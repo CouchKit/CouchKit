@@ -491,6 +491,30 @@ final class CouchKitTests: XCTestCase {
         XCTAssertEqual(after?[3] as? Bool, false)
     }
 
+    #if os(macOS)
+    func testWebPlayerSetFrameRateReachesFirstFrame() throws {
+        let root = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let html = try String(contentsOf: root.appendingPathComponent("Examples/web-play.html"), encoding: .utf8)
+        let start = try XCTUnwrap(html.range(of: "window.CouchKit = {")).lowerBound
+        let end = try XCTUnwrap(html[start...].range(of: "\n  };")).upperBound
+        let ctx = try XCTUnwrap(JSContext())
+        let result = ctx.evaluateScript("""
+        const window = globalThis, canvas = {};
+        let nextFrame;
+        function requestAnimationFrame(callback) { nextFrame = callback; }
+        \(html[start..<end])
+        let rendered = false;
+        CouchKit.setFrameRate(30);
+        requestAnimationFrame(() => { rendered = true; });
+        nextFrame(0);
+        rendered;
+        """)
+        XCTAssertNil(ctx.exception)
+        XCTAssertEqual(result?.toBool(), true)
+    }
+    #endif
+
     func testSetFrameRateShimForwardsValidNonNegativeNumbersOnly() throws {
         let (ctx, engine) = try makeContext()
         var jsException: String?
@@ -512,6 +536,8 @@ final class CouchKitTests: XCTestCase {
             CouchKit.setFrameRate(30);
             CouchKit.setFrameRate(60);
             CouchKit.setFrameRate(0);
+            CouchKit.setFrameRate(0.49);
+            CouchKit.setFrameRate(0.5);
             CouchKit.setFrameRate(59.6);
             CouchKit.setFrameRate(-1);
             CouchKit.setFrameRate(NaN);
@@ -523,7 +549,7 @@ final class CouchKitTests: XCTestCase {
             """)
         }
         XCTAssertNil(jsException, "setFrameRate with native hook should not throw: \(jsException ?? "")")
-        XCTAssertEqual(recorded, [30, 60, 0, 60])
+        XCTAssertEqual(recorded, [30, 60, 0, 0, 1, 60])
     }
 
     #if os(macOS)

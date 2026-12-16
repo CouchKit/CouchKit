@@ -28,7 +28,7 @@ swift run couchkit-preview <game.js|game.ts> \
 
 **Interactive mode**
 
-- A resizable 1280×720 window ticks at 60 Hz with a `Timer`.
+- A resizable 1280×720 window uses a `Timer` that defaults to 60 Hz. `CouchKit.setFrameRate(fps)` changes the target interval to `1000 / targetFps` ms. Preview and harness clamp the rounded rate to 1–120 fps, with a rounded zero restoring 60 fps.
 - The pad server starts, and about 300 ms later `CouchKit Phone Pad URL: …` is printed.
 - Audio plays through `CouchAudioEngine`.
 - Gamepad position 0 is the keyboard, with `Gamepad.index` set to `maxSeats` (like a tvOS hardware gamepad). The keyboard reserves one seat, so up to `maxSeats − 1` phones join and fill the following positions. Each phone's `Gamepad.index` is its server seat, the same number `onPadMessage`, `sendToPad`, and `getPadProfile` use, exactly as on tvOS.
@@ -61,7 +61,7 @@ swift run couchkit-harness --strip-ts <game.ts> [--out <game.js>]
 swift run couchkit-harness --print-types [tv|phone]
 ```
 
-Runs the bundle in a fresh `JSContext` against `CouchCanvasEngine` with a deterministic clock. Each `step` advances time by exactly 1000/60 ms, starting at 1000 ms. Audio, haptics, and pad-page bindings are no-ops. Gamepad slot 0 is a simulated connected DualSense (`style: 'ps'`, `index: 4`). `perf()` returns real canvas memory counters and fixed timing placeholders.
+Runs the bundle in a fresh `JSContext` against `CouchCanvasEngine` with a deterministic clock. The clock starts at 1000 ms. Each frame in `step(n)` advances it by `1000 / targetFps` ms (60 fps by default, about 33.33 ms per frame after `CouchKit.setFrameRate(30)`). Audio, haptics, and pad-page bindings are no-ops. Gamepad slot 0 is a simulated connected DualSense (`style: 'ps'`, `index: 4`). `CouchKit.perf().fps` reports the effective target (30 in this example). Canvas memory counters are real. Other timing fields use fixed placeholders.
 
 | Flag | Default | Description |
 |---|---|---|

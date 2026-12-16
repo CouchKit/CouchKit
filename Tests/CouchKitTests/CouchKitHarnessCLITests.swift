@@ -616,6 +616,7 @@ final class CouchKitHarnessCLITests: XCTestCase {
           }
         }
 
+        if (CouchKit.perf()?.fps !== 60) throw new Error('expected default 60 fps');
         // Default startup rate: 60 fps (~16.67 ms)
         CouchKitHarness.step(2); // frame 1 primes prevNow, frame 2 records first delta
         if (recordedDeltas.length !== 1) throw new Error('expected 1 delta at default 60fps, got ' + recordedDeltas.length);
@@ -636,6 +637,7 @@ final class CouchKitHarnessCLITests: XCTestCase {
         // Clamp check (> 120 clamps to 120 -> ~8.33 ms) and reset via 0 (~16.67 ms)
         CouchKit.setFrameRate(500);
         CouchKitHarness.step(1);
+        if (CouchKit.perf()?.fps !== 120) throw new Error('expected clamped target of 120 fps');
         approx(recordedDeltas[3], 1000 / 120, 'setFrameRate(500) clamped to 120');
 
         CouchKit.setFrameRate(0);

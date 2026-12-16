@@ -572,10 +572,11 @@ Field meanings are in [Rendering & Performance](/guide/rendering-and-perf#teleme
 setFrameRate(fps: number): void
 ```
 
-Sets the target frame rate at runtime (`fps` is rounded to the nearest integer; negative, non-finite, or `> 1000` values are ignored). Passing `0` restores the display's native refresh rate (`60` fps default in `couchkit-preview` and `couchkit-harness`):
+Sets the target frame rate at runtime (`fps` is rounded to the nearest integer; negative, non-finite, or `> 1000` values are ignored). A rounded value of `0` restores the display's native refresh rate (60 fps in preview and harness). For example, `0.49` resets the rate and `0.5` requests 1 fps.
 
 - **tvOS:** updates `CADisplayLink.preferredFramesPerSecond` on the main thread.
 - **`couchkit-preview`:** updates the tick timer interval (clamped to `1–120` fps, or `60` fps when `0`) and resets to `60` fps across live reloads unless the reloaded script calls `setFrameRate` again.
+- **Browser player** (`web-play.html`) accepts the call and leaves frame scheduling to the browser.
 - **`couchkit-harness`:** updates the synthetic `requestAnimationFrame` / `performance.now()` step interval (`1000 / fps` ms, clamped to `1–120` fps, or `1000 / 60` ms when `0`).
 
 ## `CouchPadLayoutSpec`

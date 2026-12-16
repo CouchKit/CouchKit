@@ -279,7 +279,9 @@ static void context_release(CouchGLContext *c) {
 }
 
 static atomic_uint gNextSerial = 1;
-static JSClassRef gGL1Class, gGL2Class;
+// gGLContextClass is the empty parent of both context classes, so finding a context is one class check per
+// prototype level, while neither context class inherits the other's prototype.
+static JSClassRef gGLContextClass, gGL1Class, gGL2Class;
 static JSClassRef gShaderClass, gProgramClass, gBufferClass, gTextureClass, gFramebufferClass,
     gRenderbufferClass, gVertexArrayClass, gUniformLocationClass, gActiveInfoClass, gPrecisionFormatClass;
 
@@ -293,7 +295,7 @@ static const uint8_t kEmptyBytes[16] = {0};
 static inline CouchGLContext *ctx_context(JSContextRef ctx, JSObjectRef self) {
     JSObjectRef o = self;
     for (int depth = 0; o && depth < 16; depth++) {
-        if (JSValueIsObjectOfClass(ctx, o, gGL1Class) || JSValueIsObjectOfClass(ctx, o, gGL2Class)) return JSObjectGetPrivate(o);
+        if (JSValueIsObjectOfClass(ctx, o, gGLContextClass)) return JSObjectGetPrivate(o);
         JSValueRef proto = JSObjectGetPrototype(ctx, o);
         o = JSValueIsObject(ctx, proto) ? (JSObjectRef)proto : NULL;
     }
@@ -1894,8 +1896,13 @@ static void create_classes(void) {
     static bool created = false;
     if (created) return;
     created = true;
+    JSClassDefinition base = kJSClassDefinitionEmpty;
+    base.className = "CouchGLContext";
+    gGLContextClass = JSClassCreate(&base);
+
     JSClassDefinition gl1 = kJSClassDefinitionEmpty;
     gl1.className = "WebGLRenderingContext";
+    gl1.parentClass = gGLContextClass;
     gl1.staticFunctions = kGL1Functions;
     gl1.staticValues = kGLValues;
     gl1.finalize = gl_finalize;
@@ -1903,8 +1910,9 @@ static void create_classes(void) {
 
     JSClassDefinition gl2 = kJSClassDefinitionEmpty;
     gl2.className = "WebGL2RenderingContext";
-    // Not a subclass: in browsers a WebGL2 context is not `instanceof WebGLRenderingContext`, and Three.js (r163+)
-    // rejects one that is as WebGL 1.
+    // Not a subclass of gl1: in browsers a WebGL2 context is not `instanceof WebGLRenderingContext`, and
+    // Three.js (r163+) rejects one that is as WebGL 1.
+    gl2.parentClass = gGLContextClass;
     gl2.staticFunctions = kGL2Functions;
     gl2.staticValues = kGLValues;
     gl2.finalize = gl_finalize;

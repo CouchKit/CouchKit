@@ -414,7 +414,8 @@ final class CouchGLShaderQueryNativeTests: XCTestCase {
           offsetNegative: up(new Uint8Array(15), -1),
           offsetNaN: up(new Uint8Array(15), NaN),
           offsetTwo64: up(new Uint8Array(15), 2 ** 64),
-          offsetWrapsNegative: up(new Uint8Array(17), -(2 ** 64) + 2),
+          offsetWrapsNegative: up(new Uint8Array(2048 + 15), -(2 ** 64) + 2048),
+          offsetWrapsNegativeShort: up(new Uint8Array(2048 + 14), -(2 ** 64) + 2048),
           detachedDataView: (() => { const ab = new ArrayBuffer(16), dv = new DataView(ab); ab.transfer(); return up(dv); })(),
           detachedTyped: (() => { const ab = new ArrayBuffer(16), v = new Uint8Array(ab); ab.transfer(); return up(v); })(),
           subarray: up(new Uint8Array(20).subarray(5)),
@@ -438,7 +439,7 @@ final class CouchGLShaderQueryNativeTests: XCTestCase {
         expect(result, [
             "storage": 0, "exact": 0, "clamped": 0, "short": 1282, "shortByOffset": 1282, "offsetAtEnd": 0,
             "offsetPastEnd": 1282, "offsetHuge": 1282, "offsetNegative": 1282, "offsetNaN": 0,
-            "offsetTwo64": 0, "offsetWrapsNegative": 0, "detachedDataView": 1282, "detachedTyped": 1282, "subarray": 0,
+            "offsetTwo64": 0, "offsetWrapsNegative": 0, "offsetWrapsNegativeShort": 1282, "detachedDataView": 1282, "detachedTyped": 1282, "subarray": 0,
             "nullPixels": 1281, "undefinedPixels": 1281, "dataView": 1282, "wrongView": 1282, "int8": 1282,
             "arrayBuffer": "TypeError", "imageSource": "TypeError", "arity": "TypeError", "numberWith12": "TypeError",
             "depthStencilRev": 1280, "bgra": 1280, "overflow": 1282, "negative": 1281, "storageBadLevels": 1281, "after": 0,
@@ -520,13 +521,13 @@ final class CouchGLShaderQueryNativeTests: XCTestCase {
         gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0);
         gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, -1);
         const premultiplyMinusOne = up(new Uint8Array(15));
-        const flagValue = gl.getParameter(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL);
+        const flagValue = typeof gl.getParameter(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL) + ':' + gl.getParameter(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL);
         gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
         return { flipView, flipPbo, premultiplyView, premultiplyPbo, flipTwo, premultiplyMinusOne, flagValue,
                  cleared: up(new Uint8Array(15)) };
         """)
         expect(result, ["flipView": 1282, "flipPbo": 1282, "premultiplyView": 1282, "premultiplyPbo": 1282,
-                        "flipTwo": 1282, "premultiplyMinusOne": 1282, "flagValue": 1, "cleared": 0])
+                        "flipTwo": 1282, "premultiplyMinusOne": 1282, "flagValue": "boolean:true", "cleared": 0])
     }
 
     /// Errors keep GL's order: a GL error raised before a shim error is reported first.

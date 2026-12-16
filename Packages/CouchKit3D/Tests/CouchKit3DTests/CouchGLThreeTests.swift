@@ -120,5 +120,17 @@ final class CouchGLThreeTests: XCTestCase {
         XCTAssertTrue(errorLine?.contains("missingThing") == true, "the marked source line is the one GL names: \(report)")
         withExtendedLifetime((surface, host)) {}
     }
+
+    /// Three.js `CompressedTexture` with ETC2 RGB8 (and ASTC 4x4 when advertised) via `getExtension` and
+    /// `compressedTexImage2D` (Examples/ThreeFog3D/src/compressed-check.js).
+    func testCompressedTexturesRenderWithThree() throws {
+        let (json, got) = try runCheck("compressed-check.js", "runThreeCompressedTextureCheck")
+        XCTAssertEqual(json["errors"] as? [String], [], got)
+        XCTAssertEqual(json["etcRed"] as? [Int], [255, 2, 2, 255], got)
+        XCTAssertEqual(json["etcGreen"] as? [Int], [2, 255, 2, 255], got)
+        if (json["astcSupported"] as? Bool) == true {
+            XCTAssertEqual(json["astcMagenta"] as? [Int], [255, 0, 255, 255], got)
+        }
+    }
 }
 #endif

@@ -115,6 +115,27 @@ bool couch_gl_convert_rgba8(const uint8_t *src, size_t srcStride, int32_t width,
 /// Number of numeric constants installed on every context (WebGL1 + WebGL2 core).
 size_t couch_gl_constant_count(void);
 
+/// Bitmask of compressed texture extensions supported / enabled on a WebGL context.
+typedef enum CouchGLCompressedExt {
+    COUCH_GL_EXT_ETC   = 1 << 0,
+    COUCH_GL_EXT_ETC1  = 1 << 1,
+    COUCH_GL_EXT_ASTC  = 1 << 2,
+    COUCH_GL_EXT_PVRTC = 1 << 3,
+} CouchGLCompressedExt;
+
+/// Validates a compressed texture upload and computes its expected byte length. Returns 0 and sets `*out`,
+/// or a WebGL error code: INVALID_ENUM for an unknown or unenabled format, INVALID_VALUE for negative
+/// dimensions, non-power-of-two PVRTC sizes or overflow, and INVALID_OPERATION for disallowed 3D/sub-image
+/// usage or unaligned block offsets.
+uint32_t couch_gl_compressed_byte_length(uint32_t format, uint32_t enabledExts, bool is3D, bool isSub,
+                                         int32_t xoffset, int32_t yoffset, int32_t zoffset,
+                                         int32_t width, int32_t height, int32_t depth,
+                                         size_t *out);
+
+/// Writes the compressed texture format enums for all extensions enabled in `enabledExts` into `out` (up to `cap`)
+/// and returns the total number of formats written.
+size_t couch_gl_enabled_compressed_formats(uint32_t enabledExts, uint32_t *out, size_t cap);
+
 /// Names of every method the shim exposes for the given version, NULL-terminated.
 const char *const *couch_gl_method_names(int version);
 

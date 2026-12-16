@@ -7,6 +7,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Added
+- `CouchKit3D` (experimental) compressed textures: `getExtension` and `getSupportedExtensions` expose driver-supported `WEBGL_compressed_texture_etc`, `WEBGL_compressed_texture_astc` (with `getSupportedProfiles()`), `WEBGL_compressed_texture_pvrtc`, and `WEBGL_compressed_texture_etc1`; `getParameter(COMPRESSED_TEXTURE_FORMATS)` reports enabled formats; `compressedTexImage2D` and `compressedTexSubImage2D` (WebGL 1 & 2) and `compressedTexImage3D` and `compressedTexSubImage3D` (WebGL 2) support typed-array views (`srcOffset`/`srcLengthOverride`) and `PIXEL_UNPACK_BUFFER` uploads with WebGL size and alignment validation, enabling Three.js `CompressedTexture`.
 - `CouchKit3D` (experimental) render-target calls: `copyTexImage2D` and `copyTexSubImage2D` on WebGL 1 and 2. On WebGL 2 only, `framebufferTextureLayer`, `copyTexSubImage3D`, `clearBufferiv`, `clearBufferuiv`, `clearBufferfi`, `invalidateFramebuffer` and `invalidateSubFramebuffer`. Three.js `WebGL3DRenderTarget`, `WebGLArrayRenderTarget`, `copyFramebufferToTexture`, `copyTextureToTexture` and integer render-target clears now work. Copies that read their own destination raise `INVALID_OPERATION`. `clearBufferfv` now checks its value count and the color buffer's type.
 
 ## [0.4.0] - 2026-12-16

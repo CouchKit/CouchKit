@@ -3,6 +3,7 @@ import gltfTextured from './gltf-textured.js';
 import msaa from './msaa.js';
 import floatRT from './float-rt.js';
 import layeredRT from './layered-rt.js';
+import compressedTex from './compressed-tex.js';
 import instancing from './instancing.js';
 import shadowMap from './shadow-map.js';
 import srgbLinear from './srgb-linear.js';
@@ -17,6 +18,7 @@ export const scenes = {
   msaa,
   'float-rt': floatRT,
   'layered-rt': layeredRT,
+  'compressed-tex': compressedTex,
   instancing,
   'shadow-map': shadowMap,
   'srgb-linear': srgbLinear,

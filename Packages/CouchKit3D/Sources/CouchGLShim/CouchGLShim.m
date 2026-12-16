@@ -3,6 +3,7 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#include <ctype.h>
 #include <stdatomic.h>
 #include <dispatch/dispatch.h>
 
@@ -33,6 +34,7 @@
     X(bindRenderbuffer) X(bindTexture) X(blendColor) X(blendEquation) X(blendEquationSeparate) \
     X(blendFunc) X(blendFuncSeparate) X(bufferData) X(bufferSubData) X(checkFramebufferStatus) \
     X(clear) X(clearColor) X(clearDepth) X(clearStencil) X(colorMask) X(compileShader) \
+    X(compressedTexImage2D) X(compressedTexSubImage2D) \
     X(copyTexImage2D) X(copyTexSubImage2D) X(createBuffer) X(createFramebuffer) X(createProgram) X(createRenderbuffer) X(createShader) \
     X(createTexture) X(cullFace) X(deleteBuffer) X(deleteFramebuffer) X(deleteProgram) \
     X(deleteRenderbuffer) X(deleteShader) X(deleteTexture) X(depthFunc) X(depthMask) X(depthRange) \
@@ -54,6 +56,7 @@
 
 #define COUCH_GL2_METHODS(X) \
     X(bindVertexArray) X(blitFramebuffer) X(clearBufferfi) X(clearBufferfv) X(clearBufferiv) X(clearBufferuiv) \
+    X(compressedTexImage3D) X(compressedTexSubImage3D) \
     X(copyTexSubImage3D) X(framebufferTextureLayer) X(invalidateFramebuffer) X(invalidateSubFramebuffer) X(createVertexArray) X(deleteVertexArray) \
     X(drawArraysInstanced) X(drawBuffers) X(drawElementsInstanced) X(readBuffer) \
     X(renderbufferStorageMultisample) X(texImage3D) X(texStorage2D) X(texStorage3D) X(texSubImage3D) \
@@ -183,6 +186,8 @@ enum {
     COUCH_GL_UNPACK_PREMULTIPLY_ALPHA_WEBGL = 0x9241, COUCH_GL_FLOAT_32_UNSIGNED_INT_24_8_REV = 0x8DAD,
     COUCH_GL_PACK_ALIGNMENT = 0x0D05, COUCH_GL_PACK_ROW_LENGTH = 0x0D02,
     COUCH_GL_PACK_SKIP_PIXELS = 0x0D04, COUCH_GL_PACK_SKIP_ROWS = 0x0D03, COUCH_GL_MAX_UNIFORM_BUFFER_BINDINGS = 0x8A2F,
+    COUCH_GL_COMPRESSED_TEXTURE_FORMATS = 0x86A3,
+    COUCH_GL_TEXTURE_3D = 0x806F,
     COUCH_GL_MAX_CLIENT_WAIT_TIMEOUT_WEBGL = 0x9247,
 };
 
@@ -337,6 +342,122 @@ void couch_gl_unpack_repack(const uint8_t *src, const CouchGLUnpackLayout *l, in
     }
 }
 
+// MARK: - Compressed texture formats & validation (all platforms)
+
+typedef struct {
+    uint32_t format;
+    uint32_t ext;
+    uint8_t blockW, blockH, blockBytes;
+    bool isPVRTC, supportsSub, supports3D;
+    const char *name;
+} CompressedFormatInfo;
+
+static const CompressedFormatInfo kCompressedFormats[] = {
+    // WEBGL_compressed_texture_etc (ETC2 / EAC)
+    { 0x9270, COUCH_GL_EXT_ETC, 4, 4,  8, false, true,  true,  "COMPRESSED_R11_EAC" },
+    { 0x9271, COUCH_GL_EXT_ETC, 4, 4,  8, false, true,  true,  "COMPRESSED_SIGNED_R11_EAC" },
+    { 0x9272, COUCH_GL_EXT_ETC, 4, 4, 16, false, true,  true,  "COMPRESSED_RG11_EAC" },
+    { 0x9273, COUCH_GL_EXT_ETC, 4, 4, 16, false, true,  true,  "COMPRESSED_SIGNED_RG11_EAC" },
+    { 0x9274, COUCH_GL_EXT_ETC, 4, 4,  8, false, true,  true,  "COMPRESSED_RGB8_ETC2" },
+    { 0x9275, COUCH_GL_EXT_ETC, 4, 4,  8, false, true,  true,  "COMPRESSED_SRGB8_ETC2" },
+    { 0x9276, COUCH_GL_EXT_ETC, 4, 4,  8, false, true,  true,  "COMPRESSED_RGB8_PUNCHTHROUGH_ALPHA1_ETC2" },
+    { 0x9277, COUCH_GL_EXT_ETC, 4, 4,  8, false, true,  true,  "COMPRESSED_SRGB8_PUNCHTHROUGH_ALPHA1_ETC2" },
+    { 0x9278, COUCH_GL_EXT_ETC, 4, 4, 16, false, true,  true,  "COMPRESSED_RGBA8_ETC2_EAC" },
+    { 0x9279, COUCH_GL_EXT_ETC, 4, 4, 16, false, true,  true,  "COMPRESSED_SRGB8_ALPHA8_ETC2_EAC" },
+    // WEBGL_compressed_texture_etc1
+    { 0x8D64, COUCH_GL_EXT_ETC1, 4, 4, 8, false, false, false, "COMPRESSED_RGB_ETC1_WEBGL" },
+    // WEBGL_compressed_texture_astc (LDR RGBA + SRGB8_ALPHA8)
+    { 0x93B0, COUCH_GL_EXT_ASTC,  4,  4, 16, false, true, true, "COMPRESSED_RGBA_ASTC_4x4_KHR" },
+    { 0x93B1, COUCH_GL_EXT_ASTC,  5,  4, 16, false, true, true, "COMPRESSED_RGBA_ASTC_5x4_KHR" },
+    { 0x93B2, COUCH_GL_EXT_ASTC,  5,  5, 16, false, true, true, "COMPRESSED_RGBA_ASTC_5x5_KHR" },
+    { 0x93B3, COUCH_GL_EXT_ASTC,  6,  5, 16, false, true, true, "COMPRESSED_RGBA_ASTC_6x5_KHR" },
+    { 0x93B4, COUCH_GL_EXT_ASTC,  6,  6, 16, false, true, true, "COMPRESSED_RGBA_ASTC_6x6_KHR" },
+    { 0x93B5, COUCH_GL_EXT_ASTC,  8,  5, 16, false, true, true, "COMPRESSED_RGBA_ASTC_8x5_KHR" },
+    { 0x93B6, COUCH_GL_EXT_ASTC,  8,  6, 16, false, true, true, "COMPRESSED_RGBA_ASTC_8x6_KHR" },
+    { 0x93B7, COUCH_GL_EXT_ASTC,  8,  8, 16, false, true, true, "COMPRESSED_RGBA_ASTC_8x8_KHR" },
+    { 0x93B8, COUCH_GL_EXT_ASTC, 10,  5, 16, false, true, true, "COMPRESSED_RGBA_ASTC_10x5_KHR" },
+    { 0x93B9, COUCH_GL_EXT_ASTC, 10,  6, 16, false, true, true, "COMPRESSED_RGBA_ASTC_10x6_KHR" },
+    { 0x93BA, COUCH_GL_EXT_ASTC, 10,  8, 16, false, true, true, "COMPRESSED_RGBA_ASTC_10x8_KHR" },
+    { 0x93BB, COUCH_GL_EXT_ASTC, 10, 10, 16, false, true, true, "COMPRESSED_RGBA_ASTC_10x10_KHR" },
+    { 0x93BC, COUCH_GL_EXT_ASTC, 12, 10, 16, false, true, true, "COMPRESSED_RGBA_ASTC_12x10_KHR" },
+    { 0x93BD, COUCH_GL_EXT_ASTC, 12, 12, 16, false, true, true, "COMPRESSED_RGBA_ASTC_12x12_KHR" },
+    { 0x93D0, COUCH_GL_EXT_ASTC,  4,  4, 16, false, true, true, "COMPRESSED_SRGB8_ALPHA8_ASTC_4x4_KHR" },
+    { 0x93D1, COUCH_GL_EXT_ASTC,  5,  4, 16, false, true, true, "COMPRESSED_SRGB8_ALPHA8_ASTC_5x4_KHR" },
+    { 0x93D2, COUCH_GL_EXT_ASTC,  5,  5, 16, false, true, true, "COMPRESSED_SRGB8_ALPHA8_ASTC_5x5_KHR" },
+    { 0x93D3, COUCH_GL_EXT_ASTC,  6,  5, 16, false, true, true, "COMPRESSED_SRGB8_ALPHA8_ASTC_6x5_KHR" },
+    { 0x93D4, COUCH_GL_EXT_ASTC,  6,  6, 16, false, true, true, "COMPRESSED_SRGB8_ALPHA8_ASTC_6x6_KHR" },
+    { 0x93D5, COUCH_GL_EXT_ASTC,  8,  5, 16, false, true, true, "COMPRESSED_SRGB8_ALPHA8_ASTC_8x5_KHR" },
+    { 0x93D6, COUCH_GL_EXT_ASTC,  8,  6, 16, false, true, true, "COMPRESSED_SRGB8_ALPHA8_ASTC_8x6_KHR" },
+    { 0x93D7, COUCH_GL_EXT_ASTC,  8,  8, 16, false, true, true, "COMPRESSED_SRGB8_ALPHA8_ASTC_8x8_KHR" },
+    { 0x93D8, COUCH_GL_EXT_ASTC, 10,  5, 16, false, true, true, "COMPRESSED_SRGB8_ALPHA8_ASTC_10x5_KHR" },
+    { 0x93D9, COUCH_GL_EXT_ASTC, 10,  6, 16, false, true, true, "COMPRESSED_SRGB8_ALPHA8_ASTC_10x6_KHR" },
+    { 0x93DA, COUCH_GL_EXT_ASTC, 10,  8, 16, false, true, true, "COMPRESSED_SRGB8_ALPHA8_ASTC_10x8_KHR" },
+    { 0x93DB, COUCH_GL_EXT_ASTC, 10, 10, 16, false, true, true, "COMPRESSED_SRGB8_ALPHA8_ASTC_10x10_KHR" },
+    { 0x93DC, COUCH_GL_EXT_ASTC, 12, 10, 16, false, true, true, "COMPRESSED_SRGB8_ALPHA8_ASTC_12x10_KHR" },
+    { 0x93DD, COUCH_GL_EXT_ASTC, 12, 12, 16, false, true, true, "COMPRESSED_SRGB8_ALPHA8_ASTC_12x12_KHR" },
+    // WEBGL_compressed_texture_pvrtc
+    { 0x8C00, COUCH_GL_EXT_PVRTC, 4, 4, 8, true, true, false, "COMPRESSED_RGB_PVRTC_4BPPV1_IMG" },
+    { 0x8C01, COUCH_GL_EXT_PVRTC, 8, 4, 8, true, true, false, "COMPRESSED_RGB_PVRTC_2BPPV1_IMG" },
+    { 0x8C02, COUCH_GL_EXT_PVRTC, 4, 4, 8, true, true, false, "COMPRESSED_RGBA_PVRTC_4BPPV1_IMG" },
+    { 0x8C03, COUCH_GL_EXT_PVRTC, 8, 4, 8, true, true, false, "COMPRESSED_RGBA_PVRTC_2BPPV1_IMG" },
+};
+
+static const CompressedFormatInfo *find_compressed_format(uint32_t format) {
+    for (size_t i = 0; i < COUNT_OF(kCompressedFormats); i++) {
+        if (kCompressedFormats[i].format == format) return &kCompressedFormats[i];
+    }
+    return NULL;
+}
+
+uint32_t couch_gl_compressed_byte_length(uint32_t format, uint32_t enabledExts, bool is3D, bool isSub,
+                                         int32_t xoffset, int32_t yoffset, int32_t zoffset,
+                                         int32_t width, int32_t height, int32_t depth,
+                                         size_t *out) {
+    if (out) *out = 0;
+    const CompressedFormatInfo *info = find_compressed_format(format);
+    if (!info || !(enabledExts & info->ext)) return COUCH_GL_INVALID_ENUM;
+    if (width < 0 || height < 0 || depth < 0) return COUCH_GL_INVALID_VALUE;
+    if (isSub && (xoffset < 0 || yoffset < 0 || zoffset < 0)) return COUCH_GL_INVALID_VALUE;
+    if (is3D && !info->supports3D) return COUCH_GL_INVALID_OPERATION;
+    if (isSub && !info->supportsSub) return COUCH_GL_INVALID_OPERATION;
+    if (info->isPVRTC) {
+        if (isSub && (xoffset != 0 || yoffset != 0)) return COUCH_GL_INVALID_VALUE;
+        if (width == 0 || height == 0 || (width & (width - 1)) != 0 || (height & (height - 1)) != 0)
+            return COUCH_GL_INVALID_VALUE;
+        uint64_t minW = info->blockW == 8 ? 16 : 8;
+        uint64_t w = (uint64_t)width < minW ? minW : (uint64_t)width;
+        uint64_t h = (uint64_t)height < 8 ? 8 : (uint64_t)height;
+        uint64_t pixels, sliceBytes, total;
+        if (!checked_mul(w, h, &pixels)) return COUCH_GL_INVALID_VALUE;
+        sliceBytes = info->blockW == 8 ? (pixels / 4) : (pixels / 2);
+        if (!checked_mul(sliceBytes, (uint64_t)depth, &total) || total > SIZE_MAX) return COUCH_GL_INVALID_VALUE;
+        if (out) *out = (size_t)total;
+        return 0;
+    }
+    if (isSub && ((xoffset % info->blockW) != 0 || (yoffset % info->blockH) != 0))
+        return COUCH_GL_INVALID_OPERATION;
+    if (width == 0 || height == 0 || depth == 0) return 0;
+    uint64_t bx = ((uint64_t)width + (uint64_t)info->blockW - 1) / (uint64_t)info->blockW;
+    uint64_t by = ((uint64_t)height + (uint64_t)info->blockH - 1) / (uint64_t)info->blockH;
+    uint64_t blocks, sliceBytes, total;
+    if (!checked_mul(bx, by, &blocks) || !checked_mul(blocks, (uint64_t)info->blockBytes, &sliceBytes) ||
+        !checked_mul(sliceBytes, (uint64_t)depth, &total) || total > SIZE_MAX)
+        return COUCH_GL_INVALID_VALUE;
+    if (out) *out = (size_t)total;
+    return 0;
+}
+
+size_t couch_gl_enabled_compressed_formats(uint32_t enabledExts, uint32_t *out, size_t cap) {
+    size_t n = 0;
+    for (size_t i = 0; i < COUNT_OF(kCompressedFormats); i++) {
+        if (enabledExts & kCompressedFormats[i].ext) {
+            if (out && n < cap) out[n] = kCompressedFormats[i].format;
+            n++;
+        }
+    }
+    return n;
+}
+
 #if COUCH_GL_HAS_CANVAS_NATIVE
 
 // MARK: - Context + wrapper classes
@@ -422,6 +543,11 @@ typedef struct CouchGLContext {
     SeqStorage *seqStorage;
     JSGlobalContextRef seqCtx;
     JSObjectRef seqFn;
+    // Compressed texture extensions probed from GLES at install time and enabled via getExtension.
+    uint32_t supportedExtensions, enabledExtensions;
+    bool astcHdr;
+    JSGlobalContextRef extCtx;
+    JSObjectRef extCache[4];
 } CouchGLContext;
 
 static void stash_error(CouchGLContext *c, uint32_t e) {
@@ -536,6 +662,13 @@ static void release_seq_helper(CouchGLContext *c) {
     if (c->seqFn && c->seqCtx) JSValueUnprotect(c->seqCtx, c->seqFn);
     c->seqFn = NULL;
     c->seqCtx = NULL;
+    if (c->extCtx) {
+        for (size_t i = 0; i < COUNT_OF(c->extCache); i++) {
+            if (c->extCache[i]) JSValueUnprotect(c->extCtx, c->extCache[i]);
+            c->extCache[i] = NULL;
+        }
+        c->extCtx = NULL;
+    }
 }
 
 static void context_release(CouchGLContext *c) {
@@ -2146,14 +2279,126 @@ GLFN(getParameter) {
         case COUCH_GL_UNPACK_SKIP_IMAGES: if (C_->version >= 2) return JSValueMakeNumber(ctx, C_->unpack.skipImages); break;
         default: break;
     }
+    if (pname == COUCH_GL_COMPRESSED_TEXTURE_FORMATS) {
+        if (canvas_native_webgl_get_is_context_lost(S)) return JSValueMakeNull(ctx);
+        uint32_t formats[64];
+        size_t count = couch_gl_enabled_compressed_formats(C_->enabledExtensions, formats, COUNT_OF(formats));
+        return typed_array_copy(ctx, kJSTypedArrayTypeUint32Array, formats, count, 4, exc);
+    }
     if (C_->version >= 2 && pname == COUCH_GL_MAX_CLIENT_WAIT_TIMEOUT_WEBGL) return JSValueMakeNumber(ctx, 0);
     return take_result(ctx, C_->version >= 2 ? canvas_native_webgl2_get_parameter(pname, S)
                                              : canvas_native_webgl_get_parameter(pname, S), exc);
 }
 GLFN(isContextLost) { STATE(); return JSValueMakeBoolean(ctx, canvas_native_webgl_get_is_context_lost(S)); }
-// Extensions are not bridged in Layer 0: WebGL2 core covers VAOs, instancing and MRT.
-GLFN(getExtension) { STATE(); return JSValueMakeNull(ctx); }
-GLFN(getSupportedExtensions) { STATE(); return JSObjectMakeArray(ctx, 0, NULL, exc); }
+
+static JSValueRef astc_profiles_cb(JSContextRef ctx, bool hdr, JSValueRef *exc) {
+    JSStringRef sLdr = JSStringCreateWithUTF8CString("ldr");
+    JSValueRef vals[2];
+    vals[0] = JSValueMakeString(ctx, sLdr);
+    JSStringRelease(sLdr);
+    size_t n = 1;
+    if (hdr) {
+        JSStringRef sHdr = JSStringCreateWithUTF8CString("hdr");
+        vals[1] = JSValueMakeString(ctx, sHdr);
+        JSStringRelease(sHdr);
+        n = 2;
+    }
+    return JSObjectMakeArray(ctx, n, vals, exc);
+}
+static JSValueRef astc_profiles_ldr(JSContextRef ctx, JSObjectRef fn, JSObjectRef self, size_t argc,
+                                    const JSValueRef argv[], JSValueRef *exc) {
+    (void)fn; (void)self; (void)argc; (void)argv;
+    return astc_profiles_cb(ctx, false, exc);
+}
+static JSValueRef astc_profiles_ldr_hdr(JSContextRef ctx, JSObjectRef fn, JSObjectRef self, size_t argc,
+                                        const JSValueRef argv[], JSValueRef *exc) {
+    (void)fn; (void)self; (void)argc; (void)argv;
+    return astc_profiles_cb(ctx, true, exc);
+}
+
+typedef struct {
+    const char *name;
+    uint32_t bit;
+} CompressedExtDesc;
+
+static const CompressedExtDesc kCompressedExts[] = {
+    { "WEBGL_compressed_texture_etc",   COUCH_GL_EXT_ETC },
+    { "WEBGL_compressed_texture_etc1",  COUCH_GL_EXT_ETC1 },
+    { "WEBGL_compressed_texture_astc",  COUCH_GL_EXT_ASTC },
+    { "WEBGL_compressed_texture_pvrtc", COUCH_GL_EXT_PVRTC },
+};
+
+static bool js_string_equals_ascii_ci(JSStringRef s, const char *ascii) {
+    size_t len = strlen(ascii);
+    if (JSStringGetLength(s) != len) return false;
+    const JSChar *chars = JSStringGetCharactersPtr(s);
+    if (!chars) return len == 0;
+    for (size_t i = 0; i < len; i++) {
+        if (chars[i] >= 128 || tolower((unsigned char)chars[i]) != tolower((unsigned char)ascii[i])) return false;
+    }
+    return true;
+}
+
+static JSObjectRef make_compressed_ext_object(JSContextRef ctx, CouchGLContext *c, uint32_t bit) {
+    JSObjectRef obj = JSObjectMake(ctx, NULL, NULL);
+    JSPropertyAttributes ro = kJSPropertyAttributeReadOnly | kJSPropertyAttributeDontDelete;
+    for (size_t i = 0; i < COUNT_OF(kCompressedFormats); i++) {
+        if (kCompressedFormats[i].ext != bit) continue;
+        JSStringRef k = JSStringCreateWithUTF8CString(kCompressedFormats[i].name);
+        JSObjectSetProperty(ctx, obj, k, JSValueMakeNumber(ctx, kCompressedFormats[i].format), ro, NULL);
+        JSStringRelease(k);
+    }
+    if (bit == COUCH_GL_EXT_ASTC) {
+        JSStringRef k = JSStringCreateWithUTF8CString("getSupportedProfiles");
+        JSObjectRef f = JSObjectMakeFunctionWithCallback(ctx, k, c->astcHdr ? astc_profiles_ldr_hdr : astc_profiles_ldr);
+        JSObjectSetProperty(ctx, obj, k, f, kJSPropertyAttributeNone, NULL);
+        JSStringRelease(k);
+    }
+    return obj;
+}
+
+// Exposes only compressed texture extensions supported by the underlying GLES driver; every other name returns null
+// so Three.js's behavior for float textures / instancing / VAO extensions remains unchanged.
+GLFN(getExtension) {
+    STATE();
+    if (!require_args(ctx, argc, 1, "getExtension", exc)) return JSValueMakeNull(ctx);
+    JSStringRef s = JSValueToStringCopy(ctx, argv[0], exc);
+    if (!s) return JSValueMakeNull(ctx);
+    if (canvas_native_webgl_get_is_context_lost(S)) {
+        JSStringRelease(s);
+        return JSValueMakeNull(ctx);
+    }
+    for (size_t i = 0; i < COUNT_OF(kCompressedExts); i++) {
+        if (!js_string_equals_ascii_ci(s, kCompressedExts[i].name)) continue;
+        JSStringRelease(s);
+        if (!(C_->supportedExtensions & kCompressedExts[i].bit)) return JSValueMakeNull(ctx);
+        C_->enabledExtensions |= kCompressedExts[i].bit;
+        if (C_->extCache[i]) return C_->extCache[i];
+        JSObjectRef extObj = make_compressed_ext_object(ctx, C_, kCompressedExts[i].bit);
+        JSGlobalContextRef gctx = JSContextGetGlobalContext(ctx);
+        C_->extCtx = gctx;
+        JSValueProtect(gctx, extObj);
+        C_->extCache[i] = extObj;
+        return extObj;
+    }
+    JSStringRelease(s);
+    return JSValueMakeNull(ctx);
+}
+
+GLFN(getSupportedExtensions) {
+    STATE();
+    if (canvas_native_webgl_get_is_context_lost(S)) return JSValueMakeNull(ctx);
+    JSValueRef vals[COUNT_OF(kCompressedExts)];
+    size_t n = 0;
+    for (size_t i = 0; i < COUNT_OF(kCompressedExts); i++) {
+        if (C_->supportedExtensions & kCompressedExts[i].bit) {
+            JSStringRef s = JSStringCreateWithUTF8CString(kCompressedExts[i].name);
+            vals[n++] = JSValueMakeString(ctx, s);
+            JSStringRelease(s);
+        }
+    }
+    return JSObjectMakeArray(ctx, n, vals, exc);
+}
 
 static bool is_array_buffer_view(JSContextRef ctx, JSValueRef v, JSValueRef *exc);
 
@@ -2615,6 +2860,183 @@ GLFN(copyTexSubImage3D) {
     if (copy_is_feedback(C_, target, level, zoffset)) { raise_error(C_, COUCH_GL_INVALID_OPERATION); UNDEF; }
     canvas_native_webgl2_copy_tex_sub_image3d(target, level, idl_i32(n[2]), idl_i32(n[3]), zoffset, idl_i32(n[5]),
                                               idl_i32(n[6]), idl_i32(n[7]), idl_i32(n[8]), S);
+    UNDEF;
+}
+
+typedef struct {
+    const char *name;
+    bool is3D, isSub;
+    uint32_t target, format;
+    int32_t level, x, y, z, w, h, d, border;
+} CompressedUpload;
+
+static bool has_bound_texture(CouchGLContext *C_, uint32_t target) {
+#if COUCH_GL_HAS_GLES
+    if (!canvas_native_webgl_make_current(C_->state)) return true;
+    GLenum binding = 0;
+    switch (target) {
+        case GL_TEXTURE_2D: binding = GL_TEXTURE_BINDING_2D; break;
+        case GL_TEXTURE_3D: binding = GL_TEXTURE_BINDING_3D; break;
+        case GL_TEXTURE_2D_ARRAY: binding = GL_TEXTURE_BINDING_2D_ARRAY; break;
+        case GL_TEXTURE_CUBE_MAP_POSITIVE_X:
+        case GL_TEXTURE_CUBE_MAP_NEGATIVE_X:
+        case GL_TEXTURE_CUBE_MAP_POSITIVE_Y:
+        case GL_TEXTURE_CUBE_MAP_NEGATIVE_Y:
+        case GL_TEXTURE_CUBE_MAP_POSITIVE_Z:
+        case GL_TEXTURE_CUBE_MAP_NEGATIVE_Z: binding = GL_TEXTURE_BINDING_CUBE_MAP; break;
+        default: return false;
+    }
+    GLint tex = 0;
+    glGetIntegerv(binding, &tex);
+    return tex != 0;
+#else
+    (void)C_; (void)target; return true;
+#endif
+}
+
+static void compressed_tex_upload(JSContextRef ctx, CouchGLContext *C_, const CompressedUpload *u,
+                                  size_t argc, const JSValueRef argv[], size_t dataIdx, JSValueRef *exc) {
+    struct WebGLState *S = C_->state;
+    JSValueRef v = argv[dataIdx];
+    bool webgl2 = C_->version >= 2;
+    bool view = is_array_buffer_view(ctx, v, exc);
+    if (exc && *exc) return;
+    if (view) {
+        // Convert optional WebGL 2 srcOffset (unsigned long long) / srcLengthOverride (GLuint) and borrow the view
+        // before checking bindings: a DataView getter or valueOf may unbind the texture or bind a PBO.
+        double srcOffArg = 0, srcLenArg = 0;
+        if (webgl2 && argc > dataIdx + 1 && !idl_number(ctx, argc, argv, dataIdx + 1, &srcOffArg, exc)) return;
+        if (webgl2 && argc > dataIdx + 2 && !idl_number(ctx, argc, argv, dataIdx + 2, &srcLenArg, exc)) return;
+        CouchGLBytes b;
+        bool borrowed = couch_gl_borrow_bytes(ctx, v, &b, exc);
+        if (exc && *exc) return;
+        if (canvas_native_webgl_get_is_context_lost(S)) return;
+        if (C_->unpackBuffer) { raise_error(C_, COUCH_GL_INVALID_OPERATION); return; }
+        if (u->is3D ? !is_3d_image_target(u->target) : !is_2d_image_target(u->target)) {
+            raise_error(C_, COUCH_GL_INVALID_ENUM); return;
+        }
+        if (!has_bound_texture(C_, u->target)) { raise_error(C_, COUCH_GL_INVALID_OPERATION); return; }
+        if (!u->isSub && u->border != 0) { raise_error(C_, COUCH_GL_INVALID_VALUE); return; }
+        size_t expected = 0;
+        uint32_t err = couch_gl_compressed_byte_length(u->format, C_->enabledExtensions, u->is3D, u->isSub,
+                                                       u->x, u->y, u->z, u->w, u->h, u->d, &expected);
+        if (err) { raise_error(C_, err); return; }
+        // ETC2/EAC and ASTC LDR support TEXTURE_2D_ARRAY but not TEXTURE_3D.
+        if (u->is3D && u->target == COUCH_GL_TEXTURE_3D) { raise_error(C_, COUCH_GL_INVALID_OPERATION); return; }
+        if (!borrowed) { raise_error(C_, COUCH_GL_INVALID_VALUE); return; }
+        size_t es = element_size(b.type);
+        size_t elemCount = b.byteLength / es;
+        uint64_t off = webgl2 && argc > dataIdx + 1 ? idl_u64(srcOffArg) : 0;
+        uint32_t len = webgl2 && argc > dataIdx + 2 ? idl_u32(srcLenArg) : 0;
+        if (off > (uint64_t)elemCount) { raise_error(C_, COUCH_GL_INVALID_VALUE); return; }
+        uint64_t avail = (uint64_t)elemCount - off;
+        if (len != 0 && (uint64_t)len > avail) { raise_error(C_, COUCH_GL_INVALID_VALUE); return; }
+        size_t take = len == 0 ? (size_t)avail : (size_t)len;
+        size_t byteLen = take * es;
+        if (byteLen != expected) { raise_error(C_, COUCH_GL_INVALID_VALUE); return; }
+        static const uint8_t kEmptyByte = 0;
+        const uint8_t *ptr = (b.bytes && byteLen > 0) ? (const uint8_t *)b.bytes + (size_t)off * es : &kEmptyByte;
+        if (!u->is3D && !u->isSub)
+            canvas_native_webgl_compressed_tex_image2d(u->target, u->level, u->format, u->w, u->h, u->border, ptr, byteLen, S);
+        else if (!u->is3D && u->isSub)
+            canvas_native_webgl_compressed_tex_sub_image2d(u->target, u->level, u->x, u->y, u->w, u->h, u->format, ptr, byteLen, S);
+        else if (u->is3D && !u->isSub)
+            canvas_native_webgl2_compressed_tex_image3d(u->target, u->level, u->format, u->w, u->h, u->d, u->border, ptr, byteLen, 0, 0, S);
+        else
+            canvas_native_webgl2_compressed_tex_sub_image3d(u->target, u->level, u->x, u->y, u->z, u->w, u->h, u->d, u->format, ptr, byteLen, 0, 0, S);
+        return;
+    }
+    // WebIDL overload resolution: in WebGL 2 at exact PBO arity (imageSize, offset), non-views select the numeric overload.
+    if (webgl2 && argc == dataIdx + 2) {
+        double pbo[2];
+        if (!idl_numbers(ctx, 2, argv + dataIdx, 2, pbo, exc)) return;
+        if (canvas_native_webgl_get_is_context_lost(S)) return;
+        int32_t imageSize = idl_i32(pbo[0]);
+        int64_t offset = idl_i64(pbo[1]);
+        if (!C_->unpackBuffer) { raise_error(C_, COUCH_GL_INVALID_OPERATION); return; }
+        if (u->is3D ? !is_3d_image_target(u->target) : !is_2d_image_target(u->target)) {
+            raise_error(C_, COUCH_GL_INVALID_ENUM); return;
+        }
+        if (!has_bound_texture(C_, u->target)) { raise_error(C_, COUCH_GL_INVALID_OPERATION); return; }
+        if (!u->isSub && u->border != 0) { raise_error(C_, COUCH_GL_INVALID_VALUE); return; }
+        if (imageSize < 0 || offset < 0) { raise_error(C_, COUCH_GL_INVALID_VALUE); return; }
+        size_t expected = 0;
+        uint32_t err = couch_gl_compressed_byte_length(u->format, C_->enabledExtensions, u->is3D, u->isSub,
+                                                       u->x, u->y, u->z, u->w, u->h, u->d, &expected);
+        if (err) { raise_error(C_, err); return; }
+        if (u->is3D && u->target == COUCH_GL_TEXTURE_3D) { raise_error(C_, COUCH_GL_INVALID_OPERATION); return; }
+        if ((size_t)imageSize != expected) { raise_error(C_, COUCH_GL_INVALID_VALUE); return; }
+        if (u->is3D && !u->isSub) {
+            canvas_native_webgl2_compressed_tex_image3d_none(u->target, u->level, u->format, u->w, u->h, u->d, u->border,
+                                                             imageSize, (uintptr_t)offset, S);
+        } else if (u->is3D && u->isSub) {
+            canvas_native_webgl2_compressed_tex_sub_image3d_none(u->target, u->level, u->x, u->y, u->z, u->w, u->h, u->d,
+                                                                 u->format, imageSize, (uintptr_t)offset, S);
+        } else {
+#if COUCH_GL_HAS_GLES
+            if (canvas_native_webgl_make_current(S)) {
+                if (!u->isSub)
+                    glCompressedTexImage2D(u->target, u->level, u->format, u->w, u->h, u->border, imageSize, (const void *)(uintptr_t)offset);
+                else
+                    glCompressedTexSubImage2D(u->target, u->level, u->x, u->y, u->w, u->h, u->format, imageSize, (const void *)(uintptr_t)offset);
+            }
+#endif
+        }
+        return;
+    }
+    char msg[128];
+    snprintf(msg, sizeof(msg), "%s: parameter %zu is not of type 'ArrayBufferView'.", u->name, dataIdx + 1);
+    throw_type_error(ctx, msg, exc);
+}
+
+// compressedTexImage2D(target, level, internalformat, width, height, border, srcData[, srcOffset[, srcLengthOverride]] | imageSize, offset)
+GLFN(compressedTexImage2D) {
+    STATE();
+    if (!require_args(ctx, argc, 7, "compressedTexImage2D", exc)) UNDEF;
+    double n[6];
+    if (!idl_numbers(ctx, argc, argv, 6, n, exc)) UNDEF;
+    CompressedUpload u = { "compressedTexImage2D", false, false, idl_u32(n[0]), idl_u32(n[2]),
+                           idl_i32(n[1]), 0, 0, 0, idl_i32(n[3]), idl_i32(n[4]), 1, idl_i32(n[5]) };
+    compressed_tex_upload(ctx, C_, &u, argc, argv, 6, exc);
+    UNDEF;
+}
+
+// compressedTexSubImage2D(target, level, xoffset, yoffset, width, height, format, srcData[, srcOffset[, srcLengthOverride]] | imageSize, offset)
+GLFN(compressedTexSubImage2D) {
+    STATE();
+    if (!require_args(ctx, argc, 8, "compressedTexSubImage2D", exc)) UNDEF;
+    double n[7];
+    if (!idl_numbers(ctx, argc, argv, 7, n, exc)) UNDEF;
+    CompressedUpload u = { "compressedTexSubImage2D", false, true, idl_u32(n[0]), idl_u32(n[6]),
+                           idl_i32(n[1]), idl_i32(n[2]), idl_i32(n[3]), 0, idl_i32(n[4]), idl_i32(n[5]), 1, 0 };
+    compressed_tex_upload(ctx, C_, &u, argc, argv, 7, exc);
+    UNDEF;
+}
+
+// compressedTexImage3D(target, level, internalformat, width, height, depth, border, srcData[, srcOffset[, srcLengthOverride]] | imageSize, offset)
+GLFN(compressedTexImage3D) {
+    STATE();
+    WEBGL2_ONLY("compressedTexImage3D");
+    if (!require_args(ctx, argc, 8, "compressedTexImage3D", exc)) UNDEF;
+    double n[7];
+    if (!idl_numbers(ctx, argc, argv, 7, n, exc)) UNDEF;
+    CompressedUpload u = { "compressedTexImage3D", true, false, idl_u32(n[0]), idl_u32(n[2]),
+                           idl_i32(n[1]), 0, 0, 0, idl_i32(n[3]), idl_i32(n[4]), idl_i32(n[5]), idl_i32(n[6]) };
+    compressed_tex_upload(ctx, C_, &u, argc, argv, 7, exc);
+    UNDEF;
+}
+
+// compressedTexSubImage3D(target, level, xoffset, yoffset, zoffset, width, height, depth, format, srcData[, srcOffset[, srcLengthOverride]] | imageSize, offset)
+GLFN(compressedTexSubImage3D) {
+    STATE();
+    WEBGL2_ONLY("compressedTexSubImage3D");
+    if (!require_args(ctx, argc, 10, "compressedTexSubImage3D", exc)) UNDEF;
+    double n[9];
+    if (!idl_numbers(ctx, argc, argv, 9, n, exc)) UNDEF;
+    CompressedUpload u = { "compressedTexSubImage3D", true, true, idl_u32(n[0]), idl_u32(n[8]),
+                           idl_i32(n[1]), idl_i32(n[2]), idl_i32(n[3]), idl_i32(n[4]),
+                           idl_i32(n[5]), idl_i32(n[6]), idl_i32(n[7]), 0 };
+    compressed_tex_upload(ctx, C_, &u, argc, argv, 9, exc);
     UNDEF;
 }
 
@@ -4210,6 +4632,33 @@ static void install_seq_helper(JSGlobalContextRef ctx, CouchGLContext *c) {
     c->seqFn = (JSObjectRef)fn;
 }
 
+static bool gles_has_extension(int version, const char *name) {
+#if COUCH_GL_HAS_GLES
+    if (version >= 2) {
+        GLint n = 0;
+        glGetIntegerv(GL_NUM_EXTENSIONS, &n);
+        for (GLint i = 0; i < n; i++) {
+            const char *ext = (const char *)glGetStringi(GL_EXTENSIONS, (GLuint)i);
+            if (ext && strcmp(ext, name) == 0) return true;
+        }
+        return false;
+    } else {
+        const char *exts = (const char *)glGetString(GL_EXTENSIONS);
+        if (!exts) return false;
+        size_t len = strlen(name);
+        const char *p = exts;
+        while ((p = strstr(p, name)) != NULL) {
+            if ((p == exts || p[-1] == ' ') && (p[len] == '\0' || p[len] == ' ')) return true;
+            p += len;
+        }
+        return false;
+    }
+#else
+    (void)version; (void)name;
+    return false;
+#endif
+}
+
 JSObjectRef couch_gl_install(JSGlobalContextRef ctx, void *webglState, int version, const char *globalName) {
     if (!webglState) return NULL;
     create_classes();
@@ -4235,6 +4684,40 @@ JSObjectRef couch_gl_install(JSGlobalContextRef ctx, void *webglState, int versi
     c->unpack.alignment = 4;
     c->unpackColorspace = COUCH_GL_BROWSER_DEFAULT_WEBGL;
     install_seq_helper(ctx, c);
+#if COUCH_GL_HAS_GLES
+    if (canvas_native_webgl_make_current(c->state)) {
+        static const char *const kEtc2WebGL1Exts[] = {
+            "GL_OES_compressed_ETC2_RGB8_texture",
+            "GL_OES_compressed_ETC2_sRGB8_texture",
+            "GL_OES_compressed_ETC2_punchthroughA_RGBA8_texture",
+            "GL_OES_compressed_ETC2_punchthroughA_sRGB8_alpha_texture",
+            "GL_OES_compressed_ETC2_RGBA8_texture",
+            "GL_OES_compressed_ETC2_sRGB8_alpha8_texture",
+            "GL_OES_compressed_EAC_R11_unsigned_texture",
+            "GL_OES_compressed_EAC_R11_signed_texture",
+            "GL_OES_compressed_EAC_RG11_unsigned_texture",
+            "GL_OES_compressed_EAC_RG11_signed_texture",
+        };
+        bool hasAllEtc2 = v >= 2;
+        if (!hasAllEtc2) {
+            hasAllEtc2 = true;
+            for (size_t i = 0; i < COUNT_OF(kEtc2WebGL1Exts); i++) {
+                if (!gles_has_extension(v, kEtc2WebGL1Exts[i])) { hasAllEtc2 = false; break; }
+            }
+        }
+        if (hasAllEtc2)
+            c->supportedExtensions |= COUCH_GL_EXT_ETC;
+        if (gles_has_extension(v, "GL_OES_compressed_ETC1_RGB8_texture"))
+            c->supportedExtensions |= COUCH_GL_EXT_ETC1;
+        if (gles_has_extension(v, "GL_KHR_texture_compression_astc_ldr")) {
+            c->supportedExtensions |= COUCH_GL_EXT_ASTC;
+            if (gles_has_extension(v, "GL_KHR_texture_compression_astc_hdr"))
+                c->astcHdr = true;
+        }
+        if (gles_has_extension(v, "GL_IMG_texture_compression_pvrtc"))
+            c->supportedExtensions |= COUCH_GL_EXT_PVRTC;
+    }
+#endif
 
     JSObjectRef gl = JSObjectMake(ctx, v == 2 ? gGL2Class : gGL1Class, c);
     set_constants(ctx, gl, v);
@@ -4281,6 +4764,33 @@ JSObjectRef couch_gl_install(JSGlobalContextRef ctx, void *webglState, int versi
 }
 
 #else
+
+static bool gles_has_extension(int version, const char *name) {
+#if COUCH_GL_HAS_GLES
+    if (version >= 2) {
+        GLint n = 0;
+        glGetIntegerv(GL_NUM_EXTENSIONS, &n);
+        for (GLint i = 0; i < n; i++) {
+            const char *ext = (const char *)glGetStringi(GL_EXTENSIONS, (GLuint)i);
+            if (ext && strcmp(ext, name) == 0) return true;
+        }
+        return false;
+    } else {
+        const char *exts = (const char *)glGetString(GL_EXTENSIONS);
+        if (!exts) return false;
+        size_t len = strlen(name);
+        const char *p = exts;
+        while ((p = strstr(p, name)) != NULL) {
+            if ((p == exts || p[-1] == ' ') && (p[len] == '\0' || p[len] == ' ')) return true;
+            p += len;
+        }
+        return false;
+    }
+#else
+    (void)version; (void)name;
+    return false;
+#endif
+}
 
 JSObjectRef couch_gl_install(JSGlobalContextRef ctx, void *webglState, int version, const char *globalName) {
     (void)ctx; (void)webglState; (void)version; (void)globalName;

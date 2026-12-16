@@ -261,9 +261,25 @@ final class CouchGLUploadValidationTests: XCTestCase {
         gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
         gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 1, 2, gl.RGBA, gl.UNSIGNED_BYTE, big);
         const flipped = readTex(t, 1, 2);
+        // Rows padded to UNPACK_ALIGNMENT flip whole: with the last row's padding present, and without it.
+        gl.pixelStorei(gl.UNPACK_ALIGNMENT, 8);
+        const padded = [1, 2, 3, 4, 0, 0, 0, 0, 5, 6, 7, 8];
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 1, 2, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(padded));
+        const exactPadded = readTex(t, 1, 2);
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 1, 2, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([...padded, 0, 0, 0, 0, 99]));
+        const fullPadded = readTex(t, 1, 2);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 2, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(padded));
+        const imagePadded = readTex(t, 1, 2);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, { width: 1, height: 2, data: new Uint8Array(padded) });
+        const sourcePadded = readTex(t, 1, 2);
+        const paddedErr = errs();
+        gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
         gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
-        return { err, emptyImage, emptySub, halfPixelSource, unflipped, flipped };
-        """, ["err": [Int](), "emptyImage": [Int](), "emptySub": [Int](), "halfPixelSource": [Int](),
+        return { err, emptyImage, emptySub, halfPixelSource, unflipped, flipped, exactPadded, fullPadded, imagePadded,
+                 sourcePadded, paddedErr };
+        """, ["exactPadded": [5, 6, 7, 8, 1, 2, 3, 4], "fullPadded": [5, 6, 7, 8, 1, 2, 3, 4],
+              "imagePadded": [5, 6, 7, 8, 1, 2, 3, 4], "sourcePadded": [5, 6, 7, 8, 1, 2, 3, 4], "paddedErr": [Int](),
+              "err": [Int](), "emptyImage": [Int](), "emptySub": [Int](), "halfPixelSource": [Int](),
               "unflipped": [1, 2, 3, 4, 5, 6, 7, 8], "flipped": [5, 6, 7, 8, 1, 2, 3, 4]])
     }
 
@@ -285,6 +301,10 @@ final class CouchGLUploadValidationTests: XCTestCase {
         gl.bindTexture(gl.TEXTURE_2D, tex2D(1, 1));
         return {
           offsetIsNotAView: thrown(() => gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, 0)),
+          // The 9-argument forms take only an ArrayBufferView on WebGL 1.
+          objectImage: thrown(() => gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, {})),
+          arrayImage: thrown(() => gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, [255, 0, 0, 255])),
+          objectSub: thrown(() => gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, { width: 1, height: 1, data: new Uint8Array(4) })),
           srcOffsetIgnored: (() => { gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4), 99); return errs(); })(),
           // PIXEL_UNPACK_BUFFER is not a WebGL 1 target: binding to it does not block client uploads.
           noUnpackTarget: (() => {
@@ -293,7 +313,8 @@ final class CouchGLUploadValidationTests: XCTestCase {
             return errs();
           })(),
         };
-        """, ["offsetIsNotAView": "TypeError", "srcOffsetIgnored": [Int](), "noUnpackTarget": [Int]()])
+        """, ["offsetIsNotAView": "TypeError", "objectImage": "TypeError", "arrayImage": "TypeError", "objectSub": "TypeError",
+              "srcOffsetIgnored": [Int](), "noUnpackTarget": [Int]()])
     }
 
     func testUploadValidationOnWebGL2() throws {
@@ -327,9 +348,12 @@ final class CouchGLUploadValidationTests: XCTestCase {
         return { pastEnd, leavesThree, atEnd, ok, pixel, elementOffset, elementPastData, nullWithOffset, negativeIsHuge, objectWithOffset, subObjectWithOffset,
                  depthStencilImage: (() => { gl.texImage2D(gl.TEXTURE_2D, 0, gl.DEPTH32F_STENCIL8, 1, 1, 0, gl.DEPTH_STENCIL, gl.FLOAT_32_UNSIGNED_INT_24_8_REV, new Uint32Array(2)); return errs(); })(),
                  depthStencilNull: (() => { gl.texImage2D(gl.TEXTURE_2D, 0, gl.DEPTH32F_STENCIL8, 1, 1, 0, gl.DEPTH_STENCIL, gl.FLOAT_32_UNSIGNED_INT_24_8_REV, null); return errs(); })(),
+                 depthStencilBadFormat: (() => { gl.texImage2D(gl.TEXTURE_2D, 0, gl.DEPTH32F_STENCIL8, 1, 1, 0, 0x1234, gl.FLOAT_32_UNSIGNED_INT_24_8_REV, new Uint32Array(2)); return errs(); })(),
+                 detachedDataView: (() => { const dv = new DataView(new ArrayBuffer(16)); dv.buffer.transfer();
+                                            return [thrown(() => gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, dv)), errs()]; })(),
                  depthStencilSub: (() => { gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 1, 1, gl.DEPTH_STENCIL, gl.FLOAT_32_UNSIGNED_INT_24_8_REV, new Uint32Array(2)); return errs(); })() };
         """, ["objectWithOffset": "TypeError", "subObjectWithOffset": "TypeError",
-              "depthStencilImage": [invalidOperation], "depthStencilNull": [Int](), "depthStencilSub": [invalidEnum], "pastEnd": [invalidOperation], "leavesThree": [invalidOperation], "atEnd": [invalidOperation],
+              "depthStencilImage": [invalidOperation], "depthStencilNull": [Int](), "depthStencilSub": [invalidEnum], "depthStencilBadFormat": [invalidEnum], "detachedDataView": ["none", [invalidOperation]], "pastEnd": [invalidOperation], "leavesThree": [invalidOperation], "atEnd": [invalidOperation],
               "ok": [Int](), "pixel": [50, 60, 70, 80], "elementOffset": [Int](), "elementPastData": [invalidOperation],
               "nullWithOffset": "TypeError", "negativeIsHuge": [invalidOperation]])
     }
@@ -352,6 +376,7 @@ final class CouchGLUploadValidationTests: XCTestCase {
           imgView: img(new Uint8Array(4)), imgNull: img(null), subView: sub(new Uint8Array(4)), subNull: sub(null),
           img3View: img3(new Uint8Array(4)), img3Null: img3(null),
           imgNegative: img(-1),
+          imgSource: img({ width: 1, height: 1, data: new Uint8Array(4) }),
           imgOffset: img(0), subOffset: sub(4), img3Offset: img3(4),
           offsetWithSrcOffset: thrown(() => gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, 0, 0)),
         };
@@ -364,7 +389,7 @@ final class CouchGLUploadValidationTests: XCTestCase {
         """, ["noPBO": ["img": [invalidOperation], "sub": [invalidOperation], "img3": [invalidOperation]],
               "withPBO": ["imgView": [invalidOperation], "imgNull": [invalidOperation], "subView": [invalidOperation],
                           "subNull": [invalidOperation], "img3View": [invalidOperation], "img3Null": [invalidOperation],
-                          "imgNegative": [invalidValue], "imgOffset": [Int](), "subOffset": [Int](), "img3Offset": [Int](),
+                          "imgNegative": [invalidValue], "imgSource": [invalidOperation], "imgOffset": [Int](), "subOffset": [Int](), "img3Offset": [Int](),
                           "offsetWithSrcOffset": "TypeError", "flipY": [invalidOperation]],
               "pixel": [9, 8, 7, 6]])
     }

@@ -54,6 +54,15 @@
       }
     },
     {
+      "name": "compressed-tex",
+      "capture": "gl",
+      "tolerance": {
+        "psnrMin": 40,
+        "badThreshold": 16,
+        "maxBadPct": 0.2
+      }
+    },
+    {
       "name": "instancing",
       "capture": "gl",
       "tolerance": {

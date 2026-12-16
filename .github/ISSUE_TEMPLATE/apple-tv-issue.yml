@@ -1,0 +1,82 @@
+name: Apple TV Issue
+description: Report a problem you see on Apple TV hardware, with the diagnostics from scripts/device-test/report-issue
+title: "[Apple TV] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Collect the diagnostics first, with your Apple TV awake and paired with your Mac:
+
+        ```bash
+        scripts/device-test/report-issue --device "<your TV>"                          # the DeviceTest host app
+        scripts/device-test/report-issue --device "<your TV>" --bundle-id <your.game>  # a CouchKit game on the TV
+        ```
+
+        It prints a folder with `summary.md` and a zip. See [Reporting an issue from your Apple TV](https://couchkit.github.io/guide/testing-on-apple-tv#reporting-an-issue-from-your-apple-tv). For security vulnerabilities, use [GitHub Security Advisories](https://github.com/CouchKit/CouchKit/security/advisories/new) instead.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: What you saw on the TV, and when.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behaviour
+      description: What you expected to happen instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: The game or example, the controller (Siri Remote, gamepad, phone), and what you did.
+      placeholder: |
+        1. Launch Examples/CouchPoker on the TV (Release build)
+        2. Join two phones
+        3. ...
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: Apple TV model
+      description: From summary.md, or Settings → General → About on the TV.
+      placeholder: "Apple TV 4K (3rd generation), A15"
+    validations:
+      required: true
+  - type: input
+    id: tvos
+    attributes:
+      label: tvOS version
+      placeholder: "18.2"
+    validations:
+      required: true
+  - type: input
+    id: couchkit-version
+    attributes:
+      label: CouchKit version
+      description: The release or commit your app was built with (summary.md shows the checkout that ran the report).
+      placeholder: "0.4.0, or a commit like 0.4.0-1-gd863466"
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostics
+      description: Paste the contents of summary.md from report-issue. Leave it empty only if you couldn't run it, and say why.
+    validations:
+      required: false
+  - type: markdown
+    attributes:
+      value: |
+        **Attach the bundle zip** (`couchkit-issue-<time>.zip`) by dragging it into a comment box after you open the issue, once you have reviewed it. The scrubber removes UDIDs, home paths, tokens, serial numbers, your team ID and the TV's name, but read `console.log` and look at `screenshot.png` (it shows whatever was on the TV) before you share it.
+  - type: checkboxes
+    id: reviewed
+    attributes:
+      label: Privacy
+      options:
+        - label: I reviewed summary.md and the bundle before posting.
+          required: true

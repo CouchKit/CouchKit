@@ -30,7 +30,7 @@ const PAGE_DESCRIPTIONS: Record<string, string> = {
   'guide/3d.md':
     'Experimental opt-in WebGL 1.0 / 2.0 3D rendering via CouchKit3D (CanvasNative) underneath a 2D Canvas HUD.',
   'guide/testing-on-apple-tv.md':
-    'Run the Apple TV device test kit: golden frames against a browser reference, perf A/B against main, memory soaks and sanitizers, with one command.',
+    'Run the Apple TV device test kit: golden frames against a browser reference, perf A/B against main, memory soaks and sanitizers, with one command; and collect a scrubbed diagnostic bundle for an Apple TV issue.',
   'guide/security-and-fit.md':
     'LAN trust model for CouchPadServer, seat tokens, payload caps, and the tvOS App Store review checklist.',
   'showcase/index.md':

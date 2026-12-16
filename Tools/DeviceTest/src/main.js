@@ -1,5 +1,7 @@
 // DeviceTest: runs one deterministic Three.js scene per launch, in one of four modes, for the Apple TV device
 // test kit (scripts/device-test). The host (`DeviceTestHost`) is the tvOS app or ref/host.html.
+//   caps    no scene: report the context's version strings, limits, extensions and a memory snapshot
+//           (scripts/device-test/report-issue)
 //   golden  render a few frames, read the frame back, save it (compared with the browser reference)
 //   screen  keep drawing with the HUD composited while the runner takes a screenshot
 //   perf    draw for `seconds`; report frame-interval percentiles, dropped frames and render CPU time
@@ -216,11 +218,67 @@ async function soak(scene, cfg, startFrame) {
   };
 }
 
+// Limits worth knowing when a scene misbehaves on one model. WebGL 2-only names are skipped on a WebGL 1 context.
+const CAP_PARAMS = [
+  'VERSION', 'SHADING_LANGUAGE_VERSION', 'VENDOR', 'RENDERER',
+  'MAX_TEXTURE_SIZE', 'MAX_CUBE_MAP_TEXTURE_SIZE', 'MAX_RENDERBUFFER_SIZE', 'MAX_VIEWPORT_DIMS',
+  'MAX_VERTEX_ATTRIBS', 'MAX_VERTEX_UNIFORM_VECTORS', 'MAX_FRAGMENT_UNIFORM_VECTORS', 'MAX_VARYING_VECTORS',
+  'MAX_TEXTURE_IMAGE_UNITS', 'MAX_VERTEX_TEXTURE_IMAGE_UNITS', 'MAX_COMBINED_TEXTURE_IMAGE_UNITS',
+  'ALIASED_LINE_WIDTH_RANGE', 'ALIASED_POINT_SIZE_RANGE', 'SAMPLES',
+  'MAX_3D_TEXTURE_SIZE', 'MAX_ARRAY_TEXTURE_LAYERS', 'MAX_DRAW_BUFFERS', 'MAX_COLOR_ATTACHMENTS', 'MAX_SAMPLES',
+  'MAX_UNIFORM_BUFFER_BINDINGS', 'MAX_UNIFORM_BLOCK_SIZE', 'MAX_VERTEX_UNIFORM_BLOCKS', 'MAX_FRAGMENT_UNIFORM_BLOCKS',
+  'MAX_COMBINED_UNIFORM_BLOCKS', 'UNIFORM_BUFFER_OFFSET_ALIGNMENT', 'MAX_VARYING_COMPONENTS',
+  'MAX_VERTEX_OUTPUT_COMPONENTS', 'MAX_FRAGMENT_INPUT_COMPONENTS', 'MAX_TEXTURE_LOD_BIAS', 'MAX_ELEMENT_INDEX',
+  'MAX_ELEMENTS_VERTICES', 'MAX_ELEMENTS_INDICES', 'MAX_SERVER_WAIT_TIMEOUT',
+];
+
+function caps(ctx) {
+  const params = {}, unsupported = [];
+  const drain = () => { for (let n = 0; n < 16 && ctx.getError() !== 0; n++); };
+  const plain = (v) => (ArrayBuffer.isView(v) ? Array.from(v) : typeof v === 'bigint' ? Number(v) : v);
+  for (const name of CAP_PARAMS) {
+    const pname = ctx[name];
+    if (typeof pname !== 'number') continue;
+    try {
+      drain();
+      const value = ctx.getParameter(pname);
+      if (ctx.getError() !== 0 || value === null || value === undefined) unsupported.push(name);
+      else params[name] = plain(value);
+    } catch (e) {
+      unsupported.push(name);
+    }
+  }
+  const dbg = ctx.getExtension && ctx.getExtension('WEBGL_debug_renderer_info');
+  if (dbg) {
+    params.UNMASKED_VENDOR_WEBGL = ctx.getParameter(dbg.UNMASKED_VENDOR_WEBGL);
+    params.UNMASKED_RENDERER_WEBGL = ctx.getParameter(dbg.UNMASKED_RENDERER_WEBGL);
+  }
+  drain();
+  return {
+    webgl2: typeof ctx.texImage3D === 'function',
+    params, unsupported,
+    extensions: (ctx.getSupportedExtensions && ctx.getSupportedExtensions()) || [],
+    contextAttributes: (ctx.getContextAttributes && ctx.getContextAttributes()) || null,
+    memory: typeof CouchKit.memoryInfo === 'function' ? CouchKit.memoryInfo() : null,
+  };
+}
+
 async function run() {
   const name = host.scene, mode = host.mode || 'golden';
   const golden = manifest.golden.find((s) => s.name === name);
   const impl = scenes[name];
   const report = { scene: name, mode, run: host.run || null, ok: false, model: host.model || null, glErrors: [], shaderErrors: [], warnings: [] };
+  if (mode === 'caps') {
+    try {
+      if (!gl) throw new Error('no WebGL context on this host');
+      Object.assign(report, { caps: caps(gl), ok: true });
+    } catch (e) {
+      report.error = (String(e) + '\n' + ((e && e.stack) || '')).slice(0, 800);
+    }
+    host.report(JSON.stringify(report));
+    host.done();
+    return;
+  }
   try {
     if (!impl) throw new Error(`unknown scene "${name}"`);
     traceGL();

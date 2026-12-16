@@ -16,8 +16,8 @@ The simulator and `swift test` can't tell you whether a change holds 60 fps on a
 ## One command
 
 ```bash
-scripts/device-test/run-all --device "Living Room"            # smoke: ~3 min per TV, run it on every iteration
-scripts/device-test/run-all --device "Living Room" --tier merge   # before merge: ~20 min per TV
+scripts/device-test/run-all --device "My TV"            # smoke: ~3 min per TV, run it on every iteration
+scripts/device-test/run-all --device "My TV" --tier merge   # before merge: ~20 min per TV
 ```
 
 `--device` takes the TV's name or UDID, as `xcrun devicectl list devices` shows them. Separate several TVs with commas; they run in parallel.
@@ -117,6 +117,50 @@ scripts/device-test/report merge ~/runs/a/*/bundle.json ~/runs/b/*/bundle.json -
 ## Shared TVs
 
 If several people or agents share TVs, set `DEVICE_LOCK` to a lock tool that has a `device-lock exec --device <tv> --holder <name> -- <command>` interface and a `tvctl` next to it that wraps `devicectl`. Every TV session then holds that TV's lock while it runs, and waits in line when the TV is busy. `DEVICE_LOCK_WAIT_SEC` sets how long to wait; the default is 3600. `DEVICE_LOCK_PRIORITY` is passed as `--priority` if set; the soak tier uses `soak` when it's unset, so nightly soaks yield to PR runs. With `DEVICE_LOCK` set, `--device` takes the lock's names for the TVs, or a class such as `any-a8` for whichever TV of that class is free, instead of devicectl names. Unset, the kit calls `devicectl` directly.
+
+## Reporting an issue from your Apple TV
+
+When something goes wrong on a real TV, one command collects what a maintainer needs, scrubbed of anything that identifies you or your TV:
+
+```bash
+scripts/device-test/report-issue --device "My TV"                                 # the DeviceTest host app
+scripts/device-test/report-issue --device "My TV" --bundle-id com.example.mygame   # a CouchKit game already on the TV
+scripts/device-test/report-issue --device "My TV" --app path/to/MyGame.app         # install a build first
+```
+
+With no app given it builds and installs the DeviceTest host, which needs the same signing setup as the test kit. For a game, it first takes a screenshot of what the TV shows. Then it relaunches the game with its console attached for 30 seconds (`--seconds` changes that), so reproduce the issue during that window. `--no-launch` skips the relaunch and the console with it.
+
+**What it collects**
+
+| field | where it comes from |
+|---|---|
+| Apple TV model, chip, tvOS | `devicectl device info details`; the chip from the same table the test reports use |
+| CouchKit version and commit | the newest release in `CHANGELOG.md` and `git describe` of the checkout you run it from. If your game was built with another version, say so in the issue |
+| app bundle ID, version, build configuration | the app's `Info.plist` or `devicectl device info apps`. The bundle ID keeps only its last segment; configuration is `Debug` when the runtime logs its Debug-build warning, inferred from how the app was built when known, or `unknown` |
+| console | the last 500 lines of the app's console, with counts of JS exceptions, errors and hitches over 50 ms |
+| crash logs | allowlisted JSON summaries of the newest two crash logs for the app on the TV (and the newest jetsam event if it names the app): exception, codes, signal, termination, faulting thread, top frames, app version/build, OS, timestamp. Pass `--include-raw-crash` to also include scrubbed raw `.ips` files in the zip |
+| frame time | DeviceTest only: p50/p95/p99 frame time and dropped frames over 30 s of the smoke scene |
+| memory | DeviceTest only: the footprint over a 20 s run, its peak, and the memory still available |
+| WebGL | DeviceTest only: version strings, limits (`getParameter`) and extensions |
+| screenshot | `devicectl device capture screenshot`, taken before anything is relaunched and re-encoded to pixels only (IHDR, IDAT, IEND); `--no-screenshot` skips it |
+
+Some data needs the DeviceTest host. A game reports only hitches over 50 ms, not frame-time percentiles. `devicectl` reports no memory figures for a process. tvOS keeps no console history, so logs come only from a launch with the console attached. The bundle lists what it couldn't collect, and why.
+
+**Privacy.** The tool minimizes collection first, then scrubs what remains:
+- the TV's name is never written (only its model, chip, and a short salted hash of the UDID);
+- crash logs ship as an allowlisted summary by default; raw `.ips` files are omitted unless you opt in with `--include-raw-crash`;
+- the bundle ID keeps only its last segment, and private prefix segments are scrubbed everywhere;
+- screenshots are re-encoded to keep only image pixel chunks (stripping ICC profiles and ancillary metadata);
+- home paths become `~`, and credentials (`Authorization`, `Cookie`/`Set-Cookie`, `Bearer`/`Basic`/`Digest`/`Token`, keyed secrets/tokens/passwords/API keys), ECIDs, serial numbers, team IDs, signing identities, and user/host names are scrubbed from console lines and opted-in crash logs.
+
+The outputs are checked again before they are saved, and nothing is written if any captured value still looks private. `--self-test` runs the scrubber's tests, which don't need a TV.
+
+**Attaching it.** The command prints the folder, which is `~/.local/state/couchkit/device-test/issue-<time>/` unless you pass `--out`. It holds:
+- `bundle.json`: the `couchkit-device-test/1` schema with `kind: "issue-report"`;
+- `summary.md`;
+- `couchkit-issue-<time>.zip`, with the bundle, the console log, the WebGL caps, the re-encoded screenshot, and (only if `--include-raw-crash` was passed) scrubbed raw crash logs.
+
+Open an [Apple TV issue](https://github.com/CouchKit/CouchKit/issues/new?template=apple-tv-issue.yml) and paste `summary.md` into its **Diagnostics** field. Review the zip, then attach it by dragging it into the issue. Read `console.log` and look at the screenshot before you post: the scrubber can't recognise everything, and the screenshot shows whatever was on the TV.
 
 ## Adding a scene
 

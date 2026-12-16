@@ -4,7 +4,7 @@ import CouchKit
 import CouchKit3D
 
 /// The Apple TV app of the device test kit (scripts/device-test): runs one scene of src/scenes per launch.
-/// Launch arguments: `-dt_scene <name>`, `-dt_mode golden|screen|perf|soak` (default golden) and, for perf and
+/// Launch arguments: `-dt_scene <name>`, `-dt_mode golden|screen|perf|soak|caps|padload` (default golden) and, for perf and
 /// soak, `-dt_seconds <n>` to override scenes.json. `-dt_mode padload` takes `-dt_pad_seats <n>` (the phones to wait
 /// for; the pad server gets at least that many seats) and `-dt_nodelay 0|1` (TCP_NODELAY on phone sockets, default 1). `-dt_run <token>` is echoed in the report as `run`, so the host
 /// can tell this launch's report from one an earlier launch left behind. The drawing buffer is always 960 pixels wide (960×540 on a

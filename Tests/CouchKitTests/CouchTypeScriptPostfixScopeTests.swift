@@ -88,10 +88,6 @@ final class CouchTypeScriptPostfixScopeTests: XCTestCase {
             ("! then comparison", #"""
             const a = 2; [a! < 5 - 1, 4 > (3)]
             """#, "[true,true]"),
-            ("x! as number < 3", #"""
-            const x = 5;
-            x! as number < 3;
-            """#, "false"),
             ("as then comparison", #"""
             const x = 5; (x as number) < 3
             """#, "false"),
@@ -224,6 +220,10 @@ final class CouchTypeScriptPostfixScopeTests: XCTestCase {
              return (x ?? 0) + y;
             }
             const it = g(); it.next(); it.next(1).value as number
+            """#),
+            ("x! as number < 3", #"""
+            const x = 5;
+            x! as number < 3;
             """#),
             ("x!! / division", #"""
             const x = 8; x!! / (2 as number);

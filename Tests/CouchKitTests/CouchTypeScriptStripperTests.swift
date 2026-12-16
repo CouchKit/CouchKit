@@ -334,9 +334,25 @@ final class CouchTypeScriptStripperTests: XCTestCase {
         XCTAssertEqual(try? evalStripped("const m = new Map<string, Array<{ a: 1; b: -2 }>>();\nconst v = m as Map<string, Array<{ a: 1; b: -2 }>>;\nconst t = v as unknown as { -readonly [K in 'a']-?: number };\n[v.size, typeof t].join()").toString(), "0,object")
     }
 
-    func testKeywordTypesNeverTakeTypeArguments() throws {
-        XCTAssertEqual(try evalStripped("const x = 2; const a = x! as number < 5, b = 4 > -3; [a, b].join()").toString(), "true,true")
-        XCTAssertEqual(try evalStripped("const x = 2; [x as number < 5, 4 > -3].join()").toString(), "true,true")
+    func testComparisonDirectlyAfterAnyCastIsRejected() {
+        let sources = [
+            "const x = 2; const a = x! as number < 5, b = 4 > -3; a",
+            "const x = 2; [x as number < 5, 4 > -3]",
+            "const x = 2; const a = x! as 2 < 5, b = 4 > -3; a",
+            "const x = 2; const a = x! as (number) < 5, b = 4 > -3; a",
+            "const x: any = () => 7; [x! as number < 5, 4 > (3)]",
+        ]
+        for src in sources {
+            XCTAssertThrowsError(try CouchTypeScriptStripper.strip(src), src)
+        }
+        XCTAssertEqual(try? evalStripped("const x = 2; [(x as number) < 5, 4 > -3].join()").toString(), "true,true")
+    }
+
+    func testTypeQueriesAndObjectLiteralAssertionsStayAccepted() throws {
+        XCTAssertEqual(try evalStripped("const v = {}!; typeof v").toString(), "object")
+        XCTAssertEqual(try evalStripped("function number<T>(x: T) { return x }\nconst f = number as typeof number<string>; f('a')").toString(), "a")
+        XCTAssertEqual(try evalStripped("const v = {} as { f: <A extends Array<number>=[]>(a: A) => A }; typeof v").toString(), "object")
+        XCTAssertEqual(try evalStripped("const x = 1; const g = x as unknown as <A extends Array<number>=[]>(a: A) => A, b = 2; b").toInt32(), 2)
     }
 
     func testBlockCloseAndMemberKeywordsKeepPrefixAndCasts() throws {

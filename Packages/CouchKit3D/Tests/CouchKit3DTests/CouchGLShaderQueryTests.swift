@@ -26,6 +26,45 @@ final class CouchGLShaderQueryTests: XCTestCase {
         XCTAssertEqual(Set(texture3D).intersection(gl1), [], "texStorage3D / texSubImage3D are WebGL2-only")
     }
 
+    func testUniformBufferSyncAndReadbackMethodsAreWebGL2Only() {
+        let readback = ["bindBufferBase", "bindBufferRange", "getUniformBlockIndex", "uniformBlockBinding",
+                        "getActiveUniformBlockParameter", "getActiveUniformBlockName", "getUniformIndices", "getActiveUniforms",
+                        "fenceSync", "clientWaitSync", "waitSync", "deleteSync", "isSync", "getSyncParameter", "getBufferSubData"]
+        let gl1 = Set(methodNames(version: 1)), gl2 = Set(methodNames(version: 2))
+        XCTAssertEqual(Set(readback).subtracting(gl2), [])
+        XCTAssertEqual(Set(readback).intersection(gl1), [])
+    }
+
+    func testPackByteLengthFollowsThePackSettings() {
+        let rgba: UInt32 = 0x1908, rgb: UInt32 = 0x1907, ubyte: UInt32 = 0x1401, float: UInt32 = 0x1406
+        XCTAssertEqual(packLength(rgba, ubyte, 2, 2), .success(16))
+        XCTAssertEqual(packLength(rgba, float, 2, 1), .success(32))
+        // Every row but the last is padded to PACK_ALIGNMENT.
+        XCTAssertEqual(packLength(rgb, ubyte, 1, 2), .success(4 + 3))
+        XCTAssertEqual(packLength(rgba, ubyte, 1, 2, alignment: 8), .success(8 + 4))
+        XCTAssertEqual(packLength(rgba, ubyte, 1, 2, alignment: 3), .success(4 + 4), "an invalid alignment counts as 4")
+        // PACK_ROW_LENGTH sets the row stride; the skips move the first pixel.
+        XCTAssertEqual(packLength(rgba, ubyte, 1, 2, rowLength: 4), .success(16 + 4))
+        XCTAssertEqual(packLength(rgba, ubyte, 1, 1, rowLength: 4, skipPixels: 1, skipRows: 1), .success(16 + 4 + 4))
+        XCTAssertEqual(packLength(rgba, ubyte, 2, 1, skipPixels: 3), .success(12 + 8), "no row length: skips within width rows")
+        XCTAssertEqual(packLength(rgba, ubyte, 2, 1, rowLength: 2, skipPixels: 1), .failure(GLError(code: invalidOperation)))
+        XCTAssertEqual(packLength(rgba, ubyte, 0, 5, rowLength: 4, skipPixels: 9, skipRows: 9), .failure(GLError(code: invalidOperation)))
+        XCTAssertEqual(packLength(rgba, ubyte, 0, 5), .success(0), "an empty rectangle writes nothing")
+        XCTAssertEqual(packLength(rgba, ubyte, -1, 1), .failure(GLError(code: invalidValue)))
+        XCTAssertEqual(packLength(0x1902, float, 1, 1), .failure(GLError(code: invalidEnum)), "DEPTH_COMPONENT is not readable")
+        XCTAssertEqual(packLength(rgba, 0x84FA, 1, 1), .failure(GLError(code: invalidEnum)), "UNSIGNED_INT_24_8 is not readable")
+        XCTAssertEqual(packLength(0x1234, ubyte, 1, 1), .failure(GLError(code: invalidEnum)))
+        XCTAssertEqual(packLength(rgba, float, .max, .max), .failure(GLError(code: invalidOperation)), "overflow")
+        XCTAssertEqual(packLength(rgba, float, 1, .max, rowLength: .max, skipRows: .max), .failure(GLError(code: invalidOperation)))
+    }
+
+    private func packLength(_ format: UInt32, _ type: UInt32, _ w: Int32, _ h: Int32, alignment: Int32 = 4, rowLength: Int32 = 0,
+                            skipPixels: Int32 = 0, skipRows: Int32 = 0) -> Result<Int, GLError> {
+        var out = 0
+        let err = couch_gl_pack_byte_length(format, type, w, h, alignment, rowLength, skipPixels, skipRows, &out)
+        return err == 0 ? .success(out) : .failure(GLError(code: err))
+    }
+
     func testPrecisionQueryAcceptsOnlyShaderAndPrecisionEnums() {
         let vertex: UInt32 = 0x8B31, fragment: UInt32 = 0x8B30
         for precision: UInt32 in 0x8DF0...0x8DF5 {

@@ -6,9 +6,15 @@
 #                wraps devicectl. Unset: devicectl is called directly (one person, one TV).
 #   DEVICE_LOCK_WAIT_SEC  how long to wait for a busy TV (default 3600).
 #   DEVICE_LOCK_PRIORITY  queue priority passed to the lock (run-all uses `soak` for the soak tier when unset).
-#   CHROME       Chrome binary for the browser reference (default: /Applications/Google Chrome.app).
+#   BUILD_SLOT            optional path to a local build-slot coordinator script (default:
+#                         ~/.config/pm/bin/build-slot.mjs if present). When present, heavy xcodebuild and swift
+#                         build steps acquire a build slot and cap parallel jobs (`BUILD_SLOT_JOBS`, default 4).
+#                         Unset/absent: commands run directly as a clean no-op.
+#   PM_SLOT_CLASS         queue class passed to BUILD_SLOT (default: candidate).
+#   CHROME                Chrome binary for the browser reference (default: /Applications/Google Chrome.app).
 
 DT_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
+DT_INITIAL_PWD=$PWD
 DT_TOOL="$DT_ROOT/Tools/DeviceTest"
 DT_MANIFEST="$DT_TOOL/scenes.json"
 CHROME=${CHROME:-"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"}
@@ -44,11 +50,85 @@ dt_build_js() {
   fi
 }
 
+# Resolves BUILD_SLOT against the caller's initial working directory so later `cd` calls do not bypass or retarget it.
+dt_build_slot_path() {
+  local raw=${BUILD_SLOT:-}
+  if [[ -z "$raw" && -n "${HOME:-}" ]]; then
+    raw="$HOME/.config/pm/bin/build-slot.mjs"
+  fi
+  [[ -n "$raw" ]] || return 0
+  if [[ "$raw" == /* ]]; then
+    printf '%s\n' "$raw"
+  else
+    printf '%s\n' "$DT_INITIAL_PWD/$raw"
+  fi
+}
+
+# Runs a heavy build/test command through BUILD_SLOT when present (clean no-op otherwise).
+dt_has_build_slot() {
+  local slot
+  slot=$(dt_build_slot_path)
+  [[ -n "$slot" && -f "$slot" ]] && command -v node >/dev/null 2>&1
+}
+
+# True when already running inside an active build slot (via env flag or an ancestor coordinator process).
+dt_in_build_slot() {
+  local slot_base=$1 pid=${PPID:-} next comm comm_base args pre
+  [[ -n "${PM_BUILD_SLOT_HELD:-}" ]] && return 0
+  while [[ -n "$pid" && "$pid" =~ ^[0-9]+$ && "$pid" -gt 1 ]]; do
+    comm=$(ps -o comm= -p "$pid" 2>/dev/null | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' || true)
+    comm_base=${comm##*/}
+    if [[ "$comm_base" == "node" || "$comm_base" == "$slot_base" ]]; then
+      args=$(ps -o args= -p "$pid" 2>/dev/null || true)
+      pre=" ${args%% -- *} "
+      case "$pre" in
+        *"/$slot_base exec "*|*" $slot_base exec "*)
+          case "$pre" in
+            *" --pool build "*|*" --pool=build "*) return 0 ;;
+          esac ;;
+      esac
+    fi
+    next=$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d '[:space:]' || true)
+    [[ "$next" == "$pid" ]] && break
+    pid=$next
+  done
+  return 1
+}
+
+dt_build_exec() {
+  local slot wait_sec holder slot_class
+  slot=$(dt_build_slot_path)
+  if [[ -n "$slot" && -f "$slot" ]] && command -v node >/dev/null 2>&1 && ! dt_in_build_slot "$(basename "$slot")"; then
+    wait_sec=${PM_SLOT_WAIT_SEC:-1800}
+    [[ "$wait_sec" =~ ^[0-9]+$ ]] || dt_die "PM_SLOT_WAIT_SEC must be a non-negative integer: $wait_sec"
+    holder=${PM_SLOT_HOLDER:-device-test-$$}
+    slot_class=${PM_SLOT_CLASS:-candidate}
+    PM_BUILD_SLOT_HELD=1 node "$slot" exec --pool=build \
+      "--holder=$holder" \
+      "--class=$slot_class" \
+      "--wait-sec=$wait_sec" -- "$@"
+  else
+    "$@"
+  fi
+}
+
+# Prints the parallel-jobs cap when build slotting is active (or BUILD_SLOT_JOBS is set), empty otherwise.
+dt_build_jobs() {
+  if [[ -n "${BUILD_SLOT_JOBS:-}" ]]; then
+    [[ "$BUILD_SLOT_JOBS" =~ ^[1-9][0-9]*$ ]] || dt_die "BUILD_SLOT_JOBS must be a positive integer: $BUILD_SLOT_JOBS"
+    printf '%s\n' "$BUILD_SLOT_JOBS"
+  elif dt_has_build_slot; then
+    printf '%s\n' 4
+  fi
+}
+
 # dt_build_app <tool-dir> <derived-data> <log> → prints the .app path. Release, signed with tvos/Config/Local.xcconfig.
 dt_build_app() {
-  local tool=$1 dd=$2 log=$3
+  local tool=$1 dd=$2 log=$3 jobs jobs_args=()
   [[ -f "$tool/tvos/Config/Local.xcconfig" ]] || dt_die "no $tool/tvos/Config/Local.xcconfig: copy Local.xcconfig.example and set your DEVELOPMENT_TEAM, and BUNDLE_ID_PREFIX if needed (docs/guide/testing-on-apple-tv.md)"
-  xcodebuild -project "$tool/tvos/DeviceTest.xcodeproj" -scheme DeviceTest -configuration Release \
+  jobs=$(dt_build_jobs) || return $?
+  [[ -n "$jobs" ]] && jobs_args=(-jobs "$jobs")
+  dt_build_exec xcodebuild ${jobs_args[@]+"${jobs_args[@]}"} -project "$tool/tvos/DeviceTest.xcodeproj" -scheme DeviceTest -configuration Release \
     -destination 'generic/platform=tvOS' -derivedDataPath "$dd" -allowProvisioningUpdates build -quiet >"$log" 2>&1 \
     || dt_die "xcodebuild failed; see $log"
   echo "$dd/Build/Products/Release-appletvos/DeviceTest.app"

@@ -31,8 +31,15 @@ print(next((x["udid"] for x in tv if "4K" in x["name"]), tv[0]["udid"] if tv els
 fi
 [[ -n "$SIM" ]] || dt_die "no tvOS simulator found (install one in Xcode, or pass --simulator)"
 
+JOBS=$(dt_build_jobs) || exit $?
+XCODE_JOBS=(); SWIFT_JOBS=()
+if [[ -n "$JOBS" ]]; then
+  XCODE_JOBS=(-jobs "$JOBS")
+  SWIFT_JOBS=(-j "$JOBS")
+fi
+
 echo "== CouchKit3D tvOS simulator tests, ASan + UBSan"
-(cd "$DT_ROOT/Packages/CouchKit3D" && xcodebuild test -scheme CouchKit3D -destination "platform=tvOS Simulator,id=$SIM" \
+(cd "$DT_ROOT/Packages/CouchKit3D" && dt_build_exec xcodebuild ${XCODE_JOBS[@]+"${XCODE_JOBS[@]}"} test -scheme CouchKit3D -destination "platform=tvOS Simulator,id=$SIM" \
   -derivedDataPath "$OUT/dd-sanitizers" -enableAddressSanitizer YES -enableUndefinedBehaviorSanitizer YES) >"$OUT/sanitizers.log" 2>&1
 SAN_RC=$?
 grep -E "TEST (SUCCEEDED|FAILED)|ERROR: AddressSanitizer|runtime error:" "$OUT/sanitizers.log" | head -5
@@ -41,7 +48,7 @@ LEAK_ROWS=()
 for pkg in "$DT_ROOT" "$DT_ROOT/Packages/CouchKit3D"; do
   name=$(basename "$(cd "$pkg" && swift package describe --type json 2>/dev/null | /usr/bin/python3 -c 'import json,sys; print(json.load(sys.stdin)["name"])' 2>/dev/null || basename "$pkg")")
   echo "== $name macOS tests under leaks --atExit"
-  (cd "$pkg" && swift build --build-tests -q) >"$OUT/build-$name.log" 2>&1 || { LEAK_ROWS+=("$name:build-failed:0:0"); continue; }
+  (cd "$pkg" && dt_build_exec swift build ${SWIFT_JOBS[@]+"${SWIFT_JOBS[@]}"} --build-tests -q) >"$OUT/build-$name.log" 2>&1 || { LEAK_ROWS+=("$name:build-failed:0:0"); continue; }
   bundle=$(ls -d "$(cd "$pkg" && swift build --show-bin-path)"/*.xctest | head -1)
   # leaks must watch xctest itself: `leaks -- xcrun xctest` would check xcrun.
   MallocStackLogging=1 leaks --atExit -- "$(xcrun -f xctest)" "$bundle" >"$OUT/leaks-$name.txt" 2>&1

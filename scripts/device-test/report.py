@@ -223,7 +223,7 @@ def section(bundles, host):
         for b in pads:
             x = b["perf"]["padLoad"]
             rtt = x.get("rttMs") or {}
-            out.append(f"| {b['device'].get('name') or b['device']['tv']} | {x['seats']} | {x.get('noDelay')} | "
+            out.append(f"| {b['device'].get('name') or b['device']['tv']} | {x['seats']} | {'on' if x.get('noDelay') else 'off'} | "
                        f"{(x.get('frameMs') or {}).get('p95')} ({x.get('smokeP95')}) ms | {x.get('tapsSeen')}/{x.get('tapsSent')} | "
                        f"{r1(x.get('samplesPerSecond'))} | {r1(x.get('sampleAgeP95Ms'))} ms | {r1(x.get('transitJitterP95Ms'))} / {r1(x.get('transitJitterMaxMs'))} ms | "
                        f"{rtt.get('p50')} / {rtt.get('p95')} / {rtt.get('max')} ms | {x.get('rttOverFrame')} |")

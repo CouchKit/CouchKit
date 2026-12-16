@@ -51,10 +51,16 @@ void couch_pose_install(JSGlobalContextRef ctx, JSObjectRef target);
 bool couch_gl_is_valid_precision_query(uint32_t shaderType, uint32_t precisionType);
 
 /// Bytes `glTexSubImage3D` reads from client memory for a `width × height × depth` box of `format` / `type`
-/// at `alignment` (1, 2, 4, 8): every row but the last is padded. False for an unknown format / type pair
-/// or a negative size.
-bool couch_gl_unpack_byte_length(uint32_t format, uint32_t type, int32_t width, int32_t height, int32_t depth,
-                                 int32_t alignment, size_t *out);
+/// at `alignment` (1, 2, 4, 8; anything else counts as 4): every row but the last is padded. Returns 0 and
+/// sets `*out`, or the WebGL error: INVALID_ENUM for a format / type WebGL 2 does not accept with an
+/// ArrayBufferView (including FLOAT_32_UNSIGNED_INT_24_8_REV), INVALID_VALUE for a negative size, and
+/// INVALID_OPERATION when the size overflows.
+uint32_t couch_gl_unpack_byte_length(uint32_t format, uint32_t type, int32_t width, int32_t height, int32_t depth,
+                                     int32_t alignment, size_t *out);
+
+/// True when a typed array of `view` type may carry pixels of `type` (WebGL 2 §3.7.6 table); DataView and
+/// untyped buffers never match.
+bool couch_gl_view_matches_type(JSTypedArrayType view, uint32_t type);
 
 /// Number of numeric constants installed on every context (WebGL1 + WebGL2 core).
 size_t couch_gl_constant_count(void);
@@ -144,6 +150,14 @@ typedef enum CouchGLHandleKind {
 double couch_gl_handle_new(int kind, uint32_t owner, int64_t name);
 /// True (and `*name` set) only for a live handle of `kind` created by `owner`.
 bool couch_gl_handle_lookup(double id, int kind, uint32_t owner, int64_t *name);
+typedef enum CouchGLHandleStatus {
+    COUCH_GL_HANDLE_INVALID = 0,  // not a handle of that kind (or never registered)
+    COUCH_GL_HANDLE_LIVE,         // live and owned by `owner`; `*name` is set
+    COUCH_GL_HANDLE_DELETED,      // owned by `owner` but deleted (WebGL: INVALID_VALUE)
+    COUCH_GL_HANDLE_FOREIGN,      // created by another context (WebGL: INVALID_OPERATION)
+} CouchGLHandleStatus;
+/// Like `couch_gl_handle_lookup`, but says why a handle does not resolve.
+CouchGLHandleStatus couch_gl_handle_status(double id, int kind, uint32_t owner, int64_t *name);
 /// Marks a handle deleted (glDelete*); its id stops resolving but the slot stays owned by its wrapper.
 void couch_gl_handle_invalidate(double id);
 /// The wrapper was collected. A dead handle's slot is freed at once; a live one keeps resolving (its

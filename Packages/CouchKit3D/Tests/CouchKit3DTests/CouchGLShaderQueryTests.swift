@@ -9,6 +9,11 @@ import UIKit
 /// Shader queries (`getShaderPrecisionFormat`, `getActiveAttrib`, `getActiveUniform`) and WebGL2 3D texture
 /// uploads (`texStorage3D`, `texSubImage3D`) that a Three.js r187 renderer needs (issue #7). The surface and
 /// argument validators run everywhere; the CanvasNative-backed calls run on a tvOS / iOS Simulator or device.
+struct GLError: Error, Equatable { let code: UInt32 }
+extension Result where Failure == GLError {
+    static func failure(_ code: UInt32) -> Self { .failure(GLError(code: code)) }
+}
+
 final class CouchGLShaderQueryTests: XCTestCase {
     private let shaderQueries = ["getShaderPrecisionFormat", "getActiveAttrib", "getActiveUniform"]
     private let texture3D = ["texStorage3D", "texSubImage3D"]
@@ -33,26 +38,111 @@ final class CouchGLShaderQueryTests: XCTestCase {
         XCTAssertFalse(couch_gl_is_valid_precision_query(0, 0))
     }
 
+    private let invalidEnum: UInt32 = 0x0500, invalidValue: UInt32 = 0x0501, invalidOperation: UInt32 = 0x0502
+
     func testUnpackByteLengthPadsEveryRowButTheLast() {
         let rgba: UInt32 = 0x1908, red: UInt32 = 0x1903, rgb: UInt32 = 0x1907
         let ubyte: UInt32 = 0x1401, float: UInt32 = 0x1406, half: UInt32 = 0x140B, packed565: UInt32 = 0x8363
-        XCTAssertEqual(unpackLength(rgba, ubyte, 4, 4, 4, 4), 256)
-        XCTAssertEqual(unpackLength(red, float, 8, 8, 8, 4), 2048)
-        XCTAssertEqual(unpackLength(red, half, 3, 2, 2, 1), 2 * 3 * 4)
+        XCTAssertEqual(unpackLength(rgba, ubyte, 4, 4, 4, 4), .success(256))
+        XCTAssertEqual(unpackLength(red, float, 8, 8, 8, 4), .success(2048))
+        XCTAssertEqual(unpackLength(red, half, 3, 2, 2, 1), .success(2 * 3 * 4))
         // RED / UNSIGNED_BYTE, 3 wide at alignment 4: 3 padded rows of 4 plus a final row of 3.
-        XCTAssertEqual(unpackLength(red, ubyte, 3, 2, 2, 4), 4 * 3 + 3)
-        XCTAssertEqual(unpackLength(rgb, ubyte, 1, 1, 2, 8), 8 + 3)
-        XCTAssertEqual(unpackLength(rgb, packed565, 2, 1, 1, 4), 4)
-        XCTAssertEqual(unpackLength(rgba, ubyte, 0, 4, 4, 4), 0, "an empty box reads nothing")
-        XCTAssertEqual(unpackLength(rgba, ubyte, 2, 2, 2, 3), 32, "an invalid alignment falls back to 4")
-        XCTAssertNil(unpackLength(rgba, 0x1234, 1, 1, 1, 4), "unknown type")
-        XCTAssertNil(unpackLength(0x1234, ubyte, 1, 1, 1, 4), "unknown format")
-        XCTAssertNil(unpackLength(rgba, ubyte, -1, 1, 1, 4))
+        XCTAssertEqual(unpackLength(red, ubyte, 3, 2, 2, 4), .success(4 * 3 + 3))
+        XCTAssertEqual(unpackLength(red, ubyte, 3, 2, 2, 2), .success(4 * 3 + 3))
+        XCTAssertEqual(unpackLength(red, ubyte, 3, 2, 2, 1), .success(3 * 4))
+        XCTAssertEqual(unpackLength(red, ubyte, 3, 2, 2, 8), .success(8 * 3 + 3))
+        XCTAssertEqual(unpackLength(rgb, ubyte, 1, 1, 2, 8), .success(8 + 3))
+        XCTAssertEqual(unpackLength(rgb, packed565, 2, 1, 1, 4), .success(4))
+        XCTAssertEqual(unpackLength(rgba, ubyte, 0, 4, 4, 4), .success(0), "an empty box reads nothing")
+        XCTAssertEqual(unpackLength(rgba, ubyte, 2, 2, 2, 3), .success(32), "an invalid alignment counts as 4")
     }
 
-    private func unpackLength(_ format: UInt32, _ type: UInt32, _ w: Int32, _ h: Int32, _ d: Int32, _ alignment: Int32) -> Int? {
+    func testUnpackByteLengthCoversEveryFormatAndTypeClass() {
+        let formats: [(UInt32, Int)] = [
+            (0x1903, 1), (0x1906, 1), (0x1909, 1), (0x8D94, 1), (0x1902, 1),  // RED ALPHA LUMINANCE RED_INTEGER DEPTH_COMPONENT
+            (0x8227, 2), (0x190A, 2), (0x8228, 2), (0x84F9, 2),               // RG LUMINANCE_ALPHA RG_INTEGER DEPTH_STENCIL
+            (0x1907, 3), (0x8D98, 3), (0x1908, 4), (0x8D99, 4),               // RGB RGB_INTEGER RGBA RGBA_INTEGER
+        ]
+        let perComponent: [(UInt32, Int)] = [(0x1400, 1), (0x1401, 1), (0x1402, 2), (0x1403, 2), (0x140B, 2), (0x1404, 4), (0x1405, 4), (0x1406, 4)]
+        let packed: [(UInt32, Int)] = [(0x8363, 2), (0x8033, 2), (0x8034, 2), (0x8368, 4), (0x8C3B, 4), (0x8C3E, 4), (0x84FA, 4)]
+        for (format, components) in formats {
+            for (type, size) in perComponent {
+                XCTAssertEqual(unpackLength(format, type, 5, 1, 1, 1), .success(5 * components * size), "\(format) \(type)")
+            }
+            for (type, size) in packed {
+                XCTAssertEqual(unpackLength(format, type, 5, 1, 1, 1), .success(5 * size), "\(format) \(type)")
+            }
+        }
+    }
+
+    func testUnpackByteLengthReportsTheWebGLError() {
+        let rgba: UInt32 = 0x1908, ubyte: UInt32 = 0x1401, float: UInt32 = 0x1406
+        XCTAssertEqual(unpackLength(rgba, 0x1234, 1, 1, 1, 4), .failure(invalidEnum), "unknown type")
+        XCTAssertEqual(unpackLength(0x80E1, ubyte, 1, 1, 1, 4), .failure(invalidEnum), "BGRA_EXT is not a WebGL 2 format")
+        XCTAssertEqual(unpackLength(0x84F9, 0x8DAD, 1, 1, 1, 4), .failure(invalidEnum), "FLOAT_32_UNSIGNED_INT_24_8_REV")
+        XCTAssertEqual(unpackLength(rgba, ubyte, -1, 1, 1, 4), .failure(invalidValue))
+        XCTAssertEqual(unpackLength(rgba, ubyte, 1, 1, -1, 4), .failure(invalidValue))
+        XCTAssertEqual(unpackLength(rgba, float, .max, .max, .max, 8), .failure(invalidOperation), "the size overflows")
+        XCTAssertEqual(unpackLength(rgba, float, .max, .max, 2, 4), .failure(invalidOperation))
+    }
+
+    func testViewTypeTableMatchesWebGL2() {
+        let table: [(JSTypedArrayType, [UInt32])] = [
+            (kJSTypedArrayTypeInt8Array, [0x1400]),
+            (kJSTypedArrayTypeUint8Array, [0x1401]),
+            (kJSTypedArrayTypeUint8ClampedArray, [0x1401]),
+            (kJSTypedArrayTypeInt16Array, [0x1402]),
+            (kJSTypedArrayTypeUint16Array, [0x1403, 0x8363, 0x8033, 0x8034, 0x140B]),
+            (kJSTypedArrayTypeInt32Array, [0x1404]),
+            (kJSTypedArrayTypeUint32Array, [0x1405, 0x8368, 0x8C3B, 0x8C3E, 0x84FA]),
+            (kJSTypedArrayTypeFloat32Array, [0x1406]),
+            (kJSTypedArrayTypeFloat64Array, []),
+            (kJSTypedArrayTypeArrayBuffer, []),
+            (kJSTypedArrayTypeNone, []),
+        ]
+        let types: [UInt32] = [0x1400, 0x1401, 0x1402, 0x1403, 0x1404, 0x1405, 0x1406, 0x140B, 0x8363, 0x8033, 0x8034,
+                               0x8368, 0x8C3B, 0x8C3E, 0x84FA, 0x8DAD]
+        for (view, accepted) in table {
+            for type in types {
+                XCTAssertEqual(couch_gl_view_matches_type(view, type), accepted.contains(type), "\(view) \(type)")
+            }
+        }
+    }
+
+    func testHandleStatusSeparatesDeletedFromForeign() {
+        let id = couch_gl_handle_new(Int32(COUCH_GL_HANDLE_PROGRAM.rawValue), 9001, 42)
+        defer { couch_gl_handle_release(id) }
+        var name: Int64 = 0
+        XCTAssertEqual(couch_gl_handle_status(id, Int32(COUCH_GL_HANDLE_PROGRAM.rawValue), 9001, &name), COUCH_GL_HANDLE_LIVE)
+        XCTAssertEqual(name, 42)
+        XCTAssertEqual(couch_gl_handle_status(id, Int32(COUCH_GL_HANDLE_PROGRAM.rawValue), 9002, &name), COUCH_GL_HANDLE_FOREIGN)
+        XCTAssertEqual(couch_gl_handle_status(id, Int32(COUCH_GL_HANDLE_SHADER.rawValue), 9001, &name), COUCH_GL_HANDLE_INVALID)
+        XCTAssertEqual(couch_gl_handle_status(0, Int32(COUCH_GL_HANDLE_PROGRAM.rawValue), 9001, &name), COUCH_GL_HANDLE_INVALID)
+        couch_gl_handle_invalidate(id)
+        XCTAssertEqual(couch_gl_handle_status(id, Int32(COUCH_GL_HANDLE_PROGRAM.rawValue), 9001, &name), COUCH_GL_HANDLE_DELETED)
+        XCTAssertEqual(couch_gl_handle_status(id, Int32(COUCH_GL_HANDLE_PROGRAM.rawValue), 9002, &name), COUCH_GL_HANDLE_FOREIGN)
+    }
+
+    func testDataViewWithAShadowedRangeIsNotBorrowed() {
+        let ctx = JSContext()!
+        for range in ["{ byteOffset: 1e300 }", "{ byteLength: 1e300 }", "{ byteOffset: 6, byteLength: 4 }", "{ byteOffset: 4, byteLength: 1.8446744073709552e19 }"] {
+            let dv = ctx.evaluateScript("""
+            (function () { const dv = new DataView(new ArrayBuffer(8)); const r = \(range);
+              for (const k in r) Object.defineProperty(dv, k, { value: r[k] }); return dv; })()
+            """)!
+            var out = CouchGLBytes()
+            XCTAssertFalse(couch_gl_borrow_bytes(ctx.jsGlobalContextRef, dv.jsValueRef, &out, nil), range)
+        }
+        let ok = ctx.evaluateScript("new DataView(new ArrayBuffer(8), 2, 6)")!
+        var out = CouchGLBytes()
+        XCTAssertTrue(couch_gl_borrow_bytes(ctx.jsGlobalContextRef, ok.jsValueRef, &out, nil))
+        XCTAssertEqual(out.byteLength, 6)
+    }
+
+    private func unpackLength(_ format: UInt32, _ type: UInt32, _ w: Int32, _ h: Int32, _ d: Int32, _ alignment: Int32) -> Result<Int, GLError> {
         var out = 0
-        return couch_gl_unpack_byte_length(format, type, w, h, d, alignment, &out) ? out : nil
+        let err = couch_gl_unpack_byte_length(format, type, w, h, d, alignment, &out)
+        return err == 0 ? .success(out) : .failure(GLError(code: err))
     }
 
     private func methodNames(version: Int32) -> [String] {
@@ -168,13 +258,19 @@ final class CouchGLShaderQueryNativeTests: XCTestCase {
         const err = gl.getError();
         const outOfRange = gl.getActiveAttrib(p, 99) === null && gl.getError() === gl.INVALID_VALUE &&
                            gl.getActiveUniform(p, 99) === null && gl.getError() === gl.INVALID_VALUE;
+        const q = link('attribute vec4 a; void main(){ gl_Position = a; }', 'precision mediump float; void main(){ gl_FragColor = vec4(1.0); }');
+        const fractional = gl.getActiveAttrib(q, 0.9).name === 'a' && gl.getActiveAttrib(q, -4294967296).name === 'a' &&
+                           gl.getActiveAttrib(q, 4294967296.5).name === 'a' && gl.getError() === gl.NO_ERROR;
         gl.deleteProgram(p);
         const deleted = gl.getActiveUniform(p, 0) === null && gl.getError() === gl.INVALID_VALUE;
-        let typeError = '';
-        try { gl.getActiveAttrib(null, 0); } catch (e) { typeError = e.constructor.name; }
+        const thrown = (f) => { try { f(); return 'none'; } catch (e) { return e.constructor.name; } };
+        const typeErrors = [thrown(() => gl.getActiveAttrib(null, 0)), thrown(() => gl.getActiveUniform({}, 0)),
+          thrown(() => gl.getActiveAttrib(gl.createShader(gl.VERTEX_SHADER), 0)), thrown(() => gl.getActiveUniform(p)),
+          thrown(() => gl.getShaderPrecisionFormat(gl.VERTEX_SHADER))];
+        const typeError = typeErrors.every((t) => t === 'TypeError') ? 'TypeError' : typeErrors.join(',');
         const readonly = (() => { const i = gl.getActiveAttrib(link('attribute vec4 a; void main(){ gl_Position = a; }',
           'precision mediump float; void main(){ gl_FragColor = vec4(1.0); }'), 0); i.name = 'x'; return i.name; })();
-        return { attribs, uniforms, err, outOfRange, deleted, typeError, readonly };
+        return { attribs, uniforms, err, outOfRange, deleted, typeError, readonly, fractional };
         """)
         XCTAssertTrue(active.contains("\"attribs\":[[\"position\",35665,1,true],[\"uv\",35664,1,true]]"), active)
         XCTAssertTrue(active.contains("[\"lights[0]\",5126,3]"), active)
@@ -185,18 +281,41 @@ final class CouchGLShaderQueryNativeTests: XCTestCase {
         XCTAssertTrue(active.contains("\"deleted\":true"), active)
         XCTAssertTrue(active.contains("\"typeError\":\"TypeError\""), active)
         XCTAssertTrue(active.contains("\"readonly\":\"a\""), active)
+        XCTAssertTrue(active.contains("\"fractional\":true"), active)
     }
 
     func testShaderQueriesOnWebGL1() throws {
         try makeGL(.webgl1)
         XCTAssertTrue(js("typeof gl.texStorage3D === 'undefined' && typeof gl.texSubImage3D === 'undefined'").toBool(),
                       "3D texture uploads are WebGL2-only")
+        XCTAssertTrue(js("gl instanceof WebGLRenderingContext && !(gl instanceof WebGL2RenderingContext)").toBool())
         checkShaderQueries()
     }
 
     func testShaderQueriesOnWebGL2() throws {
         try makeGL(.webgl2)
+        // As in browsers: Three.js (r163+) refuses a context that is `instanceof WebGLRenderingContext` as WebGL 1.
+        XCTAssertTrue(js("gl instanceof WebGL2RenderingContext && !(gl instanceof WebGLRenderingContext)").toBool())
         checkShaderQueries()
+    }
+
+    /// A program from another context is INVALID_OPERATION (not INVALID_VALUE, which means deleted).
+    func testActiveInfoRejectsAnotherContextsProgram() throws {
+        try makeGL(.webgl2)
+        let other = Couch3DSurface(config: Couch3DSurfaceConfig(version: .webgl2, antialias: false, globalName: "otherGL"))
+        let otherHost = UIView(frame: CGRect(x: 0, y: 0, width: 16, height: 16))
+        other.mount(in: otherHost)
+        other.install(into: ctx)
+        try XCTSkipIf(other.activeVersion == nil, "no second context")
+        js(programSetup)
+        let result = json("""
+        const p = link('attribute vec4 a; void main(){ gl_Position = a; }', 'precision mediump float; void main(){ gl_FragColor = vec4(1.0); }');
+        while (otherGL.getError() !== otherGL.NO_ERROR) {}
+        return { attrib: otherGL.getActiveAttrib(p, 0), attribErr: otherGL.getError(),
+                 uniform: otherGL.getActiveUniform(p, 0), uniformErr: otherGL.getError(), own: gl.getActiveAttrib(p, 0).name };
+        """)
+        XCTAssertEqual(result, #"{"attrib":null,"attribErr":1282,"uniform":null,"uniformErr":1282,"own":"a"}"#)
+        withExtendedLifetime((other, otherHost)) {}
     }
 
     // MARK: - Data3DTexture upload (WebGL2)
@@ -254,45 +373,170 @@ final class CouchGLShaderQueryNativeTests: XCTestCase {
         XCTAssertTrue(result.contains("\"drawErr\":0"), result)
     }
 
-    func testTexSubImage3DErrorPaths() throws {
+    /// Runs `body` (which may use `up(src, srcOffset)` and `err(f)`) against a bound 3×2×2 R8 texture with
+    /// UNPACK_ALIGNMENT 4 (15 bytes: 3 padded rows of 4 plus a final row of 3).
+    private func texSubImage3DCase(_ body: String, file: StaticString = #filePath, line: UInt = #line) -> String {
+        json("""
+        drainErrors();
+        const tex = gl.createTexture();
+        gl.bindTexture(gl.TEXTURE_3D, tex);
+        gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
+        gl.texStorage3D(gl.TEXTURE_3D, 1, gl.R8, 3, 2, 2);
+        const err = (f) => { f(); return gl.getError(); };
+        const thrown = (f) => { try { f(); return 'none:' + gl.getError(); } catch (e) { return e.constructor.name; } };
+        const up = (...src) => err(() => gl.texSubImage3D(gl.TEXTURE_3D, 0, 0, 0, 0, 3, 2, 2, gl.RED, gl.UNSIGNED_BYTE, ...src));
+        \(body)
+        """, file: file, line: line)
+    }
+
+    private func expect(_ result: String, _ expected: [String: Any], file: StaticString = #filePath, line: UInt = #line) {
+        guard let data = result.data(using: .utf8), let got = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return XCTFail("not JSON: \(result)", file: file, line: line)
+        }
+        for (key, value) in expected {
+            XCTAssertEqual("\(got[key] ?? "missing")", "\(value)", "\(key) in \(result)", file: file, line: line)
+        }
+    }
+
+    func testTexSubImage3DClientDataErrors() throws {
+        try makeGL(.webgl2)
+        js(programSetup)
+        let result = texSubImage3DCase("""
+        return {
+          storage: gl.getError(),
+          exact: up(new Uint8Array(15)),
+          clamped: up(new Uint8ClampedArray(15)),
+          short: up(new Uint8Array(14)),
+          shortByOffset: up(new Uint8Array(16), 2),
+          offsetAtEnd: err(() => gl.texSubImage3D(gl.TEXTURE_3D, 0, 0, 0, 0, 0, 0, 0, gl.RED, gl.UNSIGNED_BYTE, new Uint8Array(4), 4)),
+          offsetPastEnd: up(new Uint8Array(15), 16),
+          offsetHuge: up(new Uint8Array(15), 1e19),
+          offsetNegative: up(new Uint8Array(15), -1),
+          offsetNaN: up(new Uint8Array(15), NaN),
+          subarray: up(new Uint8Array(20).subarray(5)),
+          nullPixels: up(null),
+          undefinedPixels: up(undefined),
+          dataView: up(new DataView(new ArrayBuffer(16))),
+          wrongView: up(new Float32Array(15)),
+          int8: up(new Int8Array(15)),
+          arrayBuffer: thrown(() => gl.texSubImage3D(gl.TEXTURE_3D, 0, 0, 0, 0, 3, 2, 2, gl.RED, gl.UNSIGNED_BYTE, new ArrayBuffer(15))),
+          imageSource: thrown(() => gl.texSubImage3D(gl.TEXTURE_3D, 0, 0, 0, 0, 1, 1, 1, gl.RED, gl.UNSIGNED_BYTE, { width: 1, height: 1, data: new Uint8Array(4) })),
+          arity: thrown(() => gl.texSubImage3D(gl.TEXTURE_3D, 0, 0, 0, 0, 1, 1, 1, gl.RED, gl.UNSIGNED_BYTE)),
+          numberWith12: thrown(() => gl.texSubImage3D(gl.TEXTURE_3D, 0, 0, 0, 0, 1, 1, 1, gl.RED, gl.UNSIGNED_BYTE, 0, 0)),
+          depthStencilRev: err(() => gl.texSubImage3D(gl.TEXTURE_3D, 0, 0, 0, 0, 1, 1, 1, gl.DEPTH_STENCIL, gl.FLOAT_32_UNSIGNED_INT_24_8_REV, new Float32Array(2))),
+          bgra: err(() => gl.texSubImage3D(gl.TEXTURE_3D, 0, 0, 0, 0, 1, 1, 1, 0x80E1, gl.UNSIGNED_BYTE, new Uint8Array(4))),
+          overflow: err(() => gl.texSubImage3D(gl.TEXTURE_3D, 0, 0, 0, 0, 2147483647, 2147483647, 2147483647, gl.RGBA, gl.FLOAT, new Float32Array(4))),
+          negative: err(() => gl.texSubImage3D(gl.TEXTURE_3D, 0, 0, 0, 0, -1, 1, 1, gl.RED, gl.UNSIGNED_BYTE, new Uint8Array(4))),
+          after: gl.getError(),
+        };
+        """)
+        expect(result, [
+            "storage": 0, "exact": 0, "clamped": 0, "short": 1282, "shortByOffset": 1282, "offsetAtEnd": 0,
+            "offsetPastEnd": 1282, "offsetHuge": 1282, "offsetNegative": 1282, "offsetNaN": 0, "subarray": 0,
+            "nullPixels": 1281, "undefinedPixels": 1281, "dataView": 1282, "wrongView": 1282, "int8": 1282,
+            "arrayBuffer": "TypeError", "imageSource": "TypeError", "arity": "TypeError", "numberWith12": "TypeError",
+            "depthStencilRev": 1280, "bgra": 1280, "overflow": 1282, "negative": 1281, "after": 0,
+        ])
+    }
+
+    /// srcOffset counts elements, so a 2-byte view skips 2 bytes per element.
+    func testTexSubImage3DMultiByteSrcOffset() throws {
         try makeGL(.webgl2)
         js(programSetup)
         let result = json("""
         drainErrors();
         const tex = gl.createTexture();
         gl.bindTexture(gl.TEXTURE_3D, tex);
-        gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
-        gl.texStorage3D(gl.TEXTURE_3D, 1, gl.R8, 3, 2, 2);
-        const ok = gl.getError();
-        const up = (src, off) => { gl.texSubImage3D(gl.TEXTURE_3D, 0, 0, 0, 0, 3, 2, 2, gl.RED, gl.UNSIGNED_BYTE, src, off); return gl.getError(); };
-        // 3 padded rows of 4 + a final row of 3 = 15 bytes at UNPACK_ALIGNMENT 4.
-        const exact = up(new Uint8Array(15));
-        const short = up(new Uint8Array(14));
-        const shortByOffset = up(new Uint8Array(16), 2);
-        const offsetPastEnd = up(new Uint8Array(15), 16);
-        const nullPixels = up(null);
-        let typeError = '';
-        try { gl.texSubImage3D(gl.TEXTURE_3D, 0, 0, 0, 0, 1, 1, 1, gl.RED, gl.UNSIGNED_BYTE, {}); } catch (e) { typeError = e.constructor.name; }
-        let arity = '';
-        try { gl.texSubImage3D(gl.TEXTURE_3D, 0, 0, 0, 0, 1, 1, 1, gl.RED, gl.UNSIGNED_BYTE); } catch (e) { arity = e.constructor.name; }
-        const subarray = (() => { const big = new Uint8Array(20); return up(big.subarray(5)); })();
-        // PBO path: an offset into a bound PIXEL_UNPACK_BUFFER.
+        gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+        gl.texStorage3D(gl.TEXTURE_3D, 1, gl.R16F, 2, 2, 2);
+        gl.texStorage3D(gl.TEXTURE_3D, 1, gl.R16F, 2, 2, 2);
+        drainErrors();
+        const up = (src, off) => { gl.texSubImage3D(gl.TEXTURE_3D, 0, 0, 0, 0, 2, 2, 2, gl.RED, gl.HALF_FLOAT, src, off); return gl.getError(); };
+        const f32 = gl.createTexture();
+        gl.bindTexture(gl.TEXTURE_3D, f32);
+        gl.texStorage3D(gl.TEXTURE_3D, 1, gl.R32F, 2, 2, 2);
+        const upF = (src, off) => { gl.texSubImage3D(gl.TEXTURE_3D, 0, 0, 0, 0, 2, 2, 2, gl.RED, gl.FLOAT, src, off); return gl.getError(); };
+        const fExact = upF(new Float32Array(11), 3), fShort = upF(new Float32Array(10), 3);
+        gl.bindTexture(gl.TEXTURE_3D, tex);
+        return { exact: up(new Uint16Array(10), 2), short: up(new Uint16Array(9), 2), fExact, fShort };
+        """)
+        expect(result, ["exact": 0, "short": 1282, "fExact": 0, "fShort": 1282])
+    }
+
+    func testTexSubImage3DPixelUnpackBuffer() throws {
+        try makeGL(.webgl2)
+        js(programSetup)
+        let result = texSubImage3DCase("""
+        const noPbo = up(0);
         const pbo = gl.createBuffer();
         gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, pbo);
         gl.bufferData(gl.PIXEL_UNPACK_BUFFER, new Uint8Array(32), gl.STATIC_DRAW);
-        const pboErr = up(0);
-        const pboNegative = up(-4);
+        const bound = { offset: up(0), offset16: up(16), negative: up(-4), viewWithPbo: up(new Uint8Array(15)), nullWithPbo: up(null) };
         gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, null);
-        const storageBadLevels = (() => { const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_3D, t); gl.texStorage3D(gl.TEXTURE_3D, 0, gl.R8, 1, 1, 1); return gl.getError(); })();
-        return { ok, exact, short, shortByOffset, offsetPastEnd, nullPixels, typeError, arity, subarray, pboErr,
-                 pboNegative, storageBadLevels };
+        const unbound = up(0);
+        gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, pbo);
+        gl.deleteBuffer(pbo);
+        const deleted = up(0);
+        const raw = Object.getPrototypeOf(gl) === WebGL2RenderingContext.prototype ? gl : Object.getPrototypeOf(gl);
+        const pbo2 = gl.createBuffer();
+        WebGL2RenderingContext.prototype.bindBuffer.call(raw, gl.PIXEL_UNPACK_BUFFER, pbo2);
+        gl.bufferData(gl.PIXEL_UNPACK_BUFFER, new Uint8Array(32), gl.STATIC_DRAW);
+        const viaNative = up(0);
+        gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, null);
+        return { noPbo, ...bound, unbound, deleted, viaNative, after: gl.getError() };
         """)
-        let expected = [
-            "\"ok\":0", "\"exact\":0", "\"short\":1282", "\"shortByOffset\":1282", "\"offsetPastEnd\":1281",
-            "\"nullPixels\":1281", "\"typeError\":\"TypeError\"", "\"arity\":\"TypeError\"", "\"subarray\":0",
-            "\"pboErr\":0", "\"pboNegative\":1281", "\"storageBadLevels\":1281",
-        ]
-        for e in expected { XCTAssertTrue(result.contains(e), "\(e) in \(result)") }
+        expect(result, [
+            "noPbo": 1282, "offset": 0, "offset16": 0, "negative": 1281, "viewWithPbo": 1282, "nullWithPbo": 1282,
+            "unbound": 1282, "deleted": 1282, "viaNative": 0, "after": 0,
+        ])
+    }
+
+    /// WebGL 2: UNPACK_FLIP_Y_WEBGL / UNPACK_PREMULTIPLY_ALPHA_WEBGL make 3D uploads from a view or PBO invalid.
+    func testTexSubImage3DRejectsFlipYAndPremultiply() throws {
+        try makeGL(.webgl2)
+        js(programSetup)
+        let result = texSubImage3DCase("""
+        gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+        const flipView = up(new Uint8Array(15));
+        const pbo = gl.createBuffer();
+        gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, pbo);
+        gl.bufferData(gl.PIXEL_UNPACK_BUFFER, new Uint8Array(32), gl.STATIC_DRAW);
+        const flipPbo = up(0);
+        gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, null);
+        gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+        gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+        const premultiplyView = up(new Uint8Array(15));
+        gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+        return { flipView, flipPbo, premultiplyView, cleared: up(new Uint8Array(15)) };
+        """)
+        expect(result, ["flipView": 1282, "flipPbo": 1282, "premultiplyView": 1282, "cleared": 0])
+    }
+
+    /// Errors keep GL's order: a GL error raised before a shim error is reported first.
+    func testShimErrorsQueueBehindPendingGLErrors() throws {
+        try makeGL(.webgl2)
+        js(programSetup)
+        let result = json("""
+        drainErrors();
+        gl.enable(0x1234);                                                   // GL: INVALID_ENUM
+        gl.getShaderPrecisionFormat(gl.VERTEX_SHADER, gl.TEXTURE_2D);       // shim: INVALID_ENUM (same code, once)
+        const tex = gl.createTexture(); gl.bindTexture(gl.TEXTURE_3D, tex); gl.texStorage3D(gl.TEXTURE_3D, 1, gl.R8, 1, 1, 1);
+        gl.depthFunc(0x9999);                                                // GL: INVALID_ENUM again (still unread)
+        gl.texSubImage3D(gl.TEXTURE_3D, 0, 0, 0, 0, 1, 1, 1, gl.RED, gl.UNSIGNED_BYTE, null);  // shim: INVALID_VALUE
+        gl.texSubImage3D(gl.TEXTURE_3D, 0, 0, 0, 0, 1, 1, 1, gl.RED, gl.UNSIGNED_BYTE, 0);     // shim: INVALID_OPERATION
+        return [gl.getError(), gl.getError(), gl.getError(), gl.getError()];
+        """)
+        XCTAssertEqual(result, "[1280,1281,1282,0]")
+    }
+
+    func testArityTypeErrors() throws {
+        try makeGL(.webgl2)
+        let result = json("""
+        const thrown = (f) => { try { f(); return 'none'; } catch (e) { return e.constructor.name; } };
+        return [thrown(() => gl.texStorage3D(gl.TEXTURE_3D, 1, gl.R8, 1, 1)), thrown(() => gl.getShaderPrecisionFormat()),
+                thrown(() => gl.getActiveAttrib()), thrown(() => gl.texSubImage3D())];
+        """)
+        XCTAssertEqual(result, #"["TypeError","TypeError","TypeError","TypeError"]"#)
     }
 }
 #endif

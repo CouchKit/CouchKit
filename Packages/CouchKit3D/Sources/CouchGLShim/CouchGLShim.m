@@ -133,7 +133,8 @@ bool couch_gl_borrow_bytes(JSContextRef ctx, JSValueRef value, CouchGLBytes *out
         JSObjectRef bufObj = (JSObjectRef)buffer;
         const uint8_t *base = JSObjectGetArrayBufferBytesPtr(ctx, bufObj, exc);
         size_t total = base ? JSObjectGetArrayBufferByteLength(ctx, bufObj, exc) : 0;
-        if ((size_t)offset + (size_t)length > total) return false;
+        // byteOffset / byteLength are ordinary properties a script can shadow: compare as doubles before casting.
+        if (!(offset <= (double)total) || !(length <= (double)total - offset)) return false;
         out->bytes = base ? base + (size_t)offset : NULL;
         out->byteLength = (size_t)length;
         out->type = kJSTypedArrayTypeNone;
@@ -148,9 +149,11 @@ bool couch_gl_borrow_bytes(JSContextRef ctx, JSValueRef value, CouchGLBytes *out
 // MARK: - Argument validation (all platforms)
 
 enum {
-    COUCH_GL_INVALID_ENUM = 0x0500, COUCH_GL_INVALID_VALUE = 0x0501, COUCH_GL_INVALID_OPERATION = 0x0502,
-    COUCH_GL_UNPACK_ALIGNMENT = 0x0CF5, COUCH_GL_FRAGMENT_SHADER = 0x8B30, COUCH_GL_VERTEX_SHADER = 0x8B31,
-    COUCH_GL_LOW_FLOAT = 0x8DF0, COUCH_GL_HIGH_INT = 0x8DF5,
+    COUCH_GL_NO_ERROR = 0, COUCH_GL_INVALID_ENUM = 0x0500, COUCH_GL_INVALID_VALUE = 0x0501,
+    COUCH_GL_INVALID_OPERATION = 0x0502, COUCH_GL_UNPACK_ALIGNMENT = 0x0CF5, COUCH_GL_FRAGMENT_SHADER = 0x8B30,
+    COUCH_GL_VERTEX_SHADER = 0x8B31, COUCH_GL_LOW_FLOAT = 0x8DF0, COUCH_GL_HIGH_INT = 0x8DF5,
+    COUCH_GL_PIXEL_UNPACK_BUFFER = 0x88EC, COUCH_GL_UNPACK_FLIP_Y_WEBGL = 0x9240,
+    COUCH_GL_UNPACK_PREMULTIPLY_ALPHA_WEBGL = 0x9241, COUCH_GL_FLOAT_32_UNSIGNED_INT_24_8_REV = 0x8DAD,
 };
 
 bool couch_gl_is_valid_precision_query(uint32_t shaderType, uint32_t precisionType) {
@@ -158,40 +161,59 @@ bool couch_gl_is_valid_precision_query(uint32_t shaderType, uint32_t precisionTy
     return shader && precisionType >= COUCH_GL_LOW_FLOAT && precisionType <= COUCH_GL_HIGH_INT;
 }
 
-static size_t unpack_bytes_per_pixel(uint32_t format, uint32_t type) {
-    size_t components;
+static size_t unpack_components(uint32_t format) {
     switch (format) {
-        case 0x1903: case 0x1906: case 0x1909: case 0x8D94: case 0x1902: components = 1; break;  // RED ALPHA LUMINANCE RED_INTEGER DEPTH_COMPONENT
-        case 0x8227: case 0x190A: case 0x8228: case 0x84F9: components = 2; break;               // RG LUMINANCE_ALPHA RG_INTEGER DEPTH_STENCIL
-        case 0x1907: case 0x8D98: components = 3; break;                                         // RGB RGB_INTEGER
-        case 0x1908: case 0x8D99: components = 4; break;                                         // RGBA RGBA_INTEGER
+        case 0x1903: case 0x1906: case 0x1909: case 0x8D94: case 0x1902: return 1;  // RED ALPHA LUMINANCE RED_INTEGER DEPTH_COMPONENT
+        case 0x8227: case 0x190A: case 0x8228: case 0x84F9: return 2;               // RG LUMINANCE_ALPHA RG_INTEGER DEPTH_STENCIL
+        case 0x1907: case 0x8D98: return 3;                                         // RGB RGB_INTEGER
+        case 0x1908: case 0x8D99: return 4;                                         // RGBA RGBA_INTEGER
         default: return 0;
     }
+}
+
+// Bytes per pixel for a client-memory upload type, or 0 when WebGL 2 accepts no ArrayBufferView for it.
+static size_t unpack_bytes_per_pixel(uint32_t type, size_t components) {
     switch (type) {
         case 0x1400: case 0x1401: return components;                                // BYTE UNSIGNED_BYTE
         case 0x1402: case 0x1403: case 0x140B: return components * 2;              // SHORT UNSIGNED_SHORT HALF_FLOAT
         case 0x1404: case 0x1405: case 0x1406: return components * 4;              // INT UNSIGNED_INT FLOAT
         case 0x8363: case 0x8033: case 0x8034: return 2;                           // packed 5_6_5 4_4_4_4 5_5_5_1
         case 0x8368: case 0x8C3B: case 0x8C3E: case 0x84FA: return 4;              // 2_10_10_10_REV 10F_11F_11F_REV 5_9_9_9_REV 24_8
-        case 0x8DAD: return 8;                                                     // FLOAT_32_UNSIGNED_INT_24_8_REV
-        default: return 0;
+        default: return 0;                                                         // incl. FLOAT_32_UNSIGNED_INT_24_8_REV
     }
 }
 
-bool couch_gl_unpack_byte_length(uint32_t format, uint32_t type, int32_t width, int32_t height, int32_t depth,
-                                 int32_t alignment, size_t *out) {
-    size_t bpp = unpack_bytes_per_pixel(format, type);
-    if (!bpp || width < 0 || height < 0 || depth < 0) return false;
+uint32_t couch_gl_unpack_byte_length(uint32_t format, uint32_t type, int32_t width, int32_t height, int32_t depth,
+                                     int32_t alignment, size_t *out) {
+    size_t components = unpack_components(format);
+    size_t bpp = components ? unpack_bytes_per_pixel(type, components) : 0;
+    if (!bpp) return COUCH_GL_INVALID_ENUM;
+    if (width < 0 || height < 0 || depth < 0) return COUCH_GL_INVALID_VALUE;
     if (alignment != 1 && alignment != 2 && alignment != 4 && alignment != 8) alignment = 4;
-    if (width == 0 || height == 0 || depth == 0) { *out = 0; return true; }
-    uint64_t row = (uint64_t)width * bpp;
-    uint64_t stride = (row + (uint64_t)alignment - 1) / (uint64_t)alignment * (uint64_t)alignment;
-    uint64_t rows = (uint64_t)height * (uint64_t)depth;
+    if (width == 0 || height == 0 || depth == 0) { *out = 0; return COUCH_GL_NO_ERROR; }
     // Every row but the last is padded to the unpack alignment (GL ES 3.0 §3.8.3 / WebGL 2 §5.36).
-    uint64_t total = stride * (rows - 1) + row;
-    if (total > SIZE_MAX) return false;
-    *out = (size_t)total;
-    return true;
+    size_t row, padded, rows, body, total;
+    if (__builtin_mul_overflow((size_t)width, bpp, &row) ||
+        __builtin_add_overflow(row, (size_t)alignment - 1, &padded) ||
+        __builtin_mul_overflow((size_t)height, (size_t)depth, &rows) ||
+        __builtin_mul_overflow(padded / (size_t)alignment * (size_t)alignment, rows - 1, &body) ||
+        __builtin_add_overflow(body, row, &total))
+        return COUCH_GL_INVALID_OPERATION;
+    *out = total;
+    return COUCH_GL_NO_ERROR;
+}
+
+bool couch_gl_view_matches_type(JSTypedArrayType view, uint32_t type) {
+    switch (type) {
+        case 0x1400: return view == kJSTypedArrayTypeInt8Array;
+        case 0x1401: return view == kJSTypedArrayTypeUint8Array || view == kJSTypedArrayTypeUint8ClampedArray;
+        case 0x1402: return view == kJSTypedArrayTypeInt16Array;
+        case 0x1403: case 0x8363: case 0x8033: case 0x8034: case 0x140B: return view == kJSTypedArrayTypeUint16Array;
+        case 0x1404: return view == kJSTypedArrayTypeInt32Array;
+        case 0x1405: case 0x8368: case 0x8C3B: case 0x8C3E: case 0x84FA: return view == kJSTypedArrayTypeUint32Array;
+        case 0x1406: return view == kJSTypedArrayTypeFloat32Array;
+        default: return false;
+    }
 }
 
 #if COUCH_GL_HAS_CANVAS_NATIVE
@@ -222,6 +244,9 @@ typedef struct CouchGLContext {
     // own flags behave); getError reports them before anything newer.
     uint32_t stashedErrors[8];  // more than the distinct codes GLES and WebGL define
     int stashedCount;
+    // PIXEL_UNPACK_BUFFER binding (GL name). CanvasNative's getParameter cannot report it, so bindBuffer (direct
+    // and batched) and deleteBuffer keep it.
+    uint32_t unpackBuffer;
 } CouchGLContext;
 
 static void stash_error(CouchGLContext *c, uint32_t e) {
@@ -229,6 +254,16 @@ static void stash_error(CouchGLContext *c, uint32_t e) {
     for (int i = 0; i < c->stashedCount; i++) if (c->stashedErrors[i] == e) return;
     if (c->stashedCount < (int)(sizeof(c->stashedErrors) / sizeof(c->stashedErrors[0])))
         c->stashedErrors[c->stashedCount++] = e;
+}
+
+// An error the shim raises itself. GL errors already pending were raised first, so they are stashed ahead of it.
+static void raise_error(CouchGLContext *c, uint32_t e) {
+    for (int i = 0; i < 8; i++) {
+        uint32_t pending = (uint32_t)canvas_native_webgl_get_error(c->state);
+        if (!pending) break;
+        stash_error(c, pending);
+    }
+    stash_error(c, e);
 }
 
 static void overlay_release_surfaces(CouchGLContext *c);
@@ -255,7 +290,7 @@ static const uint8_t kEmptyBytes[16] = {0};
 static inline CouchGLContext *ctx_context(JSContextRef ctx, JSObjectRef self) {
     JSObjectRef o = self;
     for (int depth = 0; o && depth < 16; depth++) {
-        if (JSValueIsObjectOfClass(ctx, o, gGL1Class)) return JSObjectGetPrivate(o);
+        if (JSValueIsObjectOfClass(ctx, o, gGL1Class) || JSValueIsObjectOfClass(ctx, o, gGL2Class)) return JSObjectGetPrivate(o);
         JSValueRef proto = JSObjectGetPrototype(ctx, o);
         o = JSValueIsObject(ctx, proto) ? (JSObjectRef)proto : NULL;
     }
@@ -610,8 +645,21 @@ GLFN(deleteProgram) { STATE(); canvas_native_webgl_delete_program(UNWRAP(0, gPro
 // MARK: - Buffers & attributes
 
 GLFN(createBuffer) { STATE(); return wrap_object(ctx, gBufferClass, canvas_native_webgl_create_buffer(S)); }
-GLFN(bindBuffer) { STATE(); canvas_native_webgl_bind_buffer(ARGU(0), UNWRAP(1, gBufferClass), S); UNDEF; }
-GLFN(deleteBuffer) { STATE(); canvas_native_webgl_delete_buffer(UNWRAP(0, gBufferClass), S); invalidate(ctx, argc, argv, 0, gBufferClass); UNDEF; }
+GLFN(bindBuffer) {
+    STATE();
+    uint32_t target = ARGU(0), buffer = UNWRAP(1, gBufferClass);
+    canvas_native_webgl_bind_buffer(target, buffer, S);
+    if (target == COUCH_GL_PIXEL_UNPACK_BUFFER) C_->unpackBuffer = buffer;
+    UNDEF;
+}
+GLFN(deleteBuffer) {
+    STATE();
+    uint32_t buffer = UNWRAP(0, gBufferClass);
+    canvas_native_webgl_delete_buffer(buffer, S);
+    if (buffer && buffer == C_->unpackBuffer) C_->unpackBuffer = 0;  // GL unbinds a deleted buffer
+    invalidate(ctx, argc, argv, 0, gBufferClass);
+    UNDEF;
+}
 GLFN(bufferData) {
     STATE();
     uint32_t target = ARGU(0), usage = ARGU(2);
@@ -640,6 +688,47 @@ GLFN(getAttribLocation) {
     return JSValueMakeNumber(ctx, loc);
 }
 
+// MARK: - WebIDL argument conversion (the new bindings follow WebIDL exactly; see #7)
+
+// `unsigned long` / `GLenum` / `GLuint`: NaN and ±Infinity are 0, otherwise truncate and wrap modulo 2^32.
+static uint32_t idl_u32(double d) {
+    if (!isfinite(d)) return 0;
+    double m = fmod(trunc(d), 4294967296.0);
+    return (uint32_t)(m < 0 ? m + 4294967296.0 : m);
+}
+static int32_t idl_i32(double d) { return (int32_t)idl_u32(d); }
+// `unsigned long long` as an element index: wrapped modulo 2^64, so a negative value becomes huge. The result
+// is only compared against an array length (< 2^53), so anything at or past 2^53 saturates.
+static uint64_t idl_u64(double d) {
+    if (!isfinite(d)) return 0;
+    double t = trunc(d);
+    if (t == 0) return 0;
+    if (t < 0) return fmod(-t, 18446744073709551616.0) == 0 ? 0 : UINT64_MAX;
+    return t >= 9007199254740992.0 ? UINT64_MAX : (uint64_t)t;
+}
+// `GLintptr` (long long): wrapped modulo 2^64 into the signed range.
+static int64_t idl_i64(double d) {
+    if (!isfinite(d)) return 0;
+    double m = fmod(trunc(d), 18446744073709551616.0);
+    if (m >= 9223372036854775808.0) m -= 18446744073709551616.0;
+    if (m < -9223372036854775808.0) m += 18446744073709551616.0;
+    return m >= 9223372036854775807.0 ? INT64_MAX : (int64_t)m;
+}
+
+static bool require_args(JSContextRef ctx, size_t argc, size_t n, const char *fn, JSValueRef *exc) {
+    if (argc >= n) return true;
+    char msg[128];
+    snprintf(msg, sizeof(msg), "%s: %zu arguments required, but only %zu present.", fn, n, argc);
+    throw_type_error(ctx, msg, exc);
+    return false;
+}
+// Converts argv[i] with ToNumber (which can run script); false when that threw.
+static bool idl_number(JSContextRef ctx, size_t argc, const JSValueRef argv[], size_t i, double *out, JSValueRef *exc) {
+    *out = i < argc ? JSValueToNumber(ctx, argv[i], exc) : NAN;
+    return !(exc && *exc);
+}
+#define IDL_NUM(var, i) double var; if (!idl_number(ctx, argc, argv, (i), &var, exc)) return JSValueMakeUndefined(ctx)
+
 // WebGLActiveInfo / WebGLShaderPrecisionFormat: plain read-only records, published as globals for `instanceof`.
 static void set_readonly(JSContextRef ctx, JSObjectRef obj, const char *name, JSValueRef value) {
     JSStringRef n = JSStringCreateWithUTF8CString(name);
@@ -647,7 +736,7 @@ static void set_readonly(JSContextRef ctx, JSObjectRef obj, const char *name, JS
     JSStringRelease(n);
 }
 
-// WebGL returns null (with GL's own INVALID_VALUE already raised) for an out-of-range index or a bad program.
+// An out-of-range index (or an unlinked program) comes back empty, with GL's own INVALID_VALUE raised.
 static JSValueRef take_active_info(JSContextRef ctx, struct WebGLActiveInfo *info) {
     if (!info) return JSValueMakeNull(ctx);
     JSValueRef v = JSValueMakeNull(ctx);
@@ -656,39 +745,39 @@ static JSValueRef take_active_info(JSContextRef ctx, struct WebGLActiveInfo *inf
         JSObjectRef obj = JSObjectMake(ctx, gActiveInfoClass, NULL);
         set_readonly(ctx, obj, "size", JSValueMakeNumber(ctx, size));
         set_readonly(ctx, obj, "type", JSValueMakeNumber(ctx, canvas_native_webgl_active_info_get_type(info)));
-        set_readonly(ctx, obj, "name", make_string(ctx, canvas_native_webgl_active_info_get_name(info)));
+        // The name is a fresh CString (into_raw) the caller owns.
+        set_readonly(ctx, obj, "name", take_native_string(ctx, canvas_native_webgl_active_info_get_name(info)));
         v = obj;
     }
     canvas_native_webgl_active_info_destroy(info);
     return v;
 }
 
-// getActiveAttrib / getActiveUniform: `program` is non-nullable in WebGL IDL (TypeError); a deleted or
-// foreign program is INVALID_VALUE and null.
+// getActiveAttrib / getActiveUniform(WebGLProgram program, GLuint index): a non-program is a TypeError; a
+// program from another context is INVALID_OPERATION and a deleted one INVALID_VALUE, both returning null.
 static JSValueRef active_info_query(JSContextRef ctx, JSObjectRef self, size_t argc, const JSValueRef argv[],
                                     JSValueRef *exc, bool uniform) {
     STATE();
     const char *fn = uniform ? "getActiveUniform" : "getActiveAttrib";
-    if (ARG_IS_NULLISH(0)) {
+    if (!require_args(ctx, argc, 2, fn, exc)) return JSValueMakeNull(ctx);
+    if (!JSValueIsObjectOfClass(ctx, argv[0], gProgramClass)) {
         char msg[96];
-        snprintf(msg, sizeof(msg), "%s: parameter 1 is not of type 'WebGLProgram'", fn);
+        snprintf(msg, sizeof(msg), "%s: parameter 1 is not of type 'WebGLProgram'.", fn);
         throw_type_error(ctx, msg, exc);
         return JSValueMakeNull(ctx);
     }
-    int64_t program = unwrap_raw(ctx, argc, argv, 0, gProgramClass, C_->serial, 0);
-    if (program == HANDLE_REJECTED) {
-        stash_error(C_, COUCH_GL_INVALID_VALUE);
-        return JSValueMakeNull(ctx);
-    }
-    double index = arg_num(ctx, argc, argv, 1, exc);
-    if (exc && *exc) return JSValueMakeNull(ctx);
-    if (index < 0 || index > (double)UINT32_MAX) {
-        stash_error(C_, COUCH_GL_INVALID_VALUE);
-        return JSValueMakeNull(ctx);
+    IDL_NUM(indexArg, 1);
+    uint32_t index = idl_u32(indexArg);
+    int64_t program = 0;
+    double id = (double)(uintptr_t)JSObjectGetPrivate((JSObjectRef)argv[0]);
+    switch (couch_gl_handle_status(id, COUCH_GL_HANDLE_PROGRAM, C_->serial, &program)) {
+        case COUCH_GL_HANDLE_LIVE: break;
+        case COUCH_GL_HANDLE_FOREIGN: raise_error(C_, COUCH_GL_INVALID_OPERATION); return JSValueMakeNull(ctx);
+        default: raise_error(C_, COUCH_GL_INVALID_VALUE); return JSValueMakeNull(ctx);
     }
     struct WebGLActiveInfo *info = uniform
-        ? canvas_native_webgl_get_active_uniform((uint32_t)program, (uint32_t)index, S)
-        : canvas_native_webgl_get_active_attrib((uint32_t)program, (uint32_t)index, S);
+        ? canvas_native_webgl_get_active_uniform((uint32_t)program, index, S)
+        : canvas_native_webgl_get_active_attrib((uint32_t)program, index, S);
     return take_active_info(ctx, info);
 }
 GLFN(getActiveAttrib) { (void)fn; return active_info_query(ctx, self, argc, argv, exc, false); }
@@ -696,9 +785,12 @@ GLFN(getActiveUniform) { (void)fn; return active_info_query(ctx, self, argc, arg
 
 GLFN(getShaderPrecisionFormat) {
     STATE();
-    uint32_t shaderType = ARGU(0), precisionType = ARGU(1);
+    if (!require_args(ctx, argc, 2, "getShaderPrecisionFormat", exc)) return JSValueMakeNull(ctx);
+    IDL_NUM(shaderArg, 0);
+    IDL_NUM(precisionArg, 1);
+    uint32_t shaderType = idl_u32(shaderArg), precisionType = idl_u32(precisionArg);
     if (!couch_gl_is_valid_precision_query(shaderType, precisionType)) {
-        stash_error(C_, COUCH_GL_INVALID_ENUM);
+        raise_error(C_, COUCH_GL_INVALID_ENUM);
         return JSValueMakeNull(ctx);
     }
     struct WebGLShaderPrecisionFormat *f = canvas_native_webgl_get_shader_precision_format(shaderType, precisionType, S);
@@ -988,45 +1080,95 @@ GLFN(texImage3D) {
                                      NONNULL(b.bytes), b.byteLength, S);
     UNDEF;
 }
-GLFN(texStorage3D) { STATE(); canvas_native_webgl2_tex_storage3d(ARGU(0), ARGI(1), ARGU(2), ARGI(3), ARGI(4), ARGI(5), S); UNDEF; }
+GLFN(texStorage3D) {
+    STATE();
+    if (!require_args(ctx, argc, 6, "texStorage3D", exc)) UNDEF;
+    IDL_NUM(target, 0); IDL_NUM(levels, 1); IDL_NUM(internalformat, 2);
+    IDL_NUM(width, 3); IDL_NUM(height, 4); IDL_NUM(depth, 5);
+    canvas_native_webgl2_tex_storage3d(idl_u32(target), idl_i32(levels), idl_u32(internalformat), idl_i32(width),
+                                       idl_i32(height), idl_i32(depth), S);
+    UNDEF;
+}
 
-// texSubImage3D(target, level, x, y, z, w, h, d, format, type, srcData | pboOffset, srcOffset?)
-// CanvasNative hands the view straight to glTexSubImage3D, which reads the whole box, so the shim checks the
-// view covers it (CanvasNative forwards only UNPACK_ALIGNMENT, so row length / skip params never apply).
+static bool unpack_flag(struct WebGLState *S, uint32_t pname) {
+    struct WebGLResult *r = canvas_native_webgl_get_parameter(pname, S);
+    if (!r) return false;
+    bool on = canvas_native_webgl_result_get_type(r) == WebGLResultTypeBoolean && canvas_native_webgl_result_get_bool(r);
+    canvas_native_webgl_WebGLResult_destroy(r);
+    return on;
+}
+
+static bool is_array_buffer_view(JSContextRef ctx, JSValueRef v, JSValueRef *exc) {
+    if (!JSValueIsObject(ctx, v)) return false;
+    JSTypedArrayType t = JSValueGetTypedArrayType(ctx, v, exc);
+    if (t != kJSTypedArrayTypeNone && t != kJSTypedArrayTypeArrayBuffer) return true;
+    return t == kJSTypedArrayTypeNone && is_data_view(ctx, (JSObjectRef)v, exc);
+}
+
+// The three overloads, picked as WebIDL resolves them (WebGL 2 §3.7.6):
+//   (..., format, type, GLintptr pboOffset)
+//   (..., format, type, TexImageSource source)                    not supported: TypeError
+//   (..., format, type, ArrayBufferView? srcData, optional unsigned long long srcOffset = 0)
+// CanvasNative hands client memory straight to glTexSubImage3D, which reads the whole box, so every check that
+// bounds that read happens here, and nothing that fails one reaches GL.
 GLFN(texSubImage3D) {
     STATE();
-    if (argc < 11) {
-        throw_type_error(ctx, "texSubImage3D: 11 arguments required", exc);
+    if (!require_args(ctx, argc, 11, "texSubImage3D", exc)) UNDEF;
+    double n[10];
+    for (size_t i = 0; i < 10; i++) if (!idl_number(ctx, argc, argv, i, &n[i], exc)) UNDEF;
+    uint32_t target = idl_u32(n[0]), format = idl_u32(n[8]), type = idl_u32(n[9]);
+    int32_t level = idl_i32(n[1]), x = idl_i32(n[2]), y = idl_i32(n[3]), z = idl_i32(n[4]);
+    int32_t w = idl_i32(n[5]), h = idl_i32(n[6]), d = idl_i32(n[7]);
+    JSValueRef src = argv[10];
+    bool nullish = JSValueIsNull(ctx, src) || JSValueIsUndefined(ctx, src);
+    bool view = !nullish && is_array_buffer_view(ctx, src, exc);
+    if (exc && *exc) UNDEF;
+    if (!nullish && !view && JSValueIsObject(ctx, src)) {
+        throw_type_error(ctx, "texSubImage3D: srcData must be an ArrayBufferView, null, or a PIXEL_UNPACK_BUFFER offset "
+                              "(ArrayBuffer and image sources are not supported).", exc);
         UNDEF;
     }
-    uint32_t target = ARGU(0), format = ARGU(8), type = ARGU(9);
-    int32_t level = ARGI(1), x = ARGI(2), y = ARGI(3), z = ARGI(4), w = ARGI(5), h = ARGI(6), d = ARGI(7);
-    if (ARG_IS_NUMBER(10)) {
-        int64_t offset = ARGP(10);
-        if (offset < 0) { stash_error(C_, COUCH_GL_INVALID_VALUE); UNDEF; }
+    if (!nullish && !view) {
+        if (argc > 11) {  // only the ArrayBufferView? overload takes a 12th argument
+            throw_type_error(ctx, "texSubImage3D: parameter 11 is not of type 'ArrayBufferView'.", exc);
+            UNDEF;
+        }
+        IDL_NUM(offsetArg, 10);
+        int64_t offset = idl_i64(offsetArg);
+        if (!C_->unpackBuffer) { raise_error(C_, COUCH_GL_INVALID_OPERATION); UNDEF; }
+        if (offset < 0) { raise_error(C_, COUCH_GL_INVALID_VALUE); UNDEF; }
+        if (unpack_flag(S, COUCH_GL_UNPACK_FLIP_Y_WEBGL) || unpack_flag(S, COUCH_GL_UNPACK_PREMULTIPLY_ALPHA_WEBGL)) {
+            raise_error(C_, COUCH_GL_INVALID_OPERATION);
+            UNDEF;
+        }
         canvas_native_webgl2_tex_sub_image3d_none(target, level, x, y, z, w, h, d, format, type, (uintptr_t)offset, S);
         UNDEF;
     }
-    if (ARG_IS_NULLISH(10)) { stash_error(C_, COUCH_GL_INVALID_VALUE); UNDEF; }
-    if (w < 0 || h < 0 || d < 0) { stash_error(C_, COUCH_GL_INVALID_VALUE); UNDEF; }
-    // Convert srcOffset first: its valueOf could run JS that detaches the buffer after the borrow.
-    int64_t srcOffset = argc > 11 ? ARGP(11) : 0;
+    double offsetArg = 0;
+    if (argc > 11 && !idl_number(ctx, argc, argv, 11, &offsetArg, exc)) UNDEF;
+    uint64_t srcOffset = idl_u64(offsetArg);
+    if (C_->unpackBuffer) { raise_error(C_, COUCH_GL_INVALID_OPERATION); UNDEF; }
+    if (type == COUCH_GL_FLOAT_32_UNSIGNED_INT_24_8_REV) { raise_error(C_, COUCH_GL_INVALID_ENUM); UNDEF; }
+    if (nullish) { raise_error(C_, COUCH_GL_INVALID_VALUE); UNDEF; }
+    // Borrowed last: the conversions above can run script that detaches or resizes the buffer.
     CouchGLBytes b;
-    if (!couch_gl_borrow_bytes(ctx, argv[10], &b, exc)) {
-        if (exc && !*exc)
-            throw_type_error(ctx, "texSubImage3D: srcData must be an ArrayBufferView (image sources are not supported)", exc);
+    if (!couch_gl_borrow_bytes(ctx, src, &b, exc)) {
+        if (!(exc && *exc)) raise_error(C_, COUCH_GL_INVALID_OPERATION);  // detached, or a shadowed DataView range
         UNDEF;
     }
-    size_t es = element_size(b.type);
-    if (srcOffset < 0 || (uint64_t)srcOffset > b.byteLength / es) { stash_error(C_, COUCH_GL_INVALID_VALUE); UNDEF; }
-    const uint8_t *bytes = b.bytes ? (const uint8_t *)b.bytes + (size_t)srcOffset * es : NULL;
-    size_t available = b.byteLength - (size_t)srcOffset * es;
     size_t needed = 0;
-    if (couch_gl_unpack_byte_length(format, type, w, h, d, unpack_alignment(S), &needed) && needed > available) {
-        stash_error(C_, COUCH_GL_INVALID_OPERATION);
+    uint32_t err = couch_gl_unpack_byte_length(format, type, w, h, d, unpack_alignment(S), &needed);
+    if (err) { raise_error(C_, err); UNDEF; }
+    if (b.isDataView || !couch_gl_view_matches_type(b.type, type)) { raise_error(C_, COUCH_GL_INVALID_OPERATION); UNDEF; }
+    if (unpack_flag(S, COUCH_GL_UNPACK_FLIP_Y_WEBGL) || unpack_flag(S, COUCH_GL_UNPACK_PREMULTIPLY_ALPHA_WEBGL)) {
+        raise_error(C_, COUCH_GL_INVALID_OPERATION);
         UNDEF;
     }
-    // Unknown format / type pairs pass through for GL to reject (INVALID_ENUM) before it reads any pixels.
+    size_t es = element_size(b.type), count = b.byteLength / es;
+    if (srcOffset > count) { raise_error(C_, COUCH_GL_INVALID_OPERATION); UNDEF; }
+    size_t available = (count - (size_t)srcOffset) * es;
+    if (needed > available) { raise_error(C_, COUCH_GL_INVALID_OPERATION); UNDEF; }
+    const uint8_t *bytes = b.bytes ? (const uint8_t *)b.bytes + (size_t)srcOffset * es : NULL;
     canvas_native_webgl2_tex_sub_image3d(target, level, x, y, z, w, h, d, format, type, NONNULL(bytes), available, S);
     UNDEF;
 }
@@ -1083,7 +1225,7 @@ static inline bool b_resolve(double d, int kind, uint32_t owner, int64_t none, i
 #define BB(k) (a[(k)] != 0)
 
 static void exec_batch_op(const CouchGLBatchOp *r, void *user) {
-    const CouchGLContext *c = user;
+    CouchGLContext *c = user;
     struct WebGLState *S = c->state;
     uint32_t owner = c->serial;
     const double *a = r->args;
@@ -1128,7 +1270,12 @@ static void exec_batch_op(const CouchGLBatchOp *r, void *user) {
         case COUCH_GL_OP_BIND_VERTEX_ARRAY: { OBJ(vao, 0, COUCH_GL_HANDLE_VERTEX_ARRAY); canvas_native_webgl2_bind_vertex_array(vao, S); break; }
         case COUCH_GL_OP_BIND_TEXTURE: { OBJ(tex, 1, COUCH_GL_HANDLE_TEXTURE); canvas_native_webgl_bind_texture(BU(0), tex, S); break; }
         case COUCH_GL_OP_ACTIVE_TEXTURE: canvas_native_webgl_active_texture(BU(0), S); break;
-        case COUCH_GL_OP_BIND_BUFFER: { OBJ(buf, 1, COUCH_GL_HANDLE_BUFFER); canvas_native_webgl_bind_buffer(BU(0), buf, S); break; }
+        case COUCH_GL_OP_BIND_BUFFER: {
+            OBJ(buf, 1, COUCH_GL_HANDLE_BUFFER);
+            canvas_native_webgl_bind_buffer(BU(0), buf, S);
+            if (BU(0) == COUCH_GL_PIXEL_UNPACK_BUFFER) c->unpackBuffer = buf;
+            break;
+        }
         case COUCH_GL_OP_BIND_FRAMEBUFFER: { OBJ(fb, 1, COUCH_GL_HANDLE_FRAMEBUFFER); canvas_native_webgl_bind_frame_buffer(BU(0), fb, S); break; }
         case COUCH_GL_OP_ENABLE: canvas_native_webgl_enable(BU(0), S); break;
         case COUCH_GL_OP_DISABLE: canvas_native_webgl_disable(BU(0), S); break;
@@ -1446,6 +1593,7 @@ static GLuint overlay_surface_texture(CouchGLContext *c, IOSurfaceRef surface, i
         c->overlaySurfaces[slot].surface = NULL;
     }
 #if TARGET_OS_SIMULATOR  // the Simulator SDKs omit EAGLIOSurface's binding; the overlay uploads tiles instead
+    (void)surface; (void)width; (void)height;
     c->overlaySurfaceSupport = -1;
     return 0;
 #else
@@ -1712,13 +1860,15 @@ static void gl_finalize(JSObjectRef obj) {
 }
 
 #define COUCH_GL_STATIC_FN(name) { #name, gl_##name, kJSPropertyAttributeReadOnly | kJSPropertyAttributeDontDelete },
-static const JSStaticFunction kGL1Functions[] = {
-    COUCH_GL1_METHODS(COUCH_GL_STATIC_FN)
-    { "__registerBatch", gl___registerBatch, kJSPropertyAttributeReadOnly | kJSPropertyAttributeDontDelete | kJSPropertyAttributeDontEnum },
+#define COUCH_GL_INTERNAL_FNS \
+    { "__registerBatch", gl___registerBatch, kJSPropertyAttributeReadOnly | kJSPropertyAttributeDontDelete | kJSPropertyAttributeDontEnum }, \
     { "__flushBatch", gl___flushBatch, kJSPropertyAttributeReadOnly | kJSPropertyAttributeDontDelete | kJSPropertyAttributeDontEnum },
-    { NULL, NULL, 0 }
+static const JSStaticFunction kGL1Functions[] = {
+    COUCH_GL1_METHODS(COUCH_GL_STATIC_FN) COUCH_GL_INTERNAL_FNS { NULL, NULL, 0 }
 };
-static const JSStaticFunction kGL2Functions[] = { COUCH_GL2_METHODS(COUCH_GL_STATIC_FN) { NULL, NULL, 0 } };
+static const JSStaticFunction kGL2Functions[] = {
+    COUCH_GL1_METHODS(COUCH_GL_STATIC_FN) COUCH_GL2_METHODS(COUCH_GL_STATIC_FN) COUCH_GL_INTERNAL_FNS { NULL, NULL, 0 }
+};
 static const JSStaticValue kGLValues[] = {
     { "drawingBufferWidth", gl_drawing_buffer_width, NULL, kJSPropertyAttributeReadOnly | kJSPropertyAttributeDontDelete },
     { "drawingBufferHeight", gl_drawing_buffer_height, NULL, kJSPropertyAttributeReadOnly | kJSPropertyAttributeDontDelete },
@@ -1745,8 +1895,11 @@ static void create_classes(void) {
 
     JSClassDefinition gl2 = kJSClassDefinitionEmpty;
     gl2.className = "WebGL2RenderingContext";
-    gl2.parentClass = gGL1Class;
+    // Not a subclass: in browsers a WebGL2 context is not `instanceof WebGLRenderingContext`, and Three.js (r163+)
+    // rejects one that is as WebGL 1.
     gl2.staticFunctions = kGL2Functions;
+    gl2.staticValues = kGLValues;
+    gl2.finalize = gl_finalize;
     gGL2Class = JSClassCreate(&gl2);
 
     gShaderClass = make_wrapper_class("WebGLShader");

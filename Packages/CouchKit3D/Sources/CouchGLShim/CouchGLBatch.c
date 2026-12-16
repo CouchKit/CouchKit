@@ -209,6 +209,19 @@ bool couch_gl_handle_lookup(double id, int kind, uint32_t owner, int64_t *name) 
     LOCKED(ok = handle_lookup_locked(id, kind, owner, name));
     return ok;
 }
+CouchGLHandleStatus couch_gl_handle_status(double id, int kind, uint32_t owner, int64_t *name) {
+    CouchGLHandleStatus status = COUCH_GL_HANDLE_INVALID;
+    LOCKED({
+        uint32_t s;
+        if (decode_handle(id, &s) && gHandles[s].kind == kind) {
+            const HandleSlot *h = &gHandles[s];
+            if (h->owner != owner) status = COUCH_GL_HANDLE_FOREIGN;
+            else if (!h->alive) status = COUCH_GL_HANDLE_DELETED;
+            else { status = COUCH_GL_HANDLE_LIVE; *name = h->name; }
+        }
+    });
+    return status;
+}
 void couch_gl_handle_invalidate(double id) {
     LOCKED({ uint32_t s; if (decode_handle(id, &s)) gHandles[s].alive = 0; });
 }

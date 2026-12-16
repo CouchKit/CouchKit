@@ -633,6 +633,22 @@ final class CouchKitTests: XCTestCase {
     }
     #endif
 
+    func testBrowserSampleMethodsAreNoOps() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let html = try String(contentsOf: root.appendingPathComponent("Examples/web-play.html"), encoding: .utf8)
+        let start = try XCTUnwrap(html.range(of: "playSound() {"))
+        let end = try XCTUnwrap(html.range(of: "setSfxVolume(", range: start.lowerBound..<html.endIndex))
+        let context = try XCTUnwrap(JSContext())
+        context.evaluateScript("const kit = { \(html[start.lowerBound..<end.lowerBound]) };")
+        XCTAssertNil(context.exception)
+        for call in ["playSound('dice', 1, { priority: 10 })", "stopSound('dice')", "stopSound()"] {
+            let result = context.evaluateScript("kit.\(call)")
+            XCTAssertNil(context.exception)
+            XCTAssertTrue(result?.isUndefined == true)
+        }
+    }
+
     func testPlaySoundAndStopSoundShimForwarding() throws {
         let (ctx, engine) = try makeContext()
         var jsException: String?
@@ -702,6 +718,6 @@ final class CouchKitTests: XCTestCase {
         let dts = try String(contentsOf: dtsURL, encoding: .utf8)
         XCTAssertTrue(dts.contains("interface CouchSoundOptions"))
         XCTAssertTrue(dts.contains("playSound(name: string, volume?: number, options?: CouchSoundOptions): void;"))
-        XCTAssertTrue(dts.contains("stopSound(name?: string): void;"))
+        XCTAssertTrue(dts.contains("stopSound(name?: string | null): void;"))
     }
 }

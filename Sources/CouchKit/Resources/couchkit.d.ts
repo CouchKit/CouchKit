@@ -605,8 +605,8 @@ interface CouchKitAPI {
    * @param options Optional priority for voice stealing when all 12 voices are active (default 0).
    */
   playSound(name: string, volume?: number, options?: CouchSoundOptions): void;
-  /** Stop active `playSound` voices matching `name`, or all active sample SFX voices when `name` is omitted. */
-  stopSound(name?: string): void;
+  /** Stop active `playSound` voices matching `name`, or all active sample SFX voices when `name` is omitted or `null`. */
+  stopSound(name?: string | null): void;
   /** Set the sound-effects bus volume, clamped to 0–1. */
   setSfxVolume(volume: number): void;
   /** Loop bundled music by name (default `'jazz'`). `volume` is clamped to 0–1; omit to keep the current level. */

@@ -1699,6 +1699,7 @@
     audioTime() { return audioCtx && audioReady && audioCtx.state === 'running' ? audioCtx.currentTime : -1; },
     audioEpoch() { return audioEpoch; },
     cancelVoices(bus) { cancelVoices(bus === 'music' || bus === 'sfx' ? bus : undefined); },
+    // Native bundle samples are unsupported here. Keep both calls safe for shared scripts.
     playSound() {},
     stopSound() {},
     setSfxVolume(v) {

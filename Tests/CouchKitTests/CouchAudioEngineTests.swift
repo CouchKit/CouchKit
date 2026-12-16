@@ -1015,6 +1015,32 @@ final class CouchAudioEngineTests: XCTestCase {
         XCTAssertEqual(after[2].soundName, "steal2", "second-oldest voice (slot 2) stolen next")
     }
 
+    func testCompletionDuringDelayedDecodeFreesVoicesBeforePrioritySelection() throws {
+        let audio = CouchAudioEngine()
+        try audio.enableOfflineRenderingForTesting()
+        audio.seedSampleCacheForTesting("short", frames: 256, value: 0.02)
+        let sample = try XCTUnwrap(audio.cachedSampleBufferForTesting("short"))
+        for _ in 0..<12 { audio.playSound(name: "short", priority: 10) }
+        XCTAssertEqual(audio.activeSfxVoiceCountForTesting, 12)
+
+        audio.setSampleDecoderForTesting { engine, completions in
+            // Hold the cache miss open until real callbacks fire, without draining the audio queue.
+            guard let buffer = AVAudioPCMBuffer(pcmFormat: engine.manualRenderingFormat, frameCapacity: 1024),
+                  (try? engine.renderOffline(1024, to: buffer)) == .success else {
+                XCTFail("Offline rendering failed")
+                return nil
+            }
+            XCTAssertEqual(completions.count, 12)
+            let deadline = DispatchTime.now() + 2
+            for completion in completions {
+                XCTAssertEqual(completion.wait(timeout: deadline), .success)
+            }
+            return sample
+        }
+        audio.playSound(name: "uncached", priority: 0)
+        XCTAssertEqual(audio.sfxVoiceSnapshotsForTesting.compactMap(\.soundName), ["uncached"])
+    }
+
     func testLowerPriorityNewcomerIsDroppedWhenPoolIsFullOfHigherPriorityVoices() throws {
         let audio = CouchAudioEngine()
         try audio.enableOfflineRenderingForTesting()
@@ -1265,6 +1291,14 @@ final class CouchAudioEngineTests: XCTestCase {
         XCTAssertEqual(CouchAudioEngine.priorityFromBridge(-.greatestFiniteMagnitude), Int(Int32.min))
         XCTAssertEqual(CouchAudioEngine.priorityFromBridge(4.9), 4)
         XCTAssertEqual(CouchAudioEngine.priorityFromBridge(-4.9), -4)
+    }
+
+    func testPrioritiesJustOutsideInt32RangeTieAtBounds() {
+        for bound in [Double(Int32.min), Double(Int32.max)] {
+            let outside = bound + (bound < 0 ? -1 : 1)
+            XCTAssertEqual(CouchAudioEngine.priorityFromBridge(outside), Int(bound))
+            XCTAssertEqual(CouchAudioEngine.priorityFromBridge(bound), Int(bound))
+        }
     }
 
     func testPlaySoundAndStopSoundJSBridgeAndShimParity() throws {

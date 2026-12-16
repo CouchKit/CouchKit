@@ -169,11 +169,13 @@ CouchKit.stopSound();                                    // stop all active samp
 CouchKit.setSfxVolume(0.8);
 ```
 
+Bundled sample playback requires tvOS or macOS. The browser preview (`web-play.html`) accepts `playSound` and `stopSound` as no-ops.
+
 `playSound(name, volume = 1, options?)` decodes the file once, converts it to the engine format (mono, engine sample rate), caches it by name, and schedules it onto a pre-allocated **12-voice polyphonic SFX pool** (`CouchAudioEngine.sfxVoicePoolSize = 12`). Files come from `Bundle.main`, so add them to your app target. For the `couchkit-preview` command-line tool, `Bundle.main` is the directory that contains the executable.
 
 - **Polyphony & live gain:** Up to 12 `playSound` samples overlap simultaneously, while un-optioned `playTone`, `playNoise`, and `playFoley` stay on their separate serial player node so legacy tone queuing keeps working. Per-play `volume` (`0–1`) combines with `setSfxVolume` (`sfxVolume × gain`) directly on each voice's `AVAudioPlayerNode` with no per-play buffer copy, and `setSfxVolume` updates already-playing voices live. Calls with `volume ≤ 0.001` (or while `sfxVolume ≤ 0.001`) are skipped without consuming a voice slot.
-- **Voice stealing:** When all 12 voices are active, the engine steals the voice with the lowest `options.priority` (default `0`, truncated to an integer; non-finite values default to `0`), breaking ties by the oldest playing voice. If the incoming sound has a strictly lower `priority` than every active voice, it is dropped so a low-priority ambient tick never cuts a higher-priority stinger.
-- **`stopSound(name?)`:** Stops all active pool voices playing `name` (unknown or empty names are ignored), or stops every active sample voice when `name` is omitted.
+- **Voice stealing:** When all 12 voices are active, the engine steals the voice with the lowest `options.priority` (default `0`, truncated toward zero and clamped to `-2147483648` through `2147483647`, with non-finite values treated as `0`), breaking ties by the oldest playing voice. If the incoming sound has a strictly lower `priority` than every active voice, it is dropped so a low-priority ambient tick never cuts a higher-priority stinger.
+- **`stopSound(name?)`:** Stops all active pool voices playing `name` (unknown or empty names are ignored), or stops every active sample voice when `name` is omitted or `null`.
 
 ## Route-change and interruption recovery
 

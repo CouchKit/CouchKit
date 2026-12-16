@@ -1666,12 +1666,21 @@ private struct Stripper {
             case "-":
                 if !(next.kind == .number || next.text == "readonly" || next.text == "?") { return false }
             case "+":
-                if !(next.text == "readonly" || next.text == "?") { return false }
+                if !(next.kind == .number || next.text == "readonly" || next.text == "?") { return false }
             default:
                 continue
             }
         }
         return true
+    }
+
+    private func closingAngleWidth(_ t: String) -> Int? {
+        switch t {
+        case ">", ">=": return 1
+        case ">>", ">>=": return 2
+        case ">>>", ">>>=": return 3
+        default: return nil
+        }
     }
 
     private func isKeywordType(at i: Int) -> Bool {
@@ -2162,14 +2171,13 @@ private struct Stripper {
             let t = cur.text
             if t == ";" { break }
             if t == "<" { depth += 1; idx += 1 }
-            else if t == ">" || t == ">=" { depth -= 1; idx += 1 }
-            else if t == ">>=" { depth = max(0, depth - 2); idx += 1 }
-            else if t == ">>" {
-                if depth >= 2 { depth -= 2; idx += 1 }
-                else { depth = 0; idx += 1 }
-            } else if t == ">>>" {
-                if depth >= 3 { depth -= 3; idx += 1 }
-                else { depth = 0; idx += 1 }
+            else if let width = closingAngleWidth(t) {
+                // A closing token wider than the open depth, or one that leaves an
+                // `=` behind at depth 0, carries operator text past the type
+                // (`N<1>> -3`, `N<1>>= x`): flag it so casts reject loudly.
+                if width > depth || (depth == width && t.hasSuffix("=")) { unclosedTypeArguments = true }
+                depth = max(0, depth - width)
+                idx += 1
             } else if t == "(" { skipBalancedParens() }
             else if t == "[" { skipBalancedBrackets() }
             else if t == "{" { skipBalancedBraces() }

@@ -35,3 +35,40 @@ final class CouchFrameRateTests: XCTestCase {
         }
     }
 }
+
+final class CouchFrameRateHostSemanticsTests: XCTestCase {
+    func testConfiguredRateSnapsLikeARequestAndZeroKeepsNative() {
+        XCTAssertEqual(CouchFrameRate.configured(10, displayMaximum: 60).linkValue, 15)
+        XCTAssertEqual(CouchFrameRate.configured(10, displayMaximum: 60).reported, 15)
+        XCTAssertEqual(CouchFrameRate.configured(30, displayMaximum: 60).linkValue, 30)
+        XCTAssertEqual(CouchFrameRate.configured(0, displayMaximum: 60).linkValue, 0, "0 keeps the native display rate")
+        XCTAssertEqual(CouchFrameRate.configured(0, displayMaximum: 60).reported, 60)
+        XCTAssertEqual(CouchFrameRate.configured(60, displayMaximum: 50).linkValue, 50)
+        XCTAssertEqual(CouchFrameRate.configured(-5, displayMaximum: 60).linkValue, 0)
+    }
+
+    func testOffMainRequestQueuedBeforeAMainRequestDoesNotWin() {
+        let requests = CouchFrameRateRequests()
+        var queue: [() -> Void] = []
+        var applied: [Int] = []
+        let enqueue: (@escaping () -> Void) -> Void = { queue.append($0) }
+        let apply: (Int) -> Void = { applied.append($0) }
+
+        requests.submit(30, onMain: false, enqueue: enqueue, apply: apply)  // off-main: queued
+        requests.submit(60, onMain: true, enqueue: enqueue, apply: apply)   // main: applied now
+        XCTAssertEqual(applied, [60])
+        queue.forEach { $0() }                                              // the stale drain runs later
+        XCTAssertEqual(applied.last, 60, "the latest request must stay applied after the queue drains")
+    }
+
+    func testQueuedRequestsApplyTheLatestValue() {
+        let requests = CouchFrameRateRequests()
+        var queue: [() -> Void] = []
+        var applied: [Int] = []
+        for rate in [15, 20, 30] {
+            requests.submit(rate, onMain: false, enqueue: { queue.append($0) }, apply: { applied.append($0) })
+        }
+        queue.forEach { $0() }
+        XCTAssertEqual(Set(applied), [30])
+    }
+}

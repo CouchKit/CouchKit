@@ -505,10 +505,10 @@ final class CouchKitTests: XCTestCase {
         function requestAnimationFrame(callback) { nextFrame = callback; }
         \(html[start..<end])
         let rendered = false;
-        CouchKit.setFrameRate(30);
+        const refused = CouchKit.setFrameRate(30) === null && CouchKit.setFrameRate(0) === null;
         requestAnimationFrame(() => { rendered = true; });
         nextFrame(0);
-        rendered;
+        rendered && refused;
         """)
         XCTAssertNil(ctx.exception)
         XCTAssertEqual(result?.toBool(), true)
@@ -597,15 +597,18 @@ final class CouchKitTests: XCTestCase {
         XCTAssertEqual(host.jsCtx.evaluateScript("CouchKit.setFrameRate(240)")?.toInt32(), 60)
         XCTAssertEqual(host.targetFramesPerSecond, 60, "requests above the display rate cap at 60 in preview")
 
-        XCTAssertEqual(host.jsCtx.evaluateScript("CouchKit.setFrameRate(0)")?.toInt32(), 60)
-        XCTAssertEqual(host.targetFramesPerSecond, 60, "0 restores the 60 fps default")
-
         XCTAssertEqual(host.jsCtx.evaluateScript("CouchKit.setFrameRate(24)")?.toInt32(), 20)
         XCTAssertEqual(host.targetFramesPerSecond, 20, "24 snaps to the nearest even divisor, 20")
+        XCTAssertEqual(host.tickIntervalSeconds, 1.0 / 20.0, accuracy: 1e-9)
 
+        XCTAssertEqual(host.jsCtx.evaluateScript("CouchKit.setFrameRate(0)")?.toInt32(), 60)
+        XCTAssertEqual(host.targetFramesPerSecond, 60, "0 restores the 60 fps default from 20")
+        XCTAssertEqual(host.tickIntervalSeconds, 1.0 / 60.0, accuracy: 1e-9)
+
+        XCTAssertEqual(host.jsCtx.evaluateScript("CouchKit.setFrameRate(24)")?.toInt32(), 20)
         XCTAssertEqual(host.jsCtx.evaluateScript("CouchKit.setFrameRate(-5) === null")?.toBool(), true)
         XCTAssertEqual(host.targetFramesPerSecond, 20, "a refused request leaves the rate unchanged")
-        XCTAssertEqual(observedRates, [60, 20])
+        XCTAssertEqual(observedRates, [60, 20, 60, 20])
 
         // Failed reload calling setFrameRate before throwing must not leak into live host.
         try """

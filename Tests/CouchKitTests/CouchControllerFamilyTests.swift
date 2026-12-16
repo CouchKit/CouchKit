@@ -16,6 +16,83 @@ final class CouchControllerFamilyTests: XCTestCase {
     }
 
     private static let sharedVectors: [ClassificationVector] = [
+        ClassificationVector(
+            label: "Compact comma fields",
+            id: "Vendor: 054c,Product: 0ce6",
+            isMicroGamepad: false,
+            isRemote: false,
+            expected: .dualsense
+        ),
+        ClassificationVector(
+            label: "Compact semicolon fields",
+            id: "Vendor: 054c;Product: 0df2",
+            isMicroGamepad: false,
+            isRemote: false,
+            expected: .dualsense
+        ),
+        ClassificationVector(
+            label: "Malformed compact PID",
+            id: "Vendor: 054c,Product: 0ce6z",
+            isMicroGamepad: false,
+            isRemote: false,
+            expected: .dualshock
+        ),
+        ClassificationVector(
+            label: "Malformed compact VID",
+            id: "Vendor: 054cz;Product: 0df2",
+            isMicroGamepad: false,
+            isRemote: false,
+            expected: .generic
+        ),
+        ClassificationVector(
+            label: "Embedded PS5",
+            id: "FPS500 USB Gamepad",
+            isMicroGamepad: false,
+            isRemote: false,
+            expected: .generic
+        ),
+        ClassificationVector(
+            label: "Embedded PS4",
+            id: "FPS400 USB Gamepad",
+            isMicroGamepad: false,
+            isRemote: false,
+            expected: .generic
+        ),
+        ClassificationVector(
+            label: "Siri prefix",
+            id: "Sirius USB Controller",
+            isMicroGamepad: false,
+            isRemote: false,
+            expected: .generic
+        ),
+        ClassificationVector(
+            label: "Registered PS5",
+            id: "PlayStation®5 Wireless Controller",
+            isMicroGamepad: false,
+            isRemote: false,
+            expected: .dualsense
+        ),
+        ClassificationVector(
+            label: "Spaced registered PS5",
+            id: "PlayStation (R) 5 Controller",
+            isMicroGamepad: false,
+            isRemote: false,
+            expected: .dualsense
+        ),
+        ClassificationVector(
+            label: "Compact PS5",
+            id: "PlayStation5 Controller",
+            isMicroGamepad: false,
+            isRemote: false,
+            expected: .dualsense
+        ),
+        ClassificationVector(
+            label: "Delimited PS3",
+            id: "USB-PS3 Pad",
+            isMicroGamepad: false,
+            isRemote: false,
+            expected: .dualshock
+        ),
         // 1. DualSense (including precedence over Sony / PlayStation / 054c)
         ClassificationVector(
             label: "DualSense standard name",
@@ -669,6 +746,7 @@ final class CouchControllerFamilyTests: XCTestCase {
         const vectors = JSON.parse(fs.readFileSync(process.argv[3], 'utf8'));
 
         let mockRawPads = [];
+        let receiveMessage;
         const mkEl = (id) => ({
           id,
           className: '',
@@ -725,6 +803,7 @@ final class CouchControllerFamilyTests: XCTestCase {
           },
           URLSearchParams,
           Image: FakeImage,
+          Event: class { constructor(type) { this.type = type; } },
           Promise,
           Map,
           Set,
@@ -742,7 +821,9 @@ final class CouchControllerFamilyTests: XCTestCase {
           clearTimeout() {},
           setInterval: () => 1,
           clearInterval() {},
-          addEventListener() {},
+          addEventListener(type, listener) {
+            if (type === 'message') receiveMessage = listener;
+          },
           removeEventListener() {},
           dispatchEvent() {},
         };
@@ -874,6 +955,36 @@ final class CouchControllerFamilyTests: XCTestCase {
         customExplicitPad.isMicroGamepad = false;
         flipOut = ctx.navigator.getGamepads();
         assert.strictEqual(flipOut[0].family, 'switch', 'clearing isMicroGamepad=false must restore explicit switch');
+        assert.strictEqual(ctx.CouchKit.gamepadFamily(0), 'switch');
+
+        ctx.parent = { postMessage() {} };
+        const send = (type, extra = {}) => receiveMessage({
+          origin: ctx.location.origin, source: ctx.parent, data: { type, ...extra },
+        });
+        reusedPad.isMicroGamepad = true;
+        mockRawPads = [customExplicitPad, reusedPad];
+        send('couchkit-companion-attach');
+        assert.strictEqual(ctx.CouchKit.gamepadFamily(0), 'switch');
+        assert.strictEqual(ctx.CouchKit.gamepadFamily(1), 'siri_remote');
+        send('couchkit-pad-open', { connId: 'phone' });
+        send('couchkit-pad-frame', { connId: 'phone', raw: JSON.stringify({ t: 'hi', n: 'Xbox' }) });
+        const mixed = ctx.navigator.getGamepads();
+        assert.strictEqual(mixed[0].family, 'generic');
+        assert.strictEqual(mixed[1].index, 4);
+        assert.strictEqual(ctx.CouchKit.gamepadFamily(1), 'switch');
+        assert.strictEqual(ctx.CouchKit.gamepadFamily(4), 'generic');
+        assert.strictEqual(mixed[2].isMicroGamepad, true);
+        reusedPad.isMicroGamepad = false;
+        assert.strictEqual(ctx.CouchKit.gamepadFamily(2), 'xbox');
+        customExplicitPad.remote = true;
+        customExplicitPad.isMicroGamepad = true;
+        assert.strictEqual(ctx.navigator.getGamepads()[1].remote, true);
+        assert.strictEqual(ctx.CouchKit.gamepadFamily(1), 'generic');
+        customExplicitPad.remote = false;
+        assert.strictEqual(ctx.CouchKit.gamepadFamily(1), 'siri_remote');
+        send('couchkit-companion-detach');
+        assert.strictEqual(ctx.CouchKit.gamepadFamily(0), 'siri_remote');
+        customExplicitPad.isMicroGamepad = false;
         assert.strictEqual(ctx.CouchKit.gamepadFamily(0), 'switch');
 
         // A sealed pad with a writable family property must preserve the explicit family

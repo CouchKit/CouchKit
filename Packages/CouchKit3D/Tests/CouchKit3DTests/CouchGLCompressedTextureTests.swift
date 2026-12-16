@@ -201,14 +201,17 @@ final class CouchGLCompressedTextureTests: XCTestCase {
         r.initFormats = Array.from(gl.getParameter(gl.COMPRESSED_TEXTURE_FORMATS));
         r.otherNull = gl.getExtension('EXT_color_buffer_float') === null && gl.getExtension('OES_texture_float') === null;
         r.arity = thrown(() => gl.getExtension());
-        const etc = gl.getExtension('WEBGL_compressed_texture_etc');
-        const etcLower = gl.getExtension('webgl_compressed_texture_etc');
-        // Embedded NUL must not match; prototype pollution on Object.prototype must not spoof cached extensions.
+        // Embedded NUL must not match; prototype pollution BEFORE first lookup must not spoof extension caching.
         r.nulRejected = gl.getExtension('WEBGL_compressed_texture_etc\\0extra') === null;
+        let etc, etcLower;
         Object.prototype.__ckExt_etc = { fake: true };
-        const etcAfterPollute = gl.getExtension('WEBGL_compressed_texture_etc');
-        delete Object.prototype.__ckExt_etc;
-        r.sameObj = etc !== null && etc === etcLower && etc === etcAfterPollute && !etc.fake;
+        try {
+          etc = gl.getExtension('WEBGL_compressed_texture_etc');
+          etcLower = gl.getExtension('webgl_compressed_texture_etc');
+        } finally {
+          delete Object.prototype.__ckExt_etc;
+        }
+        r.sameObj = etc !== null && etc === etcLower && !etc.fake;
         r.etcConst = etc.COMPRESSED_RGB8_ETC2 === 0x9274 && etc.COMPRESSED_RGBA8_ETC2_EAC === 0x9278;
         const fmts = Array.from(gl.getParameter(gl.COMPRESSED_TEXTURE_FORMATS));
         r.afterEtc = fmts.length === 10 && fmts.includes(0x9274);
@@ -272,6 +275,9 @@ final class CouchGLCompressedTextureTests: XCTestCase {
         r.pxBlue = px(4, 4);
         gl.compressedTexImage2D(gl.TEXTURE_2D, 0, etc.COMPRESSED_RGB8_ETC2, 4, 4, 0, 4, 0);
         r.pboUndersized = errs();
+        // Valid imageSize=8 at offset=12 overruns the 16-byte PBO -> INVALID_OPERATION
+        gl.compressedTexImage2D(gl.TEXTURE_2D, 0, etc.COMPRESSED_RGB8_ETC2, 4, 4, 0, 8, 12);
+        r.pboOob = errs();
         gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, null);
         // PBO overload with no PBO bound -> INVALID_OPERATION
         gl.compressedTexImage2D(gl.TEXTURE_2D, 0, etc.COMPRESSED_RGB8_ETC2, 4, 4, 0, 8, 0);
@@ -316,7 +322,7 @@ final class CouchGLCompressedTextureTests: XCTestCase {
         """, ["beforeExt": [invalidEnum], "upload2d": none, "pxRed": [255, 2, 2, 255],
               "sub2d": none, "pxGreen": [2, 255, 2, 255],
               "viewWithPbo": [invalidOperation], "pbo2d": none, "pxBlue": [2, 2, 255, 255],
-              "pboUndersized": [invalidValue], "pboWithoutBuf": [invalidOperation],
+              "pboUndersized": [invalidValue], "pboOob": [invalidOperation], "pboWithoutBuf": [invalidOperation],
               "dataViewUpload": none, "pxDataView": [255, 2, 2, 255],
               "upload3d": none, "sub3d": none, "layers": [[255, 2, 2, 255], [2, 255, 2, 255]]])
     }

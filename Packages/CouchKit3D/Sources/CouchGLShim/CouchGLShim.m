@@ -2902,10 +2902,14 @@ static void compressed_tex_upload(JSContextRef ctx, CouchGLContext *C_, const Co
     bool view = is_array_buffer_view(ctx, v, exc);
     if (exc && *exc) return;
     if (view) {
-        // Convert optional WebGL 2 srcOffset (unsigned long long) / srcLengthOverride (GLuint) before borrowing.
+        // Convert optional WebGL 2 srcOffset (unsigned long long) / srcLengthOverride (GLuint) and borrow the view
+        // before checking bindings: a DataView getter or valueOf may unbind the texture or bind a PBO.
         double srcOffArg = 0, srcLenArg = 0;
         if (webgl2 && argc > dataIdx + 1 && !idl_number(ctx, argc, argv, dataIdx + 1, &srcOffArg, exc)) return;
         if (webgl2 && argc > dataIdx + 2 && !idl_number(ctx, argc, argv, dataIdx + 2, &srcLenArg, exc)) return;
+        CouchGLBytes b;
+        bool borrowed = couch_gl_borrow_bytes(ctx, v, &b, exc);
+        if (exc && *exc) return;
         if (canvas_native_webgl_get_is_context_lost(S)) return;
         if (C_->unpackBuffer) { raise_error(C_, COUCH_GL_INVALID_OPERATION); return; }
         if (u->is3D ? !is_3d_image_target(u->target) : !is_2d_image_target(u->target)) {
@@ -2919,11 +2923,7 @@ static void compressed_tex_upload(JSContextRef ctx, CouchGLContext *C_, const Co
         if (err) { raise_error(C_, err); return; }
         // ETC2/EAC and ASTC LDR support TEXTURE_2D_ARRAY but not TEXTURE_3D.
         if (u->is3D && u->target == COUCH_GL_TEXTURE_3D) { raise_error(C_, COUCH_GL_INVALID_OPERATION); return; }
-        CouchGLBytes b;
-        if (!couch_gl_borrow_bytes(ctx, v, &b, exc)) {
-            if (!(exc && *exc)) raise_error(C_, COUCH_GL_INVALID_VALUE);
-            return;
-        }
+        if (!borrowed) { raise_error(C_, COUCH_GL_INVALID_VALUE); return; }
         size_t es = element_size(b.type);
         size_t elemCount = b.byteLength / es;
         uint64_t off = webgl2 && argc > dataIdx + 1 ? idl_u64(srcOffArg) : 0;
@@ -4686,7 +4686,26 @@ JSObjectRef couch_gl_install(JSGlobalContextRef ctx, void *webglState, int versi
     install_seq_helper(ctx, c);
 #if COUCH_GL_HAS_GLES
     if (canvas_native_webgl_make_current(c->state)) {
-        if (v >= 2 || gles_has_extension(v, "GL_OES_compressed_ETC2_RGB8_texture"))
+        static const char *const kEtc2WebGL1Exts[] = {
+            "GL_OES_compressed_ETC2_RGB8_texture",
+            "GL_OES_compressed_ETC2_sRGB8_texture",
+            "GL_OES_compressed_ETC2_punchthroughA_RGBA8_texture",
+            "GL_OES_compressed_ETC2_punchthroughA_sRGB8_alpha_texture",
+            "GL_OES_compressed_ETC2_RGBA8_texture",
+            "GL_OES_compressed_ETC2_sRGB8_alpha8_texture",
+            "GL_OES_compressed_EAC_R11_unsigned_texture",
+            "GL_OES_compressed_EAC_R11_signed_texture",
+            "GL_OES_compressed_EAC_RG11_unsigned_texture",
+            "GL_OES_compressed_EAC_RG11_signed_texture",
+        };
+        bool hasAllEtc2 = v >= 2;
+        if (!hasAllEtc2) {
+            hasAllEtc2 = true;
+            for (size_t i = 0; i < COUNT_OF(kEtc2WebGL1Exts); i++) {
+                if (!gles_has_extension(v, kEtc2WebGL1Exts[i])) { hasAllEtc2 = false; break; }
+            }
+        }
+        if (hasAllEtc2)
             c->supportedExtensions |= COUCH_GL_EXT_ETC;
         if (gles_has_extension(v, "GL_OES_compressed_ETC1_RGB8_texture"))
             c->supportedExtensions |= COUCH_GL_EXT_ETC1;

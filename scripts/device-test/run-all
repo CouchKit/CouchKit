@@ -63,9 +63,18 @@ if [[ "$TIER" == merge ]]; then
   git -C "$DT_ROOT" worktree remove --force "$BASE_TREE" >/dev/null 2>&1 || rm -rf "$BASE_TREE"
   git -C "$DT_ROOT" worktree add --detach "$BASE_TREE" "$BASE_SHA" >/dev/null 2>&1 || dt_die "could not check out $BASE_SHA"
   trap 'git -C "$DT_ROOT" worktree remove --force "$BASE_TREE" >/dev/null 2>&1 || true' EXIT
+  BASE_APP_SRC=""
+  if [[ -f "$BASE_TREE/Tools/DeviceTest/tvos/Sources/DeviceTestAppDelegate.swift" ]]; then
+    BASE_APP_SRC=$(mktemp)
+    cp "$BASE_TREE/Tools/DeviceTest/tvos/Sources/DeviceTestAppDelegate.swift" "$BASE_APP_SRC"
+  fi
   rm -rf "$BASE_TREE/Tools/DeviceTest"
   mkdir -p "$BASE_TREE/Tools/DeviceTest"
   (cd "$DT_TOOL" && tar cf - --exclude ./build --exclude ./node_modules .) | (cd "$BASE_TREE/Tools/DeviceTest" && tar xf -)
+  if [[ -n "$BASE_APP_SRC" ]]; then
+    cp "$BASE_APP_SRC" "$BASE_TREE/Tools/DeviceTest/tvos/Sources/DeviceTestAppDelegate.swift"
+    rm -f "$BASE_APP_SRC"
+  fi
   mkdir -p "$BASE_TREE/Tools/DeviceTest/build"
   cp "$DT_TOOL/build/devicetest.js" "$BASE_TREE/Tools/DeviceTest/build/"
   BASE_APP=$(dt_build_app "$BASE_TREE/Tools/DeviceTest" "$DT_TOOL/build/dd-base" "$OUT/xcodebuild-base.log")

@@ -372,7 +372,7 @@
     var ws = null, seat = 0, announcedSeat = 0, status = 'idle', attempt = 0, closed = false, superseded = false, gotFull = false;
     var reconnectTimer = 0, profileTimer = 0, pingTimer = 0;
     var lastRx = 0, pongSeen = false;
-    var pingSeq = 0, lastRtt = -1, rtts = [];
+    var pingSeq = 0, lastPongSeq = 0, lastRtt = -1, rtts = [];
 
     function isHiddenTab() {
       return typeof document !== 'undefined' && document.visibilityState === 'hidden';
@@ -437,6 +437,7 @@
     function dropAndReconnect(delay, keepFull) {
       var hadSeat = seat;
       detach(ws); ws = null; seat = 0; pongSeen = false; gotFull = false;
+      pingSeq = 0; lastPongSeq = 0; lastRtt = -1; rtts = [];
       clearTimers();
       announcedSeat = 0;
       if (hadSeat) emit('onClose', api);
@@ -470,9 +471,12 @@
         emit('onHaptic', ms, api, pulsed);
       } else if (msg.t === 'pong') {
         pongSeen = true;
-        if (typeof msg.q === 'number' && msg.q <= pingSeq && typeof msg.c === 'number' && isFinite(msg.c)) {
+        if (typeof msg.q === 'number' && isFinite(msg.q) && Math.floor(msg.q) === msg.q &&
+            msg.q > lastPongSeq && msg.q <= pingSeq &&
+            typeof msg.c === 'number' && isFinite(msg.c)) {
           var rtt = now() - msg.c;
           if (rtt >= 0 && rtt < 60000) {
+            lastPongSeq = msg.q;
             lastRtt = rtt;
             rtts.push(rtt);
             if (rtts.length > 32) rtts.shift();
@@ -496,6 +500,7 @@
       reconnectTimer = 0;
       detach(ws);
       seat = 0; pongSeen = false; gotFull = false;
+      pingSeq = 0; lastPongSeq = 0; lastRtt = -1; rtts = [];
       lastRx = now();
       if (!keepFull) setStatus('connecting');
       var sock;
@@ -2246,7 +2251,9 @@
 
     // ---- Chrome + viewport ----
 
+    var mountStatus = '';
     function renderStatus(st) {
+      mountStatus = st;
       setClass(dotEl, 'cpu-on', st === 'seated');
       dotEl.setAttribute('data-status', String(st));
       if (st === 'full') seatEl.textContent = 'FULL';
@@ -2254,7 +2261,7 @@
     }
 
     function renderLatency(l) {
-      if (!l || l.rttMs == null) return;
+      if (mountStatus !== 'seated' || !l || l.rttMs == null) return;
       rttEl.textContent = Math.round(l.rttMs) + ' ms';
       setClass(rttEl, 'cpu-none', false);
     }

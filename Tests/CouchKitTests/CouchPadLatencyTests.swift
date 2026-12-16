@@ -100,6 +100,35 @@ final class CouchPadLatencyTests: XCTestCase {
         XCTAssertEqual(CouchPadServer.pongText(for: ["t": "ping", "q": 7, "c": 123.5]), #"{"t":"pong","q":7,"c":123.5}"#)
         XCTAssertEqual(CouchPadServer.pongText(for: ["t": "ping", "q": 1.5, "c": "x"]), #"{"t":"pong"}"#)
         XCTAssertEqual(CouchPadServer.pongText(for: ["t": "ping", "q": Double.infinity]), #"{"t":"pong"}"#)
+        XCTAssertEqual(CouchPadServer.pongText(for: ["t": "ping", "q": true, "c": false]), #"{"t":"pong"}"#)
+    }
+
+    func testExtremeClientTimestampsCannotPoisonStats() throws {
+        var t = CouchPadSeatTelemetry()
+        t.recordSample(mask: 0, sentAtMs: -1e308, now: 10.0)
+        t.recordSample(mask: 0, sentAtMs: 1e308, now: 10.016)
+        t.recordSample(mask: 0, sentAtMs: 1e20, now: 10.032)
+        t.recordSample(mask: 0, sentAtMs: -1, now: 10.048)
+        t.recordSample(mask: 0, sentAtMs: .nan, now: 10.064)
+        t.recordSample(mask: 0, sentAtMs: .infinity, now: 10.080)
+        XCTAssertNil(t.stats(slot: 0).transitJitterP50Ms, "out-of-range client stamps are ignored")
+        t.recordSample(mask: 0, sentAtMs: 100.0, now: 10.100)
+        t.recordSample(mask: 0, sentAtMs: 116.0, now: 10.126)
+        let s = t.stats(slot: 0)
+        XCTAssertEqual(try XCTUnwrap(s.transitJitterMaxMs), 10.0, accuracy: 0.001)
+    }
+
+    func testBooleanFieldsAreIgnoredInPingAndSample() throws {
+        try startServer()
+        let phone = try join()
+        try send(phone.task, ["t": "ping", "q": true, "c": false, "r": true])
+        let pong = try receiveJSON(phone.task)
+        XCTAssertEqual(pong.count, 1, "booleans in ping are not echoed as numbers")
+        try send(phone.task, ["t": "s", "b": 0, "n": "P", "c": false])
+        waitUntil { (self.server.seatStats().first?.samples ?? 0) >= 1 }
+        let stats = try XCTUnwrap(server.seatStats().first)
+        XCTAssertNil(stats.rttP50Ms, "boolean r is not recorded as RTT")
+        XCTAssertNil(stats.transitJitterP50Ms, "boolean c is not recorded as transit stamp")
     }
 
     // MARK: - Over loopback sockets

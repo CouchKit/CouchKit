@@ -102,12 +102,13 @@ def build_tv(run, tv, args, manifest, golden_summary):
         smoke_p95 = ((smoke or {}).get("frameMs") or {}).get("p95")
         if gen.get("error"):
             errs.append("generator: " + str(gen["error"])[:160])
-        lost = (totals.get("tapsSent") or 0) - (pad.get("tapsSeen") or 0)
+        taps_sent = totals.get("tapsSent")
+        taps_seen = pad.get("tapsSeen")
         stats = pad.get("stats") or []
         worst = lambda k: max((x[k] for x in stats if x.get(k) is not None), default=None)
         perf["padLoad"] = {
             "seats": pad_cfg["seats"], "noDelay": pad.get("noDelay"), "frameMs": (padload or {}).get("frameMs"), "smokeP95": smoke_p95,
-            "tapsSent": totals.get("tapsSent"), "tapsSeen": pad.get("tapsSeen"), "drops": totals.get("drops"),
+            "tapsSent": taps_sent, "tapsSeen": taps_seen, "drops": totals.get("drops"),
             "rttMs": totals.get("rttMs"), "rttOverFrame": totals.get("rttOverFrame"),
             "sampleAgeP95Ms": worst("sampleAgeP95Ms"), "transitJitterP95Ms": worst("transitJitterP95Ms"),
             "transitJitterMaxMs": worst("transitJitterMaxMs"), "samplesPerSecond": sum(x.get("samplesPerSecond") or 0 for x in stats),
@@ -117,12 +118,22 @@ def build_tv(run, tv, args, manifest, golden_summary):
             problems.append("no frame timing" if p95 is None else "no smoke run to compare with")
         elif p95 > smoke_p95 + pad_cfg["maxP95OverSmokeMs"]:
             problems.append(f"p95 {p95} ms > smoke {smoke_p95} + {pad_cfg['maxP95OverSmokeMs']} ms")
-        if lost > pad_cfg["maxTapsLostPerSeat"] * pad_cfg["seats"]:
-            problems.append(f"{lost} of {totals.get('tapsSent')} taps never reached the game")
+        if taps_sent is None or taps_sent <= 0:
+            problems.append("no taps sent")
+        elif taps_seen is None:
+            problems.append("no taps counted by TV")
+        else:
+            lost = taps_sent - taps_seen
+            if lost > pad_cfg["maxTapsLostPerSeat"] * pad_cfg["seats"]:
+                problems.append(f"{lost} of {taps_sent} taps never reached the game")
+        if len(stats) < pad_cfg["seats"]:
+            problems.append(f"only {len(stats)}/{pad_cfg['seats']} seats reported stats")
         if totals.get("drops"):
             problems.append(f"{totals['drops']} sockets dropped")
-        detail = (f"p95 {p95} ms (smoke {smoke_p95}), taps {pad.get('tapsSeen')}/{totals.get('tapsSent')}, "
-                  f"sample age p95 {perf['padLoad']['sampleAgeP95Ms'] and round(perf['padLoad']['sampleAgeP95Ms'], 1)} ms, "
+        age_p95 = perf["padLoad"]["sampleAgeP95Ms"]
+        age_str = f"{round(age_p95, 1)} ms" if age_p95 is not None else "—"
+        detail = (f"p95 {p95} ms (smoke {smoke_p95}), taps {taps_seen}/{taps_sent}, "
+                  f"sample age p95 {age_str}, "
                   f"RTT p95 {(totals.get('rttMs') or {}).get('p95')} ms")
         gates.append(gate(name, not problems, detail + (f" · {problems[0]}" if problems else "")))
 

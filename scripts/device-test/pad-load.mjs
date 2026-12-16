@@ -56,6 +56,7 @@ function summarize(values) {
 }
 
 let finish = () => {};
+let markClosing = () => {};
 const finished = new Promise((resolve) => { finish = resolve; });
 
 class Seat {
@@ -75,6 +76,8 @@ class Seat {
     this.held = 0;
     this.lastRtt = -1;
     this.closedByUs = false;
+    this.closed = false;
+    this.onClose = null;
   }
 
   open() {
@@ -89,7 +92,7 @@ class Seat {
         if (msg.t === 'ok') { this.slot = msg.slot; clearTimeout(timer); resolve(); }
         else if (msg.t === 'm') {
           this.lastMessage = msg.d;
-          if (msg.d && msg.d.couchkitPadLoad === 'done') { this.closedByUs = true; finish(); }
+          if (msg.d && msg.d.couchkitPadLoad === 'done') { markClosing(); finish(); }
         }
         else if (msg.t === 'full') { clearTimeout(timer); reject(new Error(`seat ${this.index}: lobby full`)); }
         else if (msg.t === 'pong' && typeof msg.q === 'number') {
@@ -101,7 +104,13 @@ class Seat {
         }
       };
       ws.onerror = (ev) => { this.errors.push(String(ev?.message || 'socket error')); };
-      ws.onclose = () => { if (!this.closedByUs) this.drops++; clearTimeout(timer); reject(new Error(`seat ${this.index}: closed`)); };
+      ws.onclose = () => {
+        this.closed = true;
+        if (!this.closedByUs) this.drops++;
+        clearTimeout(timer);
+        if (this.onClose) this.onClose();
+        reject(new Error(`seat ${this.index}: closed`));
+      };
     });
   }
 
@@ -117,12 +126,17 @@ class Seat {
     const a = t / 700 + this.index * Math.PI / 2;
     const mx = Math.round(Math.cos(a) * 1000) / 1000;
     const my = Math.round(Math.sin(a) * 1000) / 1000;
-    if (this.send({ t: 's', mx, my, rx: 0, ry: 0, b: this.held, n: `Load${this.index + 1}`, c: Math.round(t * 10) / 10 })) this.samples++;
+    const sent = this.send({ t: 's', mx, my, rx: 0, ry: 0, b: this.held, n: `Load${this.index + 1}`, c: Math.round(t * 10) / 10 });
+    if (sent) this.samples++;
+    return sent;
   }
 
   tap() {
     this.held |= 1;
-    this.sample(performance.now());
+    if (!this.sample(performance.now())) {
+      this.held &= ~1;
+      return;
+    }
     this.taps++;
     setTimeout(() => { this.held &= ~1; this.sample(performance.now()); }, this.opts.tapMs);
   }
@@ -162,6 +176,8 @@ class Seat {
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
   const seats = Array.from({ length: opts.seats }, (_, i) => new Seat(i, opts));
+  markClosing = () => { seats.forEach((s) => { s.closedByUs = true; }); };
+  seats.forEach((s) => { s.onClose = () => { if (seats.every((x) => x.closed)) finish(); }; });
   const startedAt = new Date().toISOString();
   let joinError = null;
   try {
@@ -181,6 +197,7 @@ async function main() {
     await Promise.race([finished, new Promise((r) => { limit = setTimeout(r, opts.seconds * 1000); })]);
     clearTimeout(limit);
   }
+  markClosing();
   timers.forEach((t) => { clearInterval(t); clearTimeout(t); });
   await new Promise((r) => setTimeout(r, Math.max(250, opts.tapMs * 2)));
   seats.forEach((s) => s.close());

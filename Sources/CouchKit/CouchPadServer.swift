@@ -1280,7 +1280,7 @@ public final class CouchPadServer: @unchecked Sendable {
             lock.lock()
             if let s = connToSlot[ObjectIdentifier(conn)] {
                 slots[s].lastSeen = now
-                if let rtt = (obj["r"] as? NSNumber)?.doubleValue { seatTelemetry[s].recordRTT(ms: rtt) }
+                if let rtt = Self.jsonNumber(obj["r"]) { seatTelemetry[s].recordRTT(ms: rtt) }
             }
             lock.unlock()
             sendWSText(Self.pongText(for: obj), to: conn)
@@ -1315,7 +1315,7 @@ public final class CouchPadServer: @unchecked Sendable {
         let rx = (obj["rx"] as? Double) ?? 0
         let ry = (obj["ry"] as? Double) ?? 0
         let b = (obj["b"] as? Int) ?? 0
-        let sentAt = (obj["c"] as? NSNumber)?.doubleValue
+        let sentAt = Self.jsonNumber(obj["c"])
 
         lock.lock()
         guard let slotIdx = connToSlot[ObjectIdentifier(conn)] else {
@@ -1335,18 +1335,24 @@ public final class CouchPadServer: @unchecked Sendable {
         slots[slotIdx].ry = max(-1, min(1, ry))
         slots[slotIdx].buttonsMask = b
         slots[slotIdx].lastSeen = now
-        seatTelemetry[slotIdx].recordSample(mask: b, sentAtMs: sentAt, now: now)
+        seatTelemetry[slotIdx].recordSample(mask: b, sentAtMs: sentAt, now: ProcessInfo.processInfo.systemUptime)
         lock.unlock()
         return true
+    }
+
+    private static func jsonNumber(_ value: Any?) -> Double? {
+        guard let n = value as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() else { return nil }
+        let d = n.doubleValue
+        return d.isFinite ? d : nil
     }
 
     /// `pong` echoes a ping's sequence number (`q`) and send stamp (`c`), so the phone can time the round trip.
     static func pongText(for ping: [String: Any]) -> String {
         var out = "{\"t\":\"pong\""
-        if let q = (ping["q"] as? NSNumber)?.doubleValue, q.isFinite, q.rounded() == q, abs(q) <= 9_007_199_254_740_991 {
+        if let q = jsonNumber(ping["q"]), q.rounded() == q, abs(q) <= 9_007_199_254_740_991 {
             out += ",\"q\":\(Int64(q))"
         }
-        if let c = (ping["c"] as? NSNumber)?.doubleValue, c.isFinite {
+        if let c = jsonNumber(ping["c"]) {
             out += ",\"c\":\(c)"
         }
         return out + "}"
@@ -1387,9 +1393,10 @@ public final class CouchPadServer: @unchecked Sendable {
         let stale = evictStaleLocked(now: now)
         var active: [Int: CouchPadState] = [:]
         if activeCount > 0 {
+            let monoNow = frame != nil ? ProcessInfo.processInfo.systemUptime : 0
             for var pad in slots where pad.connected {
                 if let frame {
-                    pad.buttonsMask = seatTelemetry[pad.slot].buttons(forFrame: frame, now: now)
+                    pad.buttonsMask = seatTelemetry[pad.slot].buttons(forFrame: frame, now: monoNow)
                 } else {
                     pad.buttonsMask = seatTelemetry[pad.slot].heldMask | seatTelemetry[pad.slot].risenMask
                 }

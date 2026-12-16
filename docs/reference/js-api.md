@@ -687,7 +687,7 @@ interface CouchPadSeatStats {
 
 One entry per connected phone seat, ordered by slot. The headless harness has no pad server, so it returns `[]`.
 
-- **Sample age** is how stale a seat's input was when the game read it. A phone sends on change and at least once a second, so an idle phone's age is large. Read it under steady input, such as the pad-load generator.
+- **Sample age** is how stale a seat's input was when the game read it. The built-in pad page sends on change and at least once a second, while `CouchPhone.mount` sends on change and keeps alive with pings, so an idle phone's age is large. Read it under steady input, such as the pad-load generator.
 - **Transit jitter** uses the send stamp the phone adds to each sample (`c`). Only variation is measured, so the phone and TV clocks don't need to agree. A p95 above one frame (16.7 ms) means samples queue behind each other on the socket.
 - **RTT** comes from ping/pong. `couchkit-phone.js` pings every 1.5 s, times the echo, and reports the result on its next ping.
 - **Short taps.** When a phone presses and releases a button between two frames, the next frame's `getGamepads()` reads it as pressed, and the frame after that as released. `tapsLatched` counts those taps. Two taps of one button inside one frame still read as one press; `tapsMerged` counts the extra ones.

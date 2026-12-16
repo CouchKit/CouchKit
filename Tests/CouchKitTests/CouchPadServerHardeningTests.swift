@@ -77,9 +77,12 @@ final class CouchPadServerHardeningTests: XCTestCase {
         }
         conn.start(queue: queue)
         wait(for: [ready], timeout: expectSuccess ? 10.0 : 3.0)
-        let waited = queue.sync { waits }
+        let (waited, connected) = queue.sync { () -> ([String], Bool) in
+            settled = true
+            return (waits, didConnect)
+        }
         if !waited.isEmpty { print("connectRawTCP to \(port) waited \(waited.count)×: \(waited.joined(separator: ", "))") }
-        return (conn, queue.sync { didConnect })
+        return (conn, connected)
     }
 
     private func connectRawTCPReady(port: UInt16) throws -> NWConnection {

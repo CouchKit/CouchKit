@@ -93,28 +93,28 @@ print(("p95 %s ms, %s dropped/min" % (d.get("frameMs", {}).get("p95"), d.get("dr
       IFS=: read -r scene secs tag seats nodelay <<<"$arg"
       file="padload-$tag"
       token=$(new_token)
-      rm -f "$OUT/$file.json" "$OUT/$file.gen.json" "$OUT/$file.log"
+      rm -f "$OUT/$file.json" "$OUT/$file.gen.json" "$OUT/$file.gen.log" "$OUT/$file.log"
       dt_launch "$TV" "$APPID" $((secs + 150)) "$OUT/$file.log" -dt_scene "$scene" -dt_mode padload -dt_seconds "$secs" \
         -dt_pad_seats "$seats" -dt_nodelay "$nodelay" -dt_run "$token" &
       launch=$!
       join=""
       for _ in $(seq 1 120); do
-        join=$(grep -Eo 'Pad ready at https?://[^ ]+' "$OUT/$file.log" 2>/dev/null | head -1 | sed 's/^Pad ready at //')
+        join=$(grep -Eo 'Pad ready at https?://[^[:space:]]+' "$OUT/$file.log" 2>/dev/null | head -1 | sed 's/^Pad ready at //')
         [[ -n "$join" ]] && break
         kill -0 "$launch" 2>/dev/null || break
         sleep 0.5
       done
       if [[ -n "$join" ]]; then
         node "$DT_ROOT/scripts/device-test/pad-load.mjs" --join "$join" --seats "$seats" --seconds $((secs + 60)) \
-          --out "$OUT/$file.gen.json" >>"$OUT/$file.log" 2>&1 || true
+          --out "$OUT/$file.gen.json" >"$OUT/$file.gen.log" 2>&1 || true
       else
-        echo "  $TV padload $tag: the app never logged its pad URL" >>"$OUT/$file.log"
+        echo "  $TV padload $tag: the app never logged its pad URL" >"$OUT/$file.gen.log"
       fi
       wait "$launch"
       checked_report "$scene.padload.json" "$OUT/$file.json" "$token" "$OUT/$file.log"
-      /usr/bin/python3 - "$OUT/$file.json" "$OUT/$file.gen.json" <<'PY'
+      /usr/bin/python3 - "$TV" "$tag" "$OUT/$file.json" "$OUT/$file.gen.json" <<'PY'
 import json, sys
-report_path, gen_path = sys.argv[1:3]
+tv, tag, report_path, gen_path = sys.argv[1:5]
 report = json.load(open(report_path))
 try:
     report["generator"] = json.load(open(gen_path))
@@ -125,8 +125,8 @@ pad = report.get("pad") or {}
 gen = report["generator"].get("totals") or {}
 stats = pad.get("stats") or []
 worst = lambda k: max((s[k] for s in stats if s.get(k) is not None), default=None)
-print("  padload: p95 %s ms, %s/%s taps seen, sample age p95 %s ms, jitter p95 %s ms, rtt p95 %s ms, %s drops" % (
-    (report.get("frameMs") or {}).get("p95"), pad.get("tapsSeen"), gen.get("tapsSent"),
+print("  %s padload %s: p95 %s ms, %s/%s taps seen, sample age p95 %s ms, jitter p95 %s ms, rtt p95 %s ms, %s drops" % (
+    tv, tag, (report.get("frameMs") or {}).get("p95"), pad.get("tapsSeen"), gen.get("tapsSent"),
     worst("sampleAgeP95Ms"), worst("transitJitterP95Ms"), (gen.get("rttMs") or {}).get("p95"), gen.get("drops")))
 PY
       ;;

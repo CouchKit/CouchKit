@@ -95,10 +95,15 @@ struct CouchPadSeatTelemetry {
         samples += 1
         lastSampleAt = now
         arrivals.append(now)
-        if let c = sentAtMs, c.isFinite {
+        if let c = sentAtMs, c.isFinite, c >= 0, c <= 1e15 {
             let offset = now * 1000 - c
-            if transitBase == nil { transitBase = offset }
-            transitMs.append(offset - (transitBase ?? offset))
+            if offset.isFinite {
+                if transitBase == nil { transitBase = offset }
+                if let base = transitBase {
+                    let delta = offset - base
+                    if delta.isFinite { transitMs.append(delta) }
+                }
+            }
         }
     }
 

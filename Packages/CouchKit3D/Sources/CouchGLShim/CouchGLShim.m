@@ -40,7 +40,7 @@
     X(enableVertexAttribArray) X(finish) X(flush) X(framebufferRenderbuffer) X(framebufferTexture2D) \
     X(frontFace) X(generateMipmap) X(getActiveAttrib) X(getActiveUniform) X(getAttribLocation) X(getError) \
     X(getExtension) X(getParameter) X(getProgramInfoLog) X(getProgramParameter) X(getShaderInfoLog) \
-    X(getShaderParameter) X(getShaderPrecisionFormat) \
+    X(getShaderParameter) X(getShaderPrecisionFormat) X(getShaderSource) \
     X(getSupportedExtensions) X(getUniformLocation) X(hint) X(isContextLost) X(isEnabled) X(lineWidth) \
     X(linkProgram) X(pixelStorei) X(polygonOffset) X(readPixels) X(renderbufferStorage) X(scissor) \
     X(shaderSource) X(stencilFunc) X(stencilFuncSeparate) X(stencilMask) X(stencilMaskSeparate) \
@@ -48,7 +48,8 @@
     X(uniform1f) X(uniform1fv) X(uniform1i) X(uniform1iv) X(uniform2f) X(uniform2fv) X(uniform2i) \
     X(uniform2iv) X(uniform3f) X(uniform3fv) X(uniform3i) X(uniform3iv) X(uniform4f) X(uniform4fv) \
     X(uniform4i) X(uniform4iv) X(uniformMatrix2fv) X(uniformMatrix3fv) X(uniformMatrix4fv) X(useProgram) \
-    X(vertexAttrib1f) X(vertexAttrib2f) X(vertexAttrib3f) X(vertexAttrib4f) X(vertexAttrib4fv) \
+    X(vertexAttrib1f) X(vertexAttrib2f) X(vertexAttrib3f) X(vertexAttrib4f) \
+    X(vertexAttrib1fv) X(vertexAttrib2fv) X(vertexAttrib3fv) X(vertexAttrib4fv) \
     X(vertexAttribPointer) X(viewport)
 
 #define COUCH_GL2_METHODS(X) \
@@ -56,7 +57,8 @@
     X(copyTexSubImage3D) X(framebufferTextureLayer) X(invalidateFramebuffer) X(invalidateSubFramebuffer) X(createVertexArray) X(deleteVertexArray) \
     X(drawArraysInstanced) X(drawBuffers) X(drawElementsInstanced) X(readBuffer) \
     X(renderbufferStorageMultisample) X(texImage3D) X(texStorage2D) X(texStorage3D) X(texSubImage3D) \
-    X(uniform1ui) X(vertexAttribDivisor) X(vertexAttribIPointer) \
+    X(uniform1ui) X(uniform2ui) X(uniform3ui) X(uniform4ui) \
+    X(uniform1uiv) X(uniform2uiv) X(uniform3uiv) X(uniform4uiv) X(vertexAttribDivisor) X(vertexAttribIPointer) \
     X(bindBufferBase) X(bindBufferRange) X(getUniformBlockIndex) X(uniformBlockBinding) \
     X(getActiveUniformBlockParameter) X(getActiveUniformBlockName) X(getUniformIndices) X(getActiveUniforms) \
     X(fenceSync) X(clientWaitSync) X(waitSync) X(deleteSync) X(isSync) X(getSyncParameter) X(getBufferSubData)
@@ -113,8 +115,13 @@ bool couch_gl_borrow_bytes(JSContextRef ctx, JSValueRef value, CouchGLBytes *out
     JSTypedArrayType type = JSValueGetTypedArrayType(ctx, value, exc);
 
     if (type == kJSTypedArrayTypeArrayBuffer) {
-        out->bytes = JSObjectGetArrayBufferBytesPtr(ctx, obj, exc);
-        out->byteLength = out->bytes ? JSObjectGetArrayBufferByteLength(ctx, obj, exc) : 0;
+        size_t byteLength = JSObjectGetArrayBufferByteLength(ctx, obj, exc);
+        if (exc && *exc) return false;
+        const void *base = JSObjectGetArrayBufferBytesPtr(ctx, obj, exc);
+        if (exc && *exc) return false;
+        if (!base && byteLength > 0) return false;
+        out->bytes = base;
+        out->byteLength = base ? byteLength : 0;
         out->type = type;
         gStats.typedArrayBorrows++;
         gStats.typedArrayBytes += out->byteLength;
@@ -122,11 +129,14 @@ bool couch_gl_borrow_bytes(JSContextRef ctx, JSValueRef value, CouchGLBytes *out
     }
 
     if (type != kJSTypedArrayTypeNone) {
+        // Read length and offset before BytesPtr: JSC's temporary bytes pointer is only valid until the next API call.
         size_t byteLength = JSObjectGetTypedArrayByteLength(ctx, obj, exc);
+        if (exc && *exc) return false;
+        size_t byteOffset = JSObjectGetTypedArrayByteOffset(ctx, obj, exc);
+        if (exc && *exc) return false;
         const uint8_t *base = JSObjectGetTypedArrayBytesPtr(ctx, obj, exc);
+        if (exc && *exc) return false;
         if (!base && byteLength > 0) return false;
-        // BytesPtr is the ArrayBuffer base, NOT the view start: subarray() / offset views need byteOffset.
-        size_t byteOffset = base ? JSObjectGetTypedArrayByteOffset(ctx, obj, exc) : 0;
         out->bytes = base ? base + byteOffset : NULL;
         out->byteLength = byteLength;
         out->type = type;
@@ -145,10 +155,13 @@ bool couch_gl_borrow_bytes(JSContextRef ctx, JSValueRef value, CouchGLBytes *out
         if (exc && *exc) return false;
         if (!(offset >= 0) || !(length >= 0)) return false;
         JSObjectRef bufObj = (JSObjectRef)buffer;
-        const uint8_t *base = JSObjectGetArrayBufferBytesPtr(ctx, bufObj, exc);
-        size_t total = base ? JSObjectGetArrayBufferByteLength(ctx, bufObj, exc) : 0;
+        size_t total = JSObjectGetArrayBufferByteLength(ctx, bufObj, exc);
+        if (exc && *exc) return false;
         // byteOffset / byteLength are ordinary properties a script can shadow: compare as doubles before casting.
         if (!(offset <= (double)total) || !(length <= (double)total - offset)) return false;
+        const uint8_t *base = JSObjectGetArrayBufferBytesPtr(ctx, bufObj, exc);
+        if (exc && *exc) return false;
+        if (!base && (offset > 0 || length > 0)) return false;
         out->bytes = base ? base + (size_t)offset : NULL;
         out->byteLength = (size_t)length;
         out->type = kJSTypedArrayTypeNone;
@@ -339,6 +352,21 @@ typedef struct {
     bool tracked;  // this slot has followed its VAO since creation; a slot that missed any of it fails draws closed
 } CouchGLVertexState;
 
+// Refcounted scratch buffer shared with the per-context JS sequence converter (zero JSLock round-trips per element).
+#define SEQ_SCRATCH 256
+typedef struct SeqStorage {
+    atomic_int refs;
+    double buf[SEQ_SCRATCH];
+} SeqStorage;
+static void seq_storage_release(SeqStorage *st) {
+    if (!st || atomic_fetch_sub(&st->refs, 1) != 1) return;
+    free(st);
+}
+static void seq_storage_deallocate(void *bytes, void *context) {
+    (void)bytes;
+    seq_storage_release((SeqStorage *)context);
+}
+
 typedef struct CouchGLContext {
     struct WebGLState *state;
     int version;
@@ -383,9 +411,17 @@ typedef struct CouchGLContext {
     uint32_t vertexArray;
     CouchGLVertexState *vertexStates;
     uint32_t vertexStateCount;
+    // The string last passed to shaderSource, per shader (GL name), for getShaderSource: CanvasNative returns its
+    // own rewrite of the source (with a trailing newline) and fails on a shader that never had one.
+    struct { uint32_t shader; JSStringRef source; } *shaderSources;
+    size_t shaderSourceCount, shaderSourceCap;
     // Upload scratch: image pixels read from the canvas engine, and repacked / converted texels.
     uint8_t *srcScratch, *outScratch;
     size_t srcScratchCap, outScratchCap;
+    // JS-side WebIDL sequence converter (one JSLock round-trip per call into seqStorage->buf).
+    SeqStorage *seqStorage;
+    JSGlobalContextRef seqCtx;
+    JSObjectRef seqFn;
 } CouchGLContext;
 
 static void stash_error(CouchGLContext *c, uint32_t e) {
@@ -495,11 +531,22 @@ static inline bool draw_ready(CouchGLContext *c, bool indexed) {
 
 static void overlay_release_surfaces(CouchGLContext *c);
 
+static void release_seq_helper(CouchGLContext *c) {
+    if (!c) return;
+    if (c->seqFn && c->seqCtx) JSValueUnprotect(c->seqCtx, c->seqFn);
+    c->seqFn = NULL;
+    c->seqCtx = NULL;
+}
+
 static void context_release(CouchGLContext *c) {
     if (atomic_fetch_sub(&c->refs, 1) != 1) return;
     overlay_release_surfaces(c);
     couch_gl_queue_destroy(&c->queue);
+    seq_storage_release(c->seqStorage);
+    c->seqStorage = NULL;
     free(c->vertexStates);
+    for (size_t i = 0; i < c->shaderSourceCount; i++) JSStringRelease(c->shaderSources[i].source);
+    free(c->shaderSources);
     free(c->srcScratch);
     free(c->outScratch);
     free(c);
@@ -695,21 +742,49 @@ static size_t element_size(JSTypedArrayType t) {
     }
 }
 
-// Applies WebGL2's optional (srcOffset, length) element range to a borrowed view. False when out of range.
-static bool apply_src_range(JSContextRef ctx, size_t argc, const JSValueRef argv[], size_t offIdx, CouchGLBytes *b, JSValueRef *exc) {
-    if (offIdx >= argc) return true;
-    size_t es = element_size(b->type);
-    size_t count = b->byteLength / es;
-    int64_t off = arg_i64(ctx, argc, argv, offIdx, exc);
-    if (exc && *exc) return false;
-    int64_t len = arg_i64(ctx, argc, argv, offIdx + 1, exc);
-    if ((exc && *exc) || off < 0 || len < 0 || (size_t)off > count) return false;
-    size_t avail = count - (size_t)off;
-    size_t take = len == 0 ? avail : (size_t)len;
-    if (take > avail) return false;
-    b->bytes = b->bytes ? (const uint8_t *)b->bytes + (size_t)off * es : NULL;
-    b->byteLength = take * es;
+static bool idl_number(JSContextRef ctx, size_t argc, const JSValueRef argv[], size_t i, double *out, JSValueRef *exc);
+static uint64_t idl_u64(double d);
+static uint32_t idl_u32(double d);
+static int32_t idl_i32(double d);
+static bool require_args(JSContextRef ctx, size_t argc, size_t n, const char *fn, JSValueRef *exc);
+static void throw_type_error(JSContextRef ctx, const char *msg, JSValueRef *exc);
+
+// WebGL2's optional (unsigned long long srcOffset, GLuint srcLength) element range. Convert it before borrowing a view:
+// a valueOf on either can detach or shrink the view's buffer.
+typedef struct { bool given; uint64_t offset; uint32_t length; } SrcRange;
+static bool src_range_arg(JSContextRef ctx, size_t argc, const JSValueRef argv[], size_t offIdx, SrcRange *r, JSValueRef *exc) {
+    r->given = offIdx < argc; r->offset = 0; r->length = 0;
+    if (!r->given) return true;
+    double off, len;
+    if (!idl_number(ctx, argc, argv, offIdx, &off, exc) || !idl_number(ctx, argc, argv, offIdx + 1, &len, exc)) return false;
+    r->offset = idl_u64(off);
+    r->length = idl_u32(len);
     return true;
+}
+// The [start, start + *count) elements a range selects from `total`; false when it runs past the end.
+static bool src_range_select(const SrcRange *r, size_t total, size_t *start, size_t *count) {
+    *start = 0; *count = total;
+    if (!r->given) return true;
+    if (r->offset > total) return false;
+    size_t avail = total - (size_t)r->offset;
+    size_t take = r->length == 0 ? avail : (size_t)r->length;
+    if (take > avail) return false;
+    *start = (size_t)r->offset; *count = take;
+    return true;
+}
+// Narrows a borrowed view to the range. False when out of range.
+static bool apply_src_range(const SrcRange *r, CouchGLBytes *b) {
+    size_t es = element_size(b->type), start, count;
+    if (!src_range_select(r, b->byteLength / es, &start, &count)) return false;
+    b->bytes = b->bytes ? (const uint8_t *)b->bytes + start * es : NULL;
+    b->byteLength = count * es;
+    return true;
+}
+// Converts the range at argv[offIdx], then borrows argv[i].
+static bool borrow_with_range(JSContextRef ctx, size_t argc, const JSValueRef argv[], size_t i, size_t offIdx, CouchGLBytes *b, JSValueRef *exc) {
+    SrcRange r;
+    if (!src_range_arg(ctx, argc, argv, offIdx, &r, exc)) return false;
+    return i < argc && couch_gl_borrow_bytes(ctx, argv[i], b, exc) && apply_src_range(&r, b);
 }
 
 // Float / int vector arguments: borrow a Float32Array / Int32Array directly, convert anything array-like.
@@ -717,60 +792,141 @@ static bool apply_src_range(JSContextRef ctx, size_t argc, const JSValueRef argv
 typedef struct { const float *p; size_t n; float *heap; float stack[VEC_STACK]; } FloatArg;
 typedef struct { const int32_t *p; size_t n; int32_t *heap; int32_t stack[VEC_STACK]; } IntArg;
 
-static size_t array_like_length(JSContextRef ctx, JSObjectRef obj, JSValueRef *exc) {
-    double len = get_number_prop(ctx, obj, "length", exc);
-    if (!(len > 0) || len > (double)(1 << 24)) return 0;
-    return (size_t)len;
+
+// A WebIDL sequence argument converted to numbers, element by element: Symbol.iterator is read once and `next` is
+// stepped, converting each value as it is yielded (so Arrays, typed arrays and other iterables behave as in browsers,
+// length changes and patched iterators included). A non-iterable (an ArrayBuffer included) is a TypeError. False when
+// it threw, or with no exception when it is too long to hold (callers report INVALID_VALUE). The typed arrays a
+// binding reads directly never get here.
+#define SEQ_MAX ((size_t)1 << 24)
+typedef struct { double *p; size_t n, cap; double stack[VEC_STACK]; } NumberSeq;
+static void seq_free(NumberSeq *q) { if (q->p != q->stack) free(q->p); q->p = q->stack; q->n = 0; q->cap = VEC_STACK; }
+static bool seq_push(NumberSeq *q, double d) {
+    if (q->n == q->cap) {
+        if (q->cap >= SEQ_MAX) return false;
+        size_t cap = q->cap * 2;
+        bool wasStack = q->p == q->stack;
+        double *grown = wasStack ? malloc(cap * sizeof(double)) : realloc(q->p, cap * sizeof(double));
+        if (!grown) return false;
+        if (wasStack) memcpy(grown, q->stack, q->n * sizeof(double));
+        q->p = grown; q->cap = cap;
+    }
+    q->p[q->n++] = d;
+    return true;
+}
+static bool sequence_type_error(JSContextRef ctx, JSValueRef *exc) {
+    throw_type_error(ctx, "The provided value cannot be converted to a sequence.", exc);
+    return false;
+}
+static bool seq_copy_doubles(NumberSeq *q, const double *src, size_t n) {
+    if (n > SEQ_MAX) return false;
+    double *dst = n <= VEC_STACK ? q->stack : malloc(n * sizeof(double));
+    if (!dst) return false;
+    if (n) memcpy(dst, src, n * sizeof(double));
+    q->p = dst; q->n = n; q->cap = n <= VEC_STACK ? VEC_STACK : n;
+    return true;
+}
+static bool sequence_numbers(JSContextRef ctx, CouchGLContext *c, JSValueRef v, NumberSeq *q, JSValueRef *exc) {
+    q->p = q->stack; q->n = 0; q->cap = VEC_STACK;
+    if (!JSValueIsObject(ctx, v)) return sequence_type_error(ctx, exc);
+    // Fast path: run WebIDL sequence conversion inside JSC (one JSLock round-trip per call into seqStorage->buf).
+    if (c && c->seqFn && c->seqStorage && c->seqCtx == JSContextGetGlobalContext(ctx)) {
+        JSObjectRef fn = c->seqFn;
+        JSValueRef res = JSObjectCallAsFunction(ctx, fn, NULL, 1, &v, exc);
+        if ((exc && *exc) || !res) return false;
+        if (JSValueIsNumber(ctx, res)) {
+            double dn = JSValueToNumber(ctx, res, exc);
+            if ((exc && *exc) || !(dn >= 0.0) || dn > (double)SEQ_SCRATCH) return false;
+            return seq_copy_doubles(q, c->seqStorage->buf, (size_t)dn);
+        }
+        if (JSValueIsNull(ctx, res)) return false;  // exceeded SEQ_MAX
+        CouchGLBytes b;
+        if (!couch_gl_borrow_bytes(ctx, res, &b, exc) || b.type != kJSTypedArrayTypeFloat64Array) return false;
+        size_t n = b.byteLength / sizeof(double);
+        return seq_copy_doubles(q, (const double *)(b.bytes ? b.bytes : kEmptyBytes), n);
+    }
+    JSObjectRef obj = (JSObjectRef)v;
+    JSValueRef symbol = get_prop(ctx, JSContextGetGlobalObject(ctx), "Symbol", exc);
+    if (exc && *exc) return false;
+    JSValueRef key = JSValueIsObject(ctx, symbol) ? get_prop(ctx, (JSObjectRef)symbol, "iterator", exc) : NULL;
+    if ((exc && *exc) || !key) return false;
+    JSValueRef method = JSObjectGetPropertyForKey(ctx, obj, key, exc);
+    if (exc && *exc) return false;
+    if (!method || !JSValueIsObject(ctx, method) || !JSObjectIsFunction(ctx, (JSObjectRef)method)) return sequence_type_error(ctx, exc);
+    JSValueRef iterator = JSObjectCallAsFunction(ctx, (JSObjectRef)method, obj, 0, NULL, exc);
+    if (exc && *exc) return false;
+    if (!iterator || !JSValueIsObject(ctx, iterator)) return sequence_type_error(ctx, exc);
+    JSValueRef next = get_prop(ctx, (JSObjectRef)iterator, "next", exc);
+    if (exc && *exc) return false;
+    if (!next || !JSValueIsObject(ctx, next) || !JSObjectIsFunction(ctx, (JSObjectRef)next)) return sequence_type_error(ctx, exc);
+    for (;;) {
+        JSValueRef result = JSObjectCallAsFunction(ctx, (JSObjectRef)next, (JSObjectRef)iterator, 0, NULL, exc);
+        if (exc && *exc) return false;
+        if (!result || !JSValueIsObject(ctx, result)) return sequence_type_error(ctx, exc);
+        JSValueRef done = get_prop(ctx, (JSObjectRef)result, "done", exc);
+        if (exc && *exc) return false;
+        if (done && JSValueToBoolean(ctx, done)) return true;
+        JSValueRef value = get_prop(ctx, (JSObjectRef)result, "value", exc);
+        if (exc && *exc) return false;
+        double d = JSValueToNumber(ctx, value ? value : JSValueMakeUndefined(ctx), exc);
+        if (exc && *exc) return false;
+        if (!seq_push(q, d)) return false;
+    }
 }
 
-static bool float_arg(JSContextRef ctx, size_t argc, const JSValueRef argv[], size_t i, size_t offIdx, FloatArg *fa, JSValueRef *exc) {
+// False with no exception: out of range (or out of memory), which callers report as INVALID_VALUE.
+static bool float_arg(JSContextRef ctx, CouchGLContext *c, size_t argc, const JSValueRef argv[], size_t i, size_t offIdx, FloatArg *fa, JSValueRef *exc) {
     fa->p = NULL; fa->n = 0; fa->heap = NULL;
-    if (i >= argc || !JSValueIsObject(ctx, argv[i])) return false;
-    if (JSValueGetTypedArrayType(ctx, argv[i], exc) == kJSTypedArrayTypeFloat32Array) {
+    if (i >= argc) return false;
+    if (JSValueIsObject(ctx, argv[i]) && JSValueGetTypedArrayType(ctx, argv[i], exc) == kJSTypedArrayTypeFloat32Array) {
         CouchGLBytes b;
-        if (!couch_gl_borrow_bytes(ctx, argv[i], &b, exc) || !apply_src_range(ctx, argc, argv, offIdx, &b, exc)) return false;
+        if (!borrow_with_range(ctx, argc, argv, i, offIdx, &b, exc)) return false;
         fa->p = b.bytes; fa->n = b.byteLength / sizeof(float);
         return true;
     }
-    JSObjectRef obj = (JSObjectRef)argv[i];
-    size_t n = array_like_length(ctx, obj, exc);
     if (exc && *exc) return false;
-    float *dst = n <= VEC_STACK ? fa->stack : (fa->heap = malloc(n * sizeof(float)));
-    for (size_t k = 0; k < n; k++) {
-        dst[k] = (float)JSValueToNumber(ctx, JSObjectGetPropertyAtIndex(ctx, obj, (unsigned)k, exc), exc);
-        if (exc && *exc) return false;  // stop at the first throw: no further getters or valueOfs run
-    }
-    int64_t off = offIdx < argc ? arg_i64(ctx, argc, argv, offIdx, exc) : 0;
-    if (exc && *exc) return false;
-    int64_t len = offIdx + 1 < argc ? arg_i64(ctx, argc, argv, offIdx + 1, exc) : 0;
-    if ((exc && *exc) || off < 0 || len < 0 || (size_t)off > n || (len > 0 && (size_t)(off + len) > n)) return false;
-    fa->p = dst + off; fa->n = len > 0 ? (size_t)len : n - (size_t)off;
+    NumberSeq q;
+    bool ok = sequence_numbers(ctx, c, argv[i], &q, exc);
+    size_t n = q.n;
+    float *dst = !ok ? NULL : n <= VEC_STACK ? fa->stack : (fa->heap = malloc(n * sizeof(float)));
+    if (dst) for (size_t k = 0; k < n; k++) dst[k] = (float)q.p[k];
+    seq_free(&q);
+    if (!dst) return false;
+    SrcRange r;
+    size_t start, count;
+    if (!src_range_arg(ctx, argc, argv, offIdx, &r, exc) || !src_range_select(&r, n, &start, &count)) return false;
+    fa->p = dst + start; fa->n = count;
     return true;
 }
 
-static bool int_arg(JSContextRef ctx, size_t argc, const JSValueRef argv[], size_t i, size_t offIdx, IntArg *ia, JSValueRef *exc) {
+// Int32List / Uint32List: `view` is the typed array borrowed as is (Int32Array or Uint32Array); other values convert
+// as a sequence of 32-bit integers, wrapped modulo 2^32 (WebIDL long and unsigned long share the bit pattern).
+static bool int32_arg(JSContextRef ctx, CouchGLContext *c, size_t argc, const JSValueRef argv[], size_t i, size_t offIdx, JSTypedArrayType view,
+                      IntArg *ia, JSValueRef *exc) {
     ia->p = NULL; ia->n = 0; ia->heap = NULL;
-    if (i >= argc || !JSValueIsObject(ctx, argv[i])) return false;
-    if (JSValueGetTypedArrayType(ctx, argv[i], exc) == kJSTypedArrayTypeInt32Array) {
+    if (i >= argc) return false;
+    if (JSValueIsObject(ctx, argv[i]) && JSValueGetTypedArrayType(ctx, argv[i], exc) == view) {
         CouchGLBytes b;
-        if (!couch_gl_borrow_bytes(ctx, argv[i], &b, exc) || !apply_src_range(ctx, argc, argv, offIdx, &b, exc)) return false;
+        if (!borrow_with_range(ctx, argc, argv, i, offIdx, &b, exc)) return false;
         ia->p = b.bytes; ia->n = b.byteLength / sizeof(int32_t);
         return true;
     }
-    JSObjectRef obj = (JSObjectRef)argv[i];
-    size_t n = array_like_length(ctx, obj, exc);
     if (exc && *exc) return false;
-    int32_t *dst = n <= VEC_STACK ? ia->stack : (ia->heap = malloc(n * sizeof(int32_t)));
-    for (size_t k = 0; k < n; k++) {
-        dst[k] = (int32_t)JSValueToNumber(ctx, JSObjectGetPropertyAtIndex(ctx, obj, (unsigned)k, exc), exc);
-        if (exc && *exc) return false;
-    }
-    int64_t off = offIdx < argc ? arg_i64(ctx, argc, argv, offIdx, exc) : 0;
-    if (exc && *exc) return false;
-    int64_t len = offIdx + 1 < argc ? arg_i64(ctx, argc, argv, offIdx + 1, exc) : 0;
-    if ((exc && *exc) || off < 0 || len < 0 || (size_t)off > n || (len > 0 && (size_t)(off + len) > n)) return false;
-    ia->p = dst + off; ia->n = len > 0 ? (size_t)len : n - (size_t)off;
+    NumberSeq q;
+    bool ok = sequence_numbers(ctx, c, argv[i], &q, exc);
+    size_t n = q.n;
+    int32_t *dst = !ok ? NULL : n <= VEC_STACK ? ia->stack : (ia->heap = malloc(n * sizeof(int32_t)));
+    if (dst) for (size_t k = 0; k < n; k++) dst[k] = idl_i32(q.p[k]);
+    seq_free(&q);
+    if (!dst) return false;
+    SrcRange r;
+    size_t start, count;
+    if (!src_range_arg(ctx, argc, argv, offIdx, &r, exc) || !src_range_select(&r, n, &start, &count)) return false;
+    ia->p = dst + start; ia->n = count;
     return true;
+}
+static bool int_arg(JSContextRef ctx, CouchGLContext *c, size_t argc, const JSValueRef argv[], size_t i, size_t offIdx, IntArg *ia, JSValueRef *exc) {
+    return int32_arg(ctx, c, argc, argv, i, offIdx, kJSTypedArrayTypeInt32Array, ia, exc);
 }
 
 // MARK: - Result conversion
@@ -778,8 +934,10 @@ static bool int_arg(JSContextRef ctx, size_t argc, const JSValueRef argv[], size
 static JSValueRef typed_array_copy(JSContextRef ctx, JSTypedArrayType type, const void *src, size_t count, size_t es, JSValueRef *exc) {
     JSObjectRef arr = JSObjectMakeTypedArray(ctx, type, count, exc);
     if (!arr) return JSValueMakeNull(ctx);
+    size_t byteOffset = JSObjectGetTypedArrayByteOffset(ctx, arr, exc);
+    if (exc && *exc) return JSValueMakeNull(ctx);
     void *dst = JSObjectGetTypedArrayBytesPtr(ctx, arr, exc);
-    if (dst && src && count) memcpy((uint8_t *)dst + JSObjectGetTypedArrayByteOffset(ctx, arr, exc), src, count * es);
+    if (dst && src && count) memcpy((uint8_t *)dst + byteOffset, src, count * es);
     return arr;
 }
 
@@ -847,12 +1005,63 @@ static int32_t int_parameter(CouchGLContext *C_, uint32_t pname, int32_t fallbac
 
 // MARK: - Programs & shaders
 
-GLFN(createShader) { STATE(); return wrap_object(ctx, gShaderClass, canvas_native_webgl_create_shader(ARGU(0), S)); }
+static void forget_shader_source(CouchGLContext *c, uint32_t shader);
+GLFN(createShader) {
+    STATE();
+    uint32_t shader = canvas_native_webgl_create_shader(ARGU(0), S);
+    if (shader) forget_shader_source(C_, shader);  // a reused GL name starts with no source
+    return wrap_object(ctx, gShaderClass, shader);
+}
+static JSStringRef *shader_source_slot(CouchGLContext *c, uint32_t shader) {
+    for (size_t i = 0; i < c->shaderSourceCount; i++) if (c->shaderSources[i].shader == shader) return &c->shaderSources[i].source;
+    return NULL;
+}
+static void forget_shader_source(CouchGLContext *c, uint32_t shader) {
+    for (size_t i = 0; i < c->shaderSourceCount; i++) {
+        if (c->shaderSources[i].shader != shader) continue;
+        JSStringRelease(c->shaderSources[i].source);
+        c->shaderSources[i] = c->shaderSources[--c->shaderSourceCount];
+        return;
+    }
+}
+// Keeps `source` (retained) as the shader's; false when there is no room.
+static bool remember_shader_source(CouchGLContext *c, uint32_t shader, JSStringRef source) {
+    JSStringRef *slot = shader_source_slot(c, shader);
+    if (slot) { JSStringRelease(*slot); *slot = JSStringRetain(source); return true; }
+    if (c->shaderSourceCount == c->shaderSourceCap) {
+        size_t cap = c->shaderSourceCap ? c->shaderSourceCap * 2 : 16;
+        void *grown = realloc(c->shaderSources, cap * sizeof(*c->shaderSources));
+        if (!grown) return false;
+        c->shaderSources = grown;
+        c->shaderSourceCap = cap;
+    }
+    c->shaderSources[c->shaderSourceCount].shader = shader;
+    c->shaderSources[c->shaderSourceCount++].source = JSStringRetain(source);
+    return true;
+}
+
 GLFN(shaderSource) {
     STATE();
-    uint32_t shader = UNWRAP(0, gShaderClass);
-    char *src = arg_cstring(ctx, argc, argv, 1, exc);
-    if (src) { canvas_native_webgl_shader_source(shader, src, S); free(src); }
+    if (!require_args(ctx, argc, 2, "shaderSource", exc)) UNDEF;
+    if (!JSValueIsObjectOfClass(ctx, argv[0], gShaderClass)) {
+        throw_type_error(ctx, "shaderSource: parameter 1 is not of type 'WebGLShader'.", exc);
+        UNDEF;
+    }
+    // The source converts next: its toString can delete the shader, whose GL name GL may then reuse.
+    JSStringRef js = JSValueToStringCopy(ctx, argv[1], exc);
+    if (!js) UNDEF;
+    int64_t handle = unwrap_raw(ctx, argc, argv, 0, gShaderClass, C_->serial, 0);
+    if (handle == HANDLE_REJECTED) { JSStringRelease(js); UNDEF; }
+    uint32_t shader = (uint32_t)handle;
+    size_t cap = JSStringGetMaximumUTF8CStringSize(js);
+    char *src = malloc(cap);
+    if (src) {
+        JSStringGetUTF8CString(js, src, cap);
+        canvas_native_webgl_shader_source(shader, src, S);
+        free(src);
+        if (shader && !remember_shader_source(C_, shader, js)) forget_shader_source(C_, shader);
+    }
+    JSStringRelease(js);
     UNDEF;
 }
 GLFN(compileShader) { STATE(); canvas_native_webgl_compile_shader(UNWRAP(0, gShaderClass), S); UNDEF; }
@@ -861,7 +1070,35 @@ GLFN(getShaderParameter) {
     return take_result(ctx, canvas_native_webgl_get_shader_parameter(UNWRAP(0, gShaderClass), ARGU(1), S), exc);
 }
 GLFN(getShaderInfoLog) { STATE(); return take_native_string(ctx, canvas_native_webgl_get_shader_info_log(UNWRAP(0, gShaderClass), S)); }
-GLFN(deleteShader) { STATE(); canvas_native_webgl_delete_shader(UNWRAP(0, gShaderClass), S); invalidate(ctx, argc, argv, 0, gShaderClass); UNDEF; }
+// getShaderSource(WebGLShader shader): the string last given to shaderSource, "" before any. A non-shader is a
+// TypeError; another context's shader raises INVALID_OPERATION and a deleted one INVALID_VALUE, both returning null.
+GLFN(getShaderSource) {
+    STATE();
+    if (!require_args(ctx, argc, 1, "getShaderSource", exc)) return JSValueMakeNull(ctx);
+    if (!JSValueIsObjectOfClass(ctx, argv[0], gShaderClass)) {
+        throw_type_error(ctx, "getShaderSource: parameter 1 is not of type 'WebGLShader'.", exc);
+        return JSValueMakeNull(ctx);
+    }
+    int64_t shader = 0;
+    switch (couch_gl_handle_status((double)(uintptr_t)JSObjectGetPrivate((JSObjectRef)argv[0]), COUCH_GL_HANDLE_SHADER,
+                                   C_->serial, &shader)) {
+        case COUCH_GL_HANDLE_LIVE: break;
+        case COUCH_GL_HANDLE_FOREIGN: raise_error(C_, COUCH_GL_INVALID_OPERATION); return JSValueMakeNull(ctx);
+        default: raise_error(C_, COUCH_GL_INVALID_VALUE); return JSValueMakeNull(ctx);
+    }
+    if (canvas_native_webgl_get_is_context_lost(S)) return JSValueMakeNull(ctx);
+    JSStringRef *source = shader_source_slot(C_, (uint32_t)shader);
+    if (source) return JSValueMakeString(ctx, *source);
+    return make_string(ctx, "");
+}
+GLFN(deleteShader) {
+    STATE();
+    uint32_t shader = UNWRAP(0, gShaderClass);
+    canvas_native_webgl_delete_shader(shader, S);
+    if (shader) forget_shader_source(C_, shader);
+    invalidate(ctx, argc, argv, 0, gShaderClass);
+    UNDEF;
+}
 GLFN(createProgram) { STATE(); return wrap_object(ctx, gProgramClass, canvas_native_webgl_create_program(S)); }
 GLFN(attachShader) { STATE(); canvas_native_webgl_attach_shader(UNWRAP(0, gProgramClass), UNWRAP(1, gShaderClass), S); UNDEF; }
 GLFN(detachShader) { STATE(); canvas_native_webgl_detach_shader(UNWRAP(0, gProgramClass), UNWRAP(1, gShaderClass), S); UNDEF; }
@@ -907,15 +1144,17 @@ GLFN(bufferData) {
         UNDEF;
     }
     CouchGLBytes b;
-    if (argc < 2 || !couch_gl_borrow_bytes(ctx, argv[1], &b, exc) || !apply_src_range(ctx, argc, argv, 3, &b, exc)) UNDEF;
+    if (argc < 2 || !borrow_with_range(ctx, argc, argv, 1, 3, &b, exc)) UNDEF;
     canvas_native_webgl_buffer_data(target, NONNULL(b.bytes), b.byteLength, usage, S);
     UNDEF;
 }
 GLFN(bufferSubData) {
     STATE();
+    uint32_t target = ARGU(0);
+    intptr_t dstOffset = ARGP(1);
     CouchGLBytes b;
-    if (argc < 3 || !couch_gl_borrow_bytes(ctx, argv[2], &b, exc) || !apply_src_range(ctx, argc, argv, 3, &b, exc)) UNDEF;
-    canvas_native_webgl_buffer_sub_data(ARGU(0), ARGP(1), NONNULL(b.bytes), b.byteLength, S);
+    if (argc < 3 || !borrow_with_range(ctx, argc, argv, 2, 3, &b, exc)) UNDEF;
+    canvas_native_webgl_buffer_sub_data(target, dstOffset, NONNULL(b.bytes), b.byteLength, S);
     UNDEF;
 }
 GLFN(getAttribLocation) {
@@ -1114,14 +1353,32 @@ GLFN(vertexAttrib1f) { STATE(); canvas_native_webgl_vertex_attrib1f(ARGU(0), ARG
 GLFN(vertexAttrib2f) { STATE(); canvas_native_webgl_vertex_attrib2f(ARGU(0), ARGF(1), ARGF(2), S); UNDEF; }
 GLFN(vertexAttrib3f) { STATE(); canvas_native_webgl_vertex_attrib3f(ARGU(0), ARGF(1), ARGF(2), ARGF(3), S); UNDEF; }
 GLFN(vertexAttrib4f) { STATE(); canvas_native_webgl_vertex_attrib4f(ARGU(0), ARGF(1), ARGF(2), ARGF(3), ARGF(4), S); UNDEF; }
-GLFN(vertexAttrib4fv) {
+// vertexAttrib{1,2,3,4}fv(GLuint index, Float32List values): a non-sequence is a TypeError, fewer than `width` values
+// INVALID_VALUE (WebGL 1 §5.14.10), and an index past the limit GL's own INVALID_VALUE. Extra values are ignored.
+static JSValueRef attrib_fv(JSContextRef ctx, JSObjectRef self, size_t argc, const JSValueRef argv[], JSValueRef *exc,
+                            size_t width, const char *fn) {
     STATE();
-    uint32_t index = ARGU(0);
+    if (!require_args(ctx, argc, 2, fn, exc)) UNDEF;
+    IDL_NUM(indexArg, 0);
+    uint32_t index = idl_u32(indexArg);
     FloatArg fa;
-    if (float_arg(ctx, argc, argv, 1, argc, &fa, exc) && fa.n >= 4) canvas_native_webgl_vertex_attrib4fv(index, fa.p, 4, S);
+    bool ok = float_arg(ctx, C_, argc, argv, 1, argc, &fa, exc);
+    if (exc && *exc) { free(fa.heap); UNDEF; }
+    if (!ok || fa.n < width) raise_error(C_, COUCH_GL_INVALID_VALUE);
+    else if (index >= C_->attribLimit) raise_error(C_, COUCH_GL_INVALID_VALUE);
+    else switch (width) {
+        case 1: canvas_native_webgl_vertex_attrib1fv(index, fa.p, 1, S); break;
+        case 2: canvas_native_webgl_vertex_attrib2fv(index, fa.p, 2, S); break;
+        case 3: canvas_native_webgl_vertex_attrib3fv(index, fa.p, 3, S); break;
+        default: canvas_native_webgl_vertex_attrib4fv(index, fa.p, 4, S); break;
+    }
     free(fa.heap);
     UNDEF;
 }
+GLFN(vertexAttrib1fv) { (void)fn; return attrib_fv(ctx, self, argc, argv, exc, 1, "vertexAttrib1fv"); }
+GLFN(vertexAttrib2fv) { (void)fn; return attrib_fv(ctx, self, argc, argv, exc, 2, "vertexAttrib2fv"); }
+GLFN(vertexAttrib3fv) { (void)fn; return attrib_fv(ctx, self, argc, argv, exc, 3, "vertexAttrib3fv"); }
+GLFN(vertexAttrib4fv) { (void)fn; return attrib_fv(ctx, self, argc, argv, exc, 4, "vertexAttrib4fv"); }
 
 // MARK: - Uniforms
 
@@ -1147,7 +1404,7 @@ GLFN(uniform4i) { STATE(); canvas_native_webgl_uniform4i(UNWRAP_LOC(0), ARGI(1),
         STATE(); \
         FloatArg fa; fa.heap = NULL; \
         int32_t loc = UNWRAP_LOC(0); \
-        if (loc >= 0 && float_arg(ctx, argc, argv, 1, 2, &fa, exc) && fa.n >= (width)) cfn(loc, fa.p, fa.n - fa.n % (width), S); \
+        if (loc >= 0 && float_arg(ctx, C_, argc, argv, 1, 2, &fa, exc) && fa.n >= (width)) cfn(loc, fa.p, fa.n - fa.n % (width), S); \
         free(fa.heap); \
         UNDEF; \
     }
@@ -1156,7 +1413,7 @@ GLFN(uniform4i) { STATE(); canvas_native_webgl_uniform4i(UNWRAP_LOC(0), ARGI(1),
         STATE(); \
         IntArg ia; ia.heap = NULL; \
         int32_t loc = UNWRAP_LOC(0); \
-        if (loc >= 0 && int_arg(ctx, argc, argv, 1, 2, &ia, exc) && ia.n >= (width)) cfn(loc, ia.p, ia.n - ia.n % (width), S); \
+        if (loc >= 0 && int_arg(ctx, C_, argc, argv, 1, 2, &ia, exc) && ia.n >= (width)) cfn(loc, ia.p, ia.n - ia.n % (width), S); \
         free(ia.heap); \
         UNDEF; \
     }
@@ -1165,7 +1422,8 @@ GLFN(uniform4i) { STATE(); canvas_native_webgl_uniform4i(UNWRAP_LOC(0), ARGI(1),
         STATE(); \
         FloatArg fa; fa.heap = NULL; \
         int32_t loc = UNWRAP_LOC(0); \
-        if (loc >= 0 && float_arg(ctx, argc, argv, 2, 3, &fa, exc) && fa.n >= (width)) cfn(loc, ARGB(1), fa.p, fa.n - fa.n % (width), S); \
+        bool transpose = ARGB(1); \
+        if (loc >= 0 && float_arg(ctx, C_, argc, argv, 2, 3, &fa, exc) && fa.n >= (width)) cfn(loc, transpose, fa.p, fa.n - fa.n % (width), S); \
         free(fa.heap); \
         UNDEF; \
     }
@@ -2053,7 +2311,7 @@ GLFN(vertexAttribIPointer) { (void)fn; return attrib_pointer(ctx, self, argc, ar
 GLFN(drawBuffers) {
     STATE();
     IntArg ia;
-    if (int_arg(ctx, argc, argv, 0, argc, &ia, exc)) canvas_native_webgl2_draw_buffers((const uint32_t *)NONNULL(ia.p), ia.n, S);
+    if (int_arg(ctx, C_, argc, argv, 0, argc, &ia, exc)) canvas_native_webgl2_draw_buffers((const uint32_t *)NONNULL(ia.p), ia.n, S);
     free(ia.heap);
     UNDEF;
 }
@@ -2095,7 +2353,93 @@ GLFN(texSubImage3D) {
     tex_sized(ctx, C_, native_gl_object(ctx, self), &u, argc, argv, 10, exc);
     UNDEF;
 }
-GLFN(uniform1ui) { STATE(); canvas_native_webgl2_uniform1ui(UNWRAP_LOC(0), ARGU(1), S); UNDEF; }
+// A `WebGLUniformLocation?` argument (WebIDL): null or undefined is -1, anything that is not a location a TypeError.
+// One from another context (or otherwise no longer live) is reported by the caller as INVALID_OPERATION, after the
+// remaining arguments convert.
+typedef enum { LOC_OK, LOC_THREW, LOC_FOREIGN } LocationStatus;
+static LocationStatus location_arg(JSContextRef ctx, CouchGLContext *C_, size_t argc, const JSValueRef argv[], size_t i,
+                                   const char *fn, int32_t *loc, JSValueRef *exc) {
+    *loc = -1;
+    if (i >= argc || JSValueIsNull(ctx, argv[i]) || JSValueIsUndefined(ctx, argv[i])) return LOC_OK;
+    if (!JSValueIsObjectOfClass(ctx, argv[i], gUniformLocationClass)) {
+        char msg[128];
+        snprintf(msg, sizeof(msg), "%s: parameter %zu is not of type 'WebGLUniformLocation'.", fn, i + 1);
+        throw_type_error(ctx, msg, exc);
+        return LOC_THREW;
+    }
+    int64_t name = 0;
+    if (couch_gl_handle_status((double)(uintptr_t)JSObjectGetPrivate((JSObjectRef)argv[i]), COUCH_GL_HANDLE_UNIFORM_LOCATION,
+                               C_->serial, &name) != COUCH_GL_HANDLE_LIVE) return LOC_FOREIGN;
+    *loc = (int32_t)name;
+    return LOC_OK;
+}
+static bool webgl2_receiver(JSContextRef ctx, CouchGLContext *C_, const char *fn, JSValueRef *exc) {
+    if (C_->version >= 2) return true;
+    char msg[96];
+    snprintf(msg, sizeof(msg), "%s: Illegal invocation", fn);
+    throw_type_error(ctx, msg, exc);
+    return false;
+}
+
+// uniform{1,2,3,4}ui(WebGLUniformLocation? location, GLuint v0, ...), WebGL 2.
+static JSValueRef uniform_ui(JSContextRef ctx, JSObjectRef self, size_t argc, const JSValueRef argv[], JSValueRef *exc,
+                             size_t width, const char *fn) {
+    STATE();
+    if (!webgl2_receiver(ctx, C_, fn, exc) || !require_args(ctx, argc, 1 + width, fn, exc)) UNDEF;
+    int32_t loc;
+    LocationStatus status = location_arg(ctx, C_, argc, argv, 0, fn, &loc, exc);
+    if (status == LOC_THREW) UNDEF;
+    uint32_t v[4] = { 0, 0, 0, 0 };
+    for (size_t k = 0; k < width; k++) {
+        double d;
+        if (!idl_number(ctx, argc, argv, 1 + k, &d, exc)) UNDEF;
+        v[k] = idl_u32(d);
+    }
+    if (status == LOC_FOREIGN) { raise_error(C_, COUCH_GL_INVALID_OPERATION); UNDEF; }
+    if (loc < 0) UNDEF;
+    switch (width) {
+        case 1: canvas_native_webgl2_uniform1ui(loc, v[0], S); break;
+        case 2: canvas_native_webgl2_uniform2ui(loc, v[0], v[1], S); break;
+        case 3: canvas_native_webgl2_uniform3ui(loc, v[0], v[1], v[2], S); break;
+        default: canvas_native_webgl2_uniform4ui(loc, v[0], v[1], v[2], v[3], S); break;
+    }
+    UNDEF;
+}
+GLFN(uniform1ui) { (void)fn; return uniform_ui(ctx, self, argc, argv, exc, 1, "uniform1ui"); }
+GLFN(uniform2ui) { (void)fn; return uniform_ui(ctx, self, argc, argv, exc, 2, "uniform2ui"); }
+GLFN(uniform3ui) { (void)fn; return uniform_ui(ctx, self, argc, argv, exc, 3, "uniform3ui"); }
+GLFN(uniform4ui) { (void)fn; return uniform_ui(ctx, self, argc, argv, exc, 4, "uniform4ui"); }
+
+// uniform{1,2,3,4}uiv(location, Uint32List data, optional srcOffset = 0, optional srcLength = 0), WebGL 2 §5.14.10:
+// a non-sequence is a TypeError. A null location does nothing; another context's is INVALID_OPERATION; a range past
+// the data, or a count that is zero or not a multiple of `width`, is INVALID_VALUE.
+static JSValueRef uniform_uiv(JSContextRef ctx, JSObjectRef self, size_t argc, const JSValueRef argv[], JSValueRef *exc,
+                              size_t width, const char *fn) {
+    STATE();
+    if (!webgl2_receiver(ctx, C_, fn, exc) || !require_args(ctx, argc, 2, fn, exc)) UNDEF;
+    int32_t loc;
+    LocationStatus status = location_arg(ctx, C_, argc, argv, 0, fn, &loc, exc);
+    if (status == LOC_THREW) UNDEF;
+    IntArg ia;
+    bool ok = int32_arg(ctx, C_, argc, argv, 1, 2, kJSTypedArrayTypeUint32Array, &ia, exc);
+    if ((exc && *exc) || (status == LOC_OK && loc < 0)) { free(ia.heap); UNDEF; }
+    if (status == LOC_FOREIGN) { raise_error(C_, COUCH_GL_INVALID_OPERATION); free(ia.heap); UNDEF; }
+    if (!ok || ia.n == 0 || ia.n % width) { raise_error(C_, COUCH_GL_INVALID_VALUE); free(ia.heap); UNDEF; }
+    const uint32_t *v = (const uint32_t *)ia.p;
+    switch (width) {
+        case 1: canvas_native_webgl2_uniform1uiv(loc, v, ia.n, S); break;
+        case 2: canvas_native_webgl2_uniform2uiv(loc, v, ia.n, S); break;
+        case 3: canvas_native_webgl2_uniform3uiv(loc, v, ia.n, S); break;
+        default: canvas_native_webgl2_uniform4uiv(loc, v, ia.n, S); break;
+    }
+    free(ia.heap);
+    UNDEF;
+}
+GLFN(uniform1uiv) { (void)fn; return uniform_uiv(ctx, self, argc, argv, exc, 1, "uniform1uiv"); }
+GLFN(uniform2uiv) { (void)fn; return uniform_uiv(ctx, self, argc, argv, exc, 2, "uniform2uiv"); }
+GLFN(uniform3uiv) { (void)fn; return uniform_uiv(ctx, self, argc, argv, exc, 3, "uniform3uiv"); }
+GLFN(uniform4uiv) { (void)fn; return uniform_uiv(ctx, self, argc, argv, exc, 4, "uniform4uiv"); }
+
 // MARK: - Render-target extras (copies, layered attachments, typed clears, invalidation)
 
 
@@ -3447,7 +3791,9 @@ static GLuint overlay_surface_texture(CouchGLContext *c, IOSurfaceRef surface, i
 // Renderer teardown with the context current: wait for the GPU, then free the GL objects and the surfaces.
 void couch_gl_overlay_shutdown(JSObjectRef gl) {
     CouchGLContext *c = gl ? JSObjectGetPrivate(gl) : NULL;
-    if (!c || !c->state || !canvas_native_webgl_make_current(c->state)) return;
+    if (!c) return;
+    release_seq_helper(c);
+    if (!c->state || !canvas_native_webgl_make_current(c->state)) return;
     overlay_stash_errors(c);
     if (c->overlayInFlightCount) glFinish();
     overlay_poll_fences(c);
@@ -3657,7 +4003,10 @@ bool couch_gl_overlay_prepare(JSObjectRef gl) { (void)gl; return false; }
 bool couch_gl_overlay_composite(JSObjectRef gl, const CouchGLOverlay *o) { (void)gl; (void)o; return false; }
 bool couch_gl_overlay_surface_usable(JSObjectRef gl) { (void)gl; return false; }
 void couch_gl_overlay_poll(JSObjectRef gl) { (void)gl; }
-void couch_gl_overlay_shutdown(JSObjectRef gl) { (void)gl; }
+void couch_gl_overlay_shutdown(JSObjectRef gl) {
+    CouchGLContext *c = gl ? JSObjectGetPrivate(gl) : NULL;
+    release_seq_helper(c);
+}
 #endif
 
 static void gl_finalize(JSObjectRef obj) {
@@ -3765,6 +4114,102 @@ static void publish_constructor(JSContextRef ctx, const char *name, JSClassRef c
     JSStringRelease(n);
 }
 
+static void install_seq_helper(JSGlobalContextRef ctx, CouchGLContext *c) {
+    static const char *kSeqHelper =
+        "(function(buf){'use strict';"
+        "var toNumber=Number,Float64=Float64Array,TypeErr=TypeError;"
+        "var isArray=Array.isArray,apply=Reflect.apply,empty=[];"
+        "var symIter=Symbol.iterator,arrayIter=Array.prototype[symIter];"
+        "var iterProto=Object.getPrototypeOf([][symIter]()),iterNext=iterProto.next;"
+        "var f64Set=Function.prototype.call.bind(Float64.prototype.set);"
+        "var f64Buf=Function.prototype.call.bind(Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Float64.prototype),'buffer').get);"
+        "var MAX=16777216,busy=false;"
+        "function writeTo(dst,i,d){"
+        "if(i<dst.length){dst[i]=d;return dst;}"
+        "if(dst.length>=MAX)return null;"
+        "var nx=new Float64(dst.length*2);f64Set(nx,dst);nx[i]=d;return nx;}"
+        "function closeIt(it){var r=it.return;if(r!==undefined&&r!==null){try{apply(r,it,empty);}catch(_){}}}"
+        "function stepIt(it,nextFn){"
+        "var sp=new Float64(64),i=0;"
+        "for(;;){"
+        "var r=apply(nextFn,it,empty);"
+        "if((typeof r!=='object'||r===null)&&typeof r!=='function')throw new TypeErr('The provided value cannot be converted to a sequence.');"
+        "if(r.done)return new Float64(f64Buf(sp),0,i);"
+        "var x=r.value,d;"
+        "try{d=typeof x==='number'?x:toNumber(x);}catch(e){closeIt(it);throw e;}"
+        "sp=writeTo(sp,i,d);if(sp===null){closeIt(it);return null;}i++;}}"
+        "return function(v){"
+        "if((typeof v!=='object'||v===null)&&typeof v!=='function')throw new TypeErr('The provided value cannot be converted to a sequence.');"
+        "if(!busy&&isArray(v)){"
+        "var m=v[symIter];"
+        "if(m===arrayIter){"
+        "var cn=iterProto.next;"
+        "if(cn===iterNext){"
+        "var cap=buf.length;busy=true;"
+        "try{var i=0,sp=null;"
+        "for(;;i++){"
+        "var len=v.length;"
+        "if(typeof len!=='number')len=toNumber(len);"
+        "if(len!==(len|0))len=len>0?(len>=9007199254740991?9007199254740991:len-(len%1)):0;"
+        "if(!(i<len))break;"
+        "var x=v[i],d=typeof x==='number'?x:toNumber(x);"
+        "if(sp!==null){sp=writeTo(sp,i,d);if(sp===null)return null;}"
+        "else if(i<cap){buf[i]=d;}"
+        "else{sp=new Float64(cap*2);f64Set(sp,buf);sp[i]=d;}}"
+        "return sp!==null?new Float64(f64Buf(sp),0,i):i;"
+        "}finally{busy=false;}}"
+        "if(typeof cn!=='function')throw new TypeErr('The provided value cannot be converted to a sequence.');"
+        "return stepIt(apply(arrayIter,v,empty),cn);}"
+        "if(typeof m!=='function')throw new TypeErr('The provided value cannot be converted to a sequence.');"
+        "var it=apply(m,v,empty);"
+        "if((typeof it!=='object'||it===null)&&typeof it!=='function')throw new TypeErr('The provided value cannot be converted to a sequence.');"
+        "var nf=it.next;"
+        "if(typeof nf!=='function')throw new TypeErr('The provided value cannot be converted to a sequence.');"
+        "return stepIt(it,nf);}"
+        "if(busy){"
+        "var sp2=new Float64(64),i2=0;"
+        "for(var x2 of v){var d2=typeof x2==='number'?x2:toNumber(x2);sp2=writeTo(sp2,i2,d2);if(sp2===null)return null;i2++;}"
+        "return new Float64(f64Buf(sp2),0,i2);}"
+        "busy=true;"
+        "try{var cap3=buf.length,sp3=null,i3=0;"
+        "for(var x3 of v){"
+        "var d3=typeof x3==='number'?x3:toNumber(x3);"
+        "if(sp3!==null){sp3=writeTo(sp3,i3,d3);if(sp3===null)return null;}"
+        "else if(i3<cap3){buf[i3]=d3;}"
+        "else{sp3=new Float64(cap3*2);f64Set(sp3,buf);sp3[i3]=d3;}"
+        "i3++;}"
+        "return sp3!==null?new Float64(f64Buf(sp3),0,i3):i3;"
+        "}finally{busy=false;}};})";
+    SeqStorage *st = calloc(1, sizeof(SeqStorage));
+    if (!st) return;
+    atomic_init(&st->refs, 2);
+    JSValueRef exc = NULL;
+    JSObjectRef view = JSObjectMakeTypedArrayWithBytesNoCopy(
+        ctx, kJSTypedArrayTypeFloat64Array, st->buf, sizeof(st->buf),
+        seq_storage_deallocate, st, &exc);
+    if (!view || exc) {
+        seq_storage_release(st);
+        return;
+    }
+    JSStringRef src = JSStringCreateWithUTF8CString(kSeqHelper);
+    JSValueRef factory = JSEvaluateScript(ctx, src, NULL, NULL, 1, &exc);
+    JSStringRelease(src);
+    if (!factory || exc || !JSValueIsObject(ctx, factory) || !JSObjectIsFunction(ctx, (JSObjectRef)factory)) {
+        seq_storage_release(st);
+        return;
+    }
+    JSValueRef arg = view;
+    JSValueRef fn = JSObjectCallAsFunction(ctx, (JSObjectRef)factory, NULL, 1, &arg, &exc);
+    if (!fn || exc || !JSValueIsObject(ctx, fn) || !JSObjectIsFunction(ctx, (JSObjectRef)fn)) {
+        seq_storage_release(st);
+        return;
+    }
+    JSValueProtect(ctx, fn);
+    c->seqStorage = st;
+    c->seqCtx = ctx;
+    c->seqFn = (JSObjectRef)fn;
+}
+
 JSObjectRef couch_gl_install(JSGlobalContextRef ctx, void *webglState, int version, const char *globalName) {
     if (!webglState) return NULL;
     create_classes();
@@ -3789,6 +4234,7 @@ JSObjectRef couch_gl_install(JSGlobalContextRef ctx, void *webglState, int versi
     }
     c->unpack.alignment = 4;
     c->unpackColorspace = COUCH_GL_BROWSER_DEFAULT_WEBGL;
+    install_seq_helper(ctx, c);
 
     JSObjectRef gl = JSObjectMake(ctx, v == 2 ? gGL2Class : gGL1Class, c);
     set_constants(ctx, gl, v);

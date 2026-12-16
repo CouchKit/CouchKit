@@ -81,6 +81,15 @@
       }
     },
     {
+      "name": "shader-material",
+      "capture": "gl",
+      "tolerance": {
+        "psnrMin": 38,
+        "badThreshold": 24,
+        "maxBadPct": 0.5
+      }
+    },
+    {
       "name": "hud-composite",
       "capture": "screen",
       "tolerance": {

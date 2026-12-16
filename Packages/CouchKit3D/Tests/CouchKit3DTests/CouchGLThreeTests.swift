@@ -86,5 +86,39 @@ final class CouchGLThreeTests: XCTestCase {
         XCTAssertEqual(json["intTarget"] as? [Int], [1, 0, 1, 1], got)
         XCTAssertEqual(json["uintTarget"] as? [Int], [1, 0, 1, 1], got)
     }
+
+    /// Examples/ThreeFog3D/src/shader-check.js: a ShaderMaterial whose geometry has no `uv` or `color` renders with the
+    /// material's default values for them (vertexAttrib2fv / 3fv) and a `uvec3` uniform (uniform3uiv); a shader that does
+    /// not compile is reported with GL's log and the source line it names (getShaderSource).
+    func testShaderMaterialDefaultsUnsignedUniformsAndCompileErrors() throws {
+        let url = Self.buildDir.appendingPathComponent("shader-check.js")
+        let source = try? String(contentsOf: url, encoding: .utf8)
+        try XCTSkipIf(source == nil, "Run `npm ci && npm run build:check` in Examples/ThreeFog3D to build \(url.path)")
+        let surface = Couch3DSurface(config: Couch3DSurfaceConfig(version: .webgl2, antialias: false))
+        let host = UIView(frame: CGRect(x: 0, y: 0, width: 64, height: 64))
+        surface.mount(in: host)
+        let ctx = JSContext()!
+        var exceptions: [String] = []
+        ctx.exceptionHandler = { _, exc in exceptions.append(exc?.toString() ?? "unknown") }
+        surface.install(into: ctx)
+        try XCTSkipIf(surface.activeVersion != .webgl2, "CanvasNative could not create a WebGL2 context here")
+        ctx.evaluateScript(source)
+        let got = try XCTUnwrap(ctx.evaluateScript("JSON.stringify(runThreeShaderCheck(gl))")?.toString())
+        XCTAssertEqual(exceptions, [])
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(got.utf8)) as? [String: Any], got)
+        XCTAssertNil(json["error"], got)
+        // color (1, 0.4, 0.2) * 0.5 + (uv 0.25, 0.5, 0), alpha ids.z = 77.
+        let px = (json["pixel"] as? [Int]) ?? []
+        XCTAssertEqual(px.count, 4, got)
+        for (value, want) in zip(px, [191, 179, 26, 77]) { XCTAssertEqual(Double(value), Double(want), accuracy: 1, got) }
+        XCTAssertEqual(json["renderError"] as? Int, 0, got)
+        let logged = (json["logged"] as? [String]) ?? []
+        XCTAssertEqual(logged.count, 1, got)
+        let report = logged.first ?? ""
+        XCTAssertTrue(report.hasPrefix("error: THREE.WebGLProgram: Shader Error"), report)
+        let errorLine = report.split(separator: "\n").first { $0.hasPrefix(">") }
+        XCTAssertTrue(errorLine?.contains("missingThing") == true, "the marked source line is the one GL names: \(report)")
+        withExtendedLifetime((surface, host)) {}
+    }
 }
 #endif

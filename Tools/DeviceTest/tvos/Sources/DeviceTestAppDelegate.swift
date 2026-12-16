@@ -5,7 +5,8 @@ import CouchKit3D
 
 /// The Apple TV app of the device test kit (scripts/device-test): runs one scene of src/scenes per launch.
 /// Launch arguments: `-dt_scene <name>`, `-dt_mode golden|screen|perf|soak` (default golden) and, for perf and
-/// soak, `-dt_seconds <n>` to override scenes.json. The drawing buffer is always 960 pixels wide (960×540 on a
+/// soak, `-dt_seconds <n>` to override scenes.json. `-dt_run <token>` is echoed in the report as `run`, so the host
+/// can tell this launch's report from one an earlier launch left behind. The drawing buffer is always 960 pixels wide (960×540 on a
 /// 1080p UI), the size of the browser reference.
 @main
 final class DeviceTestAppDelegate: UIResponder, UIApplicationDelegate {
@@ -31,6 +32,9 @@ final class DeviceTestAppDelegate: UIResponder, UIApplicationDelegate {
         let defaults = UserDefaults.standard
         let scene = defaults.string(forKey: "dt_scene") ?? ""
         let mode = defaults.string(forKey: "dt_mode") ?? "golden"
+        // A frame or report left by an earlier launch must never be mistaken for this one's.
+        DeviceTestHost.remove("\(scene).png")
+        DeviceTestHost.remove("\(scene).\(mode).json")
         // Golden frames are read back with readPixels, which needs the drawing buffer preserved and the HUD left
         // out. Every other mode runs the way a game does: buffer not kept, HUD composited into the GL frame.
         let golden = mode == "golden"
@@ -46,7 +50,8 @@ final class DeviceTestAppDelegate: UIResponder, UIApplicationDelegate {
         win.rootViewController = CouchGameViewController(
             config: cfg,
             audioBridge: nil,
-            surface: DeviceTestHost(surface: surface, scene: scene, mode: mode, seconds: defaults.double(forKey: "dt_seconds"))
+            surface: DeviceTestHost(surface: surface, scene: scene, mode: mode, seconds: defaults.double(forKey: "dt_seconds"),
+                                   run: defaults.string(forKey: "dt_run") ?? "")
         )
         win.makeKeyAndVisible()
         self.window = win
@@ -54,7 +59,7 @@ final class DeviceTestAppDelegate: UIResponder, UIApplicationDelegate {
     }
 }
 
-/// Forwards to `Couch3DSurface` and publishes `DeviceTestHost` to the script: `scene`, `mode`, `seconds`, `model`,
+/// Forwards to `Couch3DSurface` and publishes `DeviceTestHost` to the script: `scene`, `mode`, `seconds`, `run`, `model`,
 /// `log(text)`, `report(json)` (→ `Library/Caches/<scene>.<mode>.json`), `savePixels(name, w, h, bottomUpRGBA)`
 /// (→ `<name>.png`), `ready()` (logs `DT ready`, the cue for a screen capture) and `done()` (logs `DT done`, exits).
 @MainActor
@@ -63,12 +68,14 @@ final class DeviceTestHost: CouchRenderSurface {
     private let scene: String
     private let mode: String
     private let seconds: Double
+    private let run: String
 
-    init(surface: Couch3DSurface, scene: String, mode: String, seconds: Double) {
+    init(surface: Couch3DSurface, scene: String, mode: String, seconds: Double, run: String) {
         self.surface = surface
         self.scene = scene
         self.mode = mode
         self.seconds = seconds
+        self.run = run
     }
 
     func mount(in container: UIView) { surface.mount(in: container) }
@@ -77,9 +84,6 @@ final class DeviceTestHost: CouchRenderSurface {
         surface.install(into: jsCtx)
         let host = JSValue(newObjectIn: jsCtx)!
         let scene = self.scene, reportFile = "\(scene).\(mode).json"
-        // A frame or report left by an earlier launch must never be mistaken for this one's.
-        Self.remove("\(scene).png")
-        Self.remove(reportFile)
         let report: @convention(block) (String) -> Void = { json in
             Self.write(Data(json.utf8), to: reportFile)
             NSLog("[DeviceTest] DT report %@", json)
@@ -103,6 +107,7 @@ final class DeviceTestHost: CouchRenderSurface {
         host.setObject(scene, forKeyedSubscript: "scene" as NSString)
         host.setObject(mode, forKeyedSubscript: "mode" as NSString)
         host.setObject(seconds, forKeyedSubscript: "seconds" as NSString)
+        host.setObject(run, forKeyedSubscript: "run" as NSString)
         let log: @convention(block) (String) -> Void = { NSLog("[DeviceTest] %@", $0) }
         host.setObject(log, forKeyedSubscript: "log" as NSString)
         host.setObject(Self.machine, forKeyedSubscript: "model" as NSString)
@@ -132,7 +137,7 @@ final class DeviceTestHost: CouchRenderSurface {
         return UIImage(cgImage: image).pngData()
     }
 
-    private nonisolated static func remove(_ file: String) {
+    nonisolated static func remove(_ file: String) {
         guard let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else { return }
         try? FileManager.default.removeItem(at: dir.appendingPathComponent(file))
     }

@@ -7,12 +7,43 @@
 #   screen=<scene>               HUD composited; screenshot after "DT ready"
 #   perf=<scene>:<seconds>:<tag> frame timing → perf-<tag>-<scene>.json
 #   soak=<scene>:<seconds>:<tag> footprint samples → soak-<tag>.json
+# Every launch gets a fresh run token (-dt_run) that the app echoes in its report. A report without this launch's
+# token (the app never started, crashed, or the fetch picked up an earlier run's file) is replaced by an error
+# report, so a stale result can never pass a gate.
 set -uo pipefail
 source "$(dirname "$0")/lib.sh"
 TV=${DEVICE_LOCK_DEVICE:-$1}; OUT="$2/$TV"; shift 2
 mkdir -p "$OUT"
 [[ -f "$OUT/device.json" ]] || dt_device_info "$TV" "$OUT/device.json"
 APPID=""
+
+new_token() { echo "$(date +%s)-$$-$RANDOM"; }
+
+# checked_report <device-cache-file> <dest.json> <token> <log>: fetch the app's report, keep it only if it carries
+# <token>; otherwise write an error report naming why. Exit 0 when the report is this launch's.
+checked_report() {
+  local cache=$1 dest=$2 token=$3 log=$4
+  dt_fetch "$TV" "$APPID" "$cache" "$dest" || true
+  /usr/bin/python3 - "$dest" "$token" "$log" <<'PY'
+import json, os, sys
+dest, token, log = sys.argv[1:4]
+try:
+    report = json.load(open(dest))
+except (OSError, ValueError):
+    report = None
+if isinstance(report, dict) and report.get("run") == token:
+    sys.exit(0)
+why = "no report" if report is None else "report from an earlier launch"
+try:
+    tail = [l.strip() for l in open(log, errors="replace") if l.strip()][-1:]
+except OSError:
+    tail = []
+json.dump({"error": f"{why} (launch log: {tail[0][:200] if tail else 'empty'})", "glErrors": [], "shaderErrors": []},
+          open(dest, "w"))
+sys.exit(1)
+PY
+}
+
 for job in "$@"; do
   kind=${job%%=*} arg=${job#*=}
   case "$kind" in
@@ -20,30 +51,41 @@ for job in "$@"; do
       APPID=$(dt_bundle_id "$arg")
       dt_devicectl device install app --device "$TV" "$arg" >"$OUT/install.log" 2>&1 || { echo "  $TV: install failed (see $OUT/install.log)"; exit 1; } ;;
     golden)
-      dt_launch "$TV" "$APPID" 60 "$OUT/$arg.log" -dt_scene "$arg" -dt_mode golden
-      dt_fetch "$TV" "$APPID" "$arg.png" "$OUT/$arg.png"
-      dt_fetch "$TV" "$APPID" "$arg.golden.json" "$OUT/$arg.json"
+      token=$(new_token)
+      rm -f "$OUT/$arg.png" "$OUT/$arg.json"
+      dt_launch "$TV" "$APPID" 60 "$OUT/$arg.log" -dt_scene "$arg" -dt_mode golden -dt_run "$token"
+      if checked_report "$arg.golden.json" "$OUT/$arg.json" "$token" "$OUT/$arg.log"; then
+        dt_fetch "$TV" "$APPID" "$arg.png" "$OUT/$arg.png" || true
+      fi
       echo "  $TV golden $arg: $([[ -f "$OUT/$arg.png" ]] && echo captured || echo 'no frame')" ;;
     screen)
-      dt_launch "$TV" "$APPID" 60 "$OUT/$arg.log" -dt_scene "$arg" -dt_mode screen &
+      token=$(new_token)
+      rm -f "$OUT/$arg.png" "$OUT/$arg.json"
+      dt_launch "$TV" "$APPID" 60 "$OUT/$arg.log" -dt_scene "$arg" -dt_mode screen -dt_run "$token" &
       launch=$!
-      for _ in $(seq 1 80); do grep -q "DT ready $arg" "$OUT/$arg.log" 2>/dev/null && break; sleep 0.5; done
+      for _ in $(seq 1 80); do
+        grep -q "DT ready $arg" "$OUT/$arg.log" 2>/dev/null && break
+        kill -0 "$launch" 2>/dev/null || break
+        sleep 0.5
+      done
       if grep -q "DT ready $arg" "$OUT/$arg.log" 2>/dev/null; then
         sleep 1
         dt_devicectl device capture screenshot --device "$TV" --destination "$OUT/$arg.png" >>"$OUT/$arg.log" 2>&1
       fi
       wait "$launch"
-      dt_fetch "$TV" "$APPID" "$arg.screen.json" "$OUT/$arg.json"
+      checked_report "$arg.screen.json" "$OUT/$arg.json" "$token" "$OUT/$arg.log" || rm -f "$OUT/$arg.png"
       echo "  $TV screen $arg: $([[ -f "$OUT/$arg.png" ]] && echo captured || echo 'no frame')" ;;
     perf|soak)
       IFS=: read -r scene secs tag <<<"$arg"
       file=$([[ $kind == perf ]] && echo "perf-$tag-$scene" || echo "soak-$tag")
-      dt_launch "$TV" "$APPID" $((secs + 120)) "$OUT/$file.log" -dt_scene "$scene" -dt_mode "$kind" -dt_seconds "$secs"
-      dt_fetch "$TV" "$APPID" "$scene.$kind.json" "$OUT/$file.json"
-      echo "  $TV $kind $tag $scene: $([[ -f "$OUT/$file.json" ]] && /usr/bin/python3 -c '
+      token=$(new_token)
+      rm -f "$OUT/$file.json"
+      dt_launch "$TV" "$APPID" $((secs + 120)) "$OUT/$file.log" -dt_scene "$scene" -dt_mode "$kind" -dt_seconds "$secs" -dt_run "$token"
+      checked_report "$scene.$kind.json" "$OUT/$file.json" "$token" "$OUT/$file.log"
+      echo "  $TV $kind $tag $scene: $(/usr/bin/python3 -c '
 import json, sys; d = json.load(open(sys.argv[1]))
 print(("p95 %s ms, %s dropped/min" % (d.get("frameMs", {}).get("p95"), d.get("droppedPerMin"))) if "frameMs" in d else
-      ("slope %s MB/min, %s -> %s MB" % (d.get("slopeMBPerMin"), d.get("startMB"), d.get("endMB"))) if "memory" in d else d.get("error", "?"))' "$OUT/$file.json" || echo 'no report')" ;;
+      ("slope %s MB/min, %s -> %s MB" % (d.get("slopeMBPerMin"), d.get("startMB"), d.get("endMB"))) if "memory" in d else d.get("error", "?"))' "$OUT/$file.json")" ;;
     *) echo "unknown job: $job" >&2; exit 2 ;;
   esac
 done

@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Device test report bundles.
 
-  report.py build <run-dir> --tier T --head SHA [--base SHA] --manifest scenes.json
+  report.py build <run-dir> --tier T --head SHA [--base SHA] --manifest scenes.json [--expect-tvs N] [--require-host]
       Reads what run-all left in <run-dir>, writes <run-dir>/<tv>/bundle.json + summary.md for each TV, and
-      <run-dir>/report.md (the PR section). Exit 1 when a gate fails.
+      <run-dir>/report.md (the PR section). Exit 1 when a gate fails, fewer than N TVs reported, or (with
+      --require-host) the host memory checks left no result.
   report.py merge <bundle.json>... [--out report.md]
       Combines bundles from several TVs or machines into one PR section.
 
@@ -29,13 +30,24 @@ def load(path, default=None):
         return default
 
 
+KNOWN_GL = []  # manifest knownGLErrors: {code, call, blockedBy}
+
+
+def known_gl(entry):
+    """The knownGLErrors entry an error like "0x502@frame0 drawBuffers(Array)" matches, if any."""
+    code, _, rest = str(entry).partition("@")
+    call = rest.split(" ", 1)[1].split("(", 1)[0] if " " in rest else None
+    return next((k for k in KNOWN_GL if k["code"] == code and k["call"] == call), None)
+
+
 def errors_of(report):
+    """Errors that fail a gate: JS errors, shader errors and GL errors not listed in knownGLErrors."""
     if report is None:
         return ["no report"]
     out = []
     if report.get("error"):
         out.append(report["error"].split("\n")[0][:160])
-    out += [str(e) for e in report.get("glErrors", [])]
+    out += [str(e) for e in report.get("glErrors", []) if not known_gl(e)]
     out += ["shader: " + s.split("\n")[0][:120] for s in report.get("shaderErrors", [])]
     return out
 
@@ -55,8 +67,7 @@ def build_tv(run, tv, args, manifest, golden_summary):
     for g in manifest["golden"]:
         row = next((r for r in golden_summary if r["scene"] == g["name"] and r["device"] == tv), None)
         if row is None:
-            if os.path.exists(os.path.join(run, "reference", g["name"] + ".json")):
-                gates.append(gate("golden " + g["name"], False, "not captured"))
+            gates.append(gate("golden " + g["name"], False, "not compared (no browser reference or no golden-compare result)"))
             continue
         m = row.get("metrics") or {}
         detail = f"PSNR {m.get('psnr', '—')} dB, {m.get('badPct', '—')}% off" + (f" · {row['note']}" if row.get("note") else "")
@@ -82,27 +93,35 @@ def build_tv(run, tv, args, manifest, golden_summary):
         ab = manifest["perf"]["ab"]
         for scene in ab["scenes"]:
             arms = {}
+            problems = []
             for arm in ("base", "head"):
                 runs = [load(os.path.join(d, f"perf-{arm}-{r}-{scene}.json")) for r in range(1, ab["rounds"] + 1)]
-                runs = [x for x in runs if x and "frameMs" in x]
-                if runs:
-                    arms[arm] = {
-                        "rounds": len(runs),
-                        "p50": statistics.median(x["frameMs"]["p50"] for x in runs),
-                        "p95": statistics.median(x["frameMs"]["p95"] for x in runs),
-                        "p99": statistics.median(x["frameMs"]["p99"] for x in runs),
-                        "droppedPerMin": statistics.median(x["droppedPerMin"] for x in runs),
-                        "renderCpuP50": statistics.median(x["renderCpuMs"]["p50"] for x in runs),
-                        "jsTickMs": statistics.median((x.get("couchPerf") or {}).get("avgTickMs", 0) for x in runs),
-                    }
+                for r, x in enumerate(runs, 1):
+                    errs = errors_of(x)
+                    if errs:
+                        problems.append(f"{arm}-{r}: {errs[0]}")
+                    elif not ((x.get("frameMs") or {}).get("p95")):
+                        problems.append(f"{arm}-{r}: no frame timing")
+                if problems:
+                    continue
+                med = lambda f: round(statistics.median(f(x) for x in runs), 2)
+                arms[arm] = {
+                    "rounds": len(runs),
+                    "p50": med(lambda x: x["frameMs"]["p50"]),
+                    "p95": med(lambda x: x["frameMs"]["p95"]),
+                    "p99": med(lambda x: x["frameMs"]["p99"]),
+                    "droppedPerMin": med(lambda x: x.get("droppedPerMin") or 0),
+                    "renderCpuP50": med(lambda x: (x.get("renderCpuMs") or {}).get("p50") or 0),
+                    "jsTickMs": med(lambda x: (x.get("couchPerf") or {}).get("avgTickMs") or 0),
+                }
             perf.setdefault("ab", {})[scene] = arms
-            if len(arms) == 2:
-                delta = (arms["head"]["p95"] / arms["base"]["p95"] - 1) * 100 if arms["base"]["p95"] else 0
+            if problems or len(arms) != 2:
+                gates.append(gate("perf A/B " + scene, False, "; ".join(problems) or "missing arm(s)"))
+            else:
+                delta = (arms["head"]["p95"] / arms["base"]["p95"] - 1) * 100
                 arms["p95DeltaPct"] = round(delta, 2)
                 gates.append(gate("perf A/B " + scene, delta <= ab["maxP95RegressionPct"],
                                   f"p95 {arms['base']['p95']} → {arms['head']['p95']} ms ({delta:+.2f}%, max +{ab['maxP95RegressionPct']}%)"))
-            else:
-                gates.append(gate("perf A/B " + scene, False, "missing arm(s): " + ", ".join(a for a in ("base", "head") if a not in arms)))
 
     # Memory soak on the TV.
     soak_cfg = manifest["soak"]
@@ -177,11 +196,19 @@ def section(bundles, host):
 
 def cmd_build(a):
     manifest = load(a.manifest)
+    KNOWN_GL[:] = manifest.get("knownGLErrors") or []
     golden_summary = load(os.path.join(a.run, "summary.json"), [])
     tvs = sorted(n for n in os.listdir(a.run) if os.path.isfile(os.path.join(a.run, n, "device.json")))
     bundles = [build_tv(a.run, tv, a, manifest, golden_summary) for tv in tvs]
     host = load(os.path.join(a.run, "host", "memory.json"))
+    problems = []
+    if a.expect_tvs and len(bundles) < a.expect_tvs:
+        problems.append(f"{a.expect_tvs - len(bundles)} of {a.expect_tvs} TV sessions left no results (see the run log)")
+    if a.require_host and host is None:
+        problems.append("the host memory checks left no result (see host.log)")
     text = section(bundles, host)
+    if problems:
+        text += "\n" + "\n".join("**Run problem:** " + p for p in problems) + "\n"
     with open(os.path.join(a.run, "report.md"), "w") as f:
         f.write(text)
     if host:
@@ -189,7 +216,7 @@ def cmd_build(a):
             json.dump(host, f, indent=2)
     print(text)
     print(f"report: {os.path.join(a.run, 'report.md')}")
-    return 0 if bundles and all(b["ok"] for b in bundles) and (host is None or host.get("ok")) else 1
+    return 0 if bundles and not problems and all(b["ok"] for b in bundles) and (host is None or host.get("ok")) else 1
 
 
 def cmd_merge(a):
@@ -205,7 +232,7 @@ def cmd_merge(a):
         with open(a.out, "w") as f:
             f.write(text)
     print(text)
-    return 0 if all(b["ok"] for b in bundles) else 1
+    return 0 if all(b["ok"] for b in bundles) and (host is None or host.get("ok")) else 1
 
 
 def main():
@@ -217,6 +244,8 @@ def main():
     b.add_argument("--head", required=True)
     b.add_argument("--base")
     b.add_argument("--manifest", required=True)
+    b.add_argument("--expect-tvs", type=int, default=0)
+    b.add_argument("--require-host", action="store_true")
     m = sub.add_parser("merge")
     m.add_argument("bundles", nargs="+")
     m.add_argument("--out")

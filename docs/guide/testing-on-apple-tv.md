@@ -22,7 +22,7 @@ scripts/device-test/run-all --device "Living Room" --tier merge   # before merge
 
 `--device` takes the TV's name or UDID, as `xcrun devicectl list devices` shows them. Separate several TVs with commas; they run in parallel.
 
-When it finishes, it prints `report.md`. Paste that into the PR's **Device tests** section. The PR template has the section, and a GitHub check verifies that it's there and well formed; the check doesn't run anything itself.
+When it finishes, it prints `report.md`. Paste that into the PR's **Device tests** section. The PR template has the section, and a GitHub check verifies that it's there and well formed; the check doesn't run anything itself. It fails when a TV's result is `FAIL`: fix the gate, or, if the failure is a known runtime bug, list it in `scenes.json` with its issue.
 
 ## The tiers
 
@@ -47,7 +47,8 @@ Run them alone with `scripts/device-test/memory`, or skip them with `--no-host`.
 - `comp-<scene>.png` shows the reference, each TV, and the difference ×4.
 - Each scene has its own tolerance (PSNR, and the share of pixels off by more than a threshold).
 - A scene that is known to fail on tvOS because of an open issue is listed in `scenes.json` with the issue, and reports `XFAIL` instead of failing. Once it starts to pass it reports `XPASS`; remove the entry in the PR that fixes it.
-- Golden and screen runs check `getError` after every GL call, so each GL error is reported with the call that raised it, for example `0x502@frame0 drawBuffers(Array)`. A GL error that is a known runtime bug with an open issue goes in `knownGLErrors` in `scenes.json`, matched by code and call name. It is shown next to the scene's result but doesn't fail it. Any other GL error does.
+- Each launch passes the app a fresh run token, which the app echoes in its report. If the app never starts, crashes, or the TV is asleep, the job reports an error instead of picking up an earlier run's result.
+- Setup and the first frames of every run, and all of a golden or screen run, check `getError` after every GL call, so each GL error is reported with the call that raised it, for example `0x502@frame0 drawBuffers(Array)`. A GL error that is a known runtime bug with an open issue goes in `knownGLErrors` in `scenes.json`, matched by code and call name. It is shown next to the scene's result but doesn't fail it. Any other GL error does.
 
 **Perf A/B.**
 - The base arm builds the same test app against the base commit's runtime: `origin/main`'s merge base, or `--base <ref>`.

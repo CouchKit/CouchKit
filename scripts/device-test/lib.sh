@@ -47,6 +47,7 @@ dt_build_js() {
 # dt_build_app <tool-dir> <derived-data> <log> → prints the .app path. Release, signed with tvos/Config/Local.xcconfig.
 dt_build_app() {
   local tool=$1 dd=$2 log=$3
+  [[ -f "$tool/tvos/Config/Local.xcconfig" ]] || dt_die "no $tool/tvos/Config/Local.xcconfig: copy Local.xcconfig.example and set your DEVELOPMENT_TEAM, and BUNDLE_ID_PREFIX if needed (docs/guide/testing-on-apple-tv.md)"
   xcodebuild -project "$tool/tvos/DeviceTest.xcodeproj" -scheme DeviceTest -configuration Release \
     -destination 'generic/platform=tvOS' -derivedDataPath "$dd" -allowProvisioningUpdates build -quiet >"$log" 2>&1 \
     || dt_die "xcodebuild failed; see $log"
@@ -78,10 +79,14 @@ dt_timeout() {
   local secs=$1; shift
   "$@" &
   local pid=$!
-  ( sleep "$secs"; pkill -TERM -P "$pid" 2>/dev/null; kill -TERM "$pid" 2>/dev/null ) &
-  local watchdog=$!
-  wait "$pid"; local rc=$?
-  kill "$watchdog" 2>/dev/null; wait "$watchdog" 2>/dev/null
+  # The watchdog kills its own sleep when cancelled, so no sleep outlives the command holding its output open.
+  ( trap 'kill "$sleeper" 2>/dev/null; exit 0' TERM
+    sleep "$secs" & sleeper=$!
+    wait "$sleeper"
+    pkill -TERM -P "$pid" 2>/dev/null; kill -TERM "$pid" 2>/dev/null ) &
+  local watchdog=$! rc=0
+  wait "$pid" || rc=$?
+  kill -TERM "$watchdog" 2>/dev/null; wait "$watchdog" 2>/dev/null || true
   return $rc
 }
 

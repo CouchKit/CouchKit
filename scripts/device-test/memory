@@ -53,26 +53,34 @@ print(m.group(1), m.group(2)) if m else print(-1, -1)
 PY
 )
   ours=$(sed -n '/leaks Report/,$p' "$OUT/leaks-$name.txt" | grep -cE '(^| )(Couch[A-Z][A-Za-z0-9]*|couch_gl_[a-z0-9_]+)[ .(]' || true)
-  tests=$(grep -E "Executed [0-9]+ tests" "$OUT/leaks-$name.txt" | tail -1 | sed -E 's/.*Executed ([0-9]+) tests, with ([0-9]+) failures.*/\1:\2/')
-  echo "  $count leaks, $bytes bytes; stack lines naming CouchKit code: $ours; tests run:failed $tests"
-  LEAK_ROWS+=("$name:$count:$bytes:$ours:${tests:-0:0}")
+  echo "  $count leaks, $bytes bytes; stack lines naming CouchKit code: $ours"
+  LEAK_ROWS+=("$name:$count:$bytes:$ours")
 done
 
 /usr/bin/python3 - "$OUT/memory.json" "$SAN_RC" "$OUT/sanitizers.log" "${LEAK_ROWS[@]}" <<'PY'
-import json, re, sys
+import json, os, re, sys
 out, rc, log = sys.argv[1], int(sys.argv[2]), open(sys.argv[3], errors="replace").read()
-executed = re.findall(r"Executed (\d+) tests?, with (\d+) failures", log)
-san = {"ok": rc == 0 and "ERROR: AddressSanitizer" not in log and "runtime error:" not in log,
-       "tests": int(executed[-1][0]) if executed else 0, "failures": int(executed[-1][1]) if executed else None,
+
+
+def executed(text):
+    """(tests, failures) of the largest XCTest summary line (the all-tests one), or (0, None)."""
+    rows = [(int(t), int(f)) for t, f in re.findall(r"Executed (\d+) tests?, with (?:\d+ tests? skipped and )?(\d+) failures?", text)]
+    return max(rows) if rows else (0, None)
+
+
+tests, failures = executed(log)
+san = {"ok": rc == 0 and tests > 0 and failures == 0 and "ERROR: AddressSanitizer" not in log and "runtime error:" not in log,
+       "tests": tests, "failures": failures,
        "asanErrors": log.count("ERROR: AddressSanitizer"), "ubsanErrors": log.count("runtime error:")}
 leaks = []
 for row in sys.argv[4:]:
     parts = row.split(":")
     if parts[1] == "build-failed":
         leaks.append({"package": parts[0], "ok": False, "error": "build failed"}); continue
-    name, count, size, ours, tests, failed = parts[0], int(parts[1]), int(parts[2]), int(parts[3]), int(parts[4]), int(parts[5])
-    leaks.append({"package": name, "leaks": count, "bytes": size, "couchKitStackLines": ours, "tests": tests,
-                  "ok": count >= 0 and ours == 0 and failed == 0})
+    name, count, size, ours = parts[0], int(parts[1]), int(parts[2]), int(parts[3])
+    tests, failed = executed(open(os.path.join(os.path.dirname(out), f"leaks-{name}.txt"), errors="replace").read())
+    leaks.append({"package": name, "leaks": count, "bytes": size, "couchKitStackLines": ours, "tests": tests, "failures": failed,
+                  "ok": count >= 0 and ours == 0 and tests > 0 and failed == 0})
 json.dump({"sanitizers": san, "leaks": leaks, "ok": san["ok"] and all(l["ok"] for l in leaks)}, open(out, "w"), indent=2)
 print("memory:", "PASS" if san["ok"] and all(l["ok"] for l in leaks) else "FAIL")
 sys.exit(0 if san["ok"] and all(l["ok"] for l in leaks) else 1)

@@ -3,17 +3,24 @@
 
   check-pr-body.py < body.md
 
-It verifies the section is there, names at least one Apple TV with a model and a PASS/FAIL result, and has the
-gate table. It does not re-run anything: device results come from contributors' and maintainers' TVs.
-A PR that changes no runtime code can say "Device tests: not applicable" with a reason instead.
+It verifies the section is there, names at least one Apple TV with a model, every TV passed, and has the gate
+table. It does not re-run anything: device results come from contributors' and maintainers' TVs.
+A PR that changes no runtime code can say "Device tests: not applicable — <reason>" instead (HTML comments, such
+as the template's instructions, are ignored, and the reason can't be the "<reason>" placeholder).
 """
 import re
 import sys
 
-body = sys.stdin.read()
-if re.search(r"^Device tests: not applicable\b.{10,}", body, re.M | re.I):
-    print("Device tests marked not applicable, with a reason.")
-    sys.exit(0)
+body = sys.stdin.read().replace("\r\n", "\n").replace("\r", "\n")
+body = re.sub(r"<!--.*?-->", "", body, flags=re.S)
+na = re.search(r"^Device tests: not applicable\b\W*(.*)$", body, re.M | re.I)
+if na:
+    reason = na.group(1).strip()
+    if len(reason) >= 10 and "<reason>" not in reason:
+        print("Device tests marked not applicable: " + reason)
+        sys.exit(0)
+    print('Device test report check failed:\n- "Device tests: not applicable" needs a real reason (10+ characters)')
+    sys.exit(1)
 # The template's own heading may sit above the pasted report, so the section with a TV table wins.
 sections = re.findall(r"^## Device tests\s*$(.*?)(?=^## (?!#)|\Z)", body, re.M | re.S)
 sections.sort(key=lambda sec: "| TV | model |" not in sec)
@@ -33,6 +40,8 @@ else:
     for name, model, _, result in tvs:
         if model.strip() in ("?", ""):
             problems.append(f"TV {name.strip()} has no model")
+        if result == "FAIL":
+            problems.append(f"TV {name.strip()} reports FAIL: fix the failing gate, or list it in scenes.json with its issue")
     if tvs:
         print("Device tests: " + ", ".join(f"{n.strip()} ({m.strip()}) {r}" for n, m, _, r in tvs))
 if problems:

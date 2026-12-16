@@ -44,6 +44,9 @@ if [[ "$TIER" == merge ]]; then
 fi
 [[ "$TIER" == soak ]] && export DEVICE_LOCK_PRIORITY=${DEVICE_LOCK_PRIORITY:-soak}
 echo "device-test $TIER: $DEVICES → $OUT"
+if [[ "$TIER" != soak && ! -x "$CHROME" ]]; then
+  dt_die "the golden gates need Chrome for the browser reference: none at $CHROME (set CHROME=/path/to/chrome)"
+fi
 
 dt_build_js
 echo "== build head"
@@ -53,7 +56,7 @@ HEAD_APP=$(dt_build_app "$DT_TOOL" "$DT_TOOL/build/dd" "$OUT/xcodebuild-head.log
 BASE_APP=""
 if [[ "$TIER" == merge ]]; then
   echo "== build base ${BASE_SHA:0:9}"
-  BASE_TREE="$DT_TOOL/build/base-tree"
+  BASE_TREE="$DT_TOOL/build/base-tree-$$"
   git -C "$DT_ROOT" worktree remove --force "$BASE_TREE" >/dev/null 2>&1 || rm -rf "$BASE_TREE"
   git -C "$DT_ROOT" worktree add --detach "$BASE_TREE" "$BASE_SHA" >/dev/null 2>&1 || dt_die "could not check out $BASE_SHA"
   trap 'git -C "$DT_ROOT" worktree remove --force "$BASE_TREE" >/dev/null 2>&1 || true' EXIT
@@ -73,8 +76,8 @@ done < <(dt_manifest '"\n".join(s["name"] + ":" + s["capture"] for s in m["golde
 # Jobs per tier (tv-session runs them in order).
 JOBS=("install=$HEAD_APP")
 if [[ "$TIER" != soak ]]; then
-  for s in "${GOLDEN[@]}"; do JOBS+=("golden=$s"); done
-  for s in "${SCREEN[@]}"; do JOBS+=("screen=$s"); done
+  for s in ${GOLDEN[@]+"${GOLDEN[@]}"}; do JOBS+=("golden=$s"); done
+  for s in ${SCREEN[@]+"${SCREEN[@]}"}; do JOBS+=("screen=$s"); done
   JOBS+=("perf=$(dt_manifest 'm["perf"]["smoke"]["scene"]'):$(dt_manifest 'm["perf"]["smoke"]["seconds"]'):smoke")
 fi
 if [[ "$TIER" == merge ]]; then
@@ -110,4 +113,7 @@ wait
 if [[ "$TIER" != soak ]]; then
   "$HERE/golden" --compare-only --out "$OUT" >/dev/null || true
 fi
-/usr/bin/python3 "$HERE/report.py" build "$OUT" --tier "$TIER" --head "$HEAD_SHA" ${BASE_SHA:+--base "$BASE_SHA"} --manifest "$DT_MANIFEST"
+HOST_ARGS=()
+[[ $HOST == 1 ]] && HOST_ARGS=(--require-host)
+/usr/bin/python3 "$HERE/report.py" build "$OUT" --tier "$TIER" --head "$HEAD_SHA" ${BASE_SHA:+--base "$BASE_SHA"} --manifest "$DT_MANIFEST" \
+  --expect-tvs "${#TVS[@]}" ${HOST_ARGS[@]+"${HOST_ARGS[@]}"}

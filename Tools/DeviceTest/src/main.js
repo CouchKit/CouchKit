@@ -28,43 +28,46 @@ const withTimeout = (promise, ms, what) => new Promise((resolve, reject) => {
   requestAnimationFrame(tick);
 });
 
-// Collects pending GL errors as "0x502@readback": the code and the phase that raised it. Under traceGL the entry
-// also names the call that raised it: "0x502@frame0 bindFramebuffer(36160,null)".
+// Collects every pending GL error as "0x502@readback": the code and the phase that raised it. Under traceGL the
+// entry also names the call that raised it: "0x502@frame0 drawBuffers(Array)".
 function drainErrors(into, phase) {
-  for (let i = 0; i < 16; i++) {
-    const e = gl.getError();
-    if (e === gl.NO_ERROR) return;
-    const call = tracedCalls.get(e);
-    into.push('0x' + e.toString(16) + '@' + phase + (call ? ' ' + call.shift() : ''));
-    if (call && !call.length) tracedCalls.delete(e);
+  for (let n = 0; n < 256; n++) {
+    const { code, call } = nextError();
+    if (code === 0) return;
+    into.push('0x' + code.toString(16) + '@' + phase + (call ? ' ' + call : ''));
   }
+  into.push('more errors@' + phase);
 }
 
-// Golden and screen runs are a few frames, so they check getError after every GL call and remember which call
-// raised each error. getError keeps its meaning: it still returns those errors, in order.
-const tracedCalls = new Map();
+// Setup and the first frames of every run check getError after each GL call and queue each error with the call
+// that raised it; golden and screen runs (a few frames) stay traced to the end. Perf and soak runs stop tracing
+// once timing starts (traceGL.stop), so both arms of an A/B pay the same small proxy cost and no getError syncs.
+// The context's getError and drainErrors both take from the one queue, in order.
+let traced = null, tracing = false;
+const nextError = () => (traced && traced.length ? traced.shift() : { code: (traced ? rawGetError : () => gl.getError())(), call: null });
+let rawGetError = null;
 const describe = (v) => (v === null || typeof v !== 'object' ? String(v)
   : ArrayBuffer.isView(v) ? `${v.constructor.name}(${v.length})` : (v.constructor && v.constructor.name) || 'object');
 function traceGL() {
-  const target = gl;
-  const getError = () => target.getError();
-  const pending = [];
+  const t = gl;
+  rawGetError = () => t.getError();
+  traced = [];
+  tracing = true;
+  for (let code = rawGetError(), n = 0; code !== 0 && n < 8; code = rawGetError(), n++) traced.push({ code, call: '(before trace)' });
   const wrapped = new Map();
   // The proxy's own target is an empty stand-in, so the context's read-only properties don't bind the proxy's
   // invariants; every read and write goes to the real context.
-  const t = target;
-  gl = new Proxy(Object.create(Object.getPrototypeOf(target)), {
+  gl = new Proxy(Object.create(Object.getPrototypeOf(t)), {
     get(_, key) {
       const value = Reflect.get(t, key, t);
       if (typeof value !== 'function' || key === 'constructor') return value;
-      if (key === 'getError') return () => (pending.length ? pending.shift() : getError());
+      if (key === 'getError') return () => nextError().code;
       if (!wrapped.has(key)) {
         wrapped.set(key, (...args) => {
           const result = value.apply(t, args);
-          for (let e = getError(), n = 0; e !== 0 && n < 4; e = getError(), n++) {
-            pending.push(e);
-            if (!tracedCalls.has(e)) tracedCalls.set(e, []);
-            tracedCalls.get(e).push(`${String(key)}(${args.map(describe).join(',').slice(0, 120)})`);
+          if (!tracing) return result;
+          for (let code = rawGetError(), n = 0; code !== 0 && n < 8; code = rawGetError(), n++) {
+            traced.push({ code, call: `${String(key)}(${args.map(describe).join(',').slice(0, 120)})` });
           }
           return result;
         });
@@ -157,10 +160,10 @@ async function run() {
   const name = host.scene, mode = host.mode || 'golden';
   const golden = manifest.golden.find((s) => s.name === name);
   const impl = scenes[name];
-  const report = { scene: name, mode, ok: false, model: host.model || null, glErrors: [], shaderErrors: [], warnings: [] };
+  const report = { scene: name, mode, run: host.run || null, ok: false, model: host.model || null, glErrors: [], shaderErrors: [], warnings: [] };
   try {
     if (!impl) throw new Error(`unknown scene "${name}"`);
-    if (mode === 'golden' || mode === 'screen') traceGL();
+    traceGL();
     const width = gl.drawingBufferWidth, height = gl.drawingBufferHeight;
     Object.assign(report, { width, height });
     const renderer = new THREE.WebGLRenderer({ canvas: gl.canvas, context: gl, antialias: false });
@@ -182,6 +185,7 @@ async function run() {
       drainErrors(report.glErrors, 'frame' + i);
     }
     const seconds = host.seconds > 0 ? host.seconds : null;
+    if (mode === 'perf' || mode === 'soak') tracing = false;
     if (mode === 'golden') {
       if (!golden || golden.capture !== 'gl') throw new Error(`"${name}" is not a gl golden scene`);
       const pixels = new Uint8Array(width * height * 4);

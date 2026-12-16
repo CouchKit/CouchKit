@@ -145,7 +145,9 @@ func knownGLError(_ entry: String) -> KnownGLError? {
 /// (error, known): `error` fails the scene; `known` lists GL errors that match `knownGLErrors`.
 func sceneError(_ url: URL) -> (error: String?, known: String?) {
     guard let data = try? Data(contentsOf: url),
-          let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return (nil, nil) }
+          let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+        return ("no report (\(url.lastPathComponent) missing or unreadable)", nil)
+    }
     if let error = json["error"] as? String { return (error.components(separatedBy: "\n").first, nil) }
     let gl = ((json["glErrors"] as? [Any]) ?? []).map { ($0 as? Int).map { "0x" + String($0, radix: 16) } ?? "\($0)" }
     let shader = (json["shaderErrors"] as? [String]) ?? []

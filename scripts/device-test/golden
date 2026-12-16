@@ -38,7 +38,7 @@ for s in m["golden"]:
 ' "$DT_MANIFEST" "$SCENES")
 
 reference() {
-  [[ -x "$CHROME" ]] || { echo "  no Chrome at $CHROME (set CHROME=); golden comparison skipped"; return 0; }
+  [[ -x "$CHROME" ]] || dt_die "golden needs Chrome for the browser reference: none at $CHROME (set CHROME=/path/to/chrome)"
   local profile; profile=$(mktemp -d)
   local w h; w=$(dt_manifest 'm["width"]'); h=$(dt_manifest 'm["height"]')
   for entry in "${ENTRIES[@]}"; do

@@ -282,7 +282,7 @@ final class CouchTypeScriptStripperTests: XCTestCase {
     }
 
     func testRejectsComparisonDirectlyAfterCast() {
-        for src in ["const x = 5;\nx! as number < 3;\nconst y = 1;\n", "const x = 5;\nx as number < 3;\n"] {
+        for src in ["type F = number; const x = 5;\nx! as F < 3;\nconst y = 1;\n", "type F = number; const x = 5;\nx as F < 3;\n"] {
             XCTAssertThrowsError(try CouchTypeScriptStripper.strip(src, filename: "/tmp/game.ts"), src) { err in
                 XCTAssertTrue(err.localizedDescription.contains(":2:"), "\(err)")
                 XCTAssertTrue(err.localizedDescription.contains("Parenthesize the cast"), "\(err)")
@@ -323,8 +323,8 @@ final class CouchTypeScriptStripperTests: XCTestCase {
 
     func testRejectsCastsThatWouldSwallowOrJoinCode() {
         let sources = [
-            "const x = 2;\nx! as number < 5 && 4 > -3;\n",
-            "const x = 2;\nx as number < 5 && 4 > -3;\n",
+            "type F = number; const x = 2;\nx! as F < 5 && 4 > -3;\n",
+            "type F = number; const x = 2;\nx as F < 5 && 4 > -3;\n",
             "const x = [3];\nconst y = x! as number[]\n[0].length;\n",
             "const x = [3];\nconst y = x as number[]\n[0].length;\n",
         ]
@@ -332,6 +332,18 @@ final class CouchTypeScriptStripperTests: XCTestCase {
             XCTAssertThrowsError(try CouchTypeScriptStripper.strip(src), src)
         }
         XCTAssertEqual(try? evalStripped("const m = new Map<string, Array<{ a: 1; b: -2 }>>();\nconst v = m as Map<string, Array<{ a: 1; b: -2 }>>;\nconst t = v as unknown as { -readonly [K in 'a']-?: number };\n[v.size, typeof t].join()").toString(), "0,object")
+    }
+
+    func testKeywordTypesNeverTakeTypeArguments() throws {
+        XCTAssertEqual(try evalStripped("const x = 2; const a = x! as number < 5, b = 4 > -3; [a, b].join()").toString(), "true,true")
+        XCTAssertEqual(try evalStripped("const x = 2; [x as number < 5, 4 > -3].join()").toString(), "true,true")
+    }
+
+    func testBlockCloseAndMemberKeywordsKeepPrefixAndCasts() throws {
+        XCTAssertEqual(try evalStripped("let n = 0; const as = () => ++n; {} !as(); interface I {} !as(); n").toInt32(), 2)
+        XCTAssertEqual(try evalStripped("const o = { if: () => 1, while: () => 2 }; (o.if() as number) + (o?.while() as number)").toInt32(), 3)
+        XCTAssertEqual(try evalStripped("type Box<T> = T;\nconst v = {} as { id: Box<<T>(x: T) => T> }; typeof v").toString(), "object")
+        XCTAssertEqual(try evalStripped("const x = 1 as const\nexport {};\n+2; x").toInt32(), 1)
     }
 
     func testStripsSwitchCaseBlocksAndBareCatch() throws {

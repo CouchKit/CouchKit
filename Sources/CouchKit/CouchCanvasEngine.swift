@@ -652,11 +652,25 @@ public final class CouchCanvasEngine {
 
     // Decodes a data: URL (or bare base64) into a new offscreen CouchBitmapCanvas, capped at 512 px on its longest
     // side so JS-side Image/Audio decode never explodes the pool. Returns [id, width, height] or an empty array.
+    enum ImageDecodeColorSpace {
+        case sRGB
+        case raw
+        case displayP3
+    }
+
+    private static let displayP3ColorSpace = CGColorSpace(name: CGColorSpace.displayP3)
+
     /// Decodes a base64 data URL into a new offscreen canvas: `[id, width, height, needsRaw]`, or `[]`.
-    /// The canvas holds the image converted to the canvas colorspace; `raw` draws it in the image's own colorspace
-    /// instead (no conversion), for WebGL's `UNPACK_COLORSPACE_CONVERSION_WEBGL = NONE`. `needsRaw` is 1 when the
-    /// two differ (an RGB image tagged with a non-sRGB profile), so callers decode the raw variant only then.
+    /// The canvas holds the image converted to the requested colorspace: `.sRGB` (default), `.raw` (the image's
+    /// own colorspace with no conversion, for WebGL's `UNPACK_COLORSPACE_CONVERSION_WEBGL = NONE`), or `.displayP3`
+    /// (converted directly from the source `CGImage` into Display P3 without intermediate sRGB gamut clipping, for
+    /// WebGL's `unpackColorSpace = 'display-p3'`). `needsRaw` is 1 when the source is an RGB image tagged with a
+    /// non-sRGB profile, so callers decode the raw variant only then.
     func loadImageFromDataURL(_ dataUrl: String, raw: Bool = false) -> [Int] {
+        loadImageFromDataURL(dataUrl, colorSpace: raw ? .raw : .sRGB)
+    }
+
+    func loadImageFromDataURL(_ dataUrl: String, colorSpace: ImageDecodeColorSpace) -> [Int] {
         guard !dataUrl.isEmpty else { return [] }
         let rawB64: String
         if let range = dataUrl.range(of: ";base64,") {
@@ -690,9 +704,14 @@ public final class CouchCanvasEngine {
         cv.resize(w: dstW, h: dstH)
         guard let c = cv.ctx else { return [] }
         let needsRaw = Self.colorSpaceNeedsConversion(cgImg.colorSpace)
-        if raw, needsRaw, let space = cgImg.colorSpace, space.supportsOutput, let bytes = cv.bytes,
-           let rawCtx = CGContext(data: bytes, width: dstW, height: dstH, bitsPerComponent: 8, bytesPerRow: dstW * 4,
-                                  space: space, bitmapInfo: CouchBitmapCanvas.bitmapInfo.rawValue) {
+        if colorSpace == .displayP3, let p3 = Self.displayP3ColorSpace, let bytes = cv.bytes,
+           let p3Ctx = CGContext(data: bytes, width: dstW, height: dstH, bitsPerComponent: 8, bytesPerRow: dstW * 4,
+                                 space: p3, bitmapInfo: CouchBitmapCanvas.bitmapInfo.rawValue) {
+            p3Ctx.interpolationQuality = .high
+            p3Ctx.draw(cgImg, in: CGRect(x: 0, y: 0, width: dstW, height: dstH))
+        } else if colorSpace == .raw, needsRaw, let space = cgImg.colorSpace, space.supportsOutput, let bytes = cv.bytes,
+                  let rawCtx = CGContext(data: bytes, width: dstW, height: dstH, bitsPerComponent: 8, bytesPerRow: dstW * 4,
+                                         space: space, bitmapInfo: CouchBitmapCanvas.bitmapInfo.rawValue) {
             // Same memory, drawn in the image's own colorspace: the texels keep their encoded values.
             rawCtx.interpolationQuality = .high
             rawCtx.draw(cgImg, in: CGRect(x: 0, y: 0, width: dstW, height: dstH))

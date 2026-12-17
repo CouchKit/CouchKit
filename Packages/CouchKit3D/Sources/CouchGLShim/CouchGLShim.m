@@ -23,6 +23,7 @@
 #import <OpenGLES/EAGL.h>
 #import <OpenGLES/EAGLIOSurface.h>
 #include <IOSurface/IOSurfaceRef.h>
+#import <CoreGraphics/CoreGraphics.h>
 #include <mach/mach_time.h>
 #else
 #define COUCH_GL_HAS_GLES 0
@@ -537,7 +538,7 @@ typedef struct CouchGLContext {
     CouchGLQueue queue;
     // 2D overlay compositor (couch_gl_overlay_*): raw GL objects in CanvasNative's EAGL context.
     int overlayReady;  // 0 not prepared, 1 ready, -1 unsupported
-    uint32_t overlayProgram, overlayVAO, overlayTextures[COUCH_GL_OVERLAY_TEXTURES];
+    uint32_t overlayProgram, overlayProgramP3, overlayVAO, overlayTextures[COUCH_GL_OVERLAY_TEXTURES];
     int overlayTextureWidth[COUCH_GL_OVERLAY_TEXTURES], overlayTextureHeight[COUCH_GL_OVERLAY_TEXTURES];
     int32_t overlayFramebuffer;
     int overlayMaxTextureSize, overlayMaxDrawBuffers;
@@ -557,6 +558,18 @@ typedef struct CouchGLContext {
     CouchGLUnpackParams unpack;
     bool unpackFlipY, unpackPremultiply;
     uint32_t unpackColorspace;
+    // WebGL Color Management (PredefinedColorSpace: 0 = 'srgb', 1 = 'display-p3').
+    uint8_t drawingBufferColorSpace;
+    uint8_t unpackColorSpace;
+    // Display P3 drawing buffer (allocated lazily only when drawingBufferColorSpace == 'display-p3').
+    int32_t canvasDefaultFramebuffer;  // CanvasNative's original CAEAGLLayer-backed FBO
+    bool surfaceDepth, surfaceStencil, surfacePreserveDrawingBuffer;
+    bool p3Active;
+    uint32_t p3FBO, p3ColorRB, p3DepthStencilRB;
+    int32_t p3Width, p3Height, p3SlotCount, p3WriteSlot;
+    struct { void *ioSurface; uint32_t colorTex; } p3Slots[COUCH_GL_P3_MAX_SLOTS];
+    CouchGLP3StateCallback p3StateCallback;
+    void *p3CallbackUser;
     // PIXEL_UNPACK_BUFFER binding (GL name). CanvasNative's getParameter cannot report it, so bindBuffer (direct
     // and batched) and deleteBuffer keep it.
     uint32_t unpackBuffer;
@@ -750,11 +763,11 @@ static void track_delete_framebuffer(CouchGLContext *c, uint32_t fb) {
 }
 // Binds `fb` to `target` (0 = WebGL default framebuffer). CanvasNative 3.0.23 ignores `target` on Apple
 // when binding framebuffer 0 (always binding GL_FRAMEBUFFER to its default FBO), which would clobber the
-// opposite draw/read binding on split WebGL 2 targets.
+// opposite draw/read binding on split WebGL 2 targets, and would bypass our Display P3 default FBO when active.
 static void bind_framebuffer_native(CouchGLContext *c, uint32_t target, uint32_t fb) {
 #if COUCH_GL_HAS_GLES
-    if (fb == 0 && c->version >= 2 &&
-        (target == COUCH_GL_DRAW_FRAMEBUFFER || target == COUCH_GL_READ_FRAMEBUFFER) &&
+    if (fb == 0 &&
+        (c->p3Active || (c->version >= 2 && (target == COUCH_GL_DRAW_FRAMEBUFFER || target == COUCH_GL_READ_FRAMEBUFFER))) &&
         canvas_native_webgl_make_current(c->state)) {
         glBindFramebuffer(target, (GLuint)c->defaultFramebuffer);
         return;
@@ -961,6 +974,8 @@ static inline bool draw_ready(CouchGLContext *c, bool indexed) {
 }
 
 static void overlay_release_surfaces(CouchGLContext *c);
+static void p3_disable(CouchGLContext *c, bool clearCanvasDefault);
+static void p3_release_surfaces(CouchGLContext *c);
 
 static void release_seq_helper(CouchGLContext *c) {
     if (!c) return;
@@ -976,6 +991,7 @@ static void release_seq_helper(CouchGLContext *c) {
 static void context_release(CouchGLContext *c) {
     if (atomic_fetch_sub(&c->refs, 1) != 1) return;
     overlay_release_surfaces(c);
+    p3_release_surfaces(c);
     couch_gl_queue_destroy(&c->queue);
     seq_storage_release(c->seqStorage);
     c->seqStorage = NULL;
@@ -2559,6 +2575,8 @@ typedef struct {
     JSValueRef data;       // ImageData: straight RGBA8, borrowed last
     bool bitmap;           // ImageBitmap: its own orientation and alpha; the unpack flags do not apply
     bool bitmapPremultiplied;
+    CouchGLColorSpace colorSpace;
+    bool skipColorConversion;  // HTMLImageElement / loadImage with UNPACK_COLORSPACE_CONVERSION_WEBGL = NONE
 } TexSource;
 typedef enum { SOURCE_OK, SOURCE_NOT_A_SOURCE, SOURCE_UNAVAILABLE, SOURCE_WEBGL_CANVAS, SOURCE_THREW } SourceResult;
 
@@ -2573,9 +2591,34 @@ static bool source_dimension(double v, int32_t *out) {
     return true;
 }
 
+static bool js_string_equals_ascii(JSContextRef ctx, JSValueRef v, const char *literal) {
+    if (!v || !JSValueIsString(ctx, v)) return false;
+    JSStringRef s = JSValueToStringCopy(ctx, v, NULL);
+    if (!s) return false;
+    bool eq = JSStringIsEqualToUTF8CString(s, literal);
+    JSStringRelease(s);
+    return eq;
+}
+
+static double call_img_id_helper(JSContextRef ctx, JSObjectRef o, const char *propName, JSValueRef *exc) {
+    JSValueRef fn = get_prop(ctx, o, propName, exc);
+    if (exc && *exc) return 0;
+    if (fn && JSValueIsObject(ctx, fn) && JSObjectIsFunction(ctx, (JSObjectRef)fn)) {
+        JSValueRef rid = JSObjectCallAsFunction(ctx, (JSObjectRef)fn, o, 0, NULL, exc);
+        if (exc && *exc) return 0;
+        if (rid && JSValueIsNumber(ctx, rid)) {
+            double v = JSValueToNumber(ctx, rid, NULL);
+            if (v > 0) return v;
+        }
+    }
+    return 0;
+}
+
 // Reads the source's identity and size. Getters may run JS here; nothing is borrowed yet.
-static SourceResult resolve_source(JSContextRef ctx, JSValueRef v, bool rawColors, TexSource *s, JSValueRef *exc) {
+static SourceResult resolve_source(JSContextRef ctx, JSValueRef v, bool rawColors, CouchGLColorSpace dstColorSpace,
+                                   TexSource *s, JSValueRef *exc) {
     memset(s, 0, sizeof(*s));
+    s->colorSpace = COUCH_GL_COLORSPACE_SRGB;
     if (!JSValueIsObject(ctx, v)) return SOURCE_NOT_A_SOURCE;
     JSObjectRef o = (JSObjectRef)v;
     double id = 0, w = NAN, h = NAN;
@@ -2601,12 +2644,16 @@ static SourceResult resolve_source(JSContextRef ctx, JSValueRef v, bool rawColor
         if (THREW_) return SOURCE_THREW;
         if (!(id > 0)) return SOURCE_UNAVAILABLE;  // not loaded, or broken
         if (rawColors) {
-            JSValueRef raw = get_prop(ctx, o, "__rawImgId", exc);
+            double rid = call_img_id_helper(ctx, o, "__rawImgId", exc);
             if (THREW_) return SOURCE_THREW;
-            if (raw && JSValueIsObject(ctx, raw) && JSObjectIsFunction(ctx, (JSObjectRef)raw)) {
-                JSValueRef rid = JSObjectCallAsFunction(ctx, (JSObjectRef)raw, o, 0, NULL, exc);
-                if (THREW_) return SOURCE_THREW;
-                if (rid && JSValueIsNumber(ctx, rid) && JSValueToNumber(ctx, rid, NULL) > 0) id = JSValueToNumber(ctx, rid, NULL);
+            if (rid > 0) id = rid;
+            s->skipColorConversion = true;
+        } else if (dstColorSpace == COUCH_GL_COLORSPACE_DISPLAY_P3) {
+            double pid = call_img_id_helper(ctx, o, "__p3ImgId", exc);
+            if (THREW_) return SOURCE_THREW;
+            if (pid > 0) {
+                id = pid;
+                s->colorSpace = COUCH_GL_COLORSPACE_DISPLAY_P3;
             }
         }
         w = get_number_prop(ctx, o, "naturalWidth", exc);
@@ -2628,12 +2675,29 @@ static SourceResult resolve_source(JSContextRef ctx, JSValueRef v, bool rawColor
             if (t == kJSTypedArrayTypeUint8ClampedArray || t == kJSTypedArrayTypeUint8Array) {
                 s->data = data;  // ImageData (or CouchKit.decodeImage's { width, height, data })
                 id = 0;
+                JSValueRef csVal = get_prop(ctx, o, "colorSpace", exc);
+                if (THREW_) return SOURCE_THREW;
+                if (js_string_equals_ascii(ctx, csVal, "display-p3"))
+                    s->colorSpace = COUCH_GL_COLORSPACE_DISPLAY_P3;
             } else {
                 // CouchKit.loadImage's { _id, width, height, complete } handle.
                 JSValueRef complete = get_prop(ctx, o, "complete", exc);
                 if (THREW_) return SOURCE_THREW;
                 if (!(id > 0) || !complete || !JSValueIsBoolean(ctx, complete) || !JSValueToBoolean(ctx, complete))
                     return SOURCE_NOT_A_SOURCE;
+                if (rawColors) {
+                    double rid = call_img_id_helper(ctx, o, "__rawImgId", exc);
+                    if (THREW_) return SOURCE_THREW;
+                    if (rid > 0) id = rid;
+                    s->skipColorConversion = true;
+                } else if (dstColorSpace == COUCH_GL_COLORSPACE_DISPLAY_P3) {
+                    double pid = call_img_id_helper(ctx, o, "__p3ImgId", exc);
+                    if (THREW_) return SOURCE_THREW;
+                    if (pid > 0) {
+                        id = pid;
+                        s->colorSpace = COUCH_GL_COLORSPACE_DISPLAY_P3;
+                    }
+                }
             }
         }
         w = get_number_prop(ctx, o, "width", exc);
@@ -2699,7 +2763,8 @@ static void throw_source_type_error(JSContextRef ctx, const char *fn, SourceResu
 static void tex_from_source(JSContextRef ctx, CouchGLContext *c, JSObjectRef gl, TexUpload *u, bool sized,
                             JSValueRef value, JSValueRef *exc) {
     TexSource src;
-    SourceResult r = resolve_source(ctx, value, c->unpackColorspace == COUCH_GL_NONE, &src, exc);
+    CouchGLColorSpace targetCS = (CouchGLColorSpace)c->unpackColorSpace;
+    SourceResult r = resolve_source(ctx, value, c->unpackColorspace == COUCH_GL_NONE, targetCS, &src, exc);
     if (r == SOURCE_THREW) return;
     if (r == SOURCE_NOT_A_SOURCE || r == SOURCE_WEBGL_CANVAS) { throw_source_type_error(ctx, u->name, r, exc); return; }
     if (c->unpackBuffer) { raise_error(c, COUCH_GL_INVALID_OPERATION); return; }  // WebGL 2 §5.35
@@ -2743,16 +2808,21 @@ static void tex_from_source(JSContextRef ctx, CouchGLContext *c, JSObjectRef gl,
     if (!packed_size(bpp, u->w, u->h, u->d, p->alignment, &alloc)) { raise_error(c, COUCH_GL_OUT_OF_MEMORY); return; }
     if (span == 0) { tex_upload_bytes(c, u, NULL, 0); return; }
 
+    CouchGLColorSpace dstCS = src.skipColorConversion ? src.colorSpace : targetCS;
+    bool convertCS = src.colorSpace != dstCS;
     bool premultiply = src.bitmap ? src.bitmapPremultiplied : c->unpackPremultiply;
     const uint8_t *pixels = NULL;
     size_t srcStride = (size_t)u->w * 4;
     bool srcPremultiplied = premultiply;
     int32_t x0 = p->skipPixels;
     if (src.canvasId > 0) {
-        int got = read_canvas(ctx, c, gl, src.canvasId, x0, (int32_t)top, u->w, (int32_t)span, premultiply, &pixels, exc);
+        // When converting colorspace, request straight RGBA8 so conversion happens in linear light before premultiply.
+        bool wantCanvasPremul = convertCS ? false : premultiply;
+        int got = read_canvas(ctx, c, gl, src.canvasId, x0, (int32_t)top, u->w, (int32_t)span, wantCanvasPremul, &pixels, exc);
         if (got == -2) return;
         if (got < 0) { raise_error(c, COUCH_GL_OUT_OF_MEMORY); return; }
         if (got == 0) { raise_error(c, COUCH_GL_INVALID_VALUE); return; }  // the backing canvas was released
+        srcPremultiplied = wantCanvasPremul;
     } else {
         // Borrowed last: nothing runs JS from here to the upload.
         CouchGLBytes b;
@@ -2768,8 +2838,8 @@ static void tex_from_source(JSContextRef ctx, CouchGLContext *c, JSObjectRef gl,
     }
     int32_t alignment = p->alignment;
     bool tight = srcStride == (size_t)u->w * 4 && ((size_t)u->w * 4) % (size_t)alignment == 0;
-    if (u->format == COUCH_GL_RGBA && u->type == COUCH_GL_UNSIGNED_BYTE && !flip && srcPremultiplied == premultiply &&
-        tight && imageRows == (uint64_t)u->h) {
+    if (u->format == COUCH_GL_RGBA && u->type == COUCH_GL_UNSIGNED_BYTE && !flip && !convertCS &&
+        srcPremultiplied == premultiply && tight && imageRows == (uint64_t)u->h) {
         tex_upload_bytes(c, u, pixels, alloc);  // the pixels already are the upload
     } else {
         uint8_t *dst = scratch(&c->outScratch, &c->outScratchCap, alloc);
@@ -2779,9 +2849,9 @@ static void tex_from_source(JSContextRef ctx, CouchGLContext *c, JSObjectRef gl,
             // Image z starts z * imageRows rows into the (flipped) source; unflipped, that is below `top` in the
             // read rows; flipped, it ends that far above the read rows' bottom edge.
             uint64_t first = flip ? span - (uint64_t)z * imageRows - (uint64_t)u->h : (uint64_t)z * imageRows;
-            couch_gl_convert_rgba8(pixels + (size_t)first * srcStride, srcStride, u->w, u->h,
-                                   srcPremultiplied, u->format, u->type, premultiply, flip, alignment,
-                                   dst + (size_t)z * imageBytes);
+            couch_gl_convert_rgba8_colorspace(pixels + (size_t)first * srcStride, srcStride, u->w, u->h,
+                                              srcPremultiplied, src.colorSpace, dstCS, u->format, u->type,
+                                              premultiply, flip, alignment, dst + (size_t)z * imageBytes);
         }
         tex_upload_bytes(c, u, dst, alloc);
         scratch_trim(&c->outScratch, &c->outScratchCap);
@@ -2956,6 +3026,9 @@ GLFN(framebufferTexture2D) {
     uint32_t target = ARGU(0), attachment = ARGU(1), textarget = ARGU(2), tex = UNWRAP(3, gTextureClass);
     int32_t level = ARGI(4);
     if (is_context_lost(C_)) UNDEF;
+    if (!is_valid_framebuffer_target(C_, target)) { raise_error(C_, COUCH_GL_INVALID_ENUM); UNDEF; }
+    uint32_t bound = target == COUCH_GL_READ_FRAMEBUFFER ? C_->readFramebuffer : C_->drawFramebuffer;
+    if (!bound) { raise_error(C_, COUCH_GL_INVALID_OPERATION); UNDEF; }
     canvas_native_webgl_framebuffer_texture2d(target, attachment, textarget, tex, level, S);
     track_fbo_attachment(C_, target, attachment, 0x1702 /* GL_TEXTURE */, tex, argc > 3 ? argv[3] : NULL);
     UNDEF;
@@ -2964,6 +3037,9 @@ GLFN(framebufferRenderbuffer) {
     STATE();
     uint32_t target = ARGU(0), attachment = ARGU(1), rbtarget = ARGU(2), rb = UNWRAP(3, gRenderbufferClass);
     if (is_context_lost(C_)) UNDEF;
+    if (!is_valid_framebuffer_target(C_, target)) { raise_error(C_, COUCH_GL_INVALID_ENUM); UNDEF; }
+    uint32_t bound = target == COUCH_GL_READ_FRAMEBUFFER ? C_->readFramebuffer : C_->drawFramebuffer;
+    if (!bound) { raise_error(C_, COUCH_GL_INVALID_OPERATION); UNDEF; }
     canvas_native_webgl_framebuffer_renderbuffer(target, attachment, rbtarget, rb, S);
     track_fbo_attachment(C_, target, attachment, 0x8D41 /* GL_RENDERBUFFER */, rb, argc > 3 ? argv[3] : NULL);
     UNDEF;
@@ -4593,6 +4669,10 @@ static void record_unowned_live_void(int kind, int64_t name, void *user) {
 static void reset_context_state(JSContextRef ctx, CouchGLContext *c, JSObjectRef extObj, bool deleteNativeResources) {
     c->stashedCount = 0;
     c->enabledExtensions = 0;
+    // Tear down any Display P3 drawing buffer and revert to sRGB defaults (WebGL §5.15.2).
+    p3_disable(c, false);
+    c->drawingBufferColorSpace = COUCH_GL_COLORSPACE_SRGB;
+    c->unpackColorSpace = COUCH_GL_COLORSPACE_SRGB;
     // Retire all pre-loss WebGL resource handles (and delete native GL objects when requested on a current context)
     // before switching to a fresh context serial (WebGL §5.15.2). If make_current fails during loss, stash live
     // handles into `unownedLive` so restoration deletes them once the context is current again.
@@ -6727,6 +6807,78 @@ static JSValueRef gl_drawing_buffer_height(JSContextRef ctx, JSObjectRef self, J
     return JSValueMakeNumber(ctx, (c && c->state && !is_context_lost(c)) ? canvas_native_webgl_state_get_drawing_buffer_height(c->state) : 0);
 }
 
+static bool p3_enable(CouchGLContext *c);
+
+static JSValueRef colorspace_to_js(JSContextRef ctx, uint8_t cs) {
+    JSStringRef s = JSStringCreateWithUTF8CString(cs == COUCH_GL_COLORSPACE_DISPLAY_P3 ? "display-p3" : "srgb");
+    JSValueRef v = JSValueMakeString(ctx, s);
+    JSStringRelease(s);
+    return v;
+}
+
+static bool parse_predefined_colorspace(JSContextRef ctx, JSValueRef value, CouchGLColorSpace *out, JSValueRef *exc) {
+    JSStringRef s = JSValueToStringCopy(ctx, value, exc);
+    if (exc && *exc) {
+        if (s) JSStringRelease(s);
+        return false;
+    }
+    if (!s) return false;
+    bool ok = false;
+    if (JSStringIsEqualToUTF8CString(s, "srgb")) {
+        *out = COUCH_GL_COLORSPACE_SRGB;
+        ok = true;
+    } else if (JSStringIsEqualToUTF8CString(s, "display-p3")) {
+        *out = COUCH_GL_COLORSPACE_DISPLAY_P3;
+        ok = true;
+    }
+    JSStringRelease(s);
+    return ok;
+}
+
+static JSValueRef gl_get_drawing_buffer_color_space(JSContextRef ctx, JSObjectRef self, JSStringRef name, JSValueRef *exc) {
+    (void)name; (void)exc;
+    CouchGLContext *c = ctx_context(ctx, self);
+    return colorspace_to_js(ctx, c ? c->drawingBufferColorSpace : COUCH_GL_COLORSPACE_SRGB);
+}
+
+static bool gl_set_drawing_buffer_color_space(JSContextRef ctx, JSObjectRef self, JSStringRef name, JSValueRef value,
+                                              JSValueRef *exc) {
+    (void)name;
+    CouchGLColorSpace nextCS = COUCH_GL_COLORSPACE_SRGB;
+    bool valid = parse_predefined_colorspace(ctx, value, &nextCS, exc);
+    if ((exc && *exc) || !valid) return true;  // WebIDL enum attribute: propagate ToString throws, ignore unknown strings
+    CouchGLContext *c = ctx_context(ctx, self);
+    if (!c || !c->state) return true;
+    NativeScope scope = native_enter(c);
+    if (!is_context_lost(c) && nextCS != (CouchGLColorSpace)c->drawingBufferColorSpace) {
+        if (nextCS == COUCH_GL_COLORSPACE_DISPLAY_P3) {
+            if (p3_enable(c)) c->drawingBufferColorSpace = COUCH_GL_COLORSPACE_DISPLAY_P3;
+        } else {
+            p3_disable(c, true);
+            c->drawingBufferColorSpace = COUCH_GL_COLORSPACE_SRGB;
+        }
+    }
+    native_exit(&scope);
+    return true;
+}
+
+static JSValueRef gl_get_unpack_color_space(JSContextRef ctx, JSObjectRef self, JSStringRef name, JSValueRef *exc) {
+    (void)name; (void)exc;
+    CouchGLContext *c = ctx_context(ctx, self);
+    return colorspace_to_js(ctx, c ? c->unpackColorSpace : COUCH_GL_COLORSPACE_SRGB);
+}
+
+static bool gl_set_unpack_color_space(JSContextRef ctx, JSObjectRef self, JSStringRef name, JSValueRef value,
+                                      JSValueRef *exc) {
+    (void)name;
+    CouchGLColorSpace nextCS = COUCH_GL_COLORSPACE_SRGB;
+    bool valid = parse_predefined_colorspace(ctx, value, &nextCS, exc);
+    if ((exc && *exc) || !valid) return true;
+    CouchGLContext *c = ctx_context(ctx, self);
+    if (c && !is_context_lost(c)) c->unpackColorSpace = (uint8_t)nextCS;
+    return true;
+}
+
 // MARK: - Command batch executor
 
 static inline int64_t b_i64(double d) {
@@ -6983,6 +7135,32 @@ static const char *kOverlayFS =
     "in vec2 uv;\n"
     "out vec4 color;\n"
     "void main() { color = texture(overlay, uv); }\n";
+// Converts the premultiplied sRGB 2D HUD into premultiplied Display P3 when compositing into a P3 drawing buffer.
+static const char *kOverlayFSP3 =
+    "#version 300 es\n"
+    "precision highp float;\n"
+    "uniform sampler2D overlay;\n"
+    "in vec2 uv;\n"
+    "out vec4 color;\n"
+    "vec3 srgbToLinear(vec3 c) {\n"
+    "  return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), c));\n"
+    "}\n"
+    "vec3 linearToSrgb(vec3 c) {\n"
+    "  c = clamp(c, 0.0, 1.0);\n"
+    "  return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), c));\n"
+    "}\n"
+    "void main() {\n"
+    "  vec4 p = texture(overlay, uv);\n"
+    "  if (p.a <= 0.0) { color = vec4(0.0); return; }\n"
+    "  vec3 lin = srgbToLinear(clamp(p.rgb / p.a, 0.0, 1.0));\n"
+    "  mat3 srgbToP3 = mat3(\n"
+    "    0.82246197, 0.03319420, 0.01708263,\n"
+    "    0.17753803, 0.96680580, 0.07239744,\n"
+    "    0.00000000, 0.00000000, 0.91051993\n"
+    "  );\n"
+    "  vec3 p3 = linearToSrgb(srgbToP3 * lin);\n"
+    "  color = vec4(p3 * p.a, p.a);\n"
+    "}\n";
 
 // The overlay checks its own GL errors, so it keeps the game's pending one for the game's next getError.
 static void overlay_stash_errors(CouchGLContext *c) {
@@ -7195,6 +7373,9 @@ void couch_gl_overlay_shutdown(JSObjectRef gl) {
     CouchGLContext *c = gl ? JSObjectGetPrivate(gl) : NULL;
     if (!c) return;
     release_seq_helper(c);
+    p3_disable(c, false);
+    c->p3StateCallback = NULL;
+    c->p3CallbackUser = NULL;
     if (!c->state || !canvas_native_webgl_make_current(c->state)) return;
     end_active_native_queries(c);
     end_active_native_transform_feedbacks(c);
@@ -7211,6 +7392,10 @@ void couch_gl_overlay_shutdown(JSObjectRef gl) {
         glDeleteTextures(1, &c->overlaySurfaces[i].texture);
         CFRelease(c->overlaySurfaces[i].surface);
         c->overlaySurfaces[i].surface = NULL;
+    }
+    if (c->overlayProgramP3) {
+        glDeleteProgram(c->overlayProgramP3);
+        c->overlayProgramP3 = 0;
     }
 }
 
@@ -7329,21 +7514,52 @@ uploaded:
     }
     OVERLAY_LAP(queryTicks);
     if (o->draw) {
+        GLuint prog = c->overlayProgram;
+        if (c->p3Active) {
+            if (!c->overlayProgramP3) {
+                GLuint vs = overlay_shader(GL_VERTEX_SHADER, kOverlayVS);
+                GLuint fs = overlay_shader(GL_FRAGMENT_SHADER, kOverlayFSP3);
+                if (vs && fs) {
+                    GLuint p = glCreateProgram();
+                    glAttachShader(p, vs);
+                    glAttachShader(p, fs);
+                    glLinkProgram(p);
+                    GLint linked = 0;
+                    glGetProgramiv(p, GL_LINK_STATUS, &linked);
+                    if (linked) {
+                        glUseProgram(p);
+                        glUniform1i(glGetUniformLocation(p, "overlay"), 0);
+                        c->overlayProgramP3 = p;
+                    } else {
+                        glDeleteProgram(p);
+                    }
+                }
+                if (vs) glDeleteShader(vs);
+                if (fs) glDeleteShader(fs);
+            }
+            if (!c->overlayProgramP3) {
+                overlay_restore(&saved);
+                overlay_take_errors();
+                return false;
+            }
+            prog = c->overlayProgramP3;
+        }
         // Aspect-fit inside the drawing buffer, like the 2D layer's .resizeAspect gravity.
         double dw = canvas_native_webgl_state_get_drawing_buffer_width(c->state);
         double dh = canvas_native_webgl_state_get_drawing_buffer_height(c->state);
         double scale = fmin(dw / o->width, dh / o->height);
         GLint vw = (GLint)lround(o->width * scale), vh = (GLint)lround(o->height * scale);
-        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)c->overlayFramebuffer);
+        int32_t targetFb = c->defaultFramebuffer;
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)targetFb);
         // The game may have routed the drawable's output elsewhere (drawBuffers([NONE, ...])).
-        GLsizei routes = c->overlayFramebuffer ? c->overlayMaxDrawBuffers : 1;
+        GLsizei routes = targetFb ? c->overlayMaxDrawBuffers : 1;
         GLenum previousRouting[kOverlayMaxDrawBuffers], hudRouting[kOverlayMaxDrawBuffers];
         bool reroute = false;
         for (GLsizei i = 0; i < routes; i++) {
             GLint value = GL_NONE;
             glGetIntegerv(GL_DRAW_BUFFER0 + i, &value);
             previousRouting[i] = (GLenum)value;
-            hudRouting[i] = i ? GL_NONE : (c->overlayFramebuffer ? GL_COLOR_ATTACHMENT0 : GL_BACK);
+            hudRouting[i] = i ? GL_NONE : (targetFb ? GL_COLOR_ATTACHMENT0 : GL_BACK);
             reroute |= previousRouting[i] != hudRouting[i];
         }
         if (reroute) glDrawBuffers(routes, hudRouting);
@@ -7360,7 +7576,7 @@ uploaded:
         glBlendEquation(GL_FUNC_ADD);
         glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
         glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-        glUseProgram(c->overlayProgram);
+        glUseProgram(prog);
         glBindVertexArray(c->overlayVAO);
         glDrawArrays(GL_TRIANGLES, 0, 3);
         gStats.drawCalls++;
@@ -7409,8 +7625,440 @@ bool couch_gl_overlay_composite(JSObjectRef gl, const CouchGLOverlay *o) {
     overlay_stats_frame();
     return ok;
 }
+
+// MARK: - Display P3 drawing buffer (IOSurface-backed GLES FBO, lazily allocated on 'display-p3')
+
+typedef struct {
+    GLint drawFb, readFb, tex2D, rb;
+    GLboolean scissor, discard, colorMask[4], depthMask;
+    GLint stencilMaskFront, stencilMaskBack, clearStencil, drawBuf0;
+    GLfloat clearColor[4], clearDepth;
+} P3SavedState;
+
+static void p3_save_state(const CouchGLContext *c, P3SavedState *s) {
+    memset(s, 0, sizeof(*s));
+    if (c->version >= 2) {
+        glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &s->drawFb);
+        glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &s->readFb);
+        s->discard = glIsEnabled(GL_RASTERIZER_DISCARD);
+    } else {
+        glGetIntegerv(GL_FRAMEBUFFER_BINDING, &s->drawFb);
+        s->readFb = s->drawFb;
+    }
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &s->tex2D);
+    glGetIntegerv(GL_RENDERBUFFER_BINDING, &s->rb);
+    s->scissor = glIsEnabled(GL_SCISSOR_TEST);
+    glGetBooleanv(GL_COLOR_WRITEMASK, s->colorMask);
+    glGetBooleanv(GL_DEPTH_WRITEMASK, &s->depthMask);
+    glGetIntegerv(GL_STENCIL_WRITEMASK, &s->stencilMaskFront);
+    glGetIntegerv(GL_STENCIL_BACK_WRITEMASK, &s->stencilMaskBack);
+    glGetFloatv(GL_COLOR_CLEAR_VALUE, s->clearColor);
+    glGetFloatv(GL_DEPTH_CLEAR_VALUE, &s->clearDepth);
+    glGetIntegerv(GL_STENCIL_CLEAR_VALUE, &s->clearStencil);
+    s->drawBuf0 = GL_COLOR_ATTACHMENT0;
+}
+
+static void p3_restore_state(const CouchGLContext *c, const P3SavedState *s, GLuint drawFb, GLuint readFb) {
+    glBindTexture(GL_TEXTURE_2D, (GLuint)s->tex2D);
+    glBindRenderbuffer(GL_RENDERBUFFER, (GLuint)s->rb);
+    if (c->version >= 2) {
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, drawFb);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, readFb);
+        if (s->discard) glEnable(GL_RASTERIZER_DISCARD); else glDisable(GL_RASTERIZER_DISCARD);
+    } else {
+        glBindFramebuffer(GL_FRAMEBUFFER, drawFb);
+    }
+    if (s->scissor) glEnable(GL_SCISSOR_TEST); else glDisable(GL_SCISSOR_TEST);
+    glColorMask(s->colorMask[0], s->colorMask[1], s->colorMask[2], s->colorMask[3]);
+    glDepthMask(s->depthMask);
+    glStencilMaskSeparate(GL_FRONT, (GLuint)s->stencilMaskFront);
+    glStencilMaskSeparate(GL_BACK, (GLuint)s->stencilMaskBack);
+    glClearColor(s->clearColor[0], s->clearColor[1], s->clearColor[2], s->clearColor[3]);
+    glClearDepthf(s->clearDepth);
+    glClearStencil(s->clearStencil);
+}
+
+static void p3_clear_fbo(const CouchGLContext *c, GLuint fbo) {
+    glBindFramebuffer(c->version >= 2 ? GL_DRAW_FRAMEBUFFER : GL_FRAMEBUFFER, fbo);
+    GLint prevDrawBuf0 = GL_COLOR_ATTACHMENT0;
+    bool reroute = false;
+    if (c->version >= 2) {
+        glGetIntegerv(GL_DRAW_BUFFER0, &prevDrawBuf0);
+        GLenum want = fbo ? GL_COLOR_ATTACHMENT0 : GL_BACK;
+        if ((GLenum)prevDrawBuf0 != want) {
+            glDrawBuffers(1, &want);
+            reroute = true;
+        }
+        glDisable(GL_RASTERIZER_DISCARD);
+    }
+    glDisable(GL_SCISSOR_TEST);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glDepthMask(GL_TRUE);
+    glStencilMask(0xFFFFFFFFu);
+    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    glClearDepthf(1.0f);
+    glClearStencil(0);
+    GLbitfield mask = GL_COLOR_BUFFER_BIT;
+    if (c->surfaceDepth) mask |= GL_DEPTH_BUFFER_BIT;
+    if (c->surfaceStencil) mask |= GL_STENCIL_BUFFER_BIT;
+    glClear(mask);
+    if (reroute && c->version >= 2) {
+        GLenum restore = (GLenum)prevDrawBuf0;
+        glDrawBuffers(1, &restore);
+    }
+}
+
+static void p3_defer_gl_handle(CouchGLContext *c, uint8_t kind, uint32_t name) {
+    if (!c || !name) return;
+    if (c->unownedLiveCount == c->unownedLiveCap) {
+        size_t nextCap = c->unownedLiveCap ? c->unownedLiveCap * 2 : 16;
+        void *grown = realloc(c->unownedLive, nextCap * sizeof(*c->unownedLive));
+        if (!grown) return;
+        c->unownedLive = grown;
+        c->unownedLiveCap = nextCap;
+    }
+    c->unownedLive[c->unownedLiveCount].kind = kind;
+    c->unownedLive[c->unownedLiveCount++].name = name;
+}
+
+static void p3_notify(const CouchGLContext *c, bool active) {
+    if (!c || !c->p3StateCallback) return;
+    CouchGLP3State st;
+    memset(&st, 0, sizeof(st));
+    if (active) {
+        st.active = true;
+        st.width = c->p3Width;
+        st.height = c->p3Height;
+        st.slotCount = c->p3SlotCount;
+        for (int32_t i = 0; i < c->p3SlotCount && i < COUCH_GL_P3_MAX_SLOTS; i++)
+            st.ioSurfaces[i] = c->p3Slots[i].ioSurface;
+    }
+    c->p3StateCallback(c->p3CallbackUser, &st);
+}
+
+static void p3_release_surfaces(CouchGLContext *c) {
+    if (!c) return;
+    for (int i = 0; i < COUCH_GL_P3_MAX_SLOTS; i++) {
+        if (c->p3Slots[i].ioSurface) {
+            CFRelease(c->p3Slots[i].ioSurface);
+            c->p3Slots[i].ioSurface = NULL;
+        }
+        c->p3Slots[i].colorTex = 0;
+    }
+    c->p3SlotCount = 0;
+    c->p3WriteSlot = 0;
+    c->p3Active = false;
+}
+
+static bool p3_enable(CouchGLContext *c) {
+    if (!c || !c->state) return false;
+    if (c->p3Active) return true;
+    if (!canvas_native_webgl_make_current(c->state)) return false;
+    int32_t w = (int32_t)canvas_native_webgl_state_get_drawing_buffer_width(c->state);
+    int32_t h = (int32_t)canvas_native_webgl_state_get_drawing_buffer_height(c->state);
+    if (w <= 0 || h <= 0) return false;
+    overlay_stash_errors(c);
+    P3SavedState saved;
+    p3_save_state(c, &saved);
+
+    // Carry the default framebuffer's draw/read buffer routing (BACK vs NONE) into the P3 FBO.
+    GLint defDrawBuf = GL_COLOR_ATTACHMENT0, defReadBuf = GL_COLOR_ATTACHMENT0;
+    if (c->version >= 2) {
+        glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)c->canvasDefaultFramebuffer);
+        glGetIntegerv(GL_DRAW_BUFFER0, &defDrawBuf);
+        glGetIntegerv(GL_READ_BUFFER, &defReadBuf);
+    }
+
+    GLuint fbo = 0, colorRB = 0, dsRB = 0;
+    void *surfaces[COUCH_GL_P3_MAX_SLOTS] = {0};
+    GLuint texes[COUCH_GL_P3_MAX_SLOTS] = {0};
+    int32_t slotCount = 0;
+
+    glGenFramebuffers(1, &fbo);
+    if (!fbo) goto fail;
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+
+#if !TARGET_OS_SIMULATOR
+    {
+        EAGLContext *eagl = [EAGLContext currentContext];
+        if ([eagl respondsToSelector:@selector(texImageIOSurface:target:internalFormat:width:height:format:type:plane:)]) {
+            int32_t wantSlots = c->surfacePreserveDrawingBuffer ? 1 : COUCH_GL_P3_MAX_SLOTS;
+            size_t rowBytes = (((size_t)w * 4u) + 63u) & ~63u;
+            CGColorSpaceRef p3cs = CGColorSpaceCreateWithName(kCGColorSpaceDisplayP3);
+            CFPropertyListRef p3Plist = p3cs ? CGColorSpaceCopyPropertyList(p3cs) : NULL;
+            if (p3cs) CGColorSpaceRelease(p3cs);
+            bool allOk = true;
+            for (int32_t i = 0; i < wantSlots; i++) {
+                NSDictionary *props = @{
+                    (__bridge NSString *)kIOSurfaceWidth: @(w),
+                    (__bridge NSString *)kIOSurfaceHeight: @(h),
+                    (__bridge NSString *)kIOSurfaceBytesPerElement: @(4),
+                    (__bridge NSString *)kIOSurfaceBytesPerRow: @(rowBytes),
+                    (__bridge NSString *)kIOSurfacePixelFormat: @(0x42475241u),  // 'BGRA' (kCVPixelFormatType_32BGRA)
+                };
+                IOSurfaceRef surf = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+                if (!surf) { allOk = false; break; }
+                if (p3Plist) IOSurfaceSetValue(surf, CFSTR("IOSurfaceColorSpace"), p3Plist);
+                GLuint tex = 0;
+                glGenTextures(1, &tex);
+                if (!tex) { CFRelease(surf); allOk = false; break; }
+                glBindTexture(GL_TEXTURE_2D, tex);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+                BOOL bound = [eagl texImageIOSurface:surf target:GL_TEXTURE_2D internalFormat:GL_RGBA
+                                               width:(uint32_t)w height:(uint32_t)h
+                                              format:GL_BGRA_EXT type:GL_UNSIGNED_BYTE plane:0];
+                if (!bound) {
+                    glDeleteTextures(1, &tex);
+                    CFRelease(surf);
+                    allOk = false;
+                    break;
+                }
+                surfaces[i] = (void *)surf;
+                texes[i] = tex;
+                slotCount++;
+            }
+            if (p3Plist) CFRelease(p3Plist);
+            if (!allOk) {
+                for (int32_t i = 0; i < slotCount; i++) {
+                    if (texes[i]) glDeleteTextures(1, &texes[i]);
+                    if (surfaces[i]) CFRelease(surfaces[i]);
+                    texes[i] = 0;
+                    surfaces[i] = NULL;
+                }
+                slotCount = 0;
+            } else {
+                glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texes[0], 0);
+            }
+        }
+    }
+#endif
+
+    if (slotCount == 0) {
+        // Simulator (no EAGL texImageIOSurface) or fallback: render into a native RGBA8 renderbuffer.
+        glGenRenderbuffers(1, &colorRB);
+        if (!colorRB) goto fail;
+        glBindRenderbuffer(GL_RENDERBUFFER, colorRB);
+        while (glGetError() != GL_NO_ERROR) {}
+        glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, w, h);
+        if (glGetError() != GL_NO_ERROR) {
+            glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA4, w, h);
+        }
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, colorRB);
+    }
+
+    if (c->surfaceDepth || c->surfaceStencil) {
+        glGenRenderbuffers(1, &dsRB);
+        if (!dsRB) goto fail;
+        glBindRenderbuffer(GL_RENDERBUFFER, dsRB);
+        while (glGetError() != GL_NO_ERROR) {}
+        if (c->surfaceDepth && c->surfaceStencil) {
+            glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, w, h);
+            glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, dsRB);
+            glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, GL_RENDERBUFFER, dsRB);
+        } else if (c->surfaceDepth) {
+            glRenderbufferStorage(GL_RENDERBUFFER, c->version >= 2 ? GL_DEPTH_COMPONENT24 : GL_DEPTH_COMPONENT16, w, h);
+            if (glGetError() != GL_NO_ERROR)
+                glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT16, w, h);
+            glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, dsRB);
+        } else {
+            glRenderbufferStorage(GL_RENDERBUFFER, GL_STENCIL_INDEX8, w, h);
+            glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, GL_RENDERBUFFER, dsRB);
+        }
+    }
+
+    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) goto fail;
+
+    p3_clear_fbo(c, fbo);
+    if (c->version >= 2) {
+        GLenum db = defDrawBuf == GL_NONE ? GL_NONE : GL_COLOR_ATTACHMENT0;
+        GLenum rb = defReadBuf == GL_NONE ? GL_NONE : GL_COLOR_ATTACHMENT0;
+        glDrawBuffers(1, &db);
+        glReadBuffer(rb);
+    }
+
+    c->p3FBO = fbo;
+    c->p3ColorRB = colorRB;
+    c->p3DepthStencilRB = dsRB;
+    c->p3Width = w;
+    c->p3Height = h;
+    c->p3SlotCount = slotCount;
+    c->p3WriteSlot = 0;
+    for (int32_t i = 0; i < slotCount; i++) {
+        c->p3Slots[i].ioSurface = surfaces[i];
+        c->p3Slots[i].colorTex = texes[i];
+    }
+    c->p3Active = true;
+    c->defaultFramebuffer = (int32_t)fbo;
+
+    p3_restore_state(c, &saved,
+                     c->drawFramebuffer == 0 ? fbo : (GLuint)saved.drawFb,
+                     c->readFramebuffer == 0 ? fbo : (GLuint)saved.readFb);
+    overlay_take_errors();
+    p3_notify(c, true);
+    return true;
+
+fail:
+    if (dsRB) glDeleteRenderbuffers(1, &dsRB);
+    if (colorRB) glDeleteRenderbuffers(1, &colorRB);
+    for (int32_t i = 0; i < slotCount; i++) {
+        if (texes[i]) glDeleteTextures(1, &texes[i]);
+        if (surfaces[i]) CFRelease(surfaces[i]);
+    }
+    if (fbo) glDeleteFramebuffers(1, &fbo);
+    p3_restore_state(c, &saved, (GLuint)saved.drawFb, (GLuint)saved.readFb);
+    overlay_take_errors();
+    return false;
+}
+
+static void p3_disable(CouchGLContext *c, bool clearCanvasDefault) {
+    if (!c || !c->p3Active) return;
+    // Notify the presenter first so Metal releases its MTLTexture references before we free GL/IOSurface backing.
+    p3_notify(c, false);
+    c->p3Active = false;
+    c->defaultFramebuffer = c->canvasDefaultFramebuffer;
+    if (c->state && canvas_native_webgl_make_current(c->state)) {
+        overlay_stash_errors(c);
+        P3SavedState saved;
+        p3_save_state(c, &saved);
+        GLint p3DrawBuf = GL_COLOR_ATTACHMENT0, p3ReadBuf = GL_COLOR_ATTACHMENT0;
+        if (clearCanvasDefault && c->version >= 2 && c->p3FBO) {
+            glBindFramebuffer(GL_FRAMEBUFFER, c->p3FBO);
+            glGetIntegerv(GL_DRAW_BUFFER0, &p3DrawBuf);
+            glGetIntegerv(GL_READ_BUFFER, &p3ReadBuf);
+        }
+        if (c->p3FBO) glDeleteFramebuffers(1, &c->p3FBO);
+        for (int32_t i = 0; i < c->p3SlotCount; i++) {
+            if (c->p3Slots[i].colorTex) glDeleteTextures(1, &c->p3Slots[i].colorTex);
+        }
+        if (c->p3ColorRB) glDeleteRenderbuffers(1, &c->p3ColorRB);
+        if (c->p3DepthStencilRB) glDeleteRenderbuffers(1, &c->p3DepthStencilRB);
+        if (clearCanvasDefault) {
+            p3_clear_fbo(c, (GLuint)c->canvasDefaultFramebuffer);
+            if (c->version >= 2) {
+                GLenum db = p3DrawBuf == GL_NONE ? GL_NONE : (c->canvasDefaultFramebuffer ? GL_COLOR_ATTACHMENT0 : GL_BACK);
+                GLenum rb = p3ReadBuf == GL_NONE ? GL_NONE : (c->canvasDefaultFramebuffer ? GL_COLOR_ATTACHMENT0 : GL_BACK);
+                glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)c->canvasDefaultFramebuffer);
+                glDrawBuffers(1, &db);
+                glReadBuffer(rb);
+            }
+        }
+        p3_restore_state(c, &saved,
+                         c->drawFramebuffer == 0 ? (GLuint)c->canvasDefaultFramebuffer : (GLuint)saved.drawFb,
+                         c->readFramebuffer == 0 ? (GLuint)c->canvasDefaultFramebuffer : (GLuint)saved.readFb);
+        overlay_take_errors();
+    } else {
+        p3_defer_gl_handle(c, (uint8_t)COUCH_GL_HANDLE_FRAMEBUFFER, c->p3FBO);
+        for (int32_t i = 0; i < c->p3SlotCount; i++)
+            p3_defer_gl_handle(c, (uint8_t)COUCH_GL_HANDLE_TEXTURE, c->p3Slots[i].colorTex);
+        p3_defer_gl_handle(c, (uint8_t)COUCH_GL_HANDLE_RENDERBUFFER, c->p3ColorRB);
+        p3_defer_gl_handle(c, (uint8_t)COUCH_GL_HANDLE_RENDERBUFFER, c->p3DepthStencilRB);
+    }
+    p3_release_surfaces(c);
+    c->p3FBO = 0;
+    c->p3ColorRB = 0;
+    c->p3DepthStencilRB = 0;
+    c->p3Width = 0;
+    c->p3Height = 0;
+}
+
+void couch_gl_set_surface_config(JSObjectRef gl, bool depth, bool stencil, bool preserveDrawingBuffer) {
+    CouchGLContext *c = gl ? JSObjectGetPrivate(gl) : NULL;
+    if (!c) return;
+    c->surfaceDepth = depth;
+    c->surfaceStencil = stencil;
+    c->surfacePreserveDrawingBuffer = preserveDrawingBuffer;
+}
+
+void couch_gl_set_p3_callback(JSObjectRef gl, CouchGLP3StateCallback callback, void *user) {
+    CouchGLContext *c = gl ? JSObjectGetPrivate(gl) : NULL;
+    if (!c) return;
+    c->p3StateCallback = callback;
+    c->p3CallbackUser = user;
+    if (c->p3Active && callback) p3_notify(c, true);
+}
+
+bool couch_gl_p3_prepare_present(JSObjectRef gl, int32_t *outSlot) {
+    CouchGLContext *c = gl ? JSObjectGetPrivate(gl) : NULL;
+    if (!c || !c->p3Active || !c->state || is_context_lost(c)) return false;
+    couch_gl_flush(gl);
+    if (!canvas_native_webgl_make_current(c->state)) return false;
+    glFlush();
+    if (outSlot) *outSlot = c->p3WriteSlot;
+    return true;
+}
+
+bool couch_gl_p3_advance_slot(JSObjectRef gl, int32_t nextSlot) {
+    CouchGLContext *c = gl ? JSObjectGetPrivate(gl) : NULL;
+    if (!c || !c->p3Active || !c->state || is_context_lost(c)) return false;
+    if (nextSlot < 0 || nextSlot >= c->p3SlotCount || !c->p3Slots[nextSlot].colorTex) return false;
+    if (!canvas_native_webgl_make_current(c->state)) return false;
+    overlay_stash_errors(c);
+    P3SavedState saved;
+    p3_save_state(c, &saved);
+    glBindFramebuffer(GL_FRAMEBUFFER, c->p3FBO);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, c->p3Slots[nextSlot].colorTex, 0);
+    p3_clear_fbo(c, c->p3FBO);
+    p3_restore_state(c, &saved, (GLuint)saved.drawFb, (GLuint)saved.readFb);
+    overlay_take_errors();
+    c->p3WriteSlot = nextSlot;
+    return true;
+}
+
+bool couch_gl_p3_read_pixels(JSObjectRef gl, uint8_t *dst, size_t byteLength, int32_t *outWidth, int32_t *outHeight) {
+    CouchGLContext *c = gl ? JSObjectGetPrivate(gl) : NULL;
+    if (!c || !c->p3Active || !c->state || is_context_lost(c) || !dst || c->p3Width <= 0 || c->p3Height <= 0)
+        return false;
+    uint64_t need = (uint64_t)c->p3Width * (uint64_t)c->p3Height * 4u;
+    if (need > byteLength) return false;
+    if (!canvas_native_webgl_make_current(c->state)) return false;
+    overlay_stash_errors(c);
+    GLint prevReadFb = 0, prevReadBuf = GL_COLOR_ATTACHMENT0, prevPackAlign = 4, prevPackBuf = 0;
+    GLint prevPackRow = 0, prevPackSkipPx = 0, prevPackSkipRows = 0;
+    glGetIntegerv(c->version >= 2 ? GL_READ_FRAMEBUFFER_BINDING : GL_FRAMEBUFFER_BINDING, &prevReadFb);
+    glGetIntegerv(GL_PACK_ALIGNMENT, &prevPackAlign);
+    if (c->version >= 2) {
+        glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &prevPackBuf);
+        glGetIntegerv(GL_PACK_ROW_LENGTH, &prevPackRow);
+        glGetIntegerv(GL_PACK_SKIP_PIXELS, &prevPackSkipPx);
+        glGetIntegerv(GL_PACK_SKIP_ROWS, &prevPackSkipRows);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, c->p3FBO);
+        glGetIntegerv(GL_READ_BUFFER, &prevReadBuf);
+        if (prevReadBuf != GL_COLOR_ATTACHMENT0) glReadBuffer(GL_COLOR_ATTACHMENT0);
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+        glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+        glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
+        glPixelStorei(GL_PACK_SKIP_ROWS, 0);
+    } else {
+        glBindFramebuffer(GL_FRAMEBUFFER, c->p3FBO);
+    }
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    glReadPixels(0, 0, c->p3Width, c->p3Height, GL_RGBA, GL_UNSIGNED_BYTE, dst);
+    GLenum err = overlay_take_errors();
+    glPixelStorei(GL_PACK_ALIGNMENT, prevPackAlign);
+    if (c->version >= 2) {
+        if (prevReadBuf != GL_COLOR_ATTACHMENT0) glReadBuffer((GLenum)prevReadBuf);
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, (GLuint)prevPackBuf);
+        glPixelStorei(GL_PACK_ROW_LENGTH, prevPackRow);
+        glPixelStorei(GL_PACK_SKIP_PIXELS, prevPackSkipPx);
+        glPixelStorei(GL_PACK_SKIP_ROWS, prevPackSkipRows);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)prevReadFb);
+    } else {
+        glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)prevReadFb);
+    }
+    overlay_take_errors();
+    if (err != GL_NO_ERROR) return false;
+    if (outWidth) *outWidth = c->p3Width;
+    if (outHeight) *outHeight = c->p3Height;
+    return true;
+}
 #else
 static void overlay_release_surfaces(CouchGLContext *c) { (void)c; }
+static bool p3_enable(CouchGLContext *c) { (void)c; return false; }
+static void p3_disable(CouchGLContext *c, bool clearCanvasDefault) { (void)c; (void)clearCanvasDefault; }
+static void p3_release_surfaces(CouchGLContext *c) { (void)c; }
 bool couch_gl_overlay_prepare(JSObjectRef gl) { (void)gl; return false; }
 bool couch_gl_overlay_composite(JSObjectRef gl, const CouchGLOverlay *o) { (void)gl; (void)o; return false; }
 bool couch_gl_overlay_surface_usable(JSObjectRef gl) { (void)gl; return false; }
@@ -7418,6 +8066,18 @@ void couch_gl_overlay_poll(JSObjectRef gl) { (void)gl; }
 void couch_gl_overlay_shutdown(JSObjectRef gl) {
     CouchGLContext *c = gl ? JSObjectGetPrivate(gl) : NULL;
     release_seq_helper(c);
+}
+void couch_gl_set_surface_config(JSObjectRef gl, bool depth, bool stencil, bool preserveDrawingBuffer) {
+    (void)gl; (void)depth; (void)stencil; (void)preserveDrawingBuffer;
+}
+void couch_gl_set_p3_callback(JSObjectRef gl, CouchGLP3StateCallback callback, void *user) {
+    (void)gl; (void)callback; (void)user;
+}
+bool couch_gl_p3_prepare_present(JSObjectRef gl, int32_t *outSlot) { (void)gl; (void)outSlot; return false; }
+bool couch_gl_p3_advance_slot(JSObjectRef gl, int32_t nextSlot) { (void)gl; (void)nextSlot; return false; }
+bool couch_gl_p3_read_pixels(JSObjectRef gl, uint8_t *dst, size_t byteLength, int32_t *outWidth, int32_t *outHeight) {
+    (void)gl; (void)dst; (void)byteLength; (void)outWidth; (void)outHeight;
+    return false;
 }
 #endif
 
@@ -7441,6 +8101,8 @@ static const JSStaticFunction kGL2Functions[] = {
 static const JSStaticValue kGLValues[] = {
     { "drawingBufferWidth", gl_drawing_buffer_width, NULL, kJSPropertyAttributeReadOnly | kJSPropertyAttributeDontDelete },
     { "drawingBufferHeight", gl_drawing_buffer_height, NULL, kJSPropertyAttributeReadOnly | kJSPropertyAttributeDontDelete },
+    { "drawingBufferColorSpace", gl_get_drawing_buffer_color_space, gl_set_drawing_buffer_color_space, kJSPropertyAttributeDontDelete },
+    { "unpackColorSpace", gl_get_unpack_color_space, gl_set_unpack_color_space, kJSPropertyAttributeDontDelete },
     { NULL, NULL, NULL, 0 },
 };
 
@@ -7788,6 +8450,7 @@ JSObjectRef couch_gl_install(JSGlobalContextRef ctx, void *webglState, int versi
     if (canvas_native_webgl_make_current(c->state)) {
         GLint defFb = 0;
         glGetIntegerv(v >= 2 ? GL_DRAW_FRAMEBUFFER_BINDING : GL_FRAMEBUFFER_BINDING, &defFb);
+        c->canvasDefaultFramebuffer = defFb;
         c->defaultFramebuffer = defFb;
         if (v >= 2) {
             end_active_native_queries(c);
@@ -7811,6 +8474,9 @@ JSObjectRef couch_gl_install(JSGlobalContextRef ctx, void *webglState, int versi
     }
     c->unpack.alignment = 4;
     c->unpackColorspace = COUCH_GL_BROWSER_DEFAULT_WEBGL;
+    c->drawingBufferColorSpace = COUCH_GL_COLORSPACE_SRGB;
+    c->unpackColorSpace = COUCH_GL_COLORSPACE_SRGB;
+    c->surfaceDepth = true;
     install_seq_helper(ctx, c);
 #if COUCH_GL_HAS_GLES
     if (canvas_native_webgl_make_current(c->state)) {
@@ -7991,5 +8657,17 @@ bool couch_gl_overlay_composite(JSObjectRef gl, const CouchGLOverlay *o) { (void
 bool couch_gl_overlay_surface_usable(JSObjectRef gl) { (void)gl; return false; }
 void couch_gl_overlay_poll(JSObjectRef gl) { (void)gl; }
 void couch_gl_overlay_shutdown(JSObjectRef gl) { (void)gl; }
+void couch_gl_set_surface_config(JSObjectRef gl, bool depth, bool stencil, bool preserveDrawingBuffer) {
+    (void)gl; (void)depth; (void)stencil; (void)preserveDrawingBuffer;
+}
+void couch_gl_set_p3_callback(JSObjectRef gl, CouchGLP3StateCallback callback, void *user) {
+    (void)gl; (void)callback; (void)user;
+}
+bool couch_gl_p3_prepare_present(JSObjectRef gl, int32_t *outSlot) { (void)gl; (void)outSlot; return false; }
+bool couch_gl_p3_advance_slot(JSObjectRef gl, int32_t nextSlot) { (void)gl; (void)nextSlot; return false; }
+bool couch_gl_p3_read_pixels(JSObjectRef gl, uint8_t *dst, size_t byteLength, int32_t *outWidth, int32_t *outHeight) {
+    (void)gl; (void)dst; (void)byteLength; (void)outWidth; (void)outHeight;
+    return false;
+}
 
 #endif

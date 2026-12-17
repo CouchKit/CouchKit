@@ -1,4 +1,6 @@
 #include "CouchGLShim.h"
+#include <math.h>
+#include <pthread.h>
 #include <string.h>
 
 // TexImageSource conversion: RGBA8 image pixels to the format / type a WebGL upload names, with the WebGL unpack
@@ -48,18 +50,72 @@ size_t couch_gl_image_texel_size(uint32_t format, uint32_t type) {
     }
 }
 
-// IEEE half from a value in [0, 1] (8-bit unorm sources only reach 0 and normal halves), rounded to nearest even.
-static uint16_t half_from_unorm8(uint8_t v) {
-    if (v == 0) return 0;
-    float f = (float)v / 255.0f;
+// IEEE binary16 from a value in [0, 1], rounded to nearest even (handles subnormals cleanly).
+static uint16_t half_from_unit_float(float f) {
+    if (!(f > 0.0f)) return 0;
+    if (f >= 1.0f) return 0x3C00;
     uint32_t bits;
     memcpy(&bits, &f, sizeof(bits));
-    uint32_t exp = ((bits >> 23) & 0xFF) - 127 + 15;
+    int32_t exp = (int32_t)((bits >> 23) & 0xFF) - 127 + 15;
     uint32_t mant = bits & 0x7FFFFF;
-    uint32_t half = (exp << 10) | (mant >> 13);
+    if (exp <= 0) {
+        if (exp < -10) return 0;
+        mant |= 0x800000;
+        uint32_t shift = (uint32_t)(14 - exp);
+        uint32_t half = mant >> shift;
+        uint32_t roundBit = 1u << (shift - 1);
+        uint32_t rest = mant & ((1u << shift) - 1u);
+        if (rest > roundBit || (rest == roundBit && (half & 1))) half++;
+        return (uint16_t)half;
+    }
+    uint32_t half = ((uint32_t)exp << 10) | (mant >> 13);
     uint32_t rest = mant & 0x1FFF;
-    if (rest > 0x1000 || (rest == 0x1000 && (half & 1))) half++;  // a carry into the exponent is still correct
+    if (rest > 0x1000 || (rest == 0x1000 && (half & 1))) half++;  // carry into exponent stays valid
     return (uint16_t)half;
+}
+
+static uint16_t half_from_unorm8(uint8_t v) {
+    return half_from_unit_float((float)v / 255.0f);
+}
+
+static pthread_once_t gTransferOnce = PTHREAD_ONCE_INIT;
+static double gSrgbToLinear[256];
+
+static void init_srgb_lut(void) {
+    for (int i = 0; i < 256; i++) {
+        double x = (double)i / 255.0;
+        gSrgbToLinear[i] = x <= 0.04045 ? (x / 12.92) : pow((x + 0.055) / 1.055, 2.4);
+    }
+}
+
+static inline float linear_to_srgb_unit(double c) {
+    if (c <= 0.0) return 0.0f;
+    if (c >= 1.0) return 1.0f;
+    double enc = c <= 0.0031308 ? (12.92 * c) : (1.055 * pow(c, 1.0 / 2.4) - 0.055);
+    if (enc < 0.0) enc = 0.0;
+    if (enc > 1.0) enc = 1.0;
+    return (float)enc;
+}
+
+// Converts straight encoded RGB8 between sRGB and Display P3 (both share the sRGB transfer function, D65 white).
+static inline void convert_rgb_colorspace(uint8_t r, uint8_t g, uint8_t b, CouchGLColorSpace srcCS,
+                                          CouchGLColorSpace dstCS, float out[3]) {
+    double lr = gSrgbToLinear[r], lg = gSrgbToLinear[g], lb = gSrgbToLinear[b];
+    double dr, dg, db;
+    if (srcCS == COUCH_GL_COLORSPACE_SRGB && dstCS == COUCH_GL_COLORSPACE_DISPLAY_P3) {
+        // Linear sRGB -> Linear Display P3 (CSS Color 4 / IEC 61966-2-1 / SMPTE EG 432-1, D65).
+        dr = 0.8224619687 * lr + 0.1775380313 * lg;
+        dg = 0.0331941989 * lr + 0.9668058011 * lg;
+        db = 0.0170826307 * lr + 0.0723974407 * lg + 0.9105199286 * lb;
+    } else {
+        // Linear Display P3 -> Linear sRGB (exact inverse; out-of-gamut channels clamp to [0, 1]).
+        dr =  1.2249401763 * lr - 0.2249401763 * lg;
+        dg = -0.0420569547 * lr + 1.0420569547 * lg;
+        db = -0.0196375546 * lr - 0.0786360456 * lg + 1.0982736002 * lb;
+    }
+    out[0] = linear_to_srgb_unit(dr);
+    out[1] = linear_to_srgb_unit(dg);
+    out[2] = linear_to_srgb_unit(db);
 }
 
 static inline uint8_t premultiply8(uint8_t c, uint8_t a) { return (uint8_t)(((unsigned)c * a + 127) / 255); }
@@ -68,9 +124,22 @@ static inline uint8_t unpremultiply8(uint8_t c, uint8_t a) {
     unsigned v = ((unsigned)c * 255 + a / 2) / a;
     return (uint8_t)(v > 255 ? 255 : v);
 }
+static inline uint8_t round_unit_u8(float f) {
+    int v = (int)(f * 255.0f + 0.5f);
+    return (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v));
+}
 
 bool couch_gl_convert_rgba8(const uint8_t *src, size_t srcStride, int32_t width, int32_t rows, bool srcPremultiplied,
                             uint32_t format, uint32_t type, bool premultiply, bool flipY, int32_t alignment, uint8_t *dst) {
+    return couch_gl_convert_rgba8_colorspace(src, srcStride, width, rows, srcPremultiplied,
+                                             COUCH_GL_COLORSPACE_SRGB, COUCH_GL_COLORSPACE_SRGB,
+                                             format, type, premultiply, flipY, alignment, dst);
+}
+
+bool couch_gl_convert_rgba8_colorspace(const uint8_t *src, size_t srcStride, int32_t width, int32_t rows,
+                                       bool srcPremultiplied, CouchGLColorSpace srcColorSpace,
+                                       CouchGLColorSpace dstColorSpace, uint32_t format, uint32_t type,
+                                       bool premultiply, bool flipY, int32_t alignment, uint8_t *dst) {
     size_t bpp = couch_gl_image_texel_size(format, type);
     Channels c;
     if (!bpp || !channels_for(format, &c) || width < 0 || rows < 0) return false;
@@ -78,7 +147,10 @@ bool couch_gl_convert_rgba8(const uint8_t *src, size_t srcStride, int32_t width,
     if (alignment != 1 && alignment != 2 && alignment != 4 && alignment != 8) alignment = 4;
     size_t rowBytes = (size_t)width * bpp;
     size_t dstStride = (rowBytes + (size_t)alignment - 1) / (size_t)alignment * (size_t)alignment;
-    bool copyRows = type == GL_UNSIGNED_BYTE_ && c.count == 4 && c.ch[3] == 3 && premultiply == srcPremultiplied;
+    bool convertCS = srcColorSpace != dstColorSpace;
+    if (convertCS) pthread_once(&gTransferOnce, init_srgb_lut);
+    bool copyRows = !convertCS && type == GL_UNSIGNED_BYTE_ && c.count == 4 && c.ch[3] == 3 &&
+                    premultiply == srcPremultiplied;
     for (int32_t y = 0; y < rows; y++) {
         const uint8_t *s = src + (size_t)y * srcStride;
         uint8_t *d = dst + (size_t)(flipY ? rows - 1 - y : y) * dstStride;
@@ -88,7 +160,32 @@ bool couch_gl_convert_rgba8(const uint8_t *src, size_t srcStride, int32_t width,
         }
         for (int32_t x = 0; x < width; x++, s += 4) {
             uint8_t px[5] = { s[0], s[1], s[2], s[3], 0 };
-            if (premultiply && !srcPremultiplied && px[3] != 255) {
+            float fpx[5] = { 0, 0, 0, 0, 0 };
+            bool haveFloat = false;
+            if (convertCS) {
+                if (srcPremultiplied && px[3] != 255) {
+                    px[0] = unpremultiply8(px[0], px[3]);
+                    px[1] = unpremultiply8(px[1], px[3]);
+                    px[2] = unpremultiply8(px[2], px[3]);
+                }
+                convert_rgb_colorspace(px[0], px[1], px[2], srcColorSpace, dstColorSpace, fpx);
+                fpx[3] = (float)px[3] / 255.0f;
+                if (type == GL_FLOAT_ || type == GL_HALF_FLOAT_) {
+                    if (premultiply && px[3] != 255) {
+                        fpx[0] *= fpx[3]; fpx[1] *= fpx[3]; fpx[2] *= fpx[3];
+                    }
+                    haveFloat = true;
+                } else {
+                    px[0] = round_unit_u8(fpx[0]);
+                    px[1] = round_unit_u8(fpx[1]);
+                    px[2] = round_unit_u8(fpx[2]);
+                    if (premultiply && px[3] != 255) {
+                        px[0] = premultiply8(px[0], px[3]);
+                        px[1] = premultiply8(px[1], px[3]);
+                        px[2] = premultiply8(px[2], px[3]);
+                    }
+                }
+            } else if (premultiply && !srcPremultiplied && px[3] != 255) {
                 px[0] = premultiply8(px[0], px[3]); px[1] = premultiply8(px[1], px[3]); px[2] = premultiply8(px[2], px[3]);
             } else if (!premultiply && srcPremultiplied && px[3] != 255) {
                 px[0] = unpremultiply8(px[0], px[3]); px[1] = unpremultiply8(px[1], px[3]); px[2] = unpremultiply8(px[2], px[3]);
@@ -99,13 +196,13 @@ bool couch_gl_convert_rgba8(const uint8_t *src, size_t srcStride, int32_t width,
                     break;
                 case GL_HALF_FLOAT_:
                     for (int k = 0; k < c.count; k++) {
-                        uint16_t h = half_from_unorm8(px[c.ch[k]]);
+                        uint16_t h = haveFloat ? half_from_unit_float(fpx[c.ch[k]]) : half_from_unorm8(px[c.ch[k]]);
                         memcpy(d, &h, 2); d += 2;
                     }
                     break;
                 case GL_FLOAT_:
                     for (int k = 0; k < c.count; k++) {
-                        float f = (float)px[c.ch[k]] / 255.0f;
+                        float f = haveFloat ? fpx[c.ch[k]] : (float)px[c.ch[k]] / 255.0f;
                         memcpy(d, &f, 4); d += 4;
                     }
                     break;

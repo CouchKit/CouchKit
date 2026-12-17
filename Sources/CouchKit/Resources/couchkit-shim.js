@@ -2424,21 +2424,24 @@
     const imageCacheOrder = [];
     const MAX_CACHED_IMAGES = 64;
 
-    // `raw` decodes without colorspace conversion (WebGL's UNPACK_COLORSPACE_CONVERSION_WEBGL = NONE); `needsRaw` on
-    // the result says whether that differs from the converted pixels.
-    function loadImageFromDataUrl(dataUrl, raw) {
+    // `mode` is false/undefined (sRGB), true/'raw' (no colorspace conversion, UNPACK_COLORSPACE_CONVERSION_WEBGL = NONE),
+    // or 'display-p3' (decoded directly into Display P3 without intermediate sRGB clipping); `needsRaw` on the
+    // result says whether raw differs from sRGB.
+    function loadImageFromDataUrl(dataUrl, mode) {
       if (!dataUrl || typeof dataUrl !== 'string') return null;
-      const key = raw ? '\u0000raw:' + dataUrl : dataUrl;
+      const isP3 = mode === 'display-p3';
+      const isRaw = !isP3 && (mode === true || mode === 'raw');
+      const key = isP3 ? '\u0000p3:' + dataUrl : (isRaw ? '\u0000raw:' + dataUrl : dataUrl);
       if (imageCache[key]) {
         const idx = imageCacheOrder.indexOf(key);
         if (idx >= 0) { imageCacheOrder.splice(idx, 1); imageCacheOrder.push(key); }
         return imageCache[key].image;
       }
       if (typeof bridge.__CK_C_LOAD_IMAGE !== 'function') return null;
-      const meta = bridge.__CK_C_LOAD_IMAGE(dataUrl, !!raw);
+      const meta = bridge.__CK_C_LOAD_IMAGE(dataUrl, isP3 ? 'display-p3' : isRaw);
       if (!meta || meta.length < 3 || !meta[0]) return null;
       // All aliases read the same revocable ID, even if the public image is frozen.
-      const entry = { id: meta[0], elements: new Map() };
+      const entry = { id: meta[0], elements: new Map(), dataUrl };
       entry.image = {
         width: meta[1] | 0,
         height: meta[2] | 0,
@@ -2447,6 +2450,26 @@
       };
       // One shared getter keeps every loaded image on the same hidden class.
       Object.defineProperty(entry.image, '_id', { get: loadedImageId, enumerable: true });
+      if (!isP3 && !isRaw) {
+        Object.defineProperty(entry.image, '__rawImgId', {
+          value: function () {
+            const cur = loadedImageId.call(this);
+            if (!cur || !this.needsRaw) return cur;
+            const raw = loadImageFromDataUrl(dataUrl, true);
+            return raw && raw._id && raw.width === this.width && raw.height === this.height ? raw._id : cur;
+          },
+          enumerable: false,
+        });
+        Object.defineProperty(entry.image, '__p3ImgId', {
+          value: function () {
+            const cur = loadedImageId.call(this);
+            if (!cur) return 0;
+            const p3 = loadImageFromDataUrl(dataUrl, 'display-p3');
+            return p3 && p3._id && p3.width === this.width && p3.height === this.height ? p3._id : 0;
+          },
+          enumerable: false,
+        });
+      }
       entry.slot = newSourceSlot(entry.image);
       slotIds[entry.slot] = entry.id;
       markSource(entry.image, entry.slot, entry.image);
@@ -2522,6 +2545,14 @@
       const raw = loadImageFromDataUrl(this._src, true);
       const same = raw && raw._id && raw.width === this.naturalWidth && raw.height === this.naturalHeight;
       return same ? raw._id : this.__imgId;
+    }
+    // Native id of the pixels decoded directly into Display P3 (WebGL unpackColorSpace = 'display-p3'),
+    // preserving wide-gamut source profiles without intermediate sRGB clipping; 0 if unavailable.
+    __p3ImgId() {
+      if (!this.__imgId || !this._src) return 0;
+      const p3 = loadImageFromDataUrl(this._src, 'display-p3');
+      const same = p3 && p3._id && p3.width === this.naturalWidth && p3.height === this.naturalHeight;
+      return same ? p3._id : 0;
     }
     addEventListener(type, fn) {
       if (typeof fn !== 'function') return;

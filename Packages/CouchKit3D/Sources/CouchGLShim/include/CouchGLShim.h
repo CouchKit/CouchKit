@@ -105,12 +105,25 @@ void couch_gl_unpack_repack(const uint8_t *src, const CouchGLUnpackLayout *layou
 /// when the shim does not convert to that pair.
 size_t couch_gl_image_texel_size(uint32_t format, uint32_t type);
 
+/// WebGL predefined color spaces (`drawingBufferColorSpace` / `unpackColorSpace`).
+typedef enum CouchGLColorSpace {
+    COUCH_GL_COLORSPACE_SRGB = 0,
+    COUCH_GL_COLORSPACE_DISPLAY_P3 = 1,
+} CouchGLColorSpace;
+
 /// Converts `rows` rows of `width` RGBA8 pixels (row i at `src + i * srcStride`, premultiplied when
 /// `srcPremultiplied`) to `format` / `type` texels in `dst`, rows padded to `alignment`. Alpha ends up premultiplied
 /// when `premultiply` and straight otherwise; `flipY` reverses the row order. False for an unsupported pair.
 bool couch_gl_convert_rgba8(const uint8_t *src, size_t srcStride, int32_t width, int32_t rows, bool srcPremultiplied,
                             uint32_t format, uint32_t type, bool premultiply, bool flipY, int32_t alignment,
                             uint8_t *dst);
+
+/// Like `couch_gl_convert_rgba8`, additionally converting straight RGB between `srcColorSpace` and `dstColorSpace`
+/// in linear light (before premultiplication) when the two differ.
+bool couch_gl_convert_rgba8_colorspace(const uint8_t *src, size_t srcStride, int32_t width, int32_t rows,
+                                       bool srcPremultiplied, CouchGLColorSpace srcColorSpace,
+                                       CouchGLColorSpace dstColorSpace, uint32_t format, uint32_t type,
+                                       bool premultiply, bool flipY, int32_t alignment, uint8_t *dst);
 
 /// Number of numeric constants installed on every context (WebGL1 + WebGL2 core).
 size_t couch_gl_constant_count(void);
@@ -326,6 +339,34 @@ void couch_gl_overlay_poll(JSObjectRef gl);
 /// Waits for outstanding GPU reads and frees the compositor's surface textures. Call before the GL wrapper
 /// is replaced or the surface goes away.
 void couch_gl_overlay_shutdown(JSObjectRef gl);
+
+/// Surface attachment configuration for the Display P3 drawing buffer FBO. Call once after `couch_gl_install`.
+void couch_gl_set_surface_config(JSObjectRef gl, bool depth, bool stencil, bool preserveDrawingBuffer);
+
+#define COUCH_GL_P3_MAX_SLOTS 3
+typedef struct CouchGLP3State {
+    bool active;
+    int32_t width;
+    int32_t height;
+    int32_t slotCount;                              // 0 when IOSurface textures are unavailable (Simulator)
+    const void *ioSurfaces[COUCH_GL_P3_MAX_SLOTS];  // IOSurfaceRef per slot; valid until callback with active=false
+} CouchGLP3State;
+typedef void (*CouchGLP3StateCallback)(void *user, const CouchGLP3State *state);
+
+/// Registers the host callback notified when `drawingBufferColorSpace` switches between `'srgb'` and `'display-p3'`.
+/// Invoked with `active = false` before any P3 IOSurface is released; cleared in `couch_gl_overlay_shutdown`.
+void couch_gl_set_p3_callback(JSObjectRef gl, CouchGLP3StateCallback callback, void *user);
+
+/// Flushes pending batched and GLES commands before presenting the Display P3 drawing buffer.
+/// Returns true when Display P3 is active and sets `*outSlot` to the slot just rendered.
+bool couch_gl_p3_prepare_present(JSObjectRef gl, int32_t *outSlot);
+
+/// Reattaches the Display P3 default framebuffer to `nextSlot` and clears it for the next frame
+/// (used when `preserveDrawingBuffer` is false so the GPU can read the just-presented slot without races).
+bool couch_gl_p3_advance_slot(JSObjectRef gl, int32_t nextSlot);
+
+/// Reads the Display P3 drawing buffer into `dst` as bottom-up RGBA8 (Simulator fallback when `slotCount == 0`).
+bool couch_gl_p3_read_pixels(JSObjectRef gl, uint8_t *dst, size_t byteLength, int32_t *outWidth, int32_t *outHeight);
 
 CouchGLStats couch_gl_stats(void);
 void couch_gl_reset_stats(void);

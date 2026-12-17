@@ -243,6 +243,20 @@ public enum CouchGLBatch {
         if (H[2] !== 0) return colorMaskNative(r, g, b, a);
         var i = H[0]; if (i > QCAP - 5) { nativeFlush(); i = 0; }
         Q[i] = 34; Q[i + 1] = r ? 1 : 0; Q[i + 2] = g ? 1 : 0; Q[i + 3] = b ? 1 : 0; Q[i + 4] = a ? 1 : 0; H[0] = i + 5; });
+      // Writable C API static values look like data descriptors on `gl`, so setting them on `w = Object.create(gl)`
+      // would create a shadowing own property unless forwarded through real accessors.
+      function forwardProp(name) {
+        if (name in gl) {
+          Object.defineProperty(w, name, {
+            get: function () { return gl[name]; },
+            set: function (v) { gl[name] = v; },
+            enumerable: true,
+            configurable: false
+          });
+        }
+      }
+      forwardProp('drawingBufferColorSpace');
+      forwardProp('unpackColorSpace');
       // A property lookup that falls through to the native context runs its uncacheable C API
       // getOwnPropertySlot on every access, so the remaining methods and the numeric constants become own
       // properties of the wrapper, read-only and non-configurable like the native ones. Only data properties

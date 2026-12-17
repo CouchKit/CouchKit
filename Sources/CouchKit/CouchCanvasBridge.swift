@@ -963,9 +963,21 @@ extension CouchCanvasEngine {
         }
         jsCtx.setObject(drawQRFn, forKeyedSubscript: "__CK_C_DRAW_QR" as NSString)
 
-        // (dataUrl, raw): raw skips colorspace conversion (WebGL's UNPACK_COLORSPACE_CONVERSION_WEBGL = NONE).
-        let loadImageFn: @convention(block) (String, Bool) -> [Int] = { [weak self] dataUrl, raw in
-            self?.loadImageFromDataURL(dataUrl, raw: raw) ?? []
+        // (dataUrl, mode): false/0 = sRGB, true/1 = raw (UNPACK_COLORSPACE_CONVERSION_WEBGL = NONE),
+        // "display-p3"/2 = Display P3 (unpackColorSpace = 'display-p3').
+        let loadImageFn: @convention(block) (String, JSValue) -> [Int] = { [weak self] dataUrl, mode in
+            let colorSpace: CouchCanvasEngine.ImageDecodeColorSpace
+            if mode.isString, mode.toString() == "display-p3" {
+                colorSpace = .displayP3
+            } else if mode.isBoolean && mode.toBool() {
+                colorSpace = .raw
+            } else if mode.isNumber {
+                let n = mode.toInt32()
+                colorSpace = n == 2 ? .displayP3 : (n == 1 ? .raw : .sRGB)
+            } else {
+                colorSpace = .sRGB
+            }
+            return self?.loadImageFromDataURL(dataUrl, colorSpace: colorSpace) ?? []
         }
         jsCtx.setObject(loadImageFn, forKeyedSubscript: "__CK_C_LOAD_IMAGE" as NSString)
     }

@@ -4,6 +4,11 @@ import JavaScriptCore
 import CanvasNative
 import CouchGLShim
 import CouchKit
+import QuartzCore
+import IOSurface
+#if canImport(Metal)
+import Metal
+#endif
 
 public struct Couch3DSurfaceConfig {
     public enum Version: Int {
@@ -90,12 +95,39 @@ public final class Couch3DSurface {
     private final class TeardownOwner: @unchecked Sendable {
         var gl: JSValue?
         let canvas: NSCCanvas
+        var p3Presenter: CouchP3Presenter?
         init(canvas: NSCCanvas) { self.canvas = canvas }
+        var isP3Active: Bool { p3Presenter?.isActive == true }
+        var hasP3Layer: Bool { p3Presenter?.hasLayer == true }
+
+        func handleP3State(_ state: CouchGLP3State) {
+            if state.active {
+                let presenter = p3Presenter ?? {
+                    let p = CouchP3Presenter(canvas: canvas)
+                    p3Presenter = p
+                    return p
+                }()
+                presenter.activate(state: state)
+            } else {
+                p3Presenter?.deactivate()
+            }
+        }
+
+        func presentP3(glRef: JSObjectRef, preserveDrawingBuffer: Bool) -> Bool {
+            guard let presenter = p3Presenter, presenter.isActive else { return false }
+            return presenter.present(glRef: glRef, preserveDrawingBuffer: preserveDrawingBuffer)
+        }
+
         func shutdown() {
             if let ref = gl?.jsValueRef { couch_gl_overlay_shutdown(ref) }
+            p3Presenter?.deactivate()
+            p3Presenter = nil
             gl = nil
         }
     }
+
+    internal var isDisplayP3Active: Bool { teardownOwner.isP3Active }
+    internal var hasDisplayP3Layer: Bool { teardownOwner.hasP3Layer }
 
     public var isReady: Bool { glObject != nil }
 
@@ -160,6 +192,15 @@ public final class Couch3DSurface {
         NSLog("[CouchKit3D] GL command batch %@", batched ? "on" : "off")
         glObject = gl
         self.nativeGL = nativeGL
+        couch_gl_set_surface_config(glRef, config.depth, config.stencil, config.preserveDrawingBuffer)
+        if !canvas.threadedWebGL {
+            let ownerPtr = Unmanaged.passUnretained(teardownOwner).toOpaque()
+            couch_gl_set_p3_callback(glRef, { user, statePtr in
+                guard let user, let statePtr else { return }
+                let owner = Unmanaged<TeardownOwner>.fromOpaque(user).takeUnretainedValue()
+                owner.handleP3State(statePtr.pointee)
+            }, ownerPtr)
+        }
         // A retained drawing buffer would accumulate HUD pixels, and a threaded context is not current on
         // this thread for the raw GLES calls; both keep the layer.
         if config.compositeHUD, !config.preserveDrawingBuffer, !canvas.threadedWebGL,
@@ -179,6 +220,11 @@ public final class Couch3DSurface {
     public func present() {
         guard activeVersion != nil else { return }
         if let ref = nativeGL?.jsValueRef {
+            if teardownOwner.isP3Active {
+                if compositesHUD { couch_gl_overlay_poll(ref) }
+                _ = teardownOwner.presentP3(glRef: ref, preserveDrawingBuffer: config.preserveDrawingBuffer)
+                return
+            }
             couch_gl_flush(ref)
             if compositesHUD { couch_gl_overlay_poll(ref) }
         }
@@ -211,6 +257,9 @@ public final class Couch3DSurface {
         if !composited {
             couch_gl_flush(ref)
             couch_gl_overlay_poll(ref)  // a frame rejected before the composite polled still frees finished reads
+        }
+        if teardownOwner.isP3Active {
+            return teardownOwner.presentP3(glRef: ref, preserveDrawingBuffer: config.preserveDrawingBuffer) && composited
         }
         // A frame that did not reach the screen leaves the HUD to the layer (and a full upload next time).
         return canvas.render() && composited
@@ -265,4 +314,265 @@ public final class Couch3DSurface {
 #if os(tvOS)
 extension Couch3DSurface: CouchRenderSurface {}
 #endif
+
+/// Lazily created Display P3 presenter layered directly inside `NSCCanvas` ONLY while
+/// `gl.drawingBufferColorSpace === 'display-p3'`. Default `'srgb'` never instantiates this class.
+///
+/// On Apple TV hardware, GLES renders into an IOSurface-backed texture ring (`BGRA8`, tagged Display P3)
+/// and Metal presents it via a `CAMetalLayer` with `colorspace = CGColorSpace.displayP3`. On tvOS Simulator
+/// (where `EAGLContext.texImageIOSurface` is absent), a plain `CALayer` receives a Display-P3 `CGImage`
+/// readback so simulator tests exercise the full lifecycle.
+private final class CouchP3Presenter {
+    private weak var canvas: NSCCanvas?
+    private(set) var isActive = false
+    private var width: Int = 0
+    private var height: Int = 0
+    private var slotCount: Int = 0
+    private var fallbackLayer: CALayer?
+    private var readbackScratch = Data()
+    private var flipScratch = Data()
+    private static let displayP3ColorSpace = CGColorSpace(name: CGColorSpace.displayP3)
+
+#if canImport(Metal)
+    private var device: MTLDevice?
+    private var commandQueue: MTLCommandQueue?
+    private var pipelineState: MTLRenderPipelineState?
+    private var metalLayer: CAMetalLayer?
+    private var slotTextures: [MTLTexture] = []
+    private var slotCommandBuffers: [MTLCommandBuffer?] = []
+
+    private static let metalShaderSource = """
+    #include <metal_stdlib>
+    using namespace metal;
+    struct VOut { float4 pos [[position]]; float2 uv; };
+    vertex VOut ckP3Vert(uint vid [[vertex_id]]) {
+        float2 p = float2((vid << 1) & 2, vid & 2);
+        VOut o;
+        o.pos = float4(p * 2.0 - 1.0, 0.0, 1.0);
+        // GLES renders bottom-up (row 0 = bottom), Metal NDC is Y-up while Metal UV is Y-down,
+        // so uv = p maps GLES top (row H-1, uv.y = 1) to Metal top (pos.y = +1).
+        o.uv = p;
+        return o;
+    }
+    fragment half4 ckP3Frag(VOut in [[stage_in]], texture2d<half> src [[texture(0)]]) {
+        constexpr sampler s(filter::nearest, address::clamp_to_edge);
+        return half4(src.sample(s, in.uv).rgb, 1.0h);
+    }
+    """
+#endif
+
+    init(canvas: NSCCanvas) {
+        self.canvas = canvas
+    }
+
+    var hasLayer: Bool {
+#if canImport(Metal)
+        if metalLayer != nil { return true }
+#endif
+        return fallbackLayer != nil
+    }
+
+    func activate(state: CouchGLP3State) {
+        deactivate()
+        guard let canvas, state.width > 0, state.height > 0 else { return }
+        width = Int(state.width)
+        height = Int(state.height)
+        slotCount = Int(state.slotCount)
+
+#if canImport(Metal)
+        if slotCount > 0, setupMetal(canvas: canvas, state: state) {
+            isActive = true
+            return
+        }
+#endif
+        // Simulator (or Metal unavailable): plain CALayer showing Display-P3 CGImage frames.
+        let layer = CALayer()
+        layer.frame = canvas.bounds
+        layer.isOpaque = true
+        layer.contentsGravity = .resize
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        canvas.layer.addSublayer(layer)
+        CATransaction.commit()
+        fallbackLayer = layer
+        isActive = true
+    }
+
+#if canImport(Metal)
+    private func setupMetal(canvas: NSCCanvas, state: CouchGLP3State) -> Bool {
+        guard let dev = device ?? MTLCreateSystemDefaultDevice(),
+              let queue = commandQueue ?? dev.makeCommandQueue() else { return false }
+        let pipeline: MTLRenderPipelineState
+        if let existing = pipelineState {
+            pipeline = existing
+        } else {
+            guard let lib = try? dev.makeLibrary(source: Self.metalShaderSource, options: nil),
+                  let vfn = lib.makeFunction(name: "ckP3Vert"),
+                  let ffn = lib.makeFunction(name: "ckP3Frag") else { return false }
+            let desc = MTLRenderPipelineDescriptor()
+            desc.vertexFunction = vfn
+            desc.fragmentFunction = ffn
+            desc.colorAttachments[0].pixelFormat = .bgra8Unorm
+            guard let created = try? dev.makeRenderPipelineState(descriptor: desc) else { return false }
+            pipeline = created
+            pipelineState = created
+        }
+        device = dev
+        commandQueue = queue
+
+        let texDesc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .bgra8Unorm, width: width, height: height, mipmapped: false
+        )
+        texDesc.usage = .shaderRead
+        texDesc.storageMode = .shared
+
+        var textures: [MTLTexture] = []
+        textures.reserveCapacity(slotCount)
+        let surfaces = (state.ioSurfaces.0, state.ioSurfaces.1, state.ioSurfaces.2)
+        let rawList: [UnsafeRawPointer?] = [surfaces.0, surfaces.1, surfaces.2]
+        for i in 0..<min(slotCount, rawList.count) {
+            guard let raw = rawList[i] else { return false }
+            let surface = Unmanaged<IOSurfaceRef>.fromOpaque(raw).takeUnretainedValue()
+            guard let tex = dev.makeTexture(descriptor: texDesc, iosurface: surface, plane: 0) else {
+                return false
+            }
+            textures.append(tex)
+        }
+        guard textures.count == slotCount else { return false }
+
+        let layer = CAMetalLayer()
+        layer.device = dev
+        layer.pixelFormat = .bgra8Unorm
+        layer.colorspace = Self.displayP3ColorSpace
+        layer.isOpaque = true
+        layer.framebufferOnly = true
+        layer.contentsGravity = .resize
+        layer.drawableSize = CGSize(width: width, height: height)
+        layer.frame = canvas.bounds
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        canvas.layer.addSublayer(layer)
+        CATransaction.commit()
+
+        metalLayer = layer
+        slotTextures = textures
+        slotCommandBuffers = Array(repeating: nil, count: slotCount)
+        _ = pipeline
+        return true
+    }
+#endif
+
+    func present(glRef: JSObjectRef, preserveDrawingBuffer: Bool) -> Bool {
+        guard isActive, let canvas else { return false }
+        var slot: Int32 = 0
+        guard couch_gl_p3_prepare_present(glRef, &slot) else { return false }
+
+#if canImport(Metal)
+        if let layer = metalLayer, let queue = commandQueue, let pipeline = pipelineState {
+            let idx = Int(slot)
+            guard idx >= 0, idx < slotTextures.count else { return false }
+            if layer.frame != canvas.bounds {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                layer.frame = canvas.bounds
+                CATransaction.commit()
+            }
+            guard let drawable = layer.nextDrawable(),
+                  let cmdBuf = queue.makeCommandBuffer() else { return false }
+            let rpd = MTLRenderPassDescriptor()
+            rpd.colorAttachments[0].texture = drawable.texture
+            rpd.colorAttachments[0].loadAction = .dontCare
+            rpd.colorAttachments[0].storeAction = .store
+            guard let enc = cmdBuf.makeRenderCommandEncoder(descriptor: rpd) else { return false }
+            enc.setRenderPipelineState(pipeline)
+            enc.setFragmentTexture(slotTextures[idx], index: 0)
+            enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+            enc.endEncoding()
+            cmdBuf.present(drawable)
+            slotCommandBuffers[idx] = cmdBuf
+            cmdBuf.commit()
+            if preserveDrawingBuffer {
+                cmdBuf.waitUntilCompleted()
+                slotCommandBuffers[idx] = nil
+            } else if slotCount > 1 {
+                let nextIdx = (idx + 1) % slotCount
+                if let pending = slotCommandBuffers[nextIdx] {
+                    if pending.status != .completed && pending.status != .error {
+                        pending.waitUntilCompleted()
+                    }
+                    slotCommandBuffers[nextIdx] = nil
+                }
+                _ = couch_gl_p3_advance_slot(glRef, Int32(nextIdx))
+            }
+            return true
+        }
+#endif
+        guard let layer = fallbackLayer, width > 0, height > 0 else { return false }
+        let rowBytes = width * 4
+        let needed = rowBytes * height
+        if readbackScratch.count != needed { readbackScratch = Data(count: needed) }
+        if flipScratch.count != needed { flipScratch = Data(count: needed) }
+        var rw: Int32 = 0, rh: Int32 = 0
+        let ok = readbackScratch.withUnsafeMutableBytes { buf -> Bool in
+            guard let base = buf.baseAddress else { return false }
+            return couch_gl_p3_read_pixels(glRef, base.assumingMemoryBound(to: UInt8.self), needed, &rw, &rh)
+        }
+        guard ok, Int(rw) == width, Int(rh) == height else { return false }
+        readbackScratch.withUnsafeBytes { src in
+            flipScratch.withUnsafeMutableBytes { dst in
+                guard let s = src.baseAddress, let d = dst.baseAddress else { return }
+                for y in 0..<height {
+                    memcpy(d + y * rowBytes, s + (height - 1 - y) * rowBytes, rowBytes)
+                }
+            }
+        }
+        guard let provider = CGDataProvider(data: flipScratch as CFData),
+              let cs = Self.displayP3ColorSpace,
+              let cgImage = CGImage(
+                  width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: rowBytes,
+                  space: cs, bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
+                  provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent
+              ) else { return false }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if layer.frame != canvas.bounds { layer.frame = canvas.bounds }
+        layer.contents = cgImage
+        CATransaction.commit()
+        return true
+    }
+
+    func deactivate() {
+#if canImport(Metal)
+        for i in 0..<slotCommandBuffers.count {
+            if let cb = slotCommandBuffers[i], cb.status != .completed && cb.status != .error {
+                cb.waitUntilCompleted()
+            }
+            slotCommandBuffers[i] = nil
+        }
+        slotCommandBuffers.removeAll()
+        slotTextures.removeAll()
+        if let layer = metalLayer {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layer.removeFromSuperlayer()
+            CATransaction.commit()
+            metalLayer = nil
+        }
+#endif
+        if let layer = fallbackLayer {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layer.contents = nil
+            layer.removeFromSuperlayer()
+            CATransaction.commit()
+            fallbackLayer = nil
+        }
+        readbackScratch = Data()
+        flipScratch = Data()
+        isActive = false
+        width = 0
+        height = 0
+        slotCount = 0
+    }
+}
 #endif

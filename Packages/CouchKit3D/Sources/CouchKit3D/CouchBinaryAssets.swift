@@ -16,6 +16,14 @@ public enum CouchBinaryAssets {
         public let width: Int
         public let height: Int
         public let rgba: Data
+        public let colorSpace: String
+
+        public init(width: Int, height: Int, rgba: Data, colorSpace: String = "srgb") {
+            self.width = width
+            self.height = height
+            self.rgba = rgba
+            self.colorSpace = colorSpace
+        }
     }
 
     /// Resolves `path` against `bundle` (honouring sub-directories, then the flattened last path component)
@@ -51,11 +59,12 @@ public enum CouchBinaryAssets {
             }
             return makeArrayBuffer(data, in: ctx)
         }
-        let decodeFn: @convention(block) (JSValue, Bool, Bool) -> JSValue? = { source, flipY, premultiply in
+        let decodeFn: @convention(block) (JSValue, Bool, Bool, JSValue) -> JSValue? = { source, flipY, premultiply, csVal in
             guard let ctx = JSContext.current() else { return nil }
             var bytes = CouchGLBytes()
+            let cs = (csVal.isString && csVal.toString() == "display-p3") ? "display-p3" : "srgb"
             guard couch_gl_borrow_bytes(ctx.jsGlobalContextRef, source.jsValueRef, &bytes, nil), let base = bytes.bytes,
-                  let image = decodeImage(Data(bytes: base, count: bytes.byteLength), flipY: flipY, premultiplyAlpha: premultiply) else {
+                  let image = decodeImage(Data(bytes: base, count: bytes.byteLength), flipY: flipY, premultiplyAlpha: premultiply, colorSpace: cs) else {
                 return JSValue(nullIn: ctx)
             }
             return makeImageData(image, in: ctx)
@@ -67,16 +76,18 @@ public enum CouchBinaryAssets {
 
     /// Decodes PNG / JPEG / HEIC bytes into tightly packed RGBA8 rows (top row first unless `flipY`).
     /// Alpha is straight (WebGL's default) unless `premultiplyAlpha` is set.
-    public static func decodeImage(_ data: Data, flipY: Bool = false, premultiplyAlpha: Bool = false) -> DecodedImage? {
+    public static func decodeImage(_ data: Data, flipY: Bool = false, premultiplyAlpha: Bool = false, colorSpace: String = "srgb") -> DecodedImage? {
         guard let src = CGImageSourceCreateWithData(data as CFData, nil),
               let cg = CGImageSourceCreateImageAtIndex(src, 0, [kCGImageSourceShouldCache: false] as CFDictionary) else { return nil }
         let w = cg.width, h = cg.height
         guard w > 0, h > 0, w <= 16384, h <= 16384 else { return nil }
+        let useP3 = colorSpace == "display-p3"
+        let resolvedCS = useP3 ? "display-p3" : "srgb"
         let rowBytes = w * 4
         var pixels = Data(count: rowBytes * h)
         let ok = pixels.withUnsafeMutableBytes { raw -> Bool in
             guard let base = raw.baseAddress,
-                  let cs = CGColorSpace(name: CGColorSpace.sRGB),
+                  let cs = CGColorSpace(name: useP3 ? CGColorSpace.displayP3 : CGColorSpace.sRGB),
                   let gc = CGContext(data: base, width: w, height: h, bitsPerComponent: 8, bytesPerRow: rowBytes, space: cs,
                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue)
             else { return false }
@@ -94,7 +105,7 @@ public enum CouchBinaryAssets {
             }
             return true
         }
-        return ok ? DecodedImage(width: w, height: h, rgba: pixels) : nil
+        return ok ? DecodedImage(width: w, height: h, rgba: pixels, colorSpace: resolvedCS) : nil
     }
 
     // MARK: - JS value construction (one copy into JSC-owned memory, then zero-copy views)
@@ -128,6 +139,7 @@ public enum CouchBinaryAssets {
         result.setValue(image.width, forProperty: "width")
         result.setValue(image.height, forProperty: "height")
         result.setValue(JSValue(jsValueRef: arr, in: ctx), forProperty: "data")
+        result.setValue(image.colorSpace, forProperty: "colorSpace")
         return result
     }
 
@@ -141,7 +153,7 @@ public enum CouchBinaryAssets {
       ck.decodeImage = function (bytes, opts) {
         if (!bytes || typeof g.__CK_DECODE_IMAGE !== 'function') return null;
         opts = opts || {};
-        return g.__CK_DECODE_IMAGE(bytes, !!opts.flipY, !!opts.premultiplyAlpha) || null;
+        return g.__CK_DECODE_IMAGE(bytes, !!opts.flipY, !!opts.premultiplyAlpha, opts.colorSpace || 'srgb') || null;
       };
       ck.loadImageData = function (path, opts) {
         var buf = ck.loadBinary(path);

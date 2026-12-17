@@ -115,12 +115,20 @@ bool couch_gl_convert_rgba8(const uint8_t *src, size_t srcStride, int32_t width,
 /// Number of numeric constants installed on every context (WebGL1 + WebGL2 core).
 size_t couch_gl_constant_count(void);
 
-/// Bitmask of compressed texture extensions supported / enabled on a WebGL context.
+/// Bitmask of WebGL extensions supported / enabled on a WebGL context (bits 0..3 are compressed textures).
 typedef enum CouchGLCompressedExt {
-    COUCH_GL_EXT_ETC   = 1 << 0,
-    COUCH_GL_EXT_ETC1  = 1 << 1,
-    COUCH_GL_EXT_ASTC  = 1 << 2,
-    COUCH_GL_EXT_PVRTC = 1 << 3,
+    COUCH_GL_EXT_ETC                       = 1 << 0,
+    COUCH_GL_EXT_ETC1                      = 1 << 1,
+    COUCH_GL_EXT_ASTC                      = 1 << 2,
+    COUCH_GL_EXT_PVRTC                     = 1 << 3,
+    COUCH_GL_EXT_COLOR_BUFFER_FLOAT        = 1 << 4,
+    COUCH_GL_EXT_COLOR_BUFFER_HALF_FLOAT   = 1 << 5,
+    COUCH_GL_EXT_FLOAT_BLEND               = 1 << 6,
+    COUCH_GL_EXT_TEXTURE_FLOAT_LINEAR      = 1 << 7,
+    COUCH_GL_EXT_TEXTURE_HALF_FLOAT_LINEAR = 1 << 8,
+    COUCH_GL_EXT_ANISOTROPIC               = 1 << 9,
+    COUCH_GL_EXT_LOSE_CONTEXT              = 1 << 10,
+    COUCH_GL_EXT_DEBUG_RENDERER_INFO       = 1 << 11,
 } CouchGLCompressedExt;
 
 /// Validates a compressed texture upload and computes its expected byte length. Returns 0 and sets `*out`,
@@ -236,9 +244,16 @@ void couch_gl_handle_invalidate(double id);
 void couch_gl_handle_release(double id);
 /// Frees `owner`'s collected slots. Call only when `owner`'s queue holds no unreplayed records.
 void couch_gl_handle_reap(uint32_t owner);
+/// Like `couch_gl_handle_reap`, invoking `onLive(kind, name, user)` (outside the lock) for each collected slot
+/// whose handle was still live (not deleted via `gl.delete*`). If `onLive` returns false, the slot is kept so
+/// `couch_gl_handle_retire_with` still finds it on context loss.
+void couch_gl_handle_reap_with(uint32_t owner, bool (*onLive)(int kind, int64_t name, void *user), void *user);
 /// The owning context is gone: frees its collected slots and kills its live handles (their wrappers free
 /// the slots when collected).
 void couch_gl_handle_retire(uint32_t owner);
+/// Like `couch_gl_handle_retire`, but also invokes `onLive(kind, name, user)` (outside the registry lock) for
+/// every live handle owned by `owner` so a reused GL context can delete its native GL objects on context loss.
+void couch_gl_handle_retire_with(uint32_t owner, void (*onLive)(int kind, int64_t name, void *user), void *user);
 
 /// Shared command queue. Native code owns the memory and hands JS no-copy typed arrays over it, so the
 /// pointers never move and JS cannot detach them out from under the replay:

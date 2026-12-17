@@ -191,7 +191,16 @@ public enum CouchGLBatch {
       obj1('bindVertexArray', 16);
       obj2('bindTexture', 17);
       op1('activeTexture', 18);
-      obj2('bindBuffer', 19);
+      var bindBufNative = native('bindBuffer'), bindBufRaw = raw('bindBuffer');
+      if (bindBufNative) def('bindBuffer', function (t, o) {
+        if (this !== w) return apply(bindBufRaw, this, [t, o]);
+        if (H[2] !== 0) return bindBufNative(t, o);
+        if (typeof t !== 'number') t = toNumber(t);
+        var rawObj = o;
+        o = o === null || o === undefined ? 0 : (+o.__id || NaN); if (o !== o) return;
+        var i = H[0]; if (i > QCAP - 3) { nativeFlush(); i = 0; }
+        if (o && t === 0x8892 && retainFB) retainFB(rawObj);
+        Q[i] = 19; Q[i + 1] = t; Q[i + 2] = o; H[0] = i + 3; });
       var bindFBNative = native('bindFramebuffer'), bindFBRaw = raw('bindFramebuffer');
       if (bindFBNative) def('bindFramebuffer', function (t, o) {
         if (this !== w) return apply(bindFBRaw, this, [t, o]);

@@ -227,8 +227,13 @@ typedef enum CouchGLHandleKind {
 
 /// Registers a live handle and returns its id (> 0, an exact integer below 2^53), or 0 when full.
 double couch_gl_handle_new(int kind, uint32_t owner, int64_t name);
+/// Attaches two caller-defined 32-bit metadata tags (e.g. program name + link generation for a
+/// uniform location) to an existing live handle slot.
+void couch_gl_handle_set_meta(double id, uint32_t meta0, uint32_t meta1);
 /// True (and `*name` set) only for a live handle of `kind` created by `owner`.
 bool couch_gl_handle_lookup(double id, int kind, uint32_t owner, int64_t *name);
+/// Like `couch_gl_handle_lookup`, also returning the metadata tags saved via `couch_gl_handle_set_meta`.
+bool couch_gl_handle_get_meta(double id, int kind, uint32_t owner, int64_t *name, uint32_t *meta0, uint32_t *meta1);
 typedef enum CouchGLHandleStatus {
     COUCH_GL_HANDLE_INVALID = 0,  // not a handle of that kind (or never registered)
     COUCH_GL_HANDLE_LIVE,         // live and owned by `owner`; `*name` is set

@@ -69,24 +69,27 @@ bool couch_gl_mask_right_shift_active(void) {
     X(deleteRenderbuffer) X(deleteShader) X(deleteTexture) X(depthFunc) X(depthMask) X(depthRange) \
     X(detachShader) X(disable) X(disableVertexAttribArray) X(drawArrays) X(drawElements) X(enable) \
     X(enableVertexAttribArray) X(finish) X(flush) X(framebufferRenderbuffer) X(framebufferTexture2D) \
-    X(frontFace) X(generateMipmap) X(getActiveAttrib) X(getActiveUniform) X(getAttribLocation) X(getError) \
-    X(getExtension) X(getParameter) X(getProgramInfoLog) X(getProgramParameter) X(getShaderInfoLog) \
+    X(frontFace) X(generateMipmap) X(getActiveAttrib) X(getActiveUniform) X(getAttachedShaders) X(getAttribLocation) \
+    X(getBufferParameter) X(getError) X(getExtension) X(getFramebufferAttachmentParameter) X(getParameter) \
+    X(getProgramInfoLog) X(getProgramParameter) X(getRenderbufferParameter) X(getShaderInfoLog) \
     X(getShaderParameter) X(getShaderPrecisionFormat) X(getShaderSource) \
-    X(getSupportedExtensions) X(getTexParameter) X(getUniformLocation) X(hint) X(isContextLost) X(isEnabled) X(lineWidth) \
+    X(getSupportedExtensions) X(getTexParameter) X(getUniform) X(getUniformLocation) \
+    X(getVertexAttrib) X(getVertexAttribOffset) X(hint) X(isBuffer) X(isContextLost) X(isEnabled) \
+    X(isFramebuffer) X(isProgram) X(isRenderbuffer) X(isShader) X(isTexture) X(lineWidth) \
     X(linkProgram) X(pixelStorei) X(polygonOffset) X(readPixels) X(renderbufferStorage) X(scissor) \
     X(shaderSource) X(stencilFunc) X(stencilFuncSeparate) X(stencilMask) X(stencilMaskSeparate) \
     X(stencilOp) X(stencilOpSeparate) X(texImage2D) X(texParameterf) X(texParameteri) X(texSubImage2D) \
     X(uniform1f) X(uniform1fv) X(uniform1i) X(uniform1iv) X(uniform2f) X(uniform2fv) X(uniform2i) \
     X(uniform2iv) X(uniform3f) X(uniform3fv) X(uniform3i) X(uniform3iv) X(uniform4f) X(uniform4fv) \
     X(uniform4i) X(uniform4iv) X(uniformMatrix2fv) X(uniformMatrix3fv) X(uniformMatrix4fv) X(useProgram) \
-    X(vertexAttrib1f) X(vertexAttrib2f) X(vertexAttrib3f) X(vertexAttrib4f) \
+    X(validateProgram) X(vertexAttrib1f) X(vertexAttrib2f) X(vertexAttrib3f) X(vertexAttrib4f) \
     X(vertexAttrib1fv) X(vertexAttrib2fv) X(vertexAttrib3fv) X(vertexAttrib4fv) \
     X(vertexAttribPointer) X(viewport)
 
 #define COUCH_GL2_METHODS(X) \
     X(bindVertexArray) X(blitFramebuffer) X(clearBufferfi) X(clearBufferfv) X(clearBufferiv) X(clearBufferuiv) \
     X(compressedTexImage3D) X(compressedTexSubImage3D) \
-    X(copyTexSubImage3D) X(framebufferTextureLayer) X(invalidateFramebuffer) X(invalidateSubFramebuffer) X(createVertexArray) X(deleteVertexArray) \
+    X(copyTexSubImage3D) X(framebufferTextureLayer) X(invalidateFramebuffer) X(invalidateSubFramebuffer) X(createVertexArray) X(deleteVertexArray) X(isVertexArray) \
     X(drawArraysInstanced) X(drawBuffers) X(drawElementsInstanced) X(readBuffer) \
     X(renderbufferStorageMultisample) X(texImage3D) X(texStorage2D) X(texStorage3D) X(texSubImage3D) \
     X(uniform1ui) X(uniform2ui) X(uniform3ui) X(uniform4ui) \
@@ -571,6 +574,11 @@ typedef struct CouchGLContext {
     // own rewrite of the source (with a trailing newline) and fails on a shader that never had one.
     struct { uint32_t shader; JSStringRef source; } *shaderSources;
     size_t shaderSourceCount, shaderSourceCap;
+    // Per-program link generation bumped on every linkProgram(), so getUniform rejects stale locations.
+    struct { uint32_t program; uint32_t linkGen; } *programLinkGens;
+    size_t programLinkGenCount, programLinkGenCap;
+    // Last generic vertex attribute type written per index (0 = float, 1 = int, 2 = uint) for getVertexAttrib(CURRENT_VERTEX_ATTRIB).
+    uint8_t currentAttribType[COUCH_GL_MAX_ATTRIBS];
     // Upload scratch: image pixels read from the canvas engine, and repacked / converted texels.
     uint8_t *srcScratch, *outScratch;
     size_t srcScratchCap, outScratchCap;
@@ -653,36 +661,52 @@ enum {
     COUCH_GL_DRAW_FRAMEBUFFER = 0x8CA9,
 };
 
-static void fb_track_call(CouchGLContext *c, int op, uint32_t name, JSValueRef arg) {
-    if (!c || !c->fbTrackFn || !c->seqCtx) return;
-    JSValueRef args[3] = {
-        JSValueMakeNumber(c->seqCtx, op),
-        JSValueMakeNumber(c->seqCtx, name),
-        arg ? arg : JSValueMakeNull(c->seqCtx),
+static JSValueRef obj_track_invoke(JSContextRef ctx, CouchGLContext *c, int op, uint32_t a, uint32_t b,
+                                   JSValueRef argC, uint32_t d) {
+    if (!c || !c->fbTrackFn || !c->seqCtx) return JSValueMakeNull(ctx);
+    JSContextRef callCtx = ctx ? ctx : c->seqCtx;
+    if (ctx && c->seqCtx != JSContextGetGlobalContext(ctx)) return JSValueMakeNull(ctx);
+    JSValueRef args[5] = {
+        JSValueMakeNumber(callCtx, op),
+        JSValueMakeNumber(callCtx, a),
+        JSValueMakeNumber(callCtx, b),
+        argC ? argC : JSValueMakeNull(callCtx),
+        JSValueMakeNumber(callCtx, d),
     };
     JSValueRef exc = NULL;
-    JSObjectCallAsFunction(c->seqCtx, c->fbTrackFn, NULL, 3, args, &exc);
+    JSValueRef res = JSObjectCallAsFunction(callCtx, c->fbTrackFn, NULL, 5, args, &exc);
+    return (!exc && res) ? res : JSValueMakeNull(callCtx);
+}
+
+static void obj_track_call(CouchGLContext *c, int op, uint32_t a, uint32_t b, JSValueRef argC) {
+    if (!c || !c->fbTrackFn || !c->seqCtx) return;
+    (void)obj_track_invoke(NULL, c, op, a, b, argC, 0);
+}
+
+static JSValueRef obj_track_lookup(JSContextRef ctx, CouchGLContext *c, int kind, uint32_t name) {
+    if (!name) return JSValueMakeNull(ctx);
+    return obj_track_invoke(ctx, c, 1, (uint32_t)kind, name, NULL, 0);
 }
 
 static JSValueRef fb_track_lookup(JSContextRef ctx, CouchGLContext *c, uint32_t name) {
-    if (!name || !c || !c->fbTrackFn || c->seqCtx != JSContextGetGlobalContext(ctx)) return JSValueMakeNull(ctx);
-    JSValueRef args[3] = { JSValueMakeNumber(ctx, 1), JSValueMakeNumber(ctx, name), JSValueMakeNull(ctx) };
-    JSValueRef exc = NULL;
-    JSValueRef res = JSObjectCallAsFunction(ctx, c->fbTrackFn, NULL, 3, args, &exc);
-    return (!exc && res) ? res : JSValueMakeNull(ctx);
+    return obj_track_lookup(ctx, c, COUCH_GL_HANDLE_FRAMEBUFFER, name);
 }
 
 static JSValueRef fb_track_retainer(JSContextRef ctx, CouchGLContext *c) {
-    if (!c || !c->fbTrackFn || c->seqCtx != JSContextGetGlobalContext(ctx)) return JSValueMakeNull(ctx);
-    JSValueRef args[3] = { JSValueMakeNumber(ctx, 5), JSValueMakeNumber(ctx, 0), JSValueMakeNull(ctx) };
-    JSValueRef exc = NULL;
-    JSValueRef res = JSObjectCallAsFunction(ctx, c->fbTrackFn, NULL, 3, args, &exc);
-    return (!exc && res) ? res : JSValueMakeNull(ctx);
+    return obj_track_invoke(ctx, c, 5, 0, 0, NULL, 0);
 }
 
 static bool is_valid_framebuffer_target(const CouchGLContext *c, uint32_t target) {
     if (target == COUCH_GL_FRAMEBUFFER) return true;
     return c->version >= 2 && (target == COUCH_GL_DRAW_FRAMEBUFFER || target == COUCH_GL_READ_FRAMEBUFFER);
+}
+
+static bool is_valid_user_fbo_attachment(const CouchGLContext *c, uint32_t attachment) {
+    if (attachment == COUCH_GL_DEPTH_ATTACHMENT || attachment == COUCH_GL_STENCIL_ATTACHMENT ||
+        attachment == COUCH_GL_DEPTH_STENCIL_ATTACHMENT)
+        return true;
+    uint32_t maxColor = c->version >= 2 ? (c->maxColorAttachments ? c->maxColorAttachments : 1) : 1;
+    return attachment >= COUCH_GL_COLOR_ATTACHMENT0 && attachment < COUCH_GL_COLOR_ATTACHMENT0 + maxColor;
 }
 
 static void track_bind_framebuffer(CouchGLContext *c, uint32_t target, uint32_t fb) {
@@ -691,13 +715,13 @@ static void track_bind_framebuffer(CouchGLContext *c, uint32_t target, uint32_t 
     else if (c->version < 2) return;  // bindFramebuffer rejects the other targets on WebGL 1
     else if (target == COUCH_GL_DRAW_FRAMEBUFFER) { c->drawFramebuffer = fb; mask = 1; }
     else if (target == COUCH_GL_READ_FRAMEBUFFER) { c->readFramebuffer = fb; mask = 2; }
-    if (mask && c->seqCtx) fb_track_call(c, 2, fb, JSValueMakeNumber(c->seqCtx, mask));
+    if (mask) obj_track_call(c, 2, fb, (uint32_t)mask, NULL);
 }
 static void track_delete_framebuffer(CouchGLContext *c, uint32_t fb) {
     if (!fb) return;
     if (c->drawFramebuffer == fb) c->drawFramebuffer = 0;
     if (c->readFramebuffer == fb) c->readFramebuffer = 0;
-    fb_track_call(c, 3, fb, NULL);
+    obj_track_call(c, 3, COUCH_GL_HANDLE_FRAMEBUFFER, fb, NULL);
 }
 // Binds `fb` to `target` (0 = WebGL default framebuffer). CanvasNative 3.0.23 ignores `target` on Apple
 // when binding framebuffer 0 (always binding GL_FRAMEBUFFER to its default FBO), which would clobber the
@@ -718,7 +742,10 @@ static void track_bind_buffer(CouchGLContext *c, uint32_t target, uint32_t buffe
     // CanvasNative 3.0.23 passes binds straight to GLES (no WebGL target check), so WebGL 1 must not track one.
     if (target == COUCH_GL_PIXEL_UNPACK_BUFFER) { if (c->version >= 2) c->unpackBuffer = buffer; }
     else if (target == COUCH_GL_PIXEL_PACK_BUFFER) { if (c->version >= 2) c->packBuffer = buffer; }
-    else if (target == COUCH_GL_ARRAY_BUFFER) c->arrayBuffer = buffer;
+    else if (target == COUCH_GL_ARRAY_BUFFER) {
+        c->arrayBuffer = buffer;
+        obj_track_call(c, 7, buffer, 0, NULL);
+    }
     else if (target == COUCH_GL_ELEMENT_ARRAY_BUFFER) {
         CouchGLVertexState *v = vertex_state(c);
         if (v) v->elementBuffer = buffer;
@@ -732,12 +759,17 @@ static void track_delete_buffer(CouchGLContext *c, uint32_t buffer) {
     if (buffer == c->unpackBuffer) c->unpackBuffer = 0;
     if (buffer == c->packBuffer) c->packBuffer = 0;
     if (buffer == c->arrayBuffer) c->arrayBuffer = 0;
+    obj_track_call(c, 3, COUCH_GL_HANDLE_BUFFER, buffer, NULL);
     CouchGLVertexState *v = vertex_state(c);
     if (!v) return;
     if (v->elementBuffer == buffer) v->elementBuffer = 0;
     for (uint32_t bits = v->backed; bits; bits &= bits - 1) {
         uint32_t i = (uint32_t)__builtin_ctz(bits);
-        if (v->buffer[i] == buffer) { v->buffer[i] = 0; v->backed &= ~(1u << i); }
+        if (v->buffer[i] == buffer) {
+            v->buffer[i] = 0;
+            v->backed &= ~(1u << i);
+            obj_track_call(c, 15, c->vertexArray, i, NULL);
+        }
     }
 }
 
@@ -774,6 +806,7 @@ static void context_release(CouchGLContext *c) {
     free(c->vertexStates);
     for (size_t i = 0; i < c->shaderSourceCount; i++) JSStringRelease(c->shaderSources[i].source);
     free(c->shaderSources);
+    free(c->programLinkGens);
     free(c->srcScratch);
     free(c->outScratch);
     free(c->unownedLive);
@@ -823,7 +856,7 @@ static inline void drain_batch(CouchGLContext *c) {
     couch_gl_queue_drain(&c->queue, exec_batch_op, c);
     if (c->hadBatchedFbBind) {
         c->hadBatchedFbBind = false;
-        fb_track_call(c, 4, 0, NULL);
+        obj_track_call(c, 4, 0, 0, NULL);
     }
 }
 // The scope also holds a context reference, so a finalizer that runs while argument conversion executes
@@ -965,8 +998,15 @@ static JSValueRef wrap_owned(JSContextRef ctx, JSClassRef cls, int64_t name, uin
                         kJSPropertyAttributeReadOnly | kJSPropertyAttributeDontEnum | kJSPropertyAttributeDontDelete, NULL);
     return obj;
 }
-static JSValueRef wrap_object_owned(JSContextRef ctx, JSClassRef cls, uint32_t name, uint32_t owner) {
-    return name == 0 ? JSValueMakeNull(ctx) : wrap_owned(ctx, cls, name, owner);
+static JSValueRef wrap_object_tracked(JSContextRef ctx, CouchGLContext *c, JSClassRef cls, uint32_t name) {
+    if (name == 0) return JSValueMakeNull(ctx);
+    JSValueRef obj = wrap_owned(ctx, cls, name, c->serial);
+    if (obj && JSValueIsObject(ctx, obj)) {
+        int kind = handle_kind(cls);
+        if (kind >= COUCH_GL_HANDLE_SHADER && kind <= COUCH_GL_HANDLE_VERTEX_ARRAY)
+            obj_track_call(c, 0, (uint32_t)kind, name, obj);
+    }
+    return obj;
 }
 // null / undefined / omitted is an explicit "none" (`missing`). Anything else must be a live handle of this
 // kind owned by this context; otherwise it is rejected and the call is skipped (WebGL's INVALID_OPERATION /
@@ -986,7 +1026,7 @@ static int64_t unwrap_raw(JSContextRef ctx, size_t argc, const JSValueRef argv[]
     (type)h_; })
 // Inside a GLFN (after STATE()), handles are created for and resolved against the receiving context.
 #define wrap(ctx, cls, name) wrap_owned((ctx), (cls), (name), C_->serial)
-#define wrap_object(ctx, cls, name) wrap_object_owned((ctx), (cls), (name), C_->serial)
+#define wrap_object(ctx, cls, name) wrap_object_tracked((ctx), C_, (cls), (name))
 #define UNWRAP(i, cls) UNWRAP_AS(uint32_t, (i), (cls), 0)
 #define UNWRAP_LOC(i) UNWRAP_AS(int32_t, (i), gUniformLocationClass, -1)
 
@@ -1356,20 +1396,80 @@ GLFN(getShaderSource) {
     if (source) return JSValueMakeString(ctx, *source);
     return make_string(ctx, "");
 }
+static uint32_t program_link_gen(const CouchGLContext *c, uint32_t program) {
+    for (size_t i = 0; i < c->programLinkGenCount; i++)
+        if (c->programLinkGens[i].program == program) return c->programLinkGens[i].linkGen;
+    return 0;
+}
+static void bump_program_link_gen(CouchGLContext *c, uint32_t program) {
+    if (!program) return;
+    for (size_t i = 0; i < c->programLinkGenCount; i++) {
+        if (c->programLinkGens[i].program == program) { c->programLinkGens[i].linkGen++; return; }
+    }
+    if (c->programLinkGenCount == c->programLinkGenCap) {
+        size_t cap = c->programLinkGenCap ? c->programLinkGenCap * 2 : 16;
+        void *grown = realloc(c->programLinkGens, cap * sizeof(*c->programLinkGens));
+        if (!grown) return;
+        c->programLinkGens = grown;
+        c->programLinkGenCap = cap;
+    }
+    c->programLinkGens[c->programLinkGenCount].program = program;
+    c->programLinkGens[c->programLinkGenCount++].linkGen = 1;
+}
+static void forget_program_link_gen(CouchGLContext *c, uint32_t program) {
+    for (size_t i = 0; i < c->programLinkGenCount; i++) {
+        if (c->programLinkGens[i].program != program) continue;
+        c->programLinkGens[i] = c->programLinkGens[--c->programLinkGenCount];
+        return;
+    }
+}
+
 GLFN(deleteShader) {
     STATE();
     uint32_t shader = UNWRAP(0, gShaderClass);
+    if (is_context_lost(C_)) UNDEF;
     canvas_native_webgl_delete_shader(shader, S);
-    if (shader) forget_shader_source(C_, shader);
+    if (shader) {
+        forget_shader_source(C_, shader);
+        obj_track_call(C_, 3, COUCH_GL_HANDLE_SHADER, shader, NULL);
+    }
     invalidate(ctx, argc, argv, 0, gShaderClass);
     UNDEF;
 }
 GLFN(createProgram) {
     STATE_NULL();
-    return wrap_object(ctx, gProgramClass, canvas_native_webgl_create_program(S));
+    uint32_t program = canvas_native_webgl_create_program(S);
+    if (program) forget_program_link_gen(C_, program);
+    return wrap_object(ctx, gProgramClass, program);
 }
-GLFN(attachShader) { STATE(); canvas_native_webgl_attach_shader(UNWRAP(0, gProgramClass), UNWRAP(1, gShaderClass), S); UNDEF; }
-GLFN(detachShader) { STATE(); canvas_native_webgl_detach_shader(UNWRAP(0, gProgramClass), UNWRAP(1, gShaderClass), S); UNDEF; }
+GLFN(attachShader) {
+    STATE();
+    uint32_t program = UNWRAP(0, gProgramClass), shader = UNWRAP(1, gShaderClass);
+    if (is_context_lost(C_)) UNDEF;
+#if COUCH_GL_HAS_GLES
+    GLint before = -1, after = -1;
+    bool haveGL = program && shader && canvas_native_webgl_make_current(C_->state);
+    if (haveGL) glGetProgramiv(program, GL_ATTACHED_SHADERS, &before);
+#endif
+    canvas_native_webgl_attach_shader(program, shader, S);
+#if COUCH_GL_HAS_GLES
+    if (haveGL) {
+        glGetProgramiv(program, GL_ATTACHED_SHADERS, &after);
+        if (after > before && argc > 1) obj_track_call(C_, 8, program, shader, argv[1]);
+    }
+#else
+    if (program && shader && argc > 1) obj_track_call(C_, 8, program, shader, argv[1]);
+#endif
+    UNDEF;
+}
+GLFN(detachShader) {
+    STATE();
+    uint32_t program = UNWRAP(0, gProgramClass), shader = UNWRAP(1, gShaderClass);
+    if (is_context_lost(C_)) UNDEF;
+    canvas_native_webgl_detach_shader(program, shader, S);
+    if (program && shader) obj_track_call(C_, 9, program, shader, NULL);
+    UNDEF;
+}
 GLFN(bindAttribLocation) {
     STATE();
     uint32_t program = UNWRAP(0, gProgramClass), index = ARGU(1);
@@ -1377,14 +1477,32 @@ GLFN(bindAttribLocation) {
     if (name) { canvas_native_webgl_bind_attrib_location(program, index, name, S); free(name); }
     UNDEF;
 }
-GLFN(linkProgram) { STATE(); canvas_native_webgl_link_program(UNWRAP(0, gProgramClass), S); UNDEF; }
+GLFN(linkProgram) {
+    STATE();
+    uint32_t program = UNWRAP(0, gProgramClass);
+    if (is_context_lost(C_)) UNDEF;
+    canvas_native_webgl_link_program(program, S);
+    if (program) bump_program_link_gen(C_, program);
+    UNDEF;
+}
 GLFN(getProgramParameter) {
     STATE_NULL();
     return take_result(ctx, canvas_native_webgl_get_program_parameter(UNWRAP(0, gProgramClass), ARGU(1), S), exc);
 }
 GLFN(getProgramInfoLog) { STATE_NULL(); return take_native_string(ctx, canvas_native_webgl_get_program_info_log(UNWRAP(0, gProgramClass), S)); }
 GLFN(useProgram) { STATE(); canvas_native_webgl_use_program(UNWRAP(0, gProgramClass), S); UNDEF; }
-GLFN(deleteProgram) { STATE(); canvas_native_webgl_delete_program(UNWRAP(0, gProgramClass), S); invalidate(ctx, argc, argv, 0, gProgramClass); UNDEF; }
+GLFN(deleteProgram) {
+    STATE();
+    uint32_t program = UNWRAP(0, gProgramClass);
+    if (is_context_lost(C_)) UNDEF;
+    canvas_native_webgl_delete_program(program, S);
+    if (program) {
+        forget_program_link_gen(C_, program);
+        obj_track_call(C_, 3, COUCH_GL_HANDLE_PROGRAM, program, NULL);
+    }
+    invalidate(ctx, argc, argv, 0, gProgramClass);
+    UNDEF;
+}
 
 // MARK: - Buffers & attributes
 
@@ -1621,14 +1739,15 @@ static JSValueRef attrib_pointer(JSContextRef ctx, JSObjectRef self, size_t argc
     if (v) {
         v->buffer[index] = C_->arrayBuffer;
         v->backed = C_->arrayBuffer ? v->backed | (1u << index) : v->backed & ~(1u << index);
+        obj_track_invoke(ctx, C_, 13, C_->vertexArray, index, NULL, C_->arrayBuffer);
     }
     UNDEF;
 }
 GLFN(vertexAttribPointer) { (void)fn; return attrib_pointer(ctx, self, argc, argv, exc, false); }
-GLFN(vertexAttrib1f) { STATE(); canvas_native_webgl_vertex_attrib1f(ARGU(0), ARGF(1), S); UNDEF; }
-GLFN(vertexAttrib2f) { STATE(); canvas_native_webgl_vertex_attrib2f(ARGU(0), ARGF(1), ARGF(2), S); UNDEF; }
-GLFN(vertexAttrib3f) { STATE(); canvas_native_webgl_vertex_attrib3f(ARGU(0), ARGF(1), ARGF(2), ARGF(3), S); UNDEF; }
-GLFN(vertexAttrib4f) { STATE(); canvas_native_webgl_vertex_attrib4f(ARGU(0), ARGF(1), ARGF(2), ARGF(3), ARGF(4), S); UNDEF; }
+GLFN(vertexAttrib1f) { STATE(); uint32_t idx = ARGU(0); canvas_native_webgl_vertex_attrib1f(idx, ARGF(1), S); if (idx < C_->attribLimit) C_->currentAttribType[idx] = 0; UNDEF; }
+GLFN(vertexAttrib2f) { STATE(); uint32_t idx = ARGU(0); canvas_native_webgl_vertex_attrib2f(idx, ARGF(1), ARGF(2), S); if (idx < C_->attribLimit) C_->currentAttribType[idx] = 0; UNDEF; }
+GLFN(vertexAttrib3f) { STATE(); uint32_t idx = ARGU(0); canvas_native_webgl_vertex_attrib3f(idx, ARGF(1), ARGF(2), ARGF(3), S); if (idx < C_->attribLimit) C_->currentAttribType[idx] = 0; UNDEF; }
+GLFN(vertexAttrib4f) { STATE(); uint32_t idx = ARGU(0); canvas_native_webgl_vertex_attrib4f(idx, ARGF(1), ARGF(2), ARGF(3), ARGF(4), S); if (idx < C_->attribLimit) C_->currentAttribType[idx] = 0; UNDEF; }
 // vertexAttrib{1,2,3,4}fv(GLuint index, Float32List values): a non-sequence is a TypeError, fewer than `width` values
 // INVALID_VALUE (WebGL 1 §5.14.10), and an index past the limit GL's own INVALID_VALUE. Extra values are ignored.
 static JSValueRef attrib_fv(JSContextRef ctx, JSObjectRef self, size_t argc, const JSValueRef argv[], JSValueRef *exc,
@@ -1642,11 +1761,14 @@ static JSValueRef attrib_fv(JSContextRef ctx, JSObjectRef self, size_t argc, con
     if (exc && *exc) { free(fa.heap); UNDEF; }
     if (!ok || fa.n < width) raise_error(C_, COUCH_GL_INVALID_VALUE);
     else if (index >= C_->attribLimit) raise_error(C_, COUCH_GL_INVALID_VALUE);
-    else switch (width) {
-        case 1: canvas_native_webgl_vertex_attrib1fv(index, fa.p, 1, S); break;
-        case 2: canvas_native_webgl_vertex_attrib2fv(index, fa.p, 2, S); break;
-        case 3: canvas_native_webgl_vertex_attrib3fv(index, fa.p, 3, S); break;
-        default: canvas_native_webgl_vertex_attrib4fv(index, fa.p, 4, S); break;
+    else {
+        switch (width) {
+            case 1: canvas_native_webgl_vertex_attrib1fv(index, fa.p, 1, S); break;
+            case 2: canvas_native_webgl_vertex_attrib2fv(index, fa.p, 2, S); break;
+            case 3: canvas_native_webgl_vertex_attrib3fv(index, fa.p, 3, S); break;
+            default: canvas_native_webgl_vertex_attrib4fv(index, fa.p, 4, S); break;
+        }
+        C_->currentAttribType[index] = 0;
     }
     free(fa.heap);
     UNDEF;
@@ -1662,9 +1784,16 @@ GLFN(getUniformLocation) {
     STATE_NULL();
     uint32_t program = UNWRAP(0, gProgramClass);
     char *name = arg_cstring(ctx, argc, argv, 1, exc);
+    if (is_context_lost(C_)) { free(name); return JSValueMakeNull(ctx); }
     int32_t loc = name ? canvas_native_webgl_get_uniform_location(program, name, S) : -1;
     free(name);
-    return loc < 0 ? JSValueMakeNull(ctx) : wrap(ctx, gUniformLocationClass, loc);
+    if (loc < 0) return JSValueMakeNull(ctx);
+    JSValueRef obj = wrap(ctx, gUniformLocationClass, loc);
+    if (obj && JSValueIsObject(ctx, obj)) {
+        double id = (double)(uintptr_t)JSObjectGetPrivate((JSObjectRef)obj);
+        couch_gl_handle_set_meta(id, program, program_link_gen(C_, program));
+    }
+    return obj;
 }
 GLFN(uniform1f) { STATE(); canvas_native_webgl_uniform1f(UNWRAP_LOC(0), ARGF(1), S); UNDEF; }
 GLFN(uniform2f) { STATE(); canvas_native_webgl_uniform2f(UNWRAP_LOC(0), ARGF(1), ARGF(2), S); UNDEF; }
@@ -1724,7 +1853,15 @@ GLFN(createTexture) {
 }
 GLFN(bindTexture) { STATE(); canvas_native_webgl_bind_texture(ARGU(0), UNWRAP(1, gTextureClass), S); UNDEF; }
 GLFN(activeTexture) { STATE(); canvas_native_webgl_active_texture(ARGU(0), S); UNDEF; }
-GLFN(deleteTexture) { STATE(); canvas_native_webgl_delete_texture(UNWRAP(0, gTextureClass), S); invalidate(ctx, argc, argv, 0, gTextureClass); UNDEF; }
+GLFN(deleteTexture) {
+    STATE();
+    uint32_t tex = UNWRAP(0, gTextureClass);
+    if (is_context_lost(C_)) UNDEF;
+    canvas_native_webgl_delete_texture(tex, S);
+    if (tex) obj_track_call(C_, 3, COUCH_GL_HANDLE_TEXTURE, tex, NULL);
+    invalidate(ctx, argc, argv, 0, gTextureClass);
+    UNDEF;
+}
 static bool is_valid_tex_param_target(const CouchGLContext *c, uint32_t target) {
     if (target == COUCH_GL_TEXTURE_2D || target == COUCH_GL_TEXTURE_CUBE_MAP) return true;
     return c->version >= 2 && (target == COUCH_GL_TEXTURE_3D || target == COUCH_GL_TEXTURE_2D_ARRAY);
@@ -2408,12 +2545,38 @@ GLFN(texSubImage2D) {
 
 // MARK: - Framebuffers & renderbuffers
 
+static void track_fbo_attachment(CouchGLContext *c, uint32_t target, uint32_t attachment,
+                                 uint32_t expectedType, uint32_t objName, JSValueRef objArg) {
+    if (!is_valid_framebuffer_target(c, target) || !is_valid_user_fbo_attachment(c, attachment)) return;
+    uint32_t boundFb = (target == COUCH_GL_READ_FRAMEBUFFER) ? c->readFramebuffer : c->drawFramebuffer;
+    if (!boundFb) return;
+#if COUCH_GL_HAS_GLES
+    if (!canvas_native_webgl_make_current(c->state)) return;
+    GLenum queryAtt = (attachment == COUCH_GL_DEPTH_STENCIL_ATTACHMENT) ? GL_DEPTH_ATTACHMENT : (GLenum)attachment;
+    GLint actualType = GL_NONE, actualName = 0;
+    glGetFramebufferAttachmentParameteriv(target, queryAtt, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &actualType);
+    if (objName == 0) {
+        if (actualType != GL_NONE) return;
+    } else {
+        if ((uint32_t)actualType != expectedType) return;
+        glGetFramebufferAttachmentParameteriv(target, queryAtt, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &actualName);
+        if ((uint32_t)actualName != objName) return;
+    }
+#else
+    (void)expectedType;
+#endif
+    JSValueRef ref = objName ? objArg : NULL;
+    if (attachment == COUCH_GL_DEPTH_STENCIL_ATTACHMENT) {
+        obj_track_call(c, 11, boundFb, COUCH_GL_DEPTH_ATTACHMENT, ref);
+        obj_track_call(c, 11, boundFb, COUCH_GL_STENCIL_ATTACHMENT, ref);
+    } else {
+        obj_track_call(c, 11, boundFb, attachment, ref);
+    }
+}
+
 GLFN(createFramebuffer) {
     STATE_NULL();
-    uint32_t name = canvas_native_webgl_create_framebuffer(S);
-    JSValueRef obj = wrap_object(ctx, gFramebufferClass, name);
-    if (name && obj && JSValueIsObject(ctx, obj)) fb_track_call(C_, 0, name, obj);
-    return obj;
+    return wrap_object(ctx, gFramebufferClass, canvas_native_webgl_create_framebuffer(S));
 }
 GLFN(bindFramebuffer) {
     STATE();
@@ -2443,12 +2606,19 @@ GLFN(deleteFramebuffer) {
 }
 GLFN(framebufferTexture2D) {
     STATE();
-    canvas_native_webgl_framebuffer_texture2d(ARGU(0), ARGU(1), ARGU(2), UNWRAP(3, gTextureClass), ARGI(4), S);
+    uint32_t target = ARGU(0), attachment = ARGU(1), textarget = ARGU(2), tex = UNWRAP(3, gTextureClass);
+    int32_t level = ARGI(4);
+    if (is_context_lost(C_)) UNDEF;
+    canvas_native_webgl_framebuffer_texture2d(target, attachment, textarget, tex, level, S);
+    track_fbo_attachment(C_, target, attachment, 0x1702 /* GL_TEXTURE */, tex, argc > 3 ? argv[3] : NULL);
     UNDEF;
 }
 GLFN(framebufferRenderbuffer) {
     STATE();
-    canvas_native_webgl_framebuffer_renderbuffer(ARGU(0), ARGU(1), ARGU(2), UNWRAP(3, gRenderbufferClass), S);
+    uint32_t target = ARGU(0), attachment = ARGU(1), rbtarget = ARGU(2), rb = UNWRAP(3, gRenderbufferClass);
+    if (is_context_lost(C_)) UNDEF;
+    canvas_native_webgl_framebuffer_renderbuffer(target, attachment, rbtarget, rb, S);
+    track_fbo_attachment(C_, target, attachment, 0x8D41 /* GL_RENDERBUFFER */, rb, argc > 3 ? argv[3] : NULL);
     UNDEF;
 }
 GLFN(checkFramebufferStatus) {
@@ -2461,8 +2631,664 @@ GLFN(createRenderbuffer) {
     return wrap_object(ctx, gRenderbufferClass, canvas_native_webgl_create_renderbuffer(S));
 }
 GLFN(bindRenderbuffer) { STATE(); canvas_native_webgl_bind_render_buffer(ARGU(0), UNWRAP(1, gRenderbufferClass), S); UNDEF; }
-GLFN(deleteRenderbuffer) { STATE(); canvas_native_webgl_delete_renderbuffer(UNWRAP(0, gRenderbufferClass), S); invalidate(ctx, argc, argv, 0, gRenderbufferClass); UNDEF; }
+GLFN(deleteRenderbuffer) {
+    STATE();
+    uint32_t rb = UNWRAP(0, gRenderbufferClass);
+    if (is_context_lost(C_)) UNDEF;
+    canvas_native_webgl_delete_renderbuffer(rb, S);
+    if (rb) obj_track_call(C_, 3, COUCH_GL_HANDLE_RENDERBUFFER, rb, NULL);
+    invalidate(ctx, argc, argv, 0, gRenderbufferClass);
+    UNDEF;
+}
 GLFN(renderbufferStorage) { STATE(); canvas_native_webgl_renderbuffer_storage(ARGU(0), ARGU(1), ARGI(2), ARGI(3), S); UNDEF; }
+
+// MARK: - Inspection getters, is*, validateProgram
+
+GLFN(validateProgram) {
+    STATE();
+    if (!require_args(ctx, argc, 1, "validateProgram", exc)) UNDEF;
+    if (!JSValueIsObjectOfClass(ctx, argv[0], gProgramClass)) {
+        throw_type_error(ctx, "validateProgram: parameter 1 is not of type 'WebGLProgram'.", exc);
+        UNDEF;
+    }
+    int64_t program = 0;
+    switch (couch_gl_handle_status((double)(uintptr_t)JSObjectGetPrivate((JSObjectRef)argv[0]), COUCH_GL_HANDLE_PROGRAM,
+                                   C_->serial, &program)) {
+        case COUCH_GL_HANDLE_LIVE: break;
+        case COUCH_GL_HANDLE_FOREIGN: raise_error(C_, COUCH_GL_INVALID_OPERATION); UNDEF;
+        default: raise_error(C_, COUCH_GL_INVALID_VALUE); UNDEF;
+    }
+    canvas_native_webgl_validate_program((uint32_t)program, S);
+    UNDEF;
+}
+
+GLFN(getAttachedShaders) {
+    STATE_RAW();
+    if (!require_args(ctx, argc, 1, "getAttachedShaders", exc)) return JSValueMakeNull(ctx);
+    if (!JSValueIsObjectOfClass(ctx, argv[0], gProgramClass)) {
+        throw_type_error(ctx, "getAttachedShaders: parameter 1 is not of type 'WebGLProgram'.", exc);
+        return JSValueMakeNull(ctx);
+    }
+    if (is_context_lost(C_)) return JSValueMakeNull(ctx);
+    int64_t program = 0;
+    switch (couch_gl_handle_status((double)(uintptr_t)JSObjectGetPrivate((JSObjectRef)argv[0]), COUCH_GL_HANDLE_PROGRAM,
+                                   C_->serial, &program)) {
+        case COUCH_GL_HANDLE_LIVE: break;
+        case COUCH_GL_HANDLE_FOREIGN: raise_error(C_, COUCH_GL_INVALID_OPERATION); return JSValueMakeNull(ctx);
+        default: raise_error(C_, COUCH_GL_INVALID_VALUE); return JSValueMakeNull(ctx);
+    }
+#if COUCH_GL_HAS_GLES
+    if (!canvas_native_webgl_make_current(C_->state)) return JSValueMakeNull(ctx);
+    GLint count = 0;
+    glGetProgramiv((GLuint)program, GL_ATTACHED_SHADERS, &count);
+    if (count <= 0) return JSObjectMakeArray(ctx, 0, NULL, exc);
+    GLuint stackIds[16];
+    GLuint *ids = count <= 16 ? stackIds : malloc((size_t)count * sizeof(GLuint));
+    if (!ids) { raise_error(C_, COUCH_GL_OUT_OF_MEMORY); return JSValueMakeNull(ctx); }
+    GLsizei actual = 0;
+    glGetAttachedShaders((GLuint)program, count, &actual, ids);
+    JSValueRef stackVals[16];
+    JSValueRef *vals = actual <= 16 ? stackVals : malloc((size_t)actual * sizeof(JSValueRef));
+    if (!vals) {
+        if (ids != stackIds) free(ids);
+        raise_error(C_, COUCH_GL_OUT_OF_MEMORY);
+        return JSValueMakeNull(ctx);
+    }
+    size_t outCount = 0;
+    for (GLsizei i = 0; i < actual; i++) {
+        JSValueRef sh = obj_track_invoke(ctx, C_, 10, (uint32_t)program, ids[i], NULL, 0);
+        if (sh && !JSValueIsNull(ctx, sh)) vals[outCount++] = sh;
+    }
+    JSValueRef arr = JSObjectMakeArray(ctx, outCount, vals, exc);
+    if (vals != stackVals) free(vals);
+    if (ids != stackIds) free(ids);
+    return arr;
+#else
+    struct U32Buffer *buf = canvas_native_webgl_get_attached_shaders((uint32_t)program, S);
+    if (!buf) return JSValueMakeNull(ctx);
+    size_t len = canvas_native_u32_buffer_get_length(buf);
+    const uint32_t *names = canvas_native_u32_buffer_get_bytes(buf);
+    JSValueRef stackVals[16];
+    JSValueRef *vals = len <= 16 ? stackVals : malloc(len * sizeof(JSValueRef));
+    if (!vals) {
+        canvas_native_u32_buffer_release(buf);
+        raise_error(C_, COUCH_GL_OUT_OF_MEMORY);
+        return JSValueMakeNull(ctx);
+    }
+    size_t outCount = 0;
+    for (size_t i = 0; i < len; i++) {
+        JSValueRef sh = obj_track_invoke(ctx, C_, 10, (uint32_t)program, names[i], NULL, 0);
+        if (sh && !JSValueIsNull(ctx, sh)) vals[outCount++] = sh;
+    }
+    JSValueRef arr = JSObjectMakeArray(ctx, outCount, vals, exc);
+    if (vals != stackVals) free(vals);
+    canvas_native_u32_buffer_release(buf);
+    return arr;
+#endif
+}
+
+GLFN(getUniform) {
+    STATE_RAW();
+    if (!require_args(ctx, argc, 2, "getUniform", exc)) return JSValueMakeNull(ctx);
+    if (!JSValueIsObjectOfClass(ctx, argv[0], gProgramClass)) {
+        throw_type_error(ctx, "getUniform: parameter 1 is not of type 'WebGLProgram'.", exc);
+        return JSValueMakeNull(ctx);
+    }
+    if (!JSValueIsObjectOfClass(ctx, argv[1], gUniformLocationClass)) {
+        throw_type_error(ctx, "getUniform: parameter 2 is not of type 'WebGLUniformLocation'.", exc);
+        return JSValueMakeNull(ctx);
+    }
+    if (is_context_lost(C_)) return JSValueMakeNull(ctx);
+    int64_t program = 0;
+    switch (couch_gl_handle_status((double)(uintptr_t)JSObjectGetPrivate((JSObjectRef)argv[0]), COUCH_GL_HANDLE_PROGRAM,
+                                   C_->serial, &program)) {
+        case COUCH_GL_HANDLE_LIVE: break;
+        case COUCH_GL_HANDLE_FOREIGN: raise_error(C_, COUCH_GL_INVALID_OPERATION); return JSValueMakeNull(ctx);
+        default: raise_error(C_, COUCH_GL_INVALID_VALUE); return JSValueMakeNull(ctx);
+    }
+    double locId = (double)(uintptr_t)JSObjectGetPrivate((JSObjectRef)argv[1]);
+    int64_t loc = -1;
+    uint32_t locProg = 0, locGen = 0;
+    if (!couch_gl_handle_get_meta(locId, COUCH_GL_HANDLE_UNIFORM_LOCATION, C_->serial, &loc, &locProg, &locGen) ||
+        loc < 0 || locProg != (uint32_t)program || locGen != program_link_gen(C_, (uint32_t)program)) {
+        raise_error(C_, COUCH_GL_INVALID_OPERATION);
+        return JSValueMakeNull(ctx);
+    }
+#if COUCH_GL_HAS_GLES
+    if (!canvas_native_webgl_make_current(C_->state)) return JSValueMakeNull(ctx);
+    GLint linked = GL_FALSE;
+    glGetProgramiv((GLuint)program, GL_LINK_STATUS, &linked);
+    if (!linked) {
+        raise_error(C_, COUCH_GL_INVALID_OPERATION);
+        return JSValueMakeNull(ctx);
+    }
+    GLint activeCount = 0, maxLen = 0;
+    glGetProgramiv((GLuint)program, GL_ACTIVE_UNIFORMS, &activeCount);
+    glGetProgramiv((GLuint)program, GL_ACTIVE_UNIFORM_MAX_LENGTH, &maxLen);
+    if (activeCount <= 0 || maxLen <= 0) {
+        raise_error(C_, COUCH_GL_INVALID_OPERATION);
+        return JSValueMakeNull(ctx);
+    }
+    size_t nameCap = (size_t)maxLen + 1;
+    size_t idxCap = nameCap + 24;
+    char nameStack[256], idxStack[288];
+    char *nameBuf = nameCap <= sizeof(nameStack) ? nameStack : malloc(nameCap);
+    char *idxBuf = idxCap <= sizeof(idxStack) ? idxStack : malloc(idxCap);
+    if (!nameBuf || !idxBuf) {
+        if (nameBuf && nameBuf != nameStack) free(nameBuf);
+        if (idxBuf && idxBuf != idxStack) free(idxBuf);
+        raise_error(C_, COUCH_GL_OUT_OF_MEMORY);
+        return JSValueMakeNull(ctx);
+    }
+    GLenum foundType = 0;
+    bool found = false;
+    for (GLint i = 0; i < activeCount && !found; i++) {
+        GLsizei nameLen = 0;
+        GLint size = 0;
+        GLenum type = 0;
+        nameBuf[0] = '\0';
+        glGetActiveUniform((GLuint)program, (GLuint)i, (GLsizei)nameCap, &nameLen, &size, &type, nameBuf);
+        if (nameLen <= 0) continue;
+        if (glGetUniformLocation((GLuint)program, nameBuf) == (GLint)loc) {
+            foundType = type;
+            found = true;
+            break;
+        }
+        if (size > 1) {
+            size_t baseLen = (size_t)nameLen;
+            if (baseLen >= 3 && memcmp(nameBuf + baseLen - 3, "[0]", 3) == 0) baseLen -= 3;
+            for (GLint k = 1; k < size; k++) {
+                int w = snprintf(idxBuf, idxCap, "%.*s[%d]", (int)baseLen, nameBuf, k);
+                if (w > 0 && (size_t)w < idxCap && glGetUniformLocation((GLuint)program, idxBuf) == (GLint)loc) {
+                    foundType = type;
+                    found = true;
+                    break;
+                }
+            }
+        }
+    }
+    if (nameBuf != nameStack) free(nameBuf);
+    if (idxBuf != idxStack) free(idxBuf);
+    if (!found) {
+        raise_error(C_, COUCH_GL_INVALID_OPERATION);
+        return JSValueMakeNull(ctx);
+    }
+    switch (foundType) {
+        case GL_FLOAT: {
+            GLfloat v = 0;
+            glGetUniformfv((GLuint)program, (GLint)loc, &v);
+            return JSValueMakeNumber(ctx, (double)v);
+        }
+        case GL_FLOAT_VEC2: case GL_FLOAT_VEC3: case GL_FLOAT_VEC4:
+        case GL_FLOAT_MAT2: case GL_FLOAT_MAT3: case GL_FLOAT_MAT4:
+        case GL_FLOAT_MAT2x3: case GL_FLOAT_MAT2x4: case GL_FLOAT_MAT3x2:
+        case GL_FLOAT_MAT3x4: case GL_FLOAT_MAT4x2: case GL_FLOAT_MAT4x3: {
+            size_t n = 4;
+            switch (foundType) {
+                case GL_FLOAT_VEC2: n = 2; break;
+                case GL_FLOAT_VEC3: n = 3; break;
+                case GL_FLOAT_VEC4: case GL_FLOAT_MAT2: n = 4; break;
+                case GL_FLOAT_MAT2x3: case GL_FLOAT_MAT3x2: n = 6; break;
+                case GL_FLOAT_MAT2x4: case GL_FLOAT_MAT4x2: n = 8; break;
+                case GL_FLOAT_MAT3: n = 9; break;
+                case GL_FLOAT_MAT3x4: case GL_FLOAT_MAT4x3: n = 12; break;
+                case GL_FLOAT_MAT4: n = 16; break;
+                default: break;
+            }
+            GLfloat v[16] = {0};
+            glGetUniformfv((GLuint)program, (GLint)loc, v);
+            return typed_array_copy(ctx, kJSTypedArrayTypeFloat32Array, v, n, sizeof(float), exc);
+        }
+        case GL_INT:
+        case GL_SAMPLER_2D: case GL_SAMPLER_CUBE:
+        case GL_SAMPLER_3D: case GL_SAMPLER_2D_ARRAY:
+        case GL_SAMPLER_2D_SHADOW: case GL_SAMPLER_2D_ARRAY_SHADOW: case GL_SAMPLER_CUBE_SHADOW:
+        case GL_INT_SAMPLER_2D: case GL_INT_SAMPLER_3D: case GL_INT_SAMPLER_CUBE: case GL_INT_SAMPLER_2D_ARRAY:
+        case GL_UNSIGNED_INT_SAMPLER_2D: case GL_UNSIGNED_INT_SAMPLER_3D:
+        case GL_UNSIGNED_INT_SAMPLER_CUBE: case GL_UNSIGNED_INT_SAMPLER_2D_ARRAY: {
+            GLint v = 0;
+            glGetUniformiv((GLuint)program, (GLint)loc, &v);
+            return JSValueMakeNumber(ctx, (double)v);
+        }
+        case GL_INT_VEC2: case GL_INT_VEC3: case GL_INT_VEC4: {
+            size_t n = foundType == GL_INT_VEC2 ? 2 : (foundType == GL_INT_VEC3 ? 3 : 4);
+            GLint v[4] = {0};
+            glGetUniformiv((GLuint)program, (GLint)loc, v);
+            return typed_array_copy(ctx, kJSTypedArrayTypeInt32Array, v, n, sizeof(int32_t), exc);
+        }
+        case GL_UNSIGNED_INT: {
+            if (C_->version >= 2) {
+                GLuint v = 0;
+                glGetUniformuiv((GLuint)program, (GLint)loc, &v);
+                return JSValueMakeNumber(ctx, (double)v);
+            }
+            GLint v = 0;
+            glGetUniformiv((GLuint)program, (GLint)loc, &v);
+            return JSValueMakeNumber(ctx, (double)(uint32_t)v);
+        }
+        case GL_UNSIGNED_INT_VEC2: case GL_UNSIGNED_INT_VEC3: case GL_UNSIGNED_INT_VEC4: {
+            size_t n = foundType == GL_UNSIGNED_INT_VEC2 ? 2 : (foundType == GL_UNSIGNED_INT_VEC3 ? 3 : 4);
+            GLuint v[4] = {0};
+            if (C_->version >= 2) glGetUniformuiv((GLuint)program, (GLint)loc, v);
+            return typed_array_copy(ctx, kJSTypedArrayTypeUint32Array, v, n, sizeof(uint32_t), exc);
+        }
+        case GL_BOOL: {
+            GLint v = 0;
+            glGetUniformiv((GLuint)program, (GLint)loc, &v);
+            return JSValueMakeBoolean(ctx, v != 0);
+        }
+        case GL_BOOL_VEC2: case GL_BOOL_VEC3: case GL_BOOL_VEC4: {
+            size_t n = foundType == GL_BOOL_VEC2 ? 2 : (foundType == GL_BOOL_VEC3 ? 3 : 4);
+            GLint v[4] = {0};
+            glGetUniformiv((GLuint)program, (GLint)loc, v);
+            JSValueRef items[4];
+            for (size_t k = 0; k < n; k++) items[k] = JSValueMakeBoolean(ctx, v[k] != 0);
+            return JSObjectMakeArray(ctx, n, items, exc);
+        }
+        default:
+            return JSValueMakeNull(ctx);
+    }
+#else
+    return take_result(ctx, canvas_native_webgl_get_uniform((uint32_t)program, (int32_t)loc, S), exc);
+#endif
+}
+
+GLFN(getVertexAttrib) {
+    STATE_RAW();
+    if (!require_args(ctx, argc, 2, "getVertexAttrib", exc)) return JSValueMakeNull(ctx);
+    IDL_NUM(indexArg, 0);
+    IDL_NUM(pnameArg, 1);
+    if (is_context_lost(C_)) return JSValueMakeNull(ctx);
+    uint32_t index = idl_u32(indexArg), pname = idl_u32(pnameArg);
+    if (index >= C_->attribLimit) {
+        raise_error(C_, COUCH_GL_INVALID_VALUE);
+        return JSValueMakeNull(ctx);
+    }
+#if COUCH_GL_HAS_GLES
+    if (!canvas_native_webgl_make_current(C_->state)) return JSValueMakeNull(ctx);
+    switch (pname) {
+        case 0x889F: { // VERTEX_ATTRIB_ARRAY_BUFFER_BINDING
+            GLint buf = 0;
+            glGetVertexAttribiv(index, GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING, &buf);
+            if (!buf) return JSValueMakeNull(ctx);
+            return obj_track_invoke(ctx, C_, 14, C_->vertexArray, index, NULL, (uint32_t)buf);
+        }
+        case 0x8622: // VERTEX_ATTRIB_ARRAY_ENABLED
+        case 0x886A: { // VERTEX_ATTRIB_ARRAY_NORMALIZED
+            GLint val = 0;
+            glGetVertexAttribiv(index, (GLenum)pname, &val);
+            return JSValueMakeBoolean(ctx, val != 0);
+        }
+        case 0x8623: // VERTEX_ATTRIB_ARRAY_SIZE
+        case 0x8624: { // VERTEX_ATTRIB_ARRAY_STRIDE
+            GLint val = 0;
+            glGetVertexAttribiv(index, (GLenum)pname, &val);
+            return JSValueMakeNumber(ctx, (double)val);
+        }
+        case 0x8625: { // VERTEX_ATTRIB_ARRAY_TYPE
+            GLint val = 0;
+            glGetVertexAttribiv(index, GL_VERTEX_ATTRIB_ARRAY_TYPE, &val);
+            return JSValueMakeNumber(ctx, (double)(uint32_t)val);
+        }
+        case 0x88FD: { // VERTEX_ATTRIB_ARRAY_INTEGER (WebGL 2)
+            if (C_->version < 2) { raise_error(C_, COUCH_GL_INVALID_ENUM); return JSValueMakeNull(ctx); }
+            GLint val = 0;
+            glGetVertexAttribiv(index, GL_VERTEX_ATTRIB_ARRAY_INTEGER, &val);
+            return JSValueMakeBoolean(ctx, val != 0);
+        }
+        case 0x88FE: { // VERTEX_ATTRIB_ARRAY_DIVISOR (WebGL 2)
+            if (C_->version < 2) { raise_error(C_, COUCH_GL_INVALID_ENUM); return JSValueMakeNull(ctx); }
+            GLint val = 0;
+            glGetVertexAttribiv(index, GL_VERTEX_ATTRIB_ARRAY_DIVISOR, &val);
+            return JSValueMakeNumber(ctx, (double)(uint32_t)val);
+        }
+        case 0x8626: { // CURRENT_VERTEX_ATTRIB
+            uint8_t kind = C_->version >= 2 ? C_->currentAttribType[index] : 0;
+            if (kind == 1) {
+                GLint v[4] = {0, 0, 0, 1};
+                glGetVertexAttribIiv(index, GL_CURRENT_VERTEX_ATTRIB, v);
+                return typed_array_copy(ctx, kJSTypedArrayTypeInt32Array, v, 4, sizeof(int32_t), exc);
+            }
+            if (kind == 2) {
+                GLuint v[4] = {0, 0, 0, 1};
+                glGetVertexAttribIuiv(index, GL_CURRENT_VERTEX_ATTRIB, v);
+                return typed_array_copy(ctx, kJSTypedArrayTypeUint32Array, v, 4, sizeof(uint32_t), exc);
+            }
+            GLfloat v[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+            glGetVertexAttribfv(index, GL_CURRENT_VERTEX_ATTRIB, v);
+            return typed_array_copy(ctx, kJSTypedArrayTypeFloat32Array, v, 4, sizeof(float), exc);
+        }
+        default:
+            raise_error(C_, COUCH_GL_INVALID_ENUM);
+            return JSValueMakeNull(ctx);
+    }
+#else
+    return take_result(ctx, canvas_native_webgl_get_vertex_attrib(index, pname, S), exc);
+#endif
+}
+
+GLFN(getVertexAttribOffset) {
+    STATE_RAW();
+    if (!require_args(ctx, argc, 2, "getVertexAttribOffset", exc)) return JSValueMakeNumber(ctx, 0);
+    IDL_NUM(indexArg, 0);
+    IDL_NUM(pnameArg, 1);
+    if (is_context_lost(C_)) return JSValueMakeNumber(ctx, 0);
+    uint32_t index = idl_u32(indexArg), pname = idl_u32(pnameArg);
+    if (index >= C_->attribLimit) {
+        raise_error(C_, COUCH_GL_INVALID_VALUE);
+        return JSValueMakeNumber(ctx, 0);
+    }
+    if (pname != 0x8645 /* VERTEX_ATTRIB_ARRAY_POINTER */) {
+        raise_error(C_, COUCH_GL_INVALID_ENUM);
+        return JSValueMakeNumber(ctx, 0);
+    }
+#if COUCH_GL_HAS_GLES
+    if (!canvas_native_webgl_make_current(C_->state)) return JSValueMakeNumber(ctx, 0);
+    void *ptr = NULL;
+    glGetVertexAttribPointerv(index, GL_VERTEX_ATTRIB_ARRAY_POINTER, &ptr);
+    return JSValueMakeNumber(ctx, (double)(uintptr_t)ptr);
+#else
+    return JSValueMakeNumber(ctx, (double)canvas_native_webgl_get_vertex_attrib_offset(index, pname, S));
+#endif
+}
+
+static uint32_t buffer_target_binding_pname(const CouchGLContext *c, uint32_t target) {
+    switch (target) {
+        case 0x8892: return 0x8894; // ARRAY_BUFFER
+        case 0x8893: return 0x8895; // ELEMENT_ARRAY_BUFFER
+        case 0x8F36: case 0x8F37: return c->version >= 2 ? target : 0; // COPY_READ / COPY_WRITE
+        case 0x88EB: return c->version >= 2 ? 0x88ED : 0; // PIXEL_PACK_BUFFER
+        case 0x88EC: return c->version >= 2 ? 0x88EF : 0; // PIXEL_UNPACK_BUFFER
+        case 0x8A11: return c->version >= 2 ? 0x8A28 : 0; // UNIFORM_BUFFER
+        case 0x8C8E: return c->version >= 2 ? 0x8C8F : 0; // TRANSFORM_FEEDBACK_BUFFER
+        default: return 0;
+    }
+}
+
+GLFN(getBufferParameter) {
+    STATE_RAW();
+    if (!require_args(ctx, argc, 2, "getBufferParameter", exc)) return JSValueMakeNull(ctx);
+    IDL_NUM(targetArg, 0);
+    IDL_NUM(pnameArg, 1);
+    if (is_context_lost(C_)) return JSValueMakeNull(ctx);
+    uint32_t target = idl_u32(targetArg), pname = idl_u32(pnameArg);
+    uint32_t bindingPname = buffer_target_binding_pname(C_, target);
+    if (!bindingPname || (pname != 0x8764 /* BUFFER_SIZE */ && pname != 0x8765 /* BUFFER_USAGE */)) {
+        raise_error(C_, COUCH_GL_INVALID_ENUM);
+        return JSValueMakeNull(ctx);
+    }
+#if COUCH_GL_HAS_GLES
+    if (!canvas_native_webgl_make_current(C_->state)) return JSValueMakeNull(ctx);
+    GLint bound = 0;
+    glGetIntegerv((GLenum)bindingPname, &bound);
+    if (!bound) {
+        raise_error(C_, COUCH_GL_INVALID_OPERATION);
+        return JSValueMakeNull(ctx);
+    }
+    if (pname == GL_BUFFER_SIZE && C_->version >= 2) {
+        GLint64 size64 = 0;
+        glGetBufferParameteri64v((GLenum)target, GL_BUFFER_SIZE, &size64);
+        return JSValueMakeNumber(ctx, (double)size64);
+    }
+    GLint val = 0;
+    glGetBufferParameteriv((GLenum)target, (GLenum)pname, &val);
+    return JSValueMakeNumber(ctx, pname == GL_BUFFER_USAGE ? (double)(uint32_t)val : (double)val);
+#else
+    return JSValueMakeNumber(ctx, (double)canvas_native_webgl_get_buffer_parameter(target, pname, S));
+#endif
+}
+
+GLFN(getRenderbufferParameter) {
+    STATE_RAW();
+    if (!require_args(ctx, argc, 2, "getRenderbufferParameter", exc)) return JSValueMakeNull(ctx);
+    IDL_NUM(targetArg, 0);
+    IDL_NUM(pnameArg, 1);
+    if (is_context_lost(C_)) return JSValueMakeNull(ctx);
+    uint32_t target = idl_u32(targetArg), pname = idl_u32(pnameArg);
+    bool validPname = false;
+    switch (pname) {
+        case 0x8D42: case 0x8D43: case 0x8D44: // WIDTH, HEIGHT, INTERNAL_FORMAT
+        case 0x8D50: case 0x8D51: case 0x8D52: // RED/GREEN/BLUE_SIZE
+        case 0x8D53: case 0x8D54: case 0x8D55: // ALPHA/DEPTH/STENCIL_SIZE
+            validPname = true;
+            break;
+        case 0x8CAB: // RENDERBUFFER_SAMPLES (WebGL 2)
+            validPname = C_->version >= 2;
+            break;
+        default: break;
+    }
+    if (target != 0x8D41 /* RENDERBUFFER */ || !validPname) {
+        raise_error(C_, COUCH_GL_INVALID_ENUM);
+        return JSValueMakeNull(ctx);
+    }
+#if COUCH_GL_HAS_GLES
+    if (!canvas_native_webgl_make_current(C_->state)) return JSValueMakeNull(ctx);
+    GLint bound = 0;
+    glGetIntegerv(GL_RENDERBUFFER_BINDING, &bound);
+    if (!bound) {
+        raise_error(C_, COUCH_GL_INVALID_OPERATION);
+        return JSValueMakeNull(ctx);
+    }
+    GLint val = 0;
+    glGetRenderbufferParameteriv(GL_RENDERBUFFER, (GLenum)pname, &val);
+    return JSValueMakeNumber(ctx, pname == GL_RENDERBUFFER_INTERNAL_FORMAT ? (double)(uint32_t)val : (double)val);
+#else
+    return JSValueMakeNumber(ctx, (double)canvas_native_webgl_get_renderbuffer_parameter(target, pname, S));
+#endif
+}
+
+GLFN(getFramebufferAttachmentParameter) {
+    STATE_RAW();
+    if (!require_args(ctx, argc, 3, "getFramebufferAttachmentParameter", exc)) return JSValueMakeNull(ctx);
+    IDL_NUM(targetArg, 0);
+    IDL_NUM(attachArg, 1);
+    IDL_NUM(pnameArg, 2);
+    if (is_context_lost(C_)) return JSValueMakeNull(ctx);
+    uint32_t target = idl_u32(targetArg), attachment = idl_u32(attachArg), pname = idl_u32(pnameArg);
+    if (!is_valid_framebuffer_target(C_, target)) {
+        raise_error(C_, COUCH_GL_INVALID_ENUM);
+        return JSValueMakeNull(ctx);
+    }
+    uint32_t boundFb = (target == COUCH_GL_READ_FRAMEBUFFER) ? C_->readFramebuffer : C_->drawFramebuffer;
+#if COUCH_GL_HAS_GLES
+    if (!canvas_native_webgl_make_current(C_->state)) return JSValueMakeNull(ctx);
+    if (boundFb == 0) {
+        if (C_->version < 2) {
+            raise_error(C_, COUCH_GL_INVALID_OPERATION);
+            return JSValueMakeNull(ctx);
+        }
+        GLenum nativeAtt = 0;
+        switch (attachment) {
+            case COUCH_GL_BACK: nativeAtt = C_->defaultFramebuffer ? GL_COLOR_ATTACHMENT0 : GL_BACK; break;
+            case COUCH_GL_DEPTH: nativeAtt = C_->defaultFramebuffer ? GL_DEPTH_ATTACHMENT : GL_DEPTH; break;
+            case COUCH_GL_STENCIL: nativeAtt = C_->defaultFramebuffer ? GL_STENCIL_ATTACHMENT : GL_STENCIL; break;
+            default:
+                raise_error(C_, COUCH_GL_INVALID_ENUM);
+                return JSValueMakeNull(ctx);
+        }
+        GLint objType = GL_NONE;
+        glGetFramebufferAttachmentParameteriv((GLenum)target, nativeAtt, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &objType);
+        switch (pname) {
+            case GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE:
+                return JSValueMakeNumber(ctx, (double)(objType == GL_NONE ? GL_NONE : GL_FRAMEBUFFER_DEFAULT));
+            case GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME:
+                if (objType != GL_NONE) raise_error(C_, COUCH_GL_INVALID_ENUM);
+                return JSValueMakeNull(ctx);
+            case GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_LEVEL:
+            case GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_CUBE_MAP_FACE:
+            case GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_LAYER:
+                raise_error(C_, objType == GL_NONE ? COUCH_GL_INVALID_OPERATION : COUCH_GL_INVALID_ENUM);
+                return JSValueMakeNull(ctx);
+            case GL_FRAMEBUFFER_ATTACHMENT_COLOR_ENCODING:
+            case GL_FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE:
+            case GL_FRAMEBUFFER_ATTACHMENT_RED_SIZE:
+            case GL_FRAMEBUFFER_ATTACHMENT_GREEN_SIZE:
+            case GL_FRAMEBUFFER_ATTACHMENT_BLUE_SIZE:
+            case GL_FRAMEBUFFER_ATTACHMENT_ALPHA_SIZE:
+            case GL_FRAMEBUFFER_ATTACHMENT_DEPTH_SIZE:
+            case GL_FRAMEBUFFER_ATTACHMENT_STENCIL_SIZE: {
+                if (objType == GL_NONE) {
+                    raise_error(C_, COUCH_GL_INVALID_OPERATION);
+                    return JSValueMakeNull(ctx);
+                }
+                GLint val = 0;
+                glGetFramebufferAttachmentParameteriv((GLenum)target, nativeAtt, (GLenum)pname, &val);
+                bool isEnum = pname == GL_FRAMEBUFFER_ATTACHMENT_COLOR_ENCODING ||
+                              pname == GL_FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE;
+                return JSValueMakeNumber(ctx, isEnum ? (double)(uint32_t)val : (double)val);
+            }
+            default:
+                raise_error(C_, COUCH_GL_INVALID_ENUM);
+                return JSValueMakeNull(ctx);
+        }
+    }
+    if (!is_valid_user_fbo_attachment(C_, attachment)) {
+        raise_error(C_, COUCH_GL_INVALID_ENUM);
+        return JSValueMakeNull(ctx);
+    }
+    bool validPname = false;
+    switch (pname) {
+        case GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE:
+        case GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME:
+        case GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_LEVEL:
+        case GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_CUBE_MAP_FACE:
+            validPname = true;
+            break;
+        case GL_FRAMEBUFFER_ATTACHMENT_COLOR_ENCODING:
+        case GL_FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE:
+        case GL_FRAMEBUFFER_ATTACHMENT_RED_SIZE:
+        case GL_FRAMEBUFFER_ATTACHMENT_GREEN_SIZE:
+        case GL_FRAMEBUFFER_ATTACHMENT_BLUE_SIZE:
+        case GL_FRAMEBUFFER_ATTACHMENT_ALPHA_SIZE:
+        case GL_FRAMEBUFFER_ATTACHMENT_DEPTH_SIZE:
+        case GL_FRAMEBUFFER_ATTACHMENT_STENCIL_SIZE:
+        case GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_LAYER:
+            validPname = C_->version >= 2;
+            break;
+        default: break;
+    }
+    if (!validPname) {
+        raise_error(C_, COUCH_GL_INVALID_ENUM);
+        return JSValueMakeNull(ctx);
+    }
+    GLenum queryAtt = (GLenum)attachment;
+    if (attachment == COUCH_GL_DEPTH_STENCIL_ATTACHMENT) {
+        GLint dType = GL_NONE, sType = GL_NONE, dName = 0, sName = 0;
+        glGetFramebufferAttachmentParameteriv((GLenum)target, GL_DEPTH_ATTACHMENT, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &dType);
+        glGetFramebufferAttachmentParameteriv((GLenum)target, GL_STENCIL_ATTACHMENT, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &sType);
+        if (dType != GL_NONE)
+            glGetFramebufferAttachmentParameteriv((GLenum)target, GL_DEPTH_ATTACHMENT, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &dName);
+        if (sType != GL_NONE)
+            glGetFramebufferAttachmentParameteriv((GLenum)target, GL_STENCIL_ATTACHMENT, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &sName);
+        if (dType != sType || (dType != GL_NONE && dName != sName)) {
+            raise_error(C_, COUCH_GL_INVALID_OPERATION);
+            return JSValueMakeNull(ctx);
+        }
+        if (pname == GL_FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE) {
+            raise_error(C_, COUCH_GL_INVALID_OPERATION);
+            return JSValueMakeNull(ctx);
+        }
+        // ES 2.0 does not accept GL_DEPTH_STENCIL_ATTACHMENT directly; depth & stencil are identical here.
+        if (C_->version < 2) queryAtt = GL_DEPTH_ATTACHMENT;
+    }
+    GLint objType = GL_NONE;
+    glGetFramebufferAttachmentParameteriv((GLenum)target, queryAtt, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &objType);
+    if (pname == GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE) {
+        return JSValueMakeNumber(ctx, (double)(uint32_t)objType);
+    }
+    if (pname == GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME) {
+        if (objType == GL_NONE) {
+            if (C_->version < 2) raise_error(C_, COUCH_GL_INVALID_ENUM);
+            return JSValueMakeNull(ctx);
+        }
+        GLint objName = 0;
+        glGetFramebufferAttachmentParameteriv((GLenum)target, queryAtt, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &objName);
+        if (!objName) return JSValueMakeNull(ctx);
+        int kind = objType == GL_TEXTURE ? COUCH_GL_HANDLE_TEXTURE : COUCH_GL_HANDLE_RENDERBUFFER;
+        return obj_track_invoke(ctx, C_, 12, (uint32_t)kind, (uint32_t)objName, JSValueMakeNumber(ctx, boundFb), attachment);
+    }
+    if (pname == GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_LEVEL ||
+        pname == GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_CUBE_MAP_FACE ||
+        pname == GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_LAYER) {
+        if (objType != GL_TEXTURE) {
+            raise_error(C_, C_->version < 2 ? COUCH_GL_INVALID_ENUM : COUCH_GL_INVALID_OPERATION);
+            return JSValueMakeNull(ctx);
+        }
+        GLint val = 0;
+        glGetFramebufferAttachmentParameteriv((GLenum)target, queryAtt, (GLenum)pname, &val);
+        return JSValueMakeNumber(ctx, pname == GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_CUBE_MAP_FACE
+                                           ? (double)(uint32_t)val : (double)val);
+    }
+    if (objType == GL_NONE) {
+        raise_error(C_, COUCH_GL_INVALID_OPERATION);
+        return JSValueMakeNull(ctx);
+    }
+    GLint val = 0;
+    glGetFramebufferAttachmentParameteriv((GLenum)target, queryAtt, (GLenum)pname, &val);
+    bool isEnum = pname == GL_FRAMEBUFFER_ATTACHMENT_COLOR_ENCODING ||
+                  pname == GL_FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE;
+    return JSValueMakeNumber(ctx, isEnum ? (double)(uint32_t)val : (double)val);
+#else
+    struct WebGLFramebufferAttachmentParameter *p =
+        canvas_native_webgl_get_framebuffer_attachment_parameter(target, attachment, pname, S);
+    if (!p) return JSValueMakeNull(ctx);
+    JSValueRef out;
+    int32_t val = canvas_native_webgl_framebuffer_attachment_parameter_get_value(p);
+    if (canvas_native_webgl_framebuffer_attachment_parameter_get_is_texture(p))
+        out = obj_track_invoke(ctx, C_, 12, COUCH_GL_HANDLE_TEXTURE, (uint32_t)val, JSValueMakeNumber(ctx, boundFb), attachment);
+    else if (canvas_native_webgl_framebuffer_attachment_parameter_get_is_renderbuffer(p))
+        out = obj_track_invoke(ctx, C_, 12, COUCH_GL_HANDLE_RENDERBUFFER, (uint32_t)val, JSValueMakeNumber(ctx, boundFb), attachment);
+    else
+        out = JSValueMakeNumber(ctx, (double)val);
+    canvas_native_webgl_framebuffer_attachment_parameter_destroy(p);
+    return out;
+#endif
+}
+
+static JSValueRef is_object_query(JSContextRef ctx, JSObjectRef self, size_t argc, const JSValueRef argv[],
+                                  JSValueRef *exc, const char *fn, JSClassRef cls, const char *typeName,
+                                  int kind, bool webgl2) {
+    STATE_RAW();
+    if (webgl2 && C_->version < 2) {
+        char msg[96];
+        snprintf(msg, sizeof(msg), "%s: Illegal invocation", fn);
+        throw_type_error(ctx, msg, exc);
+        return JSValueMakeBoolean(ctx, false);
+    }
+    if (!require_args(ctx, argc, 1, fn, exc)) return JSValueMakeBoolean(ctx, false);
+    if (JSValueIsNull(ctx, argv[0]) || JSValueIsUndefined(ctx, argv[0])) return JSValueMakeBoolean(ctx, false);
+    if (!JSValueIsObjectOfClass(ctx, argv[0], cls)) {
+        char msg[128];
+        snprintf(msg, sizeof(msg), "%s: parameter 1 is not of type '%s'.", fn, typeName);
+        throw_type_error(ctx, msg, exc);
+        return JSValueMakeBoolean(ctx, false);
+    }
+    if (is_context_lost(C_)) return JSValueMakeBoolean(ctx, false);
+    int64_t name = 0;
+    if (couch_gl_handle_status((double)(uintptr_t)JSObjectGetPrivate((JSObjectRef)argv[0]), kind, C_->serial, &name) !=
+        COUCH_GL_HANDLE_LIVE) {
+        return JSValueMakeBoolean(ctx, false);
+    }
+    bool ok = false;
+    switch (kind) {
+        case COUCH_GL_HANDLE_BUFFER:       ok = canvas_native_webgl_is_buffer((uint32_t)name, S); break;
+        case COUCH_GL_HANDLE_FRAMEBUFFER:  ok = canvas_native_webgl_is_framebuffer((uint32_t)name, S); break;
+        case COUCH_GL_HANDLE_PROGRAM:      ok = canvas_native_webgl_is_program((uint32_t)name, S); break;
+        case COUCH_GL_HANDLE_RENDERBUFFER: ok = canvas_native_webgl_is_renderbuffer((uint32_t)name, S); break;
+        case COUCH_GL_HANDLE_SHADER:       ok = canvas_native_webgl_is_shader((uint32_t)name, S); break;
+        case COUCH_GL_HANDLE_TEXTURE:      ok = canvas_native_webgl_is_texture((uint32_t)name, S); break;
+        case COUCH_GL_HANDLE_VERTEX_ARRAY: ok = canvas_native_webgl2_is_vertex_array((uint32_t)name, S); break;
+        default: break;
+    }
+    return JSValueMakeBoolean(ctx, ok);
+}
+GLFN(isBuffer)       { (void)fn; return is_object_query(ctx, self, argc, argv, exc, "isBuffer", gBufferClass, "WebGLBuffer", COUCH_GL_HANDLE_BUFFER, false); }
+GLFN(isFramebuffer)  { (void)fn; return is_object_query(ctx, self, argc, argv, exc, "isFramebuffer", gFramebufferClass, "WebGLFramebuffer", COUCH_GL_HANDLE_FRAMEBUFFER, false); }
+GLFN(isProgram)      { (void)fn; return is_object_query(ctx, self, argc, argv, exc, "isProgram", gProgramClass, "WebGLProgram", COUCH_GL_HANDLE_PROGRAM, false); }
+GLFN(isRenderbuffer) { (void)fn; return is_object_query(ctx, self, argc, argv, exc, "isRenderbuffer", gRenderbufferClass, "WebGLRenderbuffer", COUCH_GL_HANDLE_RENDERBUFFER, false); }
+GLFN(isShader)       { (void)fn; return is_object_query(ctx, self, argc, argv, exc, "isShader", gShaderClass, "WebGLShader", COUCH_GL_HANDLE_SHADER, false); }
+GLFN(isTexture)      { (void)fn; return is_object_query(ctx, self, argc, argv, exc, "isTexture", gTextureClass, "WebGLTexture", COUCH_GL_HANDLE_TEXTURE, false); }
+GLFN(isVertexArray)  { (void)fn; return is_object_query(ctx, self, argc, argv, exc, "isVertexArray", gVertexArrayClass, "WebGLVertexArrayObject", COUCH_GL_HANDLE_VERTEX_ARRAY, true); }
 
 // MARK: - Frame state, split-screen, draw
 
@@ -2852,7 +3678,9 @@ static void reset_context_state(JSContextRef ctx, CouchGLContext *c, JSObjectRef
     }
     for (size_t i = 0; i < c->shaderSourceCount; i++) JSStringRelease(c->shaderSources[i].source);
     c->shaderSourceCount = 0;
-    fb_track_call(c, 6, 0, NULL);
+    c->programLinkGenCount = 0;
+    memset(c->currentAttribType, 0, sizeof(c->currentAttribType));
+    obj_track_call(c, 6, 0, 0, NULL);
     // Clear cached extension objects on the context so post-restore getExtension returns fresh objects.
     if (extObj) {
         JSValueRef glVal = get_prop(ctx, extObj, LOSE_CTX_GL_KEY, NULL);
@@ -3327,6 +4155,7 @@ GLFN(deleteVertexArray) {
     uint32_t vao = UNWRAP(0, gVertexArrayClass);
     if (is_context_lost(C_)) UNDEF;
     canvas_native_webgl2_delete_vertex_array_with_vertex_array(vao, S);
+    if (vao) obj_track_call(C_, 3, COUCH_GL_HANDLE_VERTEX_ARRAY, vao, NULL);
     invalidate(ctx, argc, argv, 0, gVertexArrayClass);
     if (vao && vao == C_->vertexArray) C_->vertexArray = 0;  // GL reverts to the default VAO
     if (vao && vao < C_->vertexStateCount) C_->vertexStates[vao].tracked = false;  // the name is free again
@@ -3634,6 +4463,7 @@ GLFN(framebufferTextureLayer) {
     if (!nullable_texture_arg(ctx, C_, argv[2], "framebufferTextureLayer", 3, &texture, exc)) UNDEF;
     if (texture && !layer_in_range(C_, idl_i32(layer))) { raise_error(C_, COUCH_GL_INVALID_VALUE); UNDEF; }
     canvas_native_webgl2_framebuffer_texture_layer(target, idl_u32(n[1]), texture, idl_i32(level), idl_i32(layer), S);
+    track_fbo_attachment(C_, target, idl_u32(n[1]), 0x1702 /* GL_TEXTURE */, texture, argv[2]);
     UNDEF;
 }
 
@@ -4714,9 +5544,11 @@ static void exec_batch_op(const CouchGLBatchOp *r, void *user) {
         case COUCH_GL_OP_BIND_TEXTURE: { OBJ(tex, 1, COUCH_GL_HANDLE_TEXTURE); canvas_native_webgl_bind_texture(BU(0), tex, S); break; }
         case COUCH_GL_OP_ACTIVE_TEXTURE: canvas_native_webgl_active_texture(BU(0), S); break;
         case COUCH_GL_OP_BIND_BUFFER: {
+            uint32_t target = BU(0);
+            if (target == COUCH_GL_ARRAY_BUFFER) ((CouchGLContext *)c)->hadBatchedFbBind = true;
             OBJ(buf, 1, COUCH_GL_HANDLE_BUFFER);
-            canvas_native_webgl_bind_buffer(BU(0), buf, S);
-            track_bind_buffer(c, BU(0), buf);
+            canvas_native_webgl_bind_buffer(target, buf, S);
+            track_bind_buffer(c, target, buf);
             break;
         }
         case COUCH_GL_OP_BIND_FRAMEBUFFER: {
@@ -5491,22 +6323,41 @@ static void install_seq_helper(JSGlobalContextRef ctx, CouchGLContext *c) {
         "}finally{busy=false;}};})";
     static const char *kFbTrackHelper =
         "(function(){'use strict';"
-        "var M=new Map(),R=new Set(),WR=WeakRef,call=Function.prototype.call,bind=Function.prototype.bind;"
-        "var mGet=bind.call(call,Map.prototype.get),mSet=bind.call(call,Map.prototype.set);"
-        "var mDel=bind.call(call,Map.prototype.delete),mClr=bind.call(call,Map.prototype.clear),mForEach=bind.call(call,Map.prototype.forEach);"
-        "var mSize=bind.call(call,Object.getOwnPropertyDescriptor(Map.prototype,'size').get);"
+        "var Mp=Map,K=[null,new Mp(),new Mp(),new Mp(),new Mp(),new Mp(),new Mp(),new Mp()];"
+        "var R=new Set(),AS=new Mp(),FA=new Mp(),VB=new Mp(),WR=WeakRef,call=Function.prototype.call,bind=Function.prototype.bind;"
+        "var mGet=bind.call(call,Mp.prototype.get),mSet=bind.call(call,Mp.prototype.set);"
+        "var mDel=bind.call(call,Mp.prototype.delete),mClr=bind.call(call,Mp.prototype.clear),mForEach=bind.call(call,Mp.prototype.forEach);"
+        "var mSize=bind.call(call,Object.getOwnPropertyDescriptor(Mp.prototype,'size').get);"
         "var wDeref=bind.call(call,WeakRef.prototype.deref);"
         "var sAdd=bind.call(call,Set.prototype.add),sClr=bind.call(call,Set.prototype.clear);"
-        "var dN=0,dO=null,rN=0,rO=null;"
-        "function deref(n){if(!n)return null;if(n===dN&&dO)return dO;if(n===rN&&rO)return rO;var w=mGet(M,n);return w?(wDeref(w)||null):null;}"
-        "return function(op,n,o){"
-        "if(op===0){if(mSize(M)>128)mForEach(M,function(w,k){if(!wDeref(w))mDel(M,k);});if(n&&o)mSet(M,n,new WR(o));return null;}"
-        "if(op===1)return deref(n);"
-        "if(op===2){var f=deref(n);if(o&1){dN=n;dO=f;}if(o&2){rN=n;rO=f;}return null;}"
-        "if(op===3){mDel(M,n);if(dN===n){dN=0;dO=null;}if(rN===n){rN=0;rO=null;}return null;}"
+        "var dN=0,dO=null,rN=0,rO=null,abN=0,abO=null;"
+        "function deref(k,n){"
+        "if(!n)return null;"
+        "if(k===5){if(n===dN&&dO)return dO;if(n===rN&&rO)return rO;}"
+        "else if(k===3){if(n===abN&&abO)return abO;}"
+        "var m=K[k];if(!m)return null;var w=mGet(m,n);return w?(wDeref(w)||null):null;}"
+        "return function(op,a,b,c,d){"
+        "if(op===0){var m=K[a];if(!m)return null;if(mSize(m)>128)mForEach(m,function(w,k){if(!wDeref(w))mDel(m,k);});if(b&&c)mSet(m,b,new WR(c));return null;}"
+        "if(op===1)return deref(a,b);"
+        "if(op===2){var f=deref(5,a);if(b&1){dN=a;dO=f;}if(b&2){rN=a;rO=f;}return null;}"
+        "if(op===3){var m3=K[a];if(m3)mDel(m3,b);"
+        "if(a===5){if(dN===b){dN=0;dO=null;}if(rN===b){rN=0;rO=null;}mDel(FA,b);}"
+        "else if(a===3){if(abN===b){abN=0;abO=null;}}"
+        "else if(a===2){mDel(AS,b);}"
+        "else if(a===7){mDel(VB,b);}"
+        "return null;}"
         "if(op===4){sClr(R);return null;}"
         "if(op===5){return function(x){if(x)sAdd(R,x);};}"
-        "if(op===6){mClr(M);sClr(R);dN=0;dO=null;rN=0;rO=null;return null;}"
+        "if(op===6){for(var i=1;i<K.length;i++)mClr(K[i]);sClr(R);mClr(AS);mClr(FA);mClr(VB);dN=0;dO=null;rN=0;rO=null;abN=0;abO=null;return null;}"
+        "if(op===7){abN=a;abO=deref(3,a);return null;}"
+        "if(op===8){var ms=mGet(AS,a);if(!ms){ms=new Mp();mSet(AS,a,ms);}if(b&&c)mSet(ms,b,c);return null;}"
+        "if(op===9){var ms9=mGet(AS,a);if(ms9){mDel(ms9,b);if(mSize(ms9)===0)mDel(AS,a);}return null;}"
+        "if(op===10){var ms10=mGet(AS,a);return (ms10&&mGet(ms10,b))||deref(1,b);}"
+        "if(op===11){var mf=mGet(FA,a);if(c){if(!mf){mf=new Mp();mSet(FA,a,mf);}mSet(mf,b,c);}else if(mf){mDel(mf,b);if(mSize(mf)===0)mDel(FA,a);}return null;}"
+        "if(op===12){var o12=deref(a,b);if(o12)return o12;var mf12=mGet(FA,c);if(!mf12)return null;return mGet(mf12,d)||(d===0x821A?mGet(mf12,0x8D00):null)||null;}"
+        "if(op===13){var mv=mGet(VB,a);if(d){var ob=deref(3,d);if(ob){if(!mv){mv=new Mp();mSet(VB,a,mv);}mSet(mv,b,ob);}}else if(mv){mDel(mv,b);if(mSize(mv)===0)mDel(VB,a);}return null;}"
+        "if(op===14){var o14=deref(3,d);if(o14)return o14;var mv14=mGet(VB,a);return (mv14&&mGet(mv14,b))||null;}"
+        "if(op===15){var mv15=mGet(VB,a);if(mv15){mDel(mv15,b);if(mSize(mv15)===0)mDel(VB,a);}return null;}"
         "return null;};})()";
     c->seqCtx = ctx;
     JSValueRef exc = NULL;

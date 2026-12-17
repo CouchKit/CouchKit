@@ -87,6 +87,8 @@ typedef struct {
     int64_t name;
     uint32_t gen;
     uint32_t owner;
+    uint32_t meta0;
+    uint32_t meta1;
     uint8_t kind;
     uint8_t alive;
     uint8_t used;
@@ -133,6 +135,8 @@ static void free_slot(uint32_t s) {
     gHandles[s].alive = 0;
     gHandles[s].used = 0;
     gHandles[s].collected = 0;
+    gHandles[s].meta0 = 0;
+    gHandles[s].meta1 = 0;
     gHandles[s].gen = (gHandles[s].gen + 1) & HANDLE_GEN_MASK;
     if (gHandles[s].gen == 0) gHandles[s].gen = 1;
     push_slot(&gFreeSlots, &gFreeCount, &gFreeCapacity, s);  // on failure the slot leaks rather than being reused
@@ -156,6 +160,8 @@ static double handle_new_locked(int kind, uint32_t owner, int64_t name) {
     }
     gHandles[s].name = name;
     gHandles[s].owner = owner;
+    gHandles[s].meta0 = 0;
+    gHandles[s].meta1 = 0;
     gHandles[s].kind = (uint8_t)kind;
     gHandles[s].alive = 1;
     gHandles[s].used = 1;
@@ -204,9 +210,34 @@ double couch_gl_handle_new(int kind, uint32_t owner, int64_t name) {
     LOCKED(id = handle_new_locked(kind, owner, name));
     return id;
 }
+void couch_gl_handle_set_meta(double id, uint32_t meta0, uint32_t meta1) {
+    LOCKED({
+        uint32_t s;
+        if (decode_handle(id, &s) && gHandles[s].alive) {
+            gHandles[s].meta0 = meta0;
+            gHandles[s].meta1 = meta1;
+        }
+    });
+}
 bool couch_gl_handle_lookup(double id, int kind, uint32_t owner, int64_t *name) {
     bool ok;
     LOCKED(ok = handle_lookup_locked(id, kind, owner, name));
+    return ok;
+}
+bool couch_gl_handle_get_meta(double id, int kind, uint32_t owner, int64_t *name, uint32_t *meta0, uint32_t *meta1) {
+    bool ok = false;
+    LOCKED({
+        uint32_t s;
+        if (decode_handle(id, &s)) {
+            const HandleSlot *h = &gHandles[s];
+            if (h->alive && h->kind == kind && h->owner == owner) {
+                if (name) *name = h->name;
+                if (meta0) *meta0 = h->meta0;
+                if (meta1) *meta1 = h->meta1;
+                ok = true;
+            }
+        }
+    });
     return ok;
 }
 CouchGLHandleStatus couch_gl_handle_status(double id, int kind, uint32_t owner, int64_t *name) {

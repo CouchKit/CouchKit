@@ -820,15 +820,61 @@ static void track_bind_vertex_array(CouchGLContext *c, uint32_t vao) {
     obj_track_call(c, 16, vao, 0, NULL);
 }
 
+static bool tf_matches_any(const CouchGLContext *c, const uint32_t *boundSlots, size_t boundCount, uint32_t buf) {
+    if (!buf) return false;
+    for (size_t j = 0; j < boundCount; j++) if (boundSlots[j] == buf) return true;
+    if (c->defaultTFActive) {
+        for (uint8_t j = 0; j < c->defaultTFBufCount; j++) if (c->defaultTFBufs[j] == buf) return true;
+    }
+    for (size_t t = 0; t < c->activeTFCount; t++) {
+        for (uint8_t j = 0; j < c->activeTFs[t].bufCount; j++) if (c->activeTFs[t].bufs[j] == buf) return true;
+    }
+    return false;
+}
+
+static uint32_t buffer_binding_pname(uint32_t target) {
+    switch (target) {
+        case 0x8892: return 0x8894;  // ARRAY_BUFFER
+        case 0x8893: return 0x8895;  // ELEMENT_ARRAY_BUFFER
+        case 0x8F36: case 0x8F37: return target;  // COPY_READ / COPY_WRITE (binding pname == target)
+        case 0x88EB: return 0x88ED;  // PIXEL_PACK_BUFFER
+        case 0x88EC: return 0x88EF;  // PIXEL_UNPACK_BUFFER
+        case 0x8A11: return 0x8A28;  // UNIFORM_BUFFER
+        case 0x8C8E: return 0x8C8F;  // TRANSFORM_FEEDBACK_BUFFER
+        default: return 0;
+    }
+}
+
+// WebGL 1 §5.14.5 / WebGL 2 §5.14: a buffer's binding kind is permanently either ELEMENT_ARRAY_BUFFER (1)
+// or non-element (2) once bound to a valid target.
+static bool check_buffer_target_kind(CouchGLContext *c, double handleId, uint32_t target) {
+    if (handleId == 0) return true;
+    uint32_t wantKind = 0;
+    if (target == COUCH_GL_ELEMENT_ARRAY_BUFFER) {
+        wantKind = 1;
+    } else if (target == COUCH_GL_ARRAY_BUFFER ||
+               (c->version >= 2 && (target == 0x8F36 || target == 0x8F37 ||
+                                    target == 0x88EB || target == 0x88EC ||
+                                    target == 0x8A11 || target == 0x8C8E))) {
+        wantKind = 2;
+    } else {
+        return true;
+    }
+    int64_t dummy = 0;
+    uint32_t curKind = 0, meta1 = 0;
+    if (!couch_gl_handle_get_meta(handleId, COUCH_GL_HANDLE_BUFFER, c->serial, &dummy, &curKind, &meta1)) return true;
+    if (curKind != 0 && curKind != wantKind) {
+        raise_error(c, COUCH_GL_INVALID_OPERATION);
+        return false;
+    }
+    if (curKind == 0) couch_gl_handle_set_meta(handleId, wantKind, 0);
+    return true;
+}
+
 static bool tf_buffer_is_bound_indexed(CouchGLContext *c, uint32_t buf) {
 #if COUCH_GL_HAS_GLES
     if (!c || c->version < 2 || !c->anyTFBufferEverBound || !buf) return false;
-    if (c->defaultTFActive) {
-        for (uint8_t i = 0; i < c->defaultTFBufCount; i++) if (c->defaultTFBufs[i] == buf) return true;
-    }
-    for (size_t t = 0; t < c->activeTFCount; t++) {
-        for (uint8_t i = 0; i < c->activeTFs[t].bufCount; i++) if (c->activeTFs[t].bufs[i] == buf) return true;
-    }
+    if (tf_matches_any(c, NULL, 0, buf)) return true;
     if (!canvas_native_webgl_make_current(c->state)) return false;
     GLint maxTf = 0;
     glGetIntegerv(GL_MAX_TRANSFORM_FEEDBACK_SEPARATE_ATTRIBS, &maxTf);
@@ -844,6 +890,24 @@ static bool tf_buffer_is_bound_indexed(CouchGLContext *c, uint32_t buf) {
     return false;
 }
 
+static bool tf_target_write_conflicts(CouchGLContext *c, uint32_t target) {
+#if COUCH_GL_HAS_GLES
+    if (!c || c->version < 2 || !c->anyTFBufferEverBound) return false;
+    uint32_t binding = buffer_binding_pname(target);
+    if (!binding) return false;
+    if (target == 0x8C8E /* TRANSFORM_FEEDBACK_BUFFER */) {
+        return c->defaultTFActive || c->activeTFCount > 0;
+    }
+    if (!canvas_native_webgl_make_current(c->state)) return false;
+    GLint bound = 0;
+    glGetIntegerv(binding, &bound);
+    return bound > 0 && tf_buffer_is_bound_indexed(c, (uint32_t)bound);
+#else
+    (void)c; (void)target;
+    return false;
+#endif
+}
+
 static bool tf_draw_has_conflict(CouchGLContext *c, bool indexed) {
 #if COUCH_GL_HAS_GLES
     if (!c || c->version < 2 || !c->anyTFBufferEverBound) return false;
@@ -851,47 +915,34 @@ static bool tf_draw_has_conflict(CouchGLContext *c, bool indexed) {
     GLint maxTf = 0;
     glGetIntegerv(GL_MAX_TRANSFORM_FEEDBACK_SEPARATE_ATTRIBS, &maxTf);
     if (maxTf > 64) maxTf = 64;
-    uint32_t tfBufs[128];
-    size_t tfCount = 0;
-    for (GLint i = 0; i < maxTf && tfCount < COUNT_OF(tfBufs); i++) {
+    uint32_t boundSlots[64];
+    size_t boundCount = 0;
+    for (GLint i = 0; i < maxTf; i++) {
         GLint b = 0;
         glGetIntegeri_v(GL_TRANSFORM_FEEDBACK_BUFFER_BINDING, (GLuint)i, &b);
-        if (b > 0) tfBufs[tfCount++] = (uint32_t)b;
+        if (b > 0) boundSlots[boundCount++] = (uint32_t)b;
     }
-    if (c->defaultTFActive) {
-        for (uint8_t i = 0; i < c->defaultTFBufCount && tfCount < COUNT_OF(tfBufs); i++) {
-            if (c->defaultTFBufs[i]) tfBufs[tfCount++] = c->defaultTFBufs[i];
-        }
-    }
-    for (size_t t = 0; t < c->activeTFCount; t++) {
-        for (uint8_t i = 0; i < c->activeTFs[t].bufCount && tfCount < COUNT_OF(tfBufs); i++) {
-            if (c->activeTFs[t].bufs[i]) tfBufs[tfCount++] = c->activeTFs[t].bufs[i];
-        }
-    }
-    if (tfCount == 0) return false;
+    bool anyActive = (c->defaultTFActive && c->defaultTFBufCount > 0) || c->activeTFCount > 0;
+    if (boundCount == 0 && !anyActive) return false;
     for (uint32_t i = 0; i < c->attribLimit; i++) {
         GLint en = 0;
         glGetVertexAttribiv(i, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &en);
         if (!en) continue;
         GLint vb = 0;
         glGetVertexAttribiv(i, GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING, &vb);
-        if (vb <= 0) continue;
-        for (size_t j = 0; j < tfCount; j++) if ((uint32_t)vb == tfBufs[j]) return true;
+        if (vb > 0 && tf_matches_any(c, boundSlots, boundCount, (uint32_t)vb)) return true;
     }
     if (indexed) {
         GLint eab = 0;
         glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &eab);
-        if (eab > 0) {
-            for (size_t j = 0; j < tfCount; j++) if ((uint32_t)eab == tfBufs[j]) return true;
-        }
+        if (eab > 0 && tf_matches_any(c, boundSlots, boundCount, (uint32_t)eab)) return true;
     }
     uint32_t maxUbo = c->maxUniformBufferBindings;
     if (maxUbo > 256) maxUbo = 256;
     for (uint32_t u = 0; u < maxUbo; u++) {
         GLint ub = 0;
         glGetIntegeri_v(GL_UNIFORM_BUFFER_BINDING, u, &ub);
-        if (ub <= 0) continue;
-        for (size_t j = 0; j < tfCount; j++) if ((uint32_t)ub == tfBufs[j]) return true;
+        if (ub > 0 && tf_matches_any(c, boundSlots, boundCount, (uint32_t)ub)) return true;
     }
 #else
     (void)c; (void)indexed;
@@ -1804,6 +1855,7 @@ GLFN(bindBuffer) {
     STATE();
     uint32_t target = ARGU(0), buffer = UNWRAP(1, gBufferClass);
     if (is_context_lost(C_)) UNDEF;
+    if (buffer && argc > 1 && !check_buffer_target_kind(C_, (double)(uintptr_t)JSObjectGetPrivate((JSObjectRef)argv[1]), target)) UNDEF;
     canvas_native_webgl_bind_buffer(target, buffer, S);
     track_bind_buffer(C_, target, buffer);
     UNDEF;
@@ -1821,11 +1873,14 @@ GLFN(bufferData) {
     STATE();
     uint32_t target = ARGU(0), usage = ARGU(2);
     if (ARG_IS_NUMBER(1)) {
-        canvas_native_webgl_buffer_data_none(target, ARGP(1), usage, S);
+        intptr_t size = ARGP(1);
+        if (tf_target_write_conflicts(C_, target)) { raise_error(C_, COUCH_GL_INVALID_OPERATION); UNDEF; }
+        canvas_native_webgl_buffer_data_none(target, size, usage, S);
         UNDEF;
     }
     CouchGLBytes b;
     if (argc < 2 || !borrow_with_range(ctx, argc, argv, 1, 3, &b, exc)) UNDEF;
+    if (tf_target_write_conflicts(C_, target)) { raise_error(C_, COUCH_GL_INVALID_OPERATION); UNDEF; }
     canvas_native_webgl_buffer_data(target, NONNULL(b.bytes), b.byteLength, usage, S);
     UNDEF;
 }
@@ -1835,6 +1890,7 @@ GLFN(bufferSubData) {
     intptr_t dstOffset = ARGP(1);
     CouchGLBytes b;
     if (argc < 3 || !borrow_with_range(ctx, argc, argv, 2, 3, &b, exc)) UNDEF;
+    if (tf_target_write_conflicts(C_, target)) { raise_error(C_, COUCH_GL_INVALID_OPERATION); UNDEF; }
     canvas_native_webgl_buffer_sub_data(target, dstOffset, NONNULL(b.bytes), b.byteLength, S);
     UNDEF;
 }
@@ -2401,6 +2457,7 @@ static void tex_upload_offset(CouchGLContext *c, const TexUpload *u, int64_t off
     // WebGL 2 §5.35: an offset needs a bound PIXEL_UNPACK_BUFFER (without one GL would read client address `offset`).
     if (is_context_lost(c)) return;  // a lost context ignores commands
     if (!c->unpackBuffer) { raise_error(c, COUCH_GL_INVALID_OPERATION); return; }
+    if (tf_buffer_is_bound_indexed(c, c->unpackBuffer)) { raise_error(c, COUCH_GL_INVALID_OPERATION); return; }
     if (offset < 0 || u->w < 0 || u->h < 0 || u->d < 0) { raise_error(c, COUCH_GL_INVALID_VALUE); return; }
     if (c->unpackFlipY || c->unpackPremultiply) { raise_error(c, COUCH_GL_INVALID_OPERATION); return; }
     if (unpack_moves_rows(&c->unpack, tex_is_3d(u))) {
@@ -5579,6 +5636,7 @@ static void compressed_tex_upload(JSContextRef ctx, CouchGLContext *C_, const Co
         int32_t imageSize = idl_i32(pbo[0]);
         int64_t offset = idl_i64(pbo[1]);
         if (!C_->unpackBuffer) { raise_error(C_, COUCH_GL_INVALID_OPERATION); return; }
+        if (tf_buffer_is_bound_indexed(C_, C_->unpackBuffer)) { raise_error(C_, COUCH_GL_INVALID_OPERATION); return; }
         if (u->is3D ? !is_3d_image_target(u->target) : !is_2d_image_target(u->target)) {
             raise_error(C_, COUCH_GL_INVALID_ENUM); return;
         }
@@ -6018,6 +6076,7 @@ GLFN(bindBufferBase) {
         UNDEF;
     }
     if (!buffer_status(C_, ctx, argv[2], &buffer)) UNDEF;
+    if (buffer && !check_buffer_target_kind(C_, (double)(uintptr_t)JSObjectGetPrivate((JSObjectRef)argv[2]), target)) UNDEF;
     canvas_native_webgl2_bind_buffer_base(target, index, buffer, S);  // GL checks the index
 #if COUCH_GL_HAS_GLES
     if (target == COUCH_GL_TRANSFORM_FEEDBACK_BUFFER && canvas_native_webgl_make_current(C_->state)) {
@@ -6043,6 +6102,7 @@ GLFN(bindBufferRange) {
         UNDEF;
     }
     if (!buffer_status(C_, ctx, argv[2], &buffer)) UNDEF;
+    if (buffer && !check_buffer_target_kind(C_, (double)(uintptr_t)JSObjectGetPrivate((JSObjectRef)argv[2]), target)) UNDEF;
     // GL checks the index, a negative offset or size, and UNIFORM_BUFFER_OFFSET_ALIGNMENT.
     canvas_native_webgl2_bind_buffer_range(target, index, buffer, (intptr_t)idl_i64(offsetArg), (intptr_t)idl_i64(sizeArg), S);
 #if COUCH_GL_HAS_GLES
@@ -6593,18 +6653,6 @@ GLFN(getSyncParameter) {
 }
 
 // The binding a getBufferSubData target reads, or 0 for a target WebGL 2 does not have.
-static uint32_t buffer_binding_pname(uint32_t target) {
-    switch (target) {
-        case 0x8892: return 0x8894;  // ARRAY_BUFFER
-        case 0x8893: return 0x8895;  // ELEMENT_ARRAY_BUFFER
-        case 0x8F36: case 0x8F37: return target;  // COPY_READ / COPY_WRITE (binding pname == target)
-        case 0x88EB: return 0x88ED;  // PIXEL_PACK_BUFFER
-        case 0x88EC: return 0x88EF;  // PIXEL_UNPACK_BUFFER
-        case 0x8A11: return 0x8A28;  // UNIFORM_BUFFER
-        case 0x8C8E: return 0x8C8F;  // TRANSFORM_FEEDBACK_BUFFER
-        default: return 0;
-    }
-}
 // getBufferSubData(target, srcByteOffset, dstBuffer, dstOffset = 0, length = 0): copies length elements (or the
 // rest of the view) from the bound buffer. CanvasNative's own version never copies, so the shim maps the range
 // itself after checking it against both the view and the buffer's size.
@@ -6768,6 +6816,7 @@ static void exec_batch_op(const CouchGLBatchOp *r, void *user) {
             if (target == COUCH_GL_ARRAY_BUFFER || target == 0x8C8E /* TRANSFORM_FEEDBACK_BUFFER */)
                 ((CouchGLContext *)c)->hadBatchedFbBind = true;
             OBJ(buf, 1, COUCH_GL_HANDLE_BUFFER);
+            if (buf && !check_buffer_target_kind((CouchGLContext *)c, a[1], target)) break;
             canvas_native_webgl_bind_buffer(target, buf, S);
             track_bind_buffer(c, target, buf);
             break;

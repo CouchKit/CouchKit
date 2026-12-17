@@ -820,12 +820,35 @@ final class CouchGLTransformFeedbackTests: XCTestCase {
         gl.getBufferSubData(gl.COPY_READ_BUFFER, 0, probe);
         const copyReadErr = [e(), Array.from(probe)];
 
-        // 4) Element array conflict when `idxBuf` is bound to indexed TF slot 0.
-        gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER, 0, idxBuf);
-        gl.drawElements(gl.TRIANGLES, 3, gl.UNSIGNED_SHORT, 0);
-        const elemDrawErr = e();
+        // 4) bufferData / bufferSubData on ARRAY_BUFFER while `buf` is bound to indexed TF slot 0 must raise INVALID_OPERATION.
+        gl.bufferData(gl.ARRAY_BUFFER, 64, gl.STATIC_DRAW);
+        const bufDataSizeErr = e();
+        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([5, 5, 5, 5, 5, 5]), gl.STATIC_DRAW);
+        const bufDataViewErr = e();
+        gl.bufferSubData(gl.ARRAY_BUFFER, 0, new Float32Array([7, 7]));
+        const bufSubDataErr = e();
 
-        // Unbind indexed TF slot 0: all operations now succeed cleanly.
+        // 5) PIXEL_UNPACK_BUFFER uncompressed & compressed texture uploads from `buf` must raise INVALID_OPERATION.
+        const tex = gl.createTexture();
+        gl.bindTexture(gl.TEXTURE_2D, tex);
+        gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, buf);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, 0);
+        const pboTexErr = e();
+        const etcExt = gl.getExtension('WEBGL_compressed_texture_etc');
+        let pboCompErr = 1282;
+        if (etcExt) {
+          gl.compressedTexImage2D(gl.TEXTURE_2D, 0, etcExt.COMPRESSED_RGB8_ETC2, 4, 4, 0, 8, 0);
+          pboCompErr = e();
+        }
+        gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, null);
+
+        // 6) Element-array buffer cannot be bound to TRANSFORM_FEEDBACK_BUFFER (rejected at bindBufferBase, preserving binding).
+        gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER, 0, idxBuf);
+        const elemBindBaseErr = [e(), gl.getParameter(gl.TRANSFORM_FEEDBACK_BUFFER_BINDING) === buf];
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, buf);
+        const nonElemToElemErr = e();
+
+        // Unbind indexed TF slot 0: all operations now succeed cleanly and `buf` retains its original vertex data.
         gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER, 0, null);
         gl.drawArrays(gl.TRIANGLES, 0, 3);
         gl.drawElements(gl.TRIANGLES, 3, gl.UNSIGNED_SHORT, 0);
@@ -833,15 +856,21 @@ final class CouchGLTransformFeedbackTests: XCTestCase {
         gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, 0);
         gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
         gl.getBufferSubData(gl.COPY_READ_BUFFER, 0, probe);
+        gl.bufferSubData(gl.ARRAY_BUFFER, 0, new Float32Array([-1, -1]));
+        gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, buf);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, 0);
+        gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, null);
         const afterUnbindErr = e();
 
         return {
-          tfBufIdentity, batchedDrawErr, directDrawErr, packErr, copyReadErr, elemDrawErr, afterUnbindErr,
+          tfBufIdentity, batchedDrawErr, directDrawErr, packErr, copyReadErr,
+          bufDataSizeErr, bufDataViewErr, bufSubDataErr, pboTexErr, pboCompErr,
+          elemBindBaseErr, nonElemToElemErr, afterUnbindErr,
         };
         """)
         XCTAssertEqual(
             got,
-            #"{"tfBufIdentity":true,"batchedDrawErr":1282,"directDrawErr":1282,"packErr":1282,"copyReadErr":[1282,[9,9]],"elemDrawErr":1282,"afterUnbindErr":0}"#
+            #"{"tfBufIdentity":true,"batchedDrawErr":1282,"directDrawErr":1282,"packErr":1282,"copyReadErr":[1282,[9,9]],"bufDataSizeErr":1282,"bufDataViewErr":1282,"bufSubDataErr":1282,"pboTexErr":1282,"pboCompErr":1282,"elemBindBaseErr":[1282,true],"nonElemToElemErr":1282,"afterUnbindErr":0}"#
         )
     }
 

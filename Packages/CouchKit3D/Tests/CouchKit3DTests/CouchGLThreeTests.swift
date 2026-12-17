@@ -132,5 +132,29 @@ final class CouchGLThreeTests: XCTestCase {
             XCTAssertEqual(json["astcMagenta"] as? [Int], [255, 0, 255, 255], got)
         }
     }
+
+    /// Examples/ThreeFog3D/src/ext-check.js: Three.js WebGLRenderer capabilities report float color buffers,
+    /// anisotropy, compressed texture extensions, and WEBGL_lose_context without GL errors.
+    func testExtensionsAndCapabilities() throws {
+        let (json, got) = try runCheck("ext-check.js", "runThreeExtensionCheck")
+        XCTAssertEqual(json["errors"] as? [Int], [], got)
+        XCTAssertEqual(json["fboComplete"] as? Bool, true, got)
+        XCTAssertEqual(json["hasEtc"] as? Bool, true, got)
+        XCTAssertEqual(json["hasLoseContext"] as? Bool, true, got)
+        XCTAssertTrue(
+            (json["hasColorBufferFloat"] as? Bool == true) || (json["hasColorBufferHalfFloat"] as? Bool == true),
+            got
+        )
+        if json["hasAnisotropy"] as? Bool == true {
+            let maxAniso = try XCTUnwrap(json["maxAnisotropy"] as? Double, got)
+            let wantAniso = try XCTUnwrap(json["wantAniso"] as? Double, got)
+            let appliedAniso = try XCTUnwrap(json["appliedAniso"] as? Double, got)
+            XCTAssertGreaterThanOrEqual(maxAniso, 2.0, got)
+            XCTAssertEqual(appliedAniso, wantAniso, accuracy: 0.01, got)
+        }
+        XCTAssertEqual(json["sawLost"] as? Bool, true, got)
+        XCTAssertEqual(json["sawRestored"] as? Bool, true, got)
+        XCTAssertEqual(json["restored"] as? Bool, true, got)
+    }
 }
 #endif

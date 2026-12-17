@@ -231,7 +231,73 @@ void couch_gl_handle_reap(uint32_t owner) {
     if (gCollectedCount) handle_reap_locked(owner);
     os_unfair_lock_unlock(&gRegistryLock);
 }
+void couch_gl_handle_reap_with(uint32_t owner, bool (*onLive)(int kind, int64_t name, void *user), void *user) {
+    if (!onLive) { couch_gl_handle_reap(owner); return; }
+    typedef struct { uint32_t slot; int kind; int64_t name; } ReapEntry;
+    ReapEntry batch[64];
+    for (;;) {
+        size_t count = 0;
+        os_unfair_lock_lock(&gRegistryLock);
+        if (gCollectedCount) {
+            uint32_t kept = 0;
+            for (uint32_t k = 0; k < gCollectedCount; k++) {
+                uint32_t s = gCollected[k];
+                if (gHandles[s].owner != owner) {
+                    gCollected[kept++] = s;
+                } else if (!gHandles[s].alive) {
+                    free_slot(s);
+                } else if (count < 64) {
+                    batch[count].slot = s;
+                    batch[count].kind = gHandles[s].kind;
+                    batch[count].name = gHandles[s].name;
+                    count++;
+                } else {
+                    gCollected[kept++] = s;
+                }
+            }
+            gCollectedCount = kept;
+        }
+        os_unfair_lock_unlock(&gRegistryLock);
+        if (count == 0) break;
+        bool anyRequeued = false;
+        for (size_t i = 0; i < count; i++) {
+            bool recorded = onLive(batch[i].kind, batch[i].name, user);
+            os_unfair_lock_lock(&gRegistryLock);
+            if (recorded) {
+                free_slot(batch[i].slot);
+            } else {
+                // Keep the live slot in gCollected (or un-collected but still used/alive) so retire_with deletes it.
+                if (!push_slot(&gCollected, &gCollectedCount, &gCollectedCapacity, batch[i].slot))
+                    gHandles[batch[i].slot].collected = 0;
+                anyRequeued = true;
+            }
+            os_unfair_lock_unlock(&gRegistryLock);
+        }
+        if (anyRequeued) break;
+    }
+}
 void couch_gl_handle_retire(uint32_t owner) { LOCKED(handle_retire_locked(owner)); }
+
+void couch_gl_handle_retire_with(uint32_t owner, void (*onLive)(int kind, int64_t name, void *user), void *user) {
+    if (!onLive) { couch_gl_handle_retire(owner); return; }
+    typedef struct { int kind; int64_t name; } RetiredEntry;
+    RetiredEntry batch[64];
+    for (;;) {
+        size_t count = 0;
+        os_unfair_lock_lock(&gRegistryLock);
+        for (uint32_t s = 0; s < gHandleCount && count < 64; s++) {
+            if (!gHandles[s].used || gHandles[s].owner != owner || !gHandles[s].alive) continue;
+            batch[count].kind = gHandles[s].kind;
+            batch[count].name = gHandles[s].name;
+            gHandles[s].alive = 0;
+            count++;
+        }
+        if (count == 0) handle_retire_locked(owner);
+        os_unfair_lock_unlock(&gRegistryLock);
+        if (count == 0) break;
+        for (size_t i = 0; i < count; i++) onLive(batch[i].kind, batch[i].name, user);
+    }
+}
 
 // MARK: - Shared queue
 

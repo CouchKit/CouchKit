@@ -220,6 +220,7 @@ public final class Couch3DSurface {
     private static let attachScript = """
     (function (gl, width, height, version, attrs) {
       var g = globalThis;
+      var listeners = Object.create(null);
       var canvas = {
         width: width, height: height, clientWidth: width, clientHeight: height, style: {},
         getContext: function (kind) {
@@ -228,10 +229,32 @@ public final class Couch3DSurface {
           return (kind === 'webgl' || kind === 'experimental-webgl') ? gl : null;
         },
         getBoundingClientRect: function () { return { x: 0, y: 0, left: 0, top: 0, width: width, height: height, right: width, bottom: height }; },
-        addEventListener: function () {}, removeEventListener: function () {}
+        addEventListener: function (type, fn) {
+          if (typeof fn !== 'function') return;
+          var list = listeners[type] || (listeners[type] = []);
+          if (list.indexOf(fn) === -1) list.push(fn);
+        },
+        removeEventListener: function (type, fn) {
+          var list = listeners[type];
+          if (!list) return;
+          var i = list.indexOf(fn);
+          if (i !== -1) list.splice(i, 1);
+        },
+        dispatchEvent: function (event) {
+          if (!event || typeof event.type !== 'string') return true;
+          var list = listeners[event.type];
+          if (!list || list.length === 0) return !event.defaultPrevented;
+          var copy = list.slice();
+          for (var i = 0; i < copy.length; i++) copy[i].call(canvas, event);
+          return !event.defaultPrevented;
+        }
       };
       Object.defineProperty(gl, 'canvas', { value: canvas, enumerable: true });
-      Object.defineProperty(gl, 'getContextAttributes', { value: function () { return Object.assign({}, attrs); } });
+      var proto = Object.getPrototypeOf(gl);
+      if (proto && proto !== Object.prototype && !Object.prototype.hasOwnProperty.call(proto, 'canvas')) {
+        Object.defineProperty(proto, 'canvas', { value: canvas, enumerable: true });
+      }
+      Object.defineProperty(gl, 'getContextAttributes', { value: function () { return gl.isContextLost() ? null : Object.assign({}, attrs); } });
       var ck = g.CouchKit || (g.CouchKit = {});
       ck.gl = gl;
       ck.canvas3d = canvas;

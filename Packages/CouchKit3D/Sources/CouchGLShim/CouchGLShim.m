@@ -97,7 +97,8 @@ bool couch_gl_mask_right_shift_active(void) {
     X(bindBufferBase) X(bindBufferRange) X(getUniformBlockIndex) X(uniformBlockBinding) \
     X(getActiveUniformBlockParameter) X(getActiveUniformBlockName) X(getUniformIndices) X(getActiveUniforms) \
     X(fenceSync) X(clientWaitSync) X(waitSync) X(deleteSync) X(isSync) X(getSyncParameter) X(getBufferSubData) \
-    X(createSampler) X(deleteSampler) X(isSampler) X(bindSampler) X(samplerParameteri) X(samplerParameterf) X(getSamplerParameter)
+    X(createSampler) X(deleteSampler) X(isSampler) X(bindSampler) X(samplerParameteri) X(samplerParameterf) X(getSamplerParameter) \
+    X(createQuery) X(deleteQuery) X(isQuery) X(beginQuery) X(endQuery) X(getQuery) X(getQueryParameter)
 
 #define COUCH_GL_NAME(name) #name,
 static const char *const kGL1MethodNames[] = { COUCH_GL1_METHODS(COUCH_GL_NAME) NULL };
@@ -597,6 +598,9 @@ typedef struct CouchGLContext {
     bool astcHdr;
     bool contextLost, contextLostErrorPending, contextRestorable;
     uint32_t contextLostGen;
+    // Active WebGL 2 queries (occlusion targets are mutually exclusive; TF target is independent).
+    uint32_t activeOcclusionQuery, activeOcclusionTarget, activeTFQuery;
+    double activeOcclusionHandleId, activeTFHandleId;
     // Live GL objects whose JS wrappers were GC'd without gl.delete*, kept only so loseContext can delete them.
     struct { uint8_t kind; uint32_t name; } *unownedLive;
     size_t unownedLiveCount, unownedLiveCap;
@@ -838,7 +842,7 @@ static atomic_uint gNextSerial = 1;
 // prototype level, while neither context class inherits the other's prototype.
 static JSClassRef gGLContextClass, gGL1Class, gGL2Class;
 static JSClassRef gShaderClass, gProgramClass, gBufferClass, gTextureClass, gFramebufferClass,
-    gRenderbufferClass, gVertexArrayClass, gUniformLocationClass, gSamplerClass, gActiveInfoClass,
+    gRenderbufferClass, gVertexArrayClass, gUniformLocationClass, gSamplerClass, gQueryClass, gActiveInfoClass,
     gPrecisionFormatClass, gSyncClass, gLoseContextExtClass, gContextTaskClass;
 
 // Rust's slice::from_raw_parts rejects NULL even for empty slices.
@@ -885,13 +889,14 @@ static bool record_unowned_live(int kind, int64_t name, void *user) {
     CouchGLContext *c = user;
     if (!c || name <= 0 || kind == COUCH_GL_HANDLE_UNIFORM_LOCATION) return true;
 #if COUCH_GL_HAS_GLES
-    // Bound samplers stay strongly retained in SU, so a collected sampler is guaranteed unbound and can be
-    // deleted immediately on the live context (WebGL 2 §3.7.14). If the context is lost or cannot be made
-    // current, fall through to unownedLive for deferred cleanup on restore.
-    if (kind == COUCH_GL_HANDLE_SAMPLER && c->version >= 2 && !is_context_lost(c) &&
-        canvas_native_webgl_make_current(c->state)) {
+    // Bound samplers (SU) and active queries (AQ) stay strongly retained while bound/active, so a collected
+    // sampler or query is guaranteed unbound/inactive and can be deleted immediately on the live context
+    // (WebGL 2 §3.7.12 / §3.7.14). If the context is lost or cannot be made current, fall through to unownedLive.
+    if ((kind == COUCH_GL_HANDLE_SAMPLER || kind == COUCH_GL_HANDLE_QUERY) &&
+        c->version >= 2 && !is_context_lost(c) && canvas_native_webgl_make_current(c->state)) {
         GLuint id = (GLuint)name;
-        glDeleteSamplers(1, &id);
+        if (kind == COUCH_GL_HANDLE_SAMPLER) glDeleteSamplers(1, &id);
+        else glDeleteQueries(1, &id);
         return true;
     }
 #endif
@@ -1016,6 +1021,7 @@ static int handle_kind(JSClassRef cls) {
     if (cls == gFramebufferClass) return COUCH_GL_HANDLE_FRAMEBUFFER;
     if (cls == gRenderbufferClass) return COUCH_GL_HANDLE_RENDERBUFFER;
     if (cls == gSamplerClass) return COUCH_GL_HANDLE_SAMPLER;
+    if (cls == gQueryClass) return COUCH_GL_HANDLE_QUERY;
     return COUCH_GL_HANDLE_SHADER;
 }
 static void wrapper_finalize(JSObjectRef obj) {
@@ -1036,7 +1042,7 @@ static JSValueRef wrap_object_tracked(JSContextRef ctx, CouchGLContext *c, JSCla
     if (obj && JSValueIsObject(ctx, obj)) {
         int kind = handle_kind(cls);
         if ((kind >= COUCH_GL_HANDLE_SHADER && kind <= COUCH_GL_HANDLE_VERTEX_ARRAY) ||
-            kind == COUCH_GL_HANDLE_SAMPLER)
+            kind == COUCH_GL_HANDLE_SAMPLER || kind == COUCH_GL_HANDLE_QUERY)
             obj_track_call(c, 0, (uint32_t)kind, name, obj);
     }
     return obj;
@@ -3358,6 +3364,7 @@ static JSValueRef is_object_query(JSContextRef ctx, JSObjectRef self, size_t arg
         case COUCH_GL_HANDLE_TEXTURE:      ok = canvas_native_webgl_is_texture((uint32_t)name, S); break;
         case COUCH_GL_HANDLE_VERTEX_ARRAY: ok = canvas_native_webgl2_is_vertex_array((uint32_t)name, S); break;
         case COUCH_GL_HANDLE_SAMPLER:      ok = canvas_native_webgl2_is_sampler((uint32_t)name, S); break;
+        case COUCH_GL_HANDLE_QUERY:        ok = canvas_native_webgl2_is_query((uint32_t)name, S); break;
         default: break;
     }
     return JSValueMakeBoolean(ctx, ok);
@@ -3370,6 +3377,7 @@ GLFN(isShader)       { (void)fn; return is_object_query(ctx, self, argc, argv, e
 GLFN(isTexture)      { (void)fn; return is_object_query(ctx, self, argc, argv, exc, "isTexture", gTextureClass, "WebGLTexture", COUCH_GL_HANDLE_TEXTURE, false); }
 GLFN(isVertexArray)  { (void)fn; return is_object_query(ctx, self, argc, argv, exc, "isVertexArray", gVertexArrayClass, "WebGLVertexArrayObject", COUCH_GL_HANDLE_VERTEX_ARRAY, true); }
 GLFN(isSampler)      { (void)fn; return is_object_query(ctx, self, argc, argv, exc, "isSampler", gSamplerClass, "WebGLSampler", COUCH_GL_HANDLE_SAMPLER, true); }
+GLFN(isQuery)        { (void)fn; return is_object_query(ctx, self, argc, argv, exc, "isQuery", gQueryClass, "WebGLQuery", COUCH_GL_HANDLE_QUERY, true); }
 
 // MARK: - WebGL 2 Samplers
 
@@ -3557,6 +3565,194 @@ GLFN(getSamplerParameter) {
     return JSValueMakeNumber(ctx, (double)(uint32_t)v);
 #else
     return take_result(ctx, canvas_native_webgl2_get_sampler_parameter((uint32_t)sampler, pname, S), exc);
+#endif
+}
+
+// MARK: - WebGL 2 Queries
+
+static bool is_valid_query_target(uint32_t target) {
+    return target == 0x8C2F /* ANY_SAMPLES_PASSED */ ||
+           target == 0x8D6A /* ANY_SAMPLES_PASSED_CONSERVATIVE */ ||
+           target == 0x8C88 /* TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN */;
+}
+
+GLFN(createQuery) {
+    STATE_RAW();
+    WEBGL2_ONLY("createQuery");
+    if (is_context_lost(C_)) return JSValueMakeNull(ctx);
+    uint32_t name = canvas_native_webgl2_create_query(S);
+    if (!name) return JSValueMakeNull(ctx);
+    JSValueRef obj = wrap_object(ctx, gQueryClass, name);
+    if (!obj || JSValueIsNull(ctx, obj)) {
+        canvas_native_webgl2_delete_query_with_query(name, S);
+        return JSValueMakeNull(ctx);
+    }
+    return obj;
+}
+
+GLFN(deleteQuery) {
+    STATE_RAW();
+    WEBGL2_ONLY("deleteQuery");
+    if (!require_args(ctx, argc, 1, "deleteQuery", exc)) UNDEF;
+    if (JSValueIsNull(ctx, argv[0]) || JSValueIsUndefined(ctx, argv[0])) UNDEF;
+    if (!JSValueIsObjectOfClass(ctx, argv[0], gQueryClass)) {
+        throw_type_error(ctx, "deleteQuery: parameter 1 is not of type 'WebGLQuery'.", exc);
+        UNDEF;
+    }
+    if (is_context_lost(C_)) UNDEF;
+    double id = (double)(uintptr_t)JSObjectGetPrivate((JSObjectRef)argv[0]);
+    int64_t name = 0;
+    switch (couch_gl_handle_status(id, COUCH_GL_HANDLE_QUERY, C_->serial, &name)) {
+        case COUCH_GL_HANDLE_LIVE: break;
+        case COUCH_GL_HANDLE_FOREIGN: raise_error(C_, COUCH_GL_INVALID_OPERATION); UNDEF;
+        default: UNDEF; // deleting an already-deleted query is a no-op
+    }
+    if (name > 0) {
+        if ((uint32_t)name == C_->activeOcclusionQuery) {
+            uint32_t target = C_->activeOcclusionTarget;
+            C_->activeOcclusionQuery = 0;
+            C_->activeOcclusionTarget = 0;
+            C_->activeOcclusionHandleId = 0;
+            if (target) canvas_native_webgl2_end_query(target, S);
+        }
+        if ((uint32_t)name == C_->activeTFQuery) {
+            C_->activeTFQuery = 0;
+            C_->activeTFHandleId = 0;
+            canvas_native_webgl2_end_query(0x8C88 /* TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN */, S);
+        }
+    }
+    canvas_native_webgl2_delete_query_with_query((uint32_t)name, S);
+    if (name > 0) obj_track_call(C_, 3, COUCH_GL_HANDLE_QUERY, (uint32_t)name, argv[0]);
+    invalidate(ctx, argc, argv, 0, gQueryClass);
+    UNDEF;
+}
+
+GLFN(beginQuery) {
+    STATE_RAW();
+    WEBGL2_ONLY("beginQuery");
+    if (!require_args(ctx, argc, 2, "beginQuery", exc)) UNDEF;
+    IDL_NUM(targetArg, 0);
+    if (!JSValueIsObjectOfClass(ctx, argv[1], gQueryClass)) {
+        throw_type_error(ctx, "beginQuery: parameter 2 is not of type 'WebGLQuery'.", exc);
+        UNDEF;
+    }
+    if (is_context_lost(C_)) UNDEF;
+    uint32_t target = idl_u32(targetArg);
+    if (!is_valid_query_target(target)) {
+        raise_error(C_, COUCH_GL_INVALID_ENUM);
+        UNDEF;
+    }
+    double id = (double)(uintptr_t)JSObjectGetPrivate((JSObjectRef)argv[1]);
+    int64_t name = 0;
+    uint32_t prevTarget = 0, ended = 0;
+    if (!couch_gl_handle_get_meta(id, COUCH_GL_HANDLE_QUERY, C_->serial, &name, &prevTarget, &ended) || name <= 0) {
+        raise_error(C_, COUCH_GL_INVALID_OPERATION);
+        UNDEF;
+    }
+    bool isTF = (target == 0x8C88);
+    // Occlusion targets are mutually exclusive; a query cannot be active or rebound to a different target.
+    if ((isTF ? C_->activeTFQuery : C_->activeOcclusionQuery) != 0 ||
+        (uint32_t)name == C_->activeOcclusionQuery || (uint32_t)name == C_->activeTFQuery ||
+        (prevTarget != 0 && prevTarget != target)) {
+        raise_error(C_, COUCH_GL_INVALID_OPERATION);
+        UNDEF;
+    }
+    canvas_native_webgl2_begin_query(target, (uint32_t)name, S);
+    couch_gl_handle_set_meta(id, target, 0);
+    if (isTF) {
+        C_->activeTFQuery = (uint32_t)name;
+        C_->activeTFHandleId = id;
+    } else {
+        C_->activeOcclusionQuery = (uint32_t)name;
+        C_->activeOcclusionTarget = target;
+        C_->activeOcclusionHandleId = id;
+    }
+    obj_track_call(C_, 20, target, (uint32_t)name, argv[1]);
+    UNDEF;
+}
+
+GLFN(endQuery) {
+    STATE_RAW();
+    WEBGL2_ONLY("endQuery");
+    if (!require_args(ctx, argc, 1, "endQuery", exc)) UNDEF;
+    IDL_NUM(targetArg, 0);
+    if (is_context_lost(C_)) UNDEF;
+    uint32_t target = idl_u32(targetArg);
+    if (!is_valid_query_target(target)) {
+        raise_error(C_, COUCH_GL_INVALID_ENUM);
+        UNDEF;
+    }
+    bool isTF = (target == 0x8C88);
+    if (isTF) {
+        if (!C_->activeTFQuery) { raise_error(C_, COUCH_GL_INVALID_OPERATION); UNDEF; }
+        canvas_native_webgl2_end_query(target, S);
+        couch_gl_handle_set_meta(C_->activeTFHandleId, target, 1);
+        C_->activeTFQuery = 0;
+        C_->activeTFHandleId = 0;
+    } else {
+        if (!C_->activeOcclusionQuery || C_->activeOcclusionTarget != target) {
+            raise_error(C_, COUCH_GL_INVALID_OPERATION);
+            UNDEF;
+        }
+        canvas_native_webgl2_end_query(target, S);
+        couch_gl_handle_set_meta(C_->activeOcclusionHandleId, target, 1);
+        C_->activeOcclusionQuery = 0;
+        C_->activeOcclusionTarget = 0;
+        C_->activeOcclusionHandleId = 0;
+    }
+    obj_track_call(C_, 20, target, 0, NULL);
+    UNDEF;
+}
+
+GLFN(getQuery) {
+    STATE_RAW();
+    WEBGL2_ONLY("getQuery");
+    if (!require_args(ctx, argc, 2, "getQuery", exc)) return JSValueMakeNull(ctx);
+    IDL_NUM(targetArg, 0);
+    IDL_NUM(pnameArg, 1);
+    if (is_context_lost(C_)) return JSValueMakeNull(ctx);
+    uint32_t target = idl_u32(targetArg), pname = idl_u32(pnameArg);
+    if (!is_valid_query_target(target) || pname != 0x8865 /* CURRENT_QUERY */) {
+        raise_error(C_, COUCH_GL_INVALID_ENUM);
+        return JSValueMakeNull(ctx);
+    }
+    uint32_t active = (target == 0x8C88) ? C_->activeTFQuery
+                                         : (C_->activeOcclusionTarget == target ? C_->activeOcclusionQuery : 0);
+    if (!active) return JSValueMakeNull(ctx);
+    return obj_track_invoke(ctx, C_, 21, target, active, NULL, 0);
+}
+
+GLFN(getQueryParameter) {
+    STATE_RAW();
+    WEBGL2_ONLY("getQueryParameter");
+    if (!require_args(ctx, argc, 2, "getQueryParameter", exc)) return JSValueMakeNull(ctx);
+    if (!JSValueIsObjectOfClass(ctx, argv[0], gQueryClass)) {
+        throw_type_error(ctx, "getQueryParameter: parameter 1 is not of type 'WebGLQuery'.", exc);
+        return JSValueMakeNull(ctx);
+    }
+    IDL_NUM(pnameArg, 1);
+    if (is_context_lost(C_)) return JSValueMakeNull(ctx);
+    uint32_t pname = idl_u32(pnameArg);
+    if (pname != 0x8866 /* QUERY_RESULT */ && pname != 0x8867 /* QUERY_RESULT_AVAILABLE */) {
+        raise_error(C_, COUCH_GL_INVALID_ENUM);
+        return JSValueMakeNull(ctx);
+    }
+    double id = (double)(uintptr_t)JSObjectGetPrivate((JSObjectRef)argv[0]);
+    int64_t name = 0;
+    uint32_t qTarget = 0, ended = 0;
+    if (!couch_gl_handle_get_meta(id, COUCH_GL_HANDLE_QUERY, C_->serial, &name, &qTarget, &ended) ||
+        name <= 0 || qTarget == 0 || ended == 0) {
+        raise_error(C_, COUCH_GL_INVALID_OPERATION);
+        return JSValueMakeNull(ctx);
+    }
+#if COUCH_GL_HAS_GLES
+    if (!canvas_native_webgl_make_current(C_->state)) return JSValueMakeNull(ctx);
+    GLuint val = 0;
+    glGetQueryObjectuiv((GLuint)name, (GLenum)pname, &val);
+    if (pname == GL_QUERY_RESULT_AVAILABLE) return JSValueMakeBoolean(ctx, val != 0);
+    return JSValueMakeNumber(ctx, (double)val);
+#else
+    return take_result(ctx, canvas_native_webgl2_get_query_parameter((uint32_t)name, pname, S), exc);
 #endif
 }
 
@@ -3811,10 +4007,29 @@ static void delete_native_gl_handle(int kind, int64_t name, void *user) {
         case COUCH_GL_HANDLE_PROGRAM:       glDeleteProgram(id); break;
         case COUCH_GL_HANDLE_VERTEX_ARRAY:  if (c && c->version >= 2) glDeleteVertexArrays(1, &id); break;
         case COUCH_GL_HANDLE_SAMPLER:       if (c && c->version >= 2) glDeleteSamplers(1, &id); break;
+        case COUCH_GL_HANDLE_QUERY:         if (c && c->version >= 2) glDeleteQueries(1, &id); break;
         default: break;
     }
 #else
     (void)kind; (void)name; (void)user;
+#endif
+}
+
+static void end_active_native_queries(CouchGLContext *c) {
+#if COUCH_GL_HAS_GLES
+    if (!c || c->version < 2) return;
+    static const GLenum kTargets[3] = {
+        GL_ANY_SAMPLES_PASSED,
+        GL_ANY_SAMPLES_PASSED_CONSERVATIVE,
+        GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN,
+    };
+    for (int i = 0; i < 3; i++) {
+        GLint cur = 0;
+        glGetQueryiv(kTargets[i], GL_CURRENT_QUERY, &cur);
+        if (cur) glEndQuery(kTargets[i]);
+    }
+#else
+    (void)c;
 #endif
 }
 
@@ -3930,6 +4145,7 @@ static void reset_context_state(JSContextRef ctx, CouchGLContext *c, JSObjectRef
 #if COUCH_GL_HAS_GLES
         bool current = canvas_native_webgl_make_current(c->state);
         if (current) {
+            end_active_native_queries(c);
             for (size_t i = 0; i < c->unownedLiveCount; i++)
                 delete_native_gl_handle(c->unownedLive[i].kind, c->unownedLive[i].name, c);
             c->unownedLiveCount = 0;
@@ -3965,6 +4181,11 @@ static void reset_context_state(JSContextRef ctx, CouchGLContext *c, JSObjectRef
     for (size_t i = 0; i < c->shaderSourceCount; i++) JSStringRelease(c->shaderSources[i].source);
     c->shaderSourceCount = 0;
     c->programLinkGenCount = 0;
+    c->activeOcclusionQuery = 0;
+    c->activeOcclusionTarget = 0;
+    c->activeOcclusionHandleId = 0;
+    c->activeTFQuery = 0;
+    c->activeTFHandleId = 0;
     memset(c->currentAttribType, 0, sizeof(c->currentAttribType));
     obj_track_call(c, 6, 0, 0, NULL);
     // Clear cached extension objects on the context so post-restore getExtension returns fresh objects.
@@ -6494,6 +6715,7 @@ static void create_classes(void) {
     gVertexArrayClass = make_wrapper_class("WebGLVertexArrayObject");
     gUniformLocationClass = make_wrapper_class("WebGLUniformLocation");
     gSamplerClass = make_wrapper_class("WebGLSampler");
+    gQueryClass = make_wrapper_class("WebGLQuery");
     JSClassDefinition info = kJSClassDefinitionEmpty;
     info.className = "WebGLActiveInfo";
     gActiveInfoClass = JSClassCreate(&info);
@@ -6611,8 +6833,8 @@ static void install_seq_helper(JSGlobalContextRef ctx, CouchGLContext *c) {
         "}finally{busy=false;}};})";
     static const char *kFbTrackHelper =
         "(function(){'use strict';"
-        "var Mp=Map,WM=WeakMap,K=[null,new Mp(),new Mp(),new Mp(),new Mp(),new Mp(),new Mp(),new Mp(),null,new Mp()];"
-        "var R=new Set(),AS=new WM(),FA=new WM(),VB=new WM(),DV=new Mp(),SU=new Mp(),WR=WeakRef,call=Function.prototype.call,bind=Function.prototype.bind;"
+        "var Mp=Map,WM=WeakMap,K=[null,new Mp(),new Mp(),new Mp(),new Mp(),new Mp(),new Mp(),new Mp(),null,new Mp(),new Mp()];"
+        "var R=new Set(),AS=new WM(),FA=new WM(),VB=new WM(),DV=new Mp(),SU=new Mp(),AQ=new Mp(),WR=WeakRef,call=Function.prototype.call,bind=Function.prototype.bind;"
         "var mGet=bind.call(call,Mp.prototype.get),mSet=bind.call(call,Mp.prototype.set);"
         "var mDel=bind.call(call,Mp.prototype.delete),mClr=bind.call(call,Mp.prototype.clear),mForEach=bind.call(call,Mp.prototype.forEach);"
         "var mSize=bind.call(call,Object.getOwnPropertyDescriptor(Mp.prototype,'size').get);"
@@ -6637,10 +6859,11 @@ static void install_seq_helper(JSGlobalContextRef ctx, CouchGLContext *c) {
         "else if(a===2){if(o3)wmDel(AS,o3);}"
         "else if(a===7){if(vaN===b){vaN=0;vaO=null;}if(o3)wmDel(VB,o3);}"
         "else if(a===9){var target3=c||o3;if(target3)mForEach(SU,function(v,u){if(v===target3)mDel(SU,u);});}"
+        "else if(a===10){var q3=c||o3;if(q3)mForEach(AQ,function(v,t){if(v===q3)mDel(AQ,t);});}"
         "return null;}"
         "if(op===4){sClr(R);return null;}"
         "if(op===5){return function(x){if(x)sAdd(R,x);};}"
-        "if(op===6){for(var i=1;i<K.length;i++)if(K[i])mClr(K[i]);sClr(R);mClr(DV);mClr(SU);AS=new WM();FA=new WM();VB=new WM();dN=0;dO=null;rN=0;rO=null;abN=0;abO=null;vaN=0;vaO=null;return null;}"
+        "if(op===6){for(var i=1;i<K.length;i++)if(K[i])mClr(K[i]);sClr(R);mClr(DV);mClr(SU);mClr(AQ);AS=new WM();FA=new WM();VB=new WM();dN=0;dO=null;rN=0;rO=null;abN=0;abO=null;vaN=0;vaO=null;return null;}"
         "if(op===7){var o7=deref(3,a);abN=a;abO=o7;return null;}"
         "if(op===8){var p8=deref(2,a);if(!p8||!b||!c)return null;var ms=wmGet(AS,p8);if(!ms){ms=new Mp();wmSet(AS,p8,ms);}mSet(ms,b,c);return null;}"
         "if(op===9){var p9=deref(2,a);if(!p9)return null;var ms9=wmGet(AS,p9);if(ms9){mDel(ms9,b);if(mSize(ms9)===0)wmDel(AS,p9);}return null;}"
@@ -6654,6 +6877,8 @@ static void install_seq_helper(JSGlobalContextRef ctx, CouchGLContext *c) {
         "if(op===17){var p17=deref(2,a);var ms17=p17?wmGet(AS,p17):null;return !!(ms17&&mGet(ms17,b)===c);}"
         "if(op===18){if(b&&c)mSet(SU,a,c);else mDel(SU,a);return null;}"
         "if(op===19){var su19=mGet(SU,a);return su19||deref(9,b);}"
+        "if(op===20){if(b&&c)mSet(AQ,a,c);else mDel(AQ,a);return null;}"
+        "if(op===21){var aq21=mGet(AQ,a);return aq21||deref(10,b);}"
         "return null;};})()";
     c->seqCtx = ctx;
     JSValueRef exc = NULL;
@@ -6920,6 +7145,7 @@ JSObjectRef couch_gl_install(JSGlobalContextRef ctx, void *webglState, int versi
     publish_constructor(ctx, "WebGLVertexArrayObject", gVertexArrayClass, 0);
     publish_constructor(ctx, "WebGLUniformLocation", gUniformLocationClass, 0);
     publish_constructor(ctx, "WebGLSampler", gSamplerClass, 0);
+    publish_constructor(ctx, "WebGLQuery", gQueryClass, 0);
     publish_constructor(ctx, "WebGLActiveInfo", gActiveInfoClass, 0);
     publish_constructor(ctx, "WebGLShaderPrecisionFormat", gPrecisionFormatClass, 0);
     publish_constructor(ctx, "WebGLSync", gSyncClass, 0);

@@ -6409,12 +6409,12 @@ static void install_seq_helper(JSGlobalContextRef ctx, CouchGLContext *c) {
         "if(op===9){var p9=deref(2,a);if(!p9)return null;var ms9=wmGet(AS,p9);if(ms9){mDel(ms9,b);if(mSize(ms9)===0)wmDel(AS,p9);}return null;}"
         "if(op===10){var p10=deref(2,a);var ms10=p10?wmGet(AS,p10):null;return (ms10&&mGet(ms10,b))||deref(1,b);}"
         "if(op===11){var f11=deref(5,a);if(!f11)return null;var mf=wmGet(FA,f11);if(c){if(!mf){mf=new Mp();wmSet(FA,f11,mf);}mSet(mf,b,c);}else if(mf){mDel(mf,b);if(mSize(mf)===0)wmDel(FA,f11);}return null;}"
-        "if(op===12){var o12=deref(a,b);if(o12)return o12;var f12=deref(5,c);var mf12=f12?wmGet(FA,f12):null;if(!mf12)return null;return mGet(mf12,d)||(d===0x821A?mGet(mf12,0x8D00):null)||null;}"
+        "if(op===12){var f12=deref(5,c);var mf12=f12?wmGet(FA,f12):null;var att12=mf12?(mGet(mf12,d)||(d===0x821A?mGet(mf12,0x8D00):null)):null;return att12||deref(a,b);}"
         "if(op===13){var mv=vaoMap(a,!!d);if(!mv)return null;if(d){var ob=deref(3,d);if(ob)mSet(mv,b,ob);}else{mDel(mv,b);}return null;}"
-        "if(op===14){var o14=deref(3,d);if(o14)return o14;var mv14=vaoMap(a,false);return (mv14&&mGet(mv14,b))||null;}"
+        "if(op===14){var mv14=vaoMap(a,false);var vb14=mv14?mGet(mv14,b):null;return vb14||deref(3,d);}"
         "if(op===15){var mv15=vaoMap(a,false);if(mv15)mDel(mv15,b);return null;}"
         "if(op===16){var o16=deref(7,a);vaN=a;vaO=o16;return null;}"
-        "if(op===17){var p17=deref(2,a);var ms17=p17?wmGet(AS,p17):null;return Boolean(ms17&&mGet(ms17,b)===c);}"
+        "if(op===17){var p17=deref(2,a);var ms17=p17?wmGet(AS,p17):null;return !!(ms17&&mGet(ms17,b)===c);}"
         "return null;};})()";
     c->seqCtx = ctx;
     JSValueRef exc = NULL;

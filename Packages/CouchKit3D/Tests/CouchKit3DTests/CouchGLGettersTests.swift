@@ -745,9 +745,11 @@ final class CouchGLGettersTests: XCTestCase {
         const origMapGet = Map.prototype.get;
         const origWeakMapGet = WeakMap.prototype.get;
         const origSetAdd = Set.prototype.add;
+        const origBoolean = globalThis.Boolean;
         Map.prototype.get = () => { throw new Error('tampered Map.get'); };
         WeakMap.prototype.get = () => { throw new Error('tampered WeakMap.get'); };
         Set.prototype.add = () => { throw new Error('tampered Set.add'); };
+        globalThis.Boolean = () => true;
         try {
           const buf = gl.createBuffer();
           gl.bindBuffer(gl.ARRAY_BUFFER, buf);
@@ -760,21 +762,86 @@ final class CouchGLGettersTests: XCTestCase {
           gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, 4, 4, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
           gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
           const vs = gl.createShader(gl.VERTEX_SHADER);
+          const unattached = gl.createShader(gl.FRAGMENT_SHADER);
+          gl.deleteShader(unattached);
           const p = gl.createProgram();
           gl.attachShader(p, vs);
+          // Mutated global Boolean must not fool detachShader into detaching an unattached deleted shader.
+          gl.detachShader(p, unattached);
+          const unattachedDetachErr = e();
           return {
             bufOk: gl.getVertexAttrib(0, gl.VERTEX_ATTRIB_ARRAY_BUFFER_BINDING) === buf,
             texOk: gl.getFramebufferAttachmentParameter(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.FRAMEBUFFER_ATTACHMENT_OBJECT_NAME) === tex,
             shOk: gl.getAttachedShaders(p)[0] === vs,
+            unattachedDetachErr,
             err: e(),
           };
         } finally {
           Map.prototype.get = origMapGet;
           WeakMap.prototype.get = origWeakMapGet;
           Set.prototype.add = origSetAdd;
+          globalThis.Boolean = origBoolean;
         }
         """)
-        XCTAssertEqual(got, #"{"bufOk":true,"texOk":true,"shOk":true,"err":0}"#)
+        XCTAssertEqual(got, #"{"bufOk":true,"texOk":true,"shOk":true,"unattachedDetachErr":1282,"err":0}"#)
+    }
+
+    func testUnboundParentRetainsDeletedChildIdentityAcrossTurnsAndGC() throws {
+        try makeGL(.webgl2)
+        // Turn 1: attach buf1 to vao1, unbind vao1, delete buf1, allocate replacement buffers;
+        // also attach tex1 to fbo1, unbind fbo1, delete tex1, allocate replacement textures.
+        let setup = json("""
+        globalThis.__vao1 = gl.createVertexArray();
+        gl.bindVertexArray(globalThis.__vao1);
+        const buf1 = gl.createBuffer();
+        buf1._tag = 'buf1';
+        gl.bindBuffer(gl.ARRAY_BUFFER, buf1);
+        gl.bufferData(gl.ARRAY_BUFFER, 16, gl.STATIC_DRAW);
+        gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 8, 0);
+        gl.bindVertexArray(null);
+        gl.bindBuffer(gl.ARRAY_BUFFER, null);
+        gl.deleteBuffer(buf1);
+        const buf2 = gl.createBuffer();
+        buf2._tag = 'buf2';
+        gl.bindBuffer(gl.ARRAY_BUFFER, buf2);
+        globalThis.__buf2 = buf2;
+
+        globalThis.__fbo1 = gl.createFramebuffer();
+        gl.bindFramebuffer(gl.FRAMEBUFFER, globalThis.__fbo1);
+        const tex1 = gl.createTexture();
+        tex1._tag = 'tex1';
+        gl.bindTexture(gl.TEXTURE_2D, tex1);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, 4, 4, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex1, 0);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        gl.bindTexture(gl.TEXTURE_2D, null);
+        gl.deleteTexture(tex1);
+        const tex2 = gl.createTexture();
+        tex2._tag = 'tex2';
+        gl.bindTexture(gl.TEXTURE_2D, tex2);
+        globalThis.__tex2 = tex2;
+        return e();
+        """)
+        XCTAssertEqual(setup, "0")
+
+        // Separate GC pass between JS evaluation turns.
+        JSGarbageCollect(ctx.jsGlobalContextRef)
+
+        // Turn 2: rebind vao1 and fbo1 and verify original child identity is returned (never replacement buf2/tex2).
+        let check = json("""
+        gl.bindVertexArray(globalThis.__vao1);
+        const gotBuf = gl.getVertexAttrib(0, gl.VERTEX_ATTRIB_ARRAY_BUFFER_BINDING);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, globalThis.__fbo1);
+        const gotTex = gl.getFramebufferAttachmentParameter(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.FRAMEBUFFER_ATTACHMENT_OBJECT_NAME);
+        return {
+          bufTag: gotBuf ? gotBuf._tag : null,
+          bufNotReplaced: gotBuf !== globalThis.__buf2,
+          texTag: gotTex ? gotTex._tag : null,
+          texNotReplaced: gotTex !== globalThis.__tex2,
+          err: e(),
+        };
+        """)
+        XCTAssertEqual(check, #"{"bufTag":"buf1","bufNotReplaced":true,"texTag":"tex1","texNotReplaced":true,"err":0}"#)
     }
 }
 #endif

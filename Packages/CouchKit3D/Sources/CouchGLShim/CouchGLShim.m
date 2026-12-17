@@ -884,6 +884,17 @@ static inline void drain_batch(CouchGLContext *c) {
 static bool record_unowned_live(int kind, int64_t name, void *user) {
     CouchGLContext *c = user;
     if (!c || name <= 0 || kind == COUCH_GL_HANDLE_UNIFORM_LOCATION) return true;
+#if COUCH_GL_HAS_GLES
+    // Bound samplers stay strongly retained in SU, so a collected sampler is guaranteed unbound and can be
+    // deleted immediately on the live context (WebGL 2 §3.7.14). If the context is lost or cannot be made
+    // current, fall through to unownedLive for deferred cleanup on restore.
+    if (kind == COUCH_GL_HANDLE_SAMPLER && c->version >= 2 && !is_context_lost(c) &&
+        canvas_native_webgl_make_current(c->state)) {
+        GLuint id = (GLuint)name;
+        glDeleteSamplers(1, &id);
+        return true;
+    }
+#endif
     if (c->unownedLiveCount == c->unownedLiveCap) {
         size_t nextCap = c->unownedLiveCap ? c->unownedLiveCap * 2 : 16;
         void *grown = realloc(c->unownedLive, nextCap * sizeof(*c->unownedLive));
@@ -3378,7 +3389,14 @@ GLFN(createSampler) {
     STATE_RAW();
     WEBGL2_ONLY("createSampler");
     if (is_context_lost(C_)) return JSValueMakeNull(ctx);
-    return wrap_object(ctx, gSamplerClass, canvas_native_webgl2_create_sampler(S));
+    uint32_t name = canvas_native_webgl2_create_sampler(S);
+    if (!name) return JSValueMakeNull(ctx);
+    JSValueRef obj = wrap_object(ctx, gSamplerClass, name);
+    if (!obj || JSValueIsNull(ctx, obj)) {
+        canvas_native_webgl2_delete_sampler_with_sampler(name, S);
+        return JSValueMakeNull(ctx);
+    }
+    return obj;
 }
 
 GLFN(deleteSampler) {

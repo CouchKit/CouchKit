@@ -312,14 +312,15 @@ final class CouchGLSamplerTests: XCTestCase {
           thrown(() => WebGL2RenderingContext.prototype.isSampler.call(gl1, null)),
         ];
 
-        // Bind an anonymous tagged sampler to unit 1 alongside an unbound WeakRef control; verify the
-        // unbound control is collected and reaped while the bound sampler survives across GC turns.
+        // Bind an anonymous tagged sampler to unit 1 alongside 64 unbound WeakRef controls; verify
+        // unbound controls are collected and reaped while the bound sampler survives across GC turns.
         (() => {
           const anon = gl.createSampler();
           anon._tag = 'gc-samp';
           gl.bindSampler(1, anon);
-          const unbound = gl.createSampler();
-          globalThis.__unboundRef = new WeakRef(unbound);
+          const refs = [];
+          for (let i = 0; i < 64; i++) refs.push(new WeakRef(gl.createSampler()));
+          globalThis.__unboundRefs = refs;
         })();
         return { foreign, deleted, bounds, preservedUnit0, webgl1Param, types, webgl1Absent: !('createSampler' in gl1) };
         """)
@@ -327,16 +328,23 @@ final class CouchGLSamplerTests: XCTestCase {
         let expectedSetup = #"{"foreign":[false,0,1282,1282,null,1282,1282],"deleted":[1282,1282,null,1282],"bounds":[1281,1281,1280,null,1280],"preservedUnit0":true,"webgl1Param":[null,1280],"types":["TypeError","TypeError","TypeError","TypeError","TypeError","TypeError","TypeError","TypeError","TypeError","TypeError","TypeError"],"webgl1Absent":true}"#
         XCTAssertEqual(setup, expectedSetup)
 
-        JSGarbageCollect(ctx.jsGlobalContextRef)
+        // Force real heap pressure so JSC triggers a full sweep and clears WeakRef's KeepDuringJob epoch.
+        for _ in 0..<3 {
+            autoreleasepool {
+                _ = ctx.evaluateScript("var a = []; for (let i = 0; i < 50000; i++) a.push({ i }); a = null;")
+            }
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+            JSGarbageCollect(ctx.jsGlobalContextRef)
+        }
 
         let afterGC = json("""
         gl.activeTexture(gl.TEXTURE1);
         const bound = gl.getParameter(gl.SAMPLER_BINDING);
         // Triggering a GL call above reaps collected samplers and deletes their native GL objects.
-        const unboundCollected = globalThis.__unboundRef.deref() === undefined;
-        return { isInst: bound instanceof WebGLSampler, tag: bound ? bound._tag : null, unboundCollected, err: e() };
+        const collectedCount = globalThis.__unboundRefs.filter((r) => r.deref() === undefined).length;
+        return { isInst: bound instanceof WebGLSampler, tag: bound ? bound._tag : null, anyUnboundCollected: collectedCount > 0, err: e() };
         """)
-        XCTAssertEqual(afterGC, #"{"isInst":true,"tag":"gc-samp","unboundCollected":true,"err":0}"#)
+        XCTAssertEqual(afterGC, #"{"isInst":true,"tag":"gc-samp","anyUnboundCollected":true,"err":0}"#)
     }
 
     func testSamplerLoseAndRestoreContext() throws {

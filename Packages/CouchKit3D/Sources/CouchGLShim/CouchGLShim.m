@@ -768,9 +768,18 @@ static void track_delete_buffer(JSContextRef ctx, CouchGLContext *c, uint32_t bu
     for (uint32_t bits = v->backed; bits; bits &= bits - 1) {
         uint32_t i = (uint32_t)__builtin_ctz(bits);
         if (v->buffer[i] == buffer) {
-            JSValueRef cleared = obj_track_invoke(ctx, c, 15, c->vertexArray, i, bufObj, 0);
-            // Fail closed: preserve backing state only on an explicit boolean `false` (distinct wrapper identity).
-            bool preserve = bufObj && c->fbTrackFn && cleared &&
+            bool glDetached = true;
+#if COUCH_GL_HAS_GLES
+            if (canvas_native_webgl_make_current(c->state)) {
+                GLint curBuf = 0;
+                glGetVertexAttribiv(i, GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING, &curBuf);
+                glDetached = (curBuf == 0);
+            }
+#endif
+            JSValueRef cleared = obj_track_invoke(ctx, c, 15, c->vertexArray, i, glDetached ? NULL : bufObj, 0);
+            // Fail closed: clear whenever GL actually detached the slot, or unless op 15 explicitly reported a
+            // distinct retained wrapper while GL kept the binding.
+            bool preserve = !glDetached && bufObj && c->fbTrackFn && cleared &&
                             JSValueIsBoolean(ctx, cleared) && !JSValueToBoolean(ctx, cleared);
             if (!preserve) {
                 v->buffer[i] = 0;

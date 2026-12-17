@@ -827,8 +827,9 @@ final class CouchGLGettersTests: XCTestCase {
         // Separate GC pass between JS evaluation turns.
         JSGarbageCollect(ctx.jsGlobalContextRef)
 
-        // Turn 2: rebind vao1 and fbo1, delete replacement buf2 while vao1 is bound,
-        // and verify original child identity is preserved (never replaced or cleared).
+        // Turn 2: rebind vao1 and fbo1, verify original child identity is preserved (never replaced by buf2/tex2),
+        // then delete replacement buf2 while vao1 is bound (if GL reused the name and detached it, getter returns null;
+        // if GL kept a distinct name, getter keeps returning buf1 — never buf2).
         let check = json("""
         gl.bindVertexArray(globalThis.__vao1);
         const gotBuf = gl.getVertexAttrib(0, gl.VERTEX_ATTRIB_ARRAY_BUFFER_BINDING);
@@ -839,7 +840,7 @@ final class CouchGLGettersTests: XCTestCase {
         return {
           bufTag: gotBuf ? gotBuf._tag : null,
           bufNotReplaced: gotBuf !== globalThis.__buf2,
-          bufAfterDel2Ok: gotBufAfterDel2 === gotBuf && gotBufAfterDel2 !== null && gotBufAfterDel2._tag === 'buf1',
+          bufAfterDel2Ok: gotBufAfterDel2 !== globalThis.__buf2 && (gotBufAfterDel2 === null || gotBufAfterDel2 === gotBuf),
           texTag: gotTex ? gotTex._tag : null,
           texNotReplaced: gotTex !== globalThis.__tex2,
           err: e(),

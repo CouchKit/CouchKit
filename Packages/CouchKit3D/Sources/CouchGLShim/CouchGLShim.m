@@ -756,7 +756,7 @@ static void track_bind_buffer(CouchGLContext *c, uint32_t target, uint32_t buffe
 
 // GL resets every binding of a deleted buffer in the current context, including the bound VAO's attributes;
 // VAOs that are not bound keep their reference (ES 3.0 §2.9.1).
-static void track_delete_buffer(CouchGLContext *c, uint32_t buffer) {
+static void track_delete_buffer(JSContextRef ctx, CouchGLContext *c, uint32_t buffer, JSValueRef bufObj) {
     if (!buffer) return;
     if (buffer == c->unpackBuffer) c->unpackBuffer = 0;
     if (buffer == c->packBuffer) c->packBuffer = 0;
@@ -768,9 +768,11 @@ static void track_delete_buffer(CouchGLContext *c, uint32_t buffer) {
     for (uint32_t bits = v->backed; bits; bits &= bits - 1) {
         uint32_t i = (uint32_t)__builtin_ctz(bits);
         if (v->buffer[i] == buffer) {
-            v->buffer[i] = 0;
-            v->backed &= ~(1u << i);
-            obj_track_call(c, 15, c->vertexArray, i, NULL);
+            JSValueRef cleared = obj_track_invoke(ctx, c, 15, c->vertexArray, i, bufObj, 0);
+            if (!bufObj || !c->fbTrackFn || (cleared && JSValueToBoolean(ctx, cleared))) {
+                v->buffer[i] = 0;
+                v->backed &= ~(1u << i);
+            }
         }
     }
 }
@@ -1548,7 +1550,7 @@ GLFN(deleteBuffer) {
     uint32_t buffer = UNWRAP(0, gBufferClass);
     if (is_context_lost(C_)) UNDEF;
     canvas_native_webgl_delete_buffer(buffer, S);
-    track_delete_buffer(C_, buffer);
+    track_delete_buffer(ctx, C_, buffer, argc > 0 ? argv[0] : NULL);
     invalidate(ctx, argc, argv, 0, gBufferClass);
     UNDEF;
 }
@@ -6412,7 +6414,7 @@ static void install_seq_helper(JSGlobalContextRef ctx, CouchGLContext *c) {
         "if(op===12){var f12=deref(5,c);var mf12=f12?wmGet(FA,f12):null;var att12=mf12?(mGet(mf12,d)||(d===0x821A?mGet(mf12,0x8D00):null)):null;return att12||deref(a,b);}"
         "if(op===13){var mv=vaoMap(a,!!d);if(!mv)return null;if(d){var ob=deref(3,d);if(ob)mSet(mv,b,ob);}else{mDel(mv,b);}return null;}"
         "if(op===14){var mv14=vaoMap(a,false);var vb14=mv14?mGet(mv14,b):null;return vb14||deref(3,d);}"
-        "if(op===15){var mv15=vaoMap(a,false);if(mv15)mDel(mv15,b);return null;}"
+        "if(op===15){var mv15=vaoMap(a,false);if(!mv15)return true;var cur15=mGet(mv15,b);if(!cur15||!c||cur15===c){mDel(mv15,b);return true;}return false;}"
         "if(op===16){var o16=deref(7,a);vaN=a;vaO=o16;return null;}"
         "if(op===17){var p17=deref(2,a);var ms17=p17?wmGet(AS,p17):null;return !!(ms17&&mGet(ms17,b)===c);}"
         "return null;};})()";

@@ -827,21 +827,25 @@ final class CouchGLGettersTests: XCTestCase {
         // Separate GC pass between JS evaluation turns.
         JSGarbageCollect(ctx.jsGlobalContextRef)
 
-        // Turn 2: rebind vao1 and fbo1 and verify original child identity is returned (never replacement buf2/tex2).
+        // Turn 2: rebind vao1 and fbo1, delete replacement buf2 while vao1 is bound,
+        // and verify original child identity is preserved (never replaced or cleared).
         let check = json("""
         gl.bindVertexArray(globalThis.__vao1);
         const gotBuf = gl.getVertexAttrib(0, gl.VERTEX_ATTRIB_ARRAY_BUFFER_BINDING);
+        gl.deleteBuffer(globalThis.__buf2);
+        const gotBufAfterDel2 = gl.getVertexAttrib(0, gl.VERTEX_ATTRIB_ARRAY_BUFFER_BINDING);
         gl.bindFramebuffer(gl.FRAMEBUFFER, globalThis.__fbo1);
         const gotTex = gl.getFramebufferAttachmentParameter(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.FRAMEBUFFER_ATTACHMENT_OBJECT_NAME);
         return {
           bufTag: gotBuf ? gotBuf._tag : null,
           bufNotReplaced: gotBuf !== globalThis.__buf2,
+          bufAfterDel2Ok: gotBufAfterDel2 === gotBuf && gotBufAfterDel2 !== null && gotBufAfterDel2._tag === 'buf1',
           texTag: gotTex ? gotTex._tag : null,
           texNotReplaced: gotTex !== globalThis.__tex2,
           err: e(),
         };
         """)
-        XCTAssertEqual(check, #"{"bufTag":"buf1","bufNotReplaced":true,"texTag":"tex1","texNotReplaced":true,"err":0}"#)
+        XCTAssertEqual(check, #"{"bufTag":"buf1","bufNotReplaced":true,"bufAfterDel2Ok":true,"texTag":"tex1","texNotReplaced":true,"err":0}"#)
     }
 }
 #endif

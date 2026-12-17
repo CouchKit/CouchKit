@@ -483,11 +483,12 @@ final class CouchGLTransformFeedbackTests: XCTestCase {
         const pBind = [gl.getParameter(0x8E25), e()];
         const pActive = [gl.getParameter(0x8E24), e()];
         const pPaused = [gl.getParameter(0x8E23), e()];
-        return { absent, allTypeErr: borrowed.every((x) => x === 'TypeError'), pBind, pActive, pPaused };
+        const pBufBind = [gl.getParameter(0x8C8F), e()];
+        return { absent, allTypeErr: borrowed.every((x) => x === 'TypeError'), pBind, pActive, pPaused, pBufBind };
         """)
         XCTAssertEqual(
             gl1Got,
-            #"{"absent":true,"allTypeErr":true,"pBind":[null,1280],"pActive":[null,1280],"pPaused":[null,1280]}"#
+            #"{"absent":true,"allTypeErr":true,"pBind":[null,1280],"pActive":[null,1280],"pPaused":[null,1280],"pBufBind":[null,1280]}"#
         )
 
         // Foreign WebGLTransformFeedback and foreign WebGLProgram between two WebGL 2 contexts.
@@ -681,19 +682,18 @@ final class CouchGLTransformFeedbackTests: XCTestCase {
         gl.attachShader(p, vs); gl.attachShader(p, fs);
         gl.transformFeedbackVaryings(p, ['vOut'], gl.INTERLEAVED_ATTRIBS);
         gl.linkProgram(p);
-        const tf = gl.createTransformFeedback();
         const b = gl.createBuffer();
         gl.bindBuffer(gl.TRANSFORM_FEEDBACK_BUFFER, b);
         gl.bufferData(gl.TRANSFORM_FEEDBACK_BUFFER, 16, gl.STATIC_READ);
-        gl.bindBuffer(gl.TRANSFORM_FEEDBACK_BUFFER, null);
-        gl.bindTransformFeedback(gl.TRANSFORM_FEEDBACK, tf);
+        // Bind to default TF 0 slot 0 so reinstall must clear both the active state and indexed slot 0.
         gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER, 0, b);
+        const boundBefore = gl.getParameter(gl.TRANSFORM_FEEDBACK_BUFFER_BINDING) === b;
         gl.useProgram(p);
         gl.enable(gl.RASTERIZER_DISCARD);
         gl.beginTransformFeedback(gl.POINTS);
-        return [gl.getParameter(gl.TRANSFORM_FEEDBACK_ACTIVE), e()];
+        return [boundBefore, gl.getParameter(gl.TRANSFORM_FEEDBACK_ACTIVE), e()];
         """)
-        XCTAssertEqual(started, "[true,0]")
+        XCTAssertEqual(started, "[true,true,0]")
 
         // Reinstall the same native surface into a new JSContext without ending the prior transform feedback.
         let ctx2 = JSContext()!
@@ -717,7 +717,9 @@ final class CouchGLTransformFeedbackTests: XCTestCase {
           return s;
         }
         const vs = compile(gl.VERTEX_SHADER, `#version 300 es
+          out float vOut;
           void main() {
+            vOut = 1.0;
             vec2 p[3] = vec2[3](vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
             gl_Position = vec4(p[gl_VertexID], 0.0, 1.0);
           }
@@ -729,6 +731,7 @@ final class CouchGLTransformFeedbackTests: XCTestCase {
         `);
         const prog = gl.createProgram();
         gl.attachShader(prog, vs); gl.attachShader(prog, fs);
+        gl.transformFeedbackVaryings(prog, ['vOut'], gl.INTERLEAVED_ATTRIBS);
         gl.linkProgram(prog);
         gl.viewport(0, 0, 16, 16);
         gl.clearColor(0, 0, 0, 1);
@@ -738,13 +741,173 @@ final class CouchGLTransformFeedbackTests: XCTestCase {
         const px = new Uint8Array(4);
         gl.readPixels(4, 4, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
 
+        // Independently verify indexed TF slot 0 was cleared on reinstall: beginTransformFeedback must fail.
+        gl.beginTransformFeedback(gl.POINTS);
+        const slotCleared = [e(), gl.getParameter(gl.TRANSFORM_FEEDBACK_ACTIVE)];
+
+        // Verify TRANSFORM_FEEDBACK_BUFFER_BINDING returns exact WebGLBuffer wrapper identity.
+        const freshBuf = gl.createBuffer();
+        gl.bindBuffer(gl.TRANSFORM_FEEDBACK_BUFFER, freshBuf);
+        const bufIdentity = gl.getParameter(gl.TRANSFORM_FEEDBACK_BUFFER_BINDING) === freshBuf;
+        gl.bindBuffer(gl.TRANSFORM_FEEDBACK_BUFFER, null);
+
         const tf2 = gl.createTransformFeedback();
         gl.bindTransformFeedback(gl.TRANSFORM_FEEDBACK, tf2);
         const bound = gl.getParameter(gl.TRANSFORM_FEEDBACK_BINDING) === tf2;
         gl.deleteTransformFeedback(tf2);
-        return { init, px: Array.from(px), bound, err: e() };
+        gl.deleteBuffer(freshBuf);
+        return { init, px: Array.from(px), slotCleared, bufIdentity, bound, err: e() };
         """)
-        XCTAssertEqual(afterReinstall, #"{"init":[null,false,false,false,null],"px":[255,0,0,255],"bound":true,"err":0}"#)
+        XCTAssertEqual(
+            afterReinstall,
+            #"{"init":[null,false,false,false,null],"px":[255,0,0,255],"slotCleared":[1282,false],"bufIdentity":true,"bound":true,"err":0}"#
+        )
+    }
+
+    func testSimultaneousTFBufferUseRejectedEvenWhenInactive() throws {
+        try makeGL(.webgl2)
+        let got = json("""
+        function compile(type, src) {
+          const s = gl.createShader(type);
+          gl.shaderSource(s, src);
+          gl.compileShader(s);
+          return s;
+        }
+        const vs = compile(gl.VERTEX_SHADER, `#version 300 es
+          layout(location = 0) in vec2 aPos;
+          void main() { gl_Position = vec4(aPos, 0.0, 1.0); }
+        `);
+        const fs = compile(gl.FRAGMENT_SHADER, `#version 300 es
+          precision mediump float;
+          out vec4 o;
+          void main() { o = vec4(0.0, 1.0, 0.0, 1.0); }
+        `);
+        const prog = gl.createProgram();
+        gl.attachShader(prog, vs); gl.attachShader(prog, fs);
+        gl.linkProgram(prog);
+        gl.useProgram(prog);
+
+        const buf = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+        gl.enableVertexAttribArray(0);
+        gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+
+        const idxBuf = gl.createBuffer();
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, idxBuf);
+        gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array([0, 1, 2]), gl.STATIC_DRAW);
+
+        // Bind `buf` to indexed TF slot 0 while TF stays INACTIVE.
+        gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER, 0, buf);
+        const tfBufIdentity = gl.getParameter(gl.TRANSFORM_FEEDBACK_BUFFER_BINDING) === buf;
+
+        // 1) Vertex input conflict: both batched drawArrays and direct drawArrays must raise INVALID_OPERATION.
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+        const batchedDrawErr = e();
+        const directDraw = Object.getPrototypeOf(gl).drawArrays;
+        directDraw.call(gl, gl.TRIANGLES, 0, 3);
+        const directDrawErr = e();
+
+        // 2) Pixel-pack PBO conflict: readPixels into `buf` must raise INVALID_OPERATION.
+        gl.bindBuffer(gl.PIXEL_PACK_BUFFER, buf);
+        gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, 0);
+        const packErr = e();
+        gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+
+        // 3) Copy-read conflict: getBufferSubData(COPY_READ_BUFFER) on `buf` must raise INVALID_OPERATION without writing.
+        const probe = new Float32Array([9, 9]);
+        gl.bindBuffer(gl.COPY_READ_BUFFER, buf);
+        gl.getBufferSubData(gl.COPY_READ_BUFFER, 0, probe);
+        const copyReadErr = [e(), Array.from(probe)];
+
+        // 4) Element array conflict when `idxBuf` is bound to indexed TF slot 0.
+        gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER, 0, idxBuf);
+        gl.drawElements(gl.TRIANGLES, 3, gl.UNSIGNED_SHORT, 0);
+        const elemDrawErr = e();
+
+        // Unbind indexed TF slot 0: all operations now succeed cleanly.
+        gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER, 0, null);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+        gl.drawElements(gl.TRIANGLES, 3, gl.UNSIGNED_SHORT, 0);
+        gl.bindBuffer(gl.PIXEL_PACK_BUFFER, buf);
+        gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, 0);
+        gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+        gl.getBufferSubData(gl.COPY_READ_BUFFER, 0, probe);
+        const afterUnbindErr = e();
+
+        return {
+          tfBufIdentity, batchedDrawErr, directDrawErr, packErr, copyReadErr, elemDrawErr, afterUnbindErr,
+        };
+        """)
+        XCTAssertEqual(
+            got,
+            #"{"tfBufIdentity":true,"batchedDrawErr":1282,"directDrawErr":1282,"packErr":1282,"copyReadErr":[1282,[9,9]],"elemDrawErr":1282,"afterUnbindErr":0}"#
+        )
+    }
+
+    func testCollectedPausedUnboundTFDoesNotBlockReadback() throws {
+        try makeGL(.webgl2)
+        let setup = json("""
+        function compile(type, src) {
+          const s = gl.createShader(type);
+          gl.shaderSource(s, src);
+          gl.compileShader(s);
+          return s;
+        }
+        const vs = compile(gl.VERTEX_SHADER, `#version 300 es
+          out float vOut;
+          void main() { vOut = float(gl_VertexID) + 3.0; gl_Position = vec4(0.0); }
+        `);
+        const fs = compile(gl.FRAGMENT_SHADER, `#version 300 es
+          precision mediump float;
+          out vec4 o;
+          void main() { o = vec4(1.0); }
+        `);
+        const p = gl.createProgram();
+        gl.attachShader(p, vs); gl.attachShader(p, fs);
+        gl.transformFeedbackVaryings(p, ['vOut'], gl.INTERLEAVED_ATTRIBS);
+        gl.linkProgram(p);
+        gl.useProgram(p);
+        gl.enable(gl.RASTERIZER_DISCARD);
+
+        const buf1 = gl.createBuffer();
+        gl.bindBuffer(gl.TRANSFORM_FEEDBACK_BUFFER, buf1);
+        gl.bufferData(gl.TRANSFORM_FEEDBACK_BUFFER, new Float32Array([11, 22, 33, 44]), gl.STATIC_READ);
+        gl.bindBuffer(gl.TRANSFORM_FEEDBACK_BUFFER, null);
+        globalThis.__orphanReadBuf = buf1;
+
+        globalThis.__orphanTFRef = (function () {
+          const tf = gl.createTransformFeedback();
+          gl.bindTransformFeedback(gl.TRANSFORM_FEEDBACK, tf);
+          gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER, 0, buf1);
+          gl.beginTransformFeedback(gl.POINTS);
+          gl.pauseTransformFeedback();
+          gl.bindTransformFeedback(gl.TRANSFORM_FEEDBACK, null);
+          return new WeakRef(tf);
+        })();
+        return e();
+        """)
+        XCTAssertEqual(setup, "0")
+
+        for _ in 0..<16 {
+            autoreleasepool {
+                ctx.evaluateScript("(() => { var a = []; for (let i = 0; i < 50000; i++) a.push({ i }); a = null; })()")
+            }
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
+            JSGarbageCollect(ctx.jsGlobalContextRef)
+            if ctx.evaluateScript("globalThis.__orphanTFRef.deref() === undefined")?.toBool() == true {
+                break
+            }
+        }
+
+        let after = json("""
+        const collected = globalThis.__orphanTFRef.deref() === undefined;
+        const out = new Float32Array(4);
+        gl.bindBuffer(gl.TRANSFORM_FEEDBACK_BUFFER, globalThis.__orphanReadBuf);
+        gl.getBufferSubData(gl.TRANSFORM_FEEDBACK_BUFFER, 0, out);
+        return { collected, out: Array.from(out), err: e() };
+        """)
+        XCTAssertEqual(after, #"{"collected":true,"out":[11,22,33,44],"err":0}"#)
     }
 
     func testActiveTransformFeedbackUnpollutedAcrossHUDComposite() throws {

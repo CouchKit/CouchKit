@@ -98,7 +98,10 @@ bool couch_gl_mask_right_shift_active(void) {
     X(getActiveUniformBlockParameter) X(getActiveUniformBlockName) X(getUniformIndices) X(getActiveUniforms) \
     X(fenceSync) X(clientWaitSync) X(waitSync) X(deleteSync) X(isSync) X(getSyncParameter) X(getBufferSubData) \
     X(createSampler) X(deleteSampler) X(isSampler) X(bindSampler) X(samplerParameteri) X(samplerParameterf) X(getSamplerParameter) \
-    X(createQuery) X(deleteQuery) X(isQuery) X(beginQuery) X(endQuery) X(getQuery) X(getQueryParameter)
+    X(createQuery) X(deleteQuery) X(isQuery) X(beginQuery) X(endQuery) X(getQuery) X(getQueryParameter) \
+    X(createTransformFeedback) X(deleteTransformFeedback) X(isTransformFeedback) X(bindTransformFeedback) \
+    X(beginTransformFeedback) X(endTransformFeedback) X(pauseTransformFeedback) X(resumeTransformFeedback) \
+    X(transformFeedbackVaryings) X(getTransformFeedbackVarying)
 
 #define COUCH_GL_NAME(name) #name,
 static const char *const kGL1MethodNames[] = { COUCH_GL1_METHODS(COUCH_GL_NAME) NULL };
@@ -607,6 +610,15 @@ typedef struct CouchGLContext {
     atomic_bool queryEpochScheduled;
     struct { double handleId; uint32_t result; } *resolvedQueries;
     size_t resolvedQueryCount, resolvedQueryCap;
+    // Active WebGL 2 transform feedback state (default TF 0 + named TF objects, including paused ones).
+    uint32_t boundTransformFeedback;
+    double boundTransformFeedbackHandleId;
+    bool anyTFBufferEverBound;
+    bool defaultTFActive, defaultTFPaused;
+    uint32_t defaultTFBufs[64];
+    uint8_t defaultTFBufCount;
+    struct { uint32_t name; double handleId; bool paused; bool orphaned; uint32_t bufs[64]; uint8_t bufCount; } *activeTFs;
+    size_t activeTFCount, activeTFCap;
     // Live GL objects whose JS wrappers were GC'd without gl.delete*, kept only so loseContext can delete them.
     struct { uint8_t kind; uint32_t name; } *unownedLive;
     size_t unownedLiveCount, unownedLiveCap;
@@ -759,6 +771,9 @@ static void track_bind_buffer(CouchGLContext *c, uint32_t target, uint32_t buffe
         c->arrayBuffer = buffer;
         obj_track_call(c, 7, buffer, 0, NULL);
     }
+    else if (target == 0x8C8E /* TRANSFORM_FEEDBACK_BUFFER */) {
+        if (c->version >= 2) obj_track_call(c, 24, buffer, 0, NULL);
+    }
     else if (target == COUCH_GL_ELEMENT_ARRAY_BUFFER) {
         CouchGLVertexState *v = vertex_state(c);
         if (v) v->elementBuffer = buffer;
@@ -805,11 +820,142 @@ static void track_bind_vertex_array(CouchGLContext *c, uint32_t vao) {
     obj_track_call(c, 16, vao, 0, NULL);
 }
 
-// True when a draw may reach GL: every enabled attribute has a buffer and, for indexed draws, the bound VAO
-// has an element buffer. Otherwise raises INVALID_OPERATION. O(1), no allocation: it runs on every draw.
+static bool tf_matches_any(const CouchGLContext *c, const uint32_t *boundSlots, size_t boundCount, uint32_t buf) {
+    if (!buf) return false;
+    for (size_t j = 0; j < boundCount; j++) if (boundSlots[j] == buf) return true;
+    if (c->defaultTFActive) {
+        for (uint8_t j = 0; j < c->defaultTFBufCount; j++) if (c->defaultTFBufs[j] == buf) return true;
+    }
+    for (size_t t = 0; t < c->activeTFCount; t++) {
+        for (uint8_t j = 0; j < c->activeTFs[t].bufCount; j++) if (c->activeTFs[t].bufs[j] == buf) return true;
+    }
+    return false;
+}
+
+static uint32_t buffer_binding_pname(uint32_t target) {
+    switch (target) {
+        case 0x8892: return 0x8894;  // ARRAY_BUFFER
+        case 0x8893: return 0x8895;  // ELEMENT_ARRAY_BUFFER
+        case 0x8F36: case 0x8F37: return target;  // COPY_READ / COPY_WRITE (binding pname == target)
+        case 0x88EB: return 0x88ED;  // PIXEL_PACK_BUFFER
+        case 0x88EC: return 0x88EF;  // PIXEL_UNPACK_BUFFER
+        case 0x8A11: return 0x8A28;  // UNIFORM_BUFFER
+        case 0x8C8E: return 0x8C8F;  // TRANSFORM_FEEDBACK_BUFFER
+        default: return 0;
+    }
+}
+
+// WebGL 1 §5.14.5 / WebGL 2 §5.14: a buffer's binding kind is permanently either ELEMENT_ARRAY_BUFFER (1)
+// or non-element (2) once bound to a valid target.
+static bool check_buffer_target_kind(CouchGLContext *c, double handleId, uint32_t target) {
+    if (handleId == 0) return true;
+    uint32_t wantKind = 0;
+    if (target == COUCH_GL_ELEMENT_ARRAY_BUFFER) {
+        wantKind = 1;
+    } else if (target == COUCH_GL_ARRAY_BUFFER ||
+               (c->version >= 2 && (target == 0x8F36 || target == 0x8F37 ||
+                                    target == 0x88EB || target == 0x88EC ||
+                                    target == 0x8A11 || target == 0x8C8E))) {
+        wantKind = 2;
+    } else {
+        return true;
+    }
+    int64_t dummy = 0;
+    uint32_t curKind = 0, meta1 = 0;
+    if (!couch_gl_handle_get_meta(handleId, COUCH_GL_HANDLE_BUFFER, c->serial, &dummy, &curKind, &meta1)) return true;
+    if (curKind != 0 && curKind != wantKind) {
+        raise_error(c, COUCH_GL_INVALID_OPERATION);
+        return false;
+    }
+    if (curKind == 0) couch_gl_handle_set_meta(handleId, wantKind, 0);
+    return true;
+}
+
+static bool tf_buffer_is_bound_indexed(CouchGLContext *c, uint32_t buf) {
+#if COUCH_GL_HAS_GLES
+    if (!c || c->version < 2 || !c->anyTFBufferEverBound || !buf) return false;
+    if (tf_matches_any(c, NULL, 0, buf)) return true;
+    if (!canvas_native_webgl_make_current(c->state)) return false;
+    GLint maxTf = 0;
+    glGetIntegerv(GL_MAX_TRANSFORM_FEEDBACK_SEPARATE_ATTRIBS, &maxTf);
+    if (maxTf > 64) maxTf = 64;
+    for (GLint i = 0; i < maxTf; i++) {
+        GLint b = 0;
+        glGetIntegeri_v(GL_TRANSFORM_FEEDBACK_BUFFER_BINDING, (GLuint)i, &b);
+        if ((uint32_t)b == buf) return true;
+    }
+#else
+    (void)c; (void)buf;
+#endif
+    return false;
+}
+
+static bool tf_target_write_conflicts(CouchGLContext *c, uint32_t target) {
+#if COUCH_GL_HAS_GLES
+    if (!c || c->version < 2 || !c->anyTFBufferEverBound) return false;
+    uint32_t binding = buffer_binding_pname(target);
+    if (!binding) return false;
+    if (target == 0x8C8E /* TRANSFORM_FEEDBACK_BUFFER */) {
+        return c->defaultTFActive || c->activeTFCount > 0;
+    }
+    if (!canvas_native_webgl_make_current(c->state)) return false;
+    GLint bound = 0;
+    glGetIntegerv(binding, &bound);
+    return bound > 0 && tf_buffer_is_bound_indexed(c, (uint32_t)bound);
+#else
+    (void)c; (void)target;
+    return false;
+#endif
+}
+
+static bool tf_draw_has_conflict(CouchGLContext *c, bool indexed) {
+#if COUCH_GL_HAS_GLES
+    if (!c || c->version < 2 || !c->anyTFBufferEverBound) return false;
+    if (!canvas_native_webgl_make_current(c->state)) return false;
+    GLint maxTf = 0;
+    glGetIntegerv(GL_MAX_TRANSFORM_FEEDBACK_SEPARATE_ATTRIBS, &maxTf);
+    if (maxTf > 64) maxTf = 64;
+    uint32_t boundSlots[64];
+    size_t boundCount = 0;
+    for (GLint i = 0; i < maxTf; i++) {
+        GLint b = 0;
+        glGetIntegeri_v(GL_TRANSFORM_FEEDBACK_BUFFER_BINDING, (GLuint)i, &b);
+        if (b > 0) boundSlots[boundCount++] = (uint32_t)b;
+    }
+    bool anyActive = (c->defaultTFActive && c->defaultTFBufCount > 0) || c->activeTFCount > 0;
+    if (boundCount == 0 && !anyActive) return false;
+    for (uint32_t i = 0; i < c->attribLimit; i++) {
+        GLint en = 0;
+        glGetVertexAttribiv(i, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &en);
+        if (!en) continue;
+        GLint vb = 0;
+        glGetVertexAttribiv(i, GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING, &vb);
+        if (vb > 0 && tf_matches_any(c, boundSlots, boundCount, (uint32_t)vb)) return true;
+    }
+    if (indexed) {
+        GLint eab = 0;
+        glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &eab);
+        if (eab > 0 && tf_matches_any(c, boundSlots, boundCount, (uint32_t)eab)) return true;
+    }
+    uint32_t maxUbo = c->maxUniformBufferBindings;
+    if (maxUbo > 256) maxUbo = 256;
+    for (uint32_t u = 0; u < maxUbo; u++) {
+        GLint ub = 0;
+        glGetIntegeri_v(GL_UNIFORM_BUFFER_BINDING, u, &ub);
+        if (ub > 0 && tf_matches_any(c, boundSlots, boundCount, (uint32_t)ub)) return true;
+    }
+#else
+    (void)c; (void)indexed;
+#endif
+    return false;
+}
+
+// True when a draw may reach GL: every enabled attribute has a buffer, indexed draws have an element buffer,
+// and no buffer bound to an indexed TRANSFORM_FEEDBACK_BUFFER slot is simultaneously read as an input.
 static inline bool draw_ready(CouchGLContext *c, bool indexed) {
     const CouchGLVertexState *v = vertex_state(c);
-    if (v && !(v->enabled & ~v->backed) && (!indexed || v->elementBuffer)) return true;
+    if (v && !(v->enabled & ~v->backed) && (!indexed || v->elementBuffer) && !tf_draw_has_conflict(c, indexed))
+        return true;
     raise_error(c, COUCH_GL_INVALID_OPERATION);
     return false;
 }
@@ -840,6 +986,7 @@ static void context_release(CouchGLContext *c) {
     free(c->srcScratch);
     free(c->outScratch);
     free(c->resolvedQueries);
+    free(c->activeTFs);
     free(c->unownedLive);
     free(c);
 }
@@ -849,8 +996,8 @@ static atomic_uint gNextSerial = 1;
 // prototype level, while neither context class inherits the other's prototype.
 static JSClassRef gGLContextClass, gGL1Class, gGL2Class;
 static JSClassRef gShaderClass, gProgramClass, gBufferClass, gTextureClass, gFramebufferClass,
-    gRenderbufferClass, gVertexArrayClass, gUniformLocationClass, gSamplerClass, gQueryClass, gActiveInfoClass,
-    gPrecisionFormatClass, gSyncClass, gLoseContextExtClass, gContextTaskClass;
+    gRenderbufferClass, gVertexArrayClass, gUniformLocationClass, gSamplerClass, gQueryClass, gTransformFeedbackClass,
+    gActiveInfoClass, gPrecisionFormatClass, gSyncClass, gLoseContextExtClass, gContextTaskClass;
 
 // Rust's slice::from_raw_parts rejects NULL even for empty slices.
 _Alignas(16) static const uint8_t kEmptyBytes[16] = {0};
@@ -892,18 +1039,143 @@ static inline void drain_batch(CouchGLContext *c) {
 }
 // The scope also holds a context reference, so a finalizer that runs while argument conversion executes
 // JS (and drops the last JS reference to the context) cannot free it under the call.
+static bool is_tf_active(const CouchGLContext *c, uint32_t name) {
+    if (!c) return false;
+    if (name == 0) return c->defaultTFActive;
+    for (size_t i = 0; i < c->activeTFCount; i++) {
+        if (c->activeTFs[i].name == name) return true;
+    }
+    return false;
+}
+
+static bool bound_tf_is_active(const CouchGLContext *c) {
+    return c && is_tf_active(c, c->boundTransformFeedback);
+}
+
+static void capture_bound_tf_buffers(uint32_t outBufs[64], uint8_t *outCount) {
+    *outCount = 0;
+#if COUCH_GL_HAS_GLES
+    GLint maxTf = 0;
+    glGetIntegerv(GL_MAX_TRANSFORM_FEEDBACK_SEPARATE_ATTRIBS, &maxTf);
+    if (maxTf > 64) maxTf = 64;
+    for (GLint i = 0; i < maxTf; i++) {
+        GLint b = 0;
+        glGetIntegeri_v(GL_TRANSFORM_FEEDBACK_BUFFER_BINDING, (GLuint)i, &b);
+        if (b > 0) outBufs[(*outCount)++] = (uint32_t)b;
+    }
+#else
+    (void)outBufs;
+#endif
+}
+
+static void set_tf_state(CouchGLContext *c, uint32_t name, bool active, bool paused) {
+    if (!c) return;
+    if (name == 0) {
+        bool wasActive = c->defaultTFActive;
+        c->defaultTFActive = active;
+        c->defaultTFPaused = active && paused;
+        if (active && !wasActive) capture_bound_tf_buffers(c->defaultTFBufs, &c->defaultTFBufCount);
+        else if (!active) c->defaultTFBufCount = 0;
+        return;
+    }
+    for (size_t i = 0; i < c->activeTFCount; i++) {
+        if (c->activeTFs[i].name != name) continue;
+        if (!active) {
+            c->activeTFs[i] = c->activeTFs[--c->activeTFCount];
+        } else {
+            c->activeTFs[i].paused = paused;
+        }
+        return;
+    }
+    if (!active) return;
+    if (c->activeTFCount == c->activeTFCap) {
+        size_t cap = c->activeTFCap ? c->activeTFCap * 2 : 4;
+        void *grown = realloc(c->activeTFs, cap * sizeof(*c->activeTFs));
+        if (!grown) return;
+        c->activeTFs = grown;
+        c->activeTFCap = cap;
+    }
+    size_t idx = c->activeTFCount++;
+    c->activeTFs[idx].name = name;
+    c->activeTFs[idx].handleId = (name == c->boundTransformFeedback) ? c->boundTransformFeedbackHandleId : 0;
+    c->activeTFs[idx].paused = paused;
+    c->activeTFs[idx].orphaned = false;
+    capture_bound_tf_buffers(c->activeTFs[idx].bufs, &c->activeTFs[idx].bufCount);
+}
+
+static void sync_bound_tf_state(CouchGLContext *c) {
+#if COUCH_GL_HAS_GLES
+    if (!c || c->version < 2 || !canvas_native_webgl_make_current(c->state)) return;
+    GLint active = 0, paused = 0;
+    glGetIntegerv(GL_TRANSFORM_FEEDBACK_ACTIVE, &active);
+    glGetIntegerv(GL_TRANSFORM_FEEDBACK_PAUSED, &paused);
+    set_tf_state(c, c->boundTransformFeedback, active != 0, paused != 0);
+#else
+    (void)c;
+#endif
+}
+
+static void reap_orphaned_tfs(CouchGLContext *c) {
+#if COUCH_GL_HAS_GLES
+    if (!c || c->version < 2 || c->activeTFCount == 0 || is_context_lost(c)) return;
+    bool any = false;
+    for (size_t i = 0; i < c->activeTFCount; i++) {
+        // Detect collected unbound paused TFs even before JSC's lazy sweeper invokes wrapper_finalize.
+        if (!c->activeTFs[i].orphaned && c->activeTFs[i].name != c->boundTransformFeedback &&
+            c->seqCtx && c->fbTrackFn) {
+            JSValueRef cur = obj_track_lookup(c->seqCtx, c, COUCH_GL_HANDLE_TRANSFORM_FEEDBACK, c->activeTFs[i].name);
+            if (!cur || JSValueIsNull(c->seqCtx, cur)) c->activeTFs[i].orphaned = true;
+        }
+        if (c->activeTFs[i].orphaned) any = true;
+    }
+    if (!any || !canvas_native_webgl_make_current(c->state)) return;
+    GLint curActive = 0, curPaused = 0;
+    glGetIntegerv(GL_TRANSFORM_FEEDBACK_ACTIVE, &curActive);
+    glGetIntegerv(GL_TRANSFORM_FEEDBACK_PAUSED, &curPaused);
+    if (curActive && !curPaused) return;
+    for (size_t i = 0; i < c->activeTFCount; ) {
+        if (!c->activeTFs[i].orphaned) { i++; continue; }
+        GLuint id = c->activeTFs[i].name;
+        double hid = c->activeTFs[i].handleId;
+        if (id && glIsTransformFeedback(id)) {
+            glBindTransformFeedback(GL_TRANSFORM_FEEDBACK, id);
+            GLint a = 0;
+            glGetIntegerv(GL_TRANSFORM_FEEDBACK_ACTIVE, &a);
+            if (a) glEndTransformFeedback();
+            glBindTransformFeedback(GL_TRANSFORM_FEEDBACK, c->boundTransformFeedback);
+            glDeleteTransformFeedbacks(1, &id);
+        }
+        if (hid) couch_gl_handle_invalidate(hid);
+        c->activeTFs[i] = c->activeTFs[--c->activeTFCount];
+    }
+#else
+    (void)c;
+#endif
+}
+
 static bool record_unowned_live(int kind, int64_t name, void *user) {
     CouchGLContext *c = user;
     if (!c || name <= 0 || kind == COUCH_GL_HANDLE_UNIFORM_LOCATION) return true;
 #if COUCH_GL_HAS_GLES
-    // Bound samplers (SU) and active queries (AQ) stay strongly retained while bound/active, so a collected
-    // sampler or query is guaranteed unbound/inactive and can be deleted immediately on the live context
-    // (WebGL 2 §3.7.12 / §3.7.14). If the context is lost or cannot be made current, fall through to unownedLive.
-    if ((kind == COUCH_GL_HANDLE_SAMPLER || kind == COUCH_GL_HANDLE_QUERY) &&
+    // Bound samplers (SU), active queries (AQ), and bound transform feedbacks (tfO) stay strongly retained
+    // while bound/active. Inactive unbound samplers, queries, and transform feedbacks can be deleted
+    // immediately on the live context (WebGL 2 §3.7.12 / §3.7.14 / §3.7.15). An unbound paused transform
+    // feedback whose wrapper is collected is marked orphaned and ended+deleted as soon as rebinding is legal.
+    if (kind == COUCH_GL_HANDLE_TRANSFORM_FEEDBACK) {
+        for (size_t i = 0; i < c->activeTFCount; i++) {
+            if (c->activeTFs[i].name == (uint32_t)name) {
+                c->activeTFs[i].orphaned = true;
+                return true;
+            }
+        }
+    }
+    if ((kind == COUCH_GL_HANDLE_SAMPLER || kind == COUCH_GL_HANDLE_QUERY ||
+         kind == COUCH_GL_HANDLE_TRANSFORM_FEEDBACK) &&
         c->version >= 2 && !is_context_lost(c) && canvas_native_webgl_make_current(c->state)) {
         GLuint id = (GLuint)name;
         if (kind == COUCH_GL_HANDLE_SAMPLER) glDeleteSamplers(1, &id);
-        else glDeleteQueries(1, &id);
+        else if (kind == COUCH_GL_HANDLE_QUERY) glDeleteQueries(1, &id);
+        else glDeleteTransformFeedbacks(1, &id);
         return true;
     }
 #endif
@@ -926,6 +1198,7 @@ static inline NativeScope native_enter(CouchGLContext *c) {
     drain_batch(c);
     // This context's queue is empty, so none of its records can still name a collected handle.
     couch_gl_handle_reap_with(c->serial, record_unowned_live, c);
+    reap_orphaned_tfs(c);
     if (c->queue.header) {
         scope.depth = &c->queue.header[COUCH_GL_QUEUE_DEPTH];
         (*scope.depth)++;
@@ -1029,6 +1302,7 @@ static int handle_kind(JSClassRef cls) {
     if (cls == gRenderbufferClass) return COUCH_GL_HANDLE_RENDERBUFFER;
     if (cls == gSamplerClass) return COUCH_GL_HANDLE_SAMPLER;
     if (cls == gQueryClass) return COUCH_GL_HANDLE_QUERY;
+    if (cls == gTransformFeedbackClass) return COUCH_GL_HANDLE_TRANSFORM_FEEDBACK;
     return COUCH_GL_HANDLE_SHADER;
 }
 static void wrapper_finalize(JSObjectRef obj) {
@@ -1049,7 +1323,8 @@ static JSValueRef wrap_object_tracked(JSContextRef ctx, CouchGLContext *c, JSCla
     if (obj && JSValueIsObject(ctx, obj)) {
         int kind = handle_kind(cls);
         if ((kind >= COUCH_GL_HANDLE_SHADER && kind <= COUCH_GL_HANDLE_VERTEX_ARRAY) ||
-            kind == COUCH_GL_HANDLE_SAMPLER || kind == COUCH_GL_HANDLE_QUERY)
+            kind == COUCH_GL_HANDLE_SAMPLER || kind == COUCH_GL_HANDLE_QUERY ||
+            kind == COUCH_GL_HANDLE_TRANSFORM_FEEDBACK)
             obj_track_call(c, 0, (uint32_t)kind, name, obj);
     }
     return obj;
@@ -1580,6 +1855,7 @@ GLFN(bindBuffer) {
     STATE();
     uint32_t target = ARGU(0), buffer = UNWRAP(1, gBufferClass);
     if (is_context_lost(C_)) UNDEF;
+    if (buffer && argc > 1 && !check_buffer_target_kind(C_, (double)(uintptr_t)JSObjectGetPrivate((JSObjectRef)argv[1]), target)) UNDEF;
     canvas_native_webgl_bind_buffer(target, buffer, S);
     track_bind_buffer(C_, target, buffer);
     UNDEF;
@@ -1597,11 +1873,14 @@ GLFN(bufferData) {
     STATE();
     uint32_t target = ARGU(0), usage = ARGU(2);
     if (ARG_IS_NUMBER(1)) {
-        canvas_native_webgl_buffer_data_none(target, ARGP(1), usage, S);
+        intptr_t size = ARGP(1);
+        if (tf_target_write_conflicts(C_, target)) { raise_error(C_, COUCH_GL_INVALID_OPERATION); UNDEF; }
+        canvas_native_webgl_buffer_data_none(target, size, usage, S);
         UNDEF;
     }
     CouchGLBytes b;
     if (argc < 2 || !borrow_with_range(ctx, argc, argv, 1, 3, &b, exc)) UNDEF;
+    if (tf_target_write_conflicts(C_, target)) { raise_error(C_, COUCH_GL_INVALID_OPERATION); UNDEF; }
     canvas_native_webgl_buffer_data(target, NONNULL(b.bytes), b.byteLength, usage, S);
     UNDEF;
 }
@@ -1611,6 +1890,7 @@ GLFN(bufferSubData) {
     intptr_t dstOffset = ARGP(1);
     CouchGLBytes b;
     if (argc < 3 || !borrow_with_range(ctx, argc, argv, 2, 3, &b, exc)) UNDEF;
+    if (tf_target_write_conflicts(C_, target)) { raise_error(C_, COUCH_GL_INVALID_OPERATION); UNDEF; }
     canvas_native_webgl_buffer_sub_data(target, dstOffset, NONNULL(b.bytes), b.byteLength, S);
     UNDEF;
 }
@@ -2177,6 +2457,7 @@ static void tex_upload_offset(CouchGLContext *c, const TexUpload *u, int64_t off
     // WebGL 2 §5.35: an offset needs a bound PIXEL_UNPACK_BUFFER (without one GL would read client address `offset`).
     if (is_context_lost(c)) return;  // a lost context ignores commands
     if (!c->unpackBuffer) { raise_error(c, COUCH_GL_INVALID_OPERATION); return; }
+    if (tf_buffer_is_bound_indexed(c, c->unpackBuffer)) { raise_error(c, COUCH_GL_INVALID_OPERATION); return; }
     if (offset < 0 || u->w < 0 || u->h < 0 || u->d < 0) { raise_error(c, COUCH_GL_INVALID_VALUE); return; }
     if (c->unpackFlipY || c->unpackPremultiply) { raise_error(c, COUCH_GL_INVALID_OPERATION); return; }
     if (unpack_moves_rows(&c->unpack, tex_is_3d(u))) {
@@ -3372,6 +3653,7 @@ static JSValueRef is_object_query(JSContextRef ctx, JSObjectRef self, size_t arg
         case COUCH_GL_HANDLE_VERTEX_ARRAY: ok = canvas_native_webgl2_is_vertex_array((uint32_t)name, S); break;
         case COUCH_GL_HANDLE_SAMPLER:      ok = canvas_native_webgl2_is_sampler((uint32_t)name, S); break;
         case COUCH_GL_HANDLE_QUERY:        ok = canvas_native_webgl2_is_query((uint32_t)name, S); break;
+        case COUCH_GL_HANDLE_TRANSFORM_FEEDBACK: ok = canvas_native_webgl2_is_transform_feedback((uint32_t)name, S); break;
         default: break;
     }
     return JSValueMakeBoolean(ctx, ok);
@@ -3385,6 +3667,7 @@ GLFN(isTexture)      { (void)fn; return is_object_query(ctx, self, argc, argv, e
 GLFN(isVertexArray)  { (void)fn; return is_object_query(ctx, self, argc, argv, exc, "isVertexArray", gVertexArrayClass, "WebGLVertexArrayObject", COUCH_GL_HANDLE_VERTEX_ARRAY, true); }
 GLFN(isSampler)      { (void)fn; return is_object_query(ctx, self, argc, argv, exc, "isSampler", gSamplerClass, "WebGLSampler", COUCH_GL_HANDLE_SAMPLER, true); }
 GLFN(isQuery)        { (void)fn; return is_object_query(ctx, self, argc, argv, exc, "isQuery", gQueryClass, "WebGLQuery", COUCH_GL_HANDLE_QUERY, true); }
+GLFN(isTransformFeedback) { (void)fn; return is_object_query(ctx, self, argc, argv, exc, "isTransformFeedback", gTransformFeedbackClass, "WebGLTransformFeedback", COUCH_GL_HANDLE_TRANSFORM_FEEDBACK, true); }
 
 // MARK: - WebGL 2 Samplers
 
@@ -4003,6 +4286,41 @@ GLFN(getParameter) {
         return JSValueMakeNull(ctx);
 #endif
     }
+    if (pname == 0x8C8F /* TRANSFORM_FEEDBACK_BUFFER_BINDING */) {
+        if (C_->version < 2) { raise_error(C_, COUCH_GL_INVALID_ENUM); return JSValueMakeNull(ctx); }
+#if COUCH_GL_HAS_GLES
+        if (!canvas_native_webgl_make_current(C_->state)) return JSValueMakeNull(ctx);
+        GLint boundBuf = 0;
+        glGetIntegerv(GL_TRANSFORM_FEEDBACK_BUFFER_BINDING, &boundBuf);
+        if (!boundBuf) return JSValueMakeNull(ctx);
+        return obj_track_lookup(ctx, C_, COUCH_GL_HANDLE_BUFFER, (uint32_t)boundBuf);
+#else
+        return JSValueMakeNull(ctx);
+#endif
+    }
+    if (pname == 0x8E25 /* TRANSFORM_FEEDBACK_BINDING */) {
+        if (C_->version < 2) { raise_error(C_, COUCH_GL_INVALID_ENUM); return JSValueMakeNull(ctx); }
+#if COUCH_GL_HAS_GLES
+        if (!canvas_native_webgl_make_current(C_->state)) return JSValueMakeNull(ctx);
+        GLint boundTf = 0;
+        glGetIntegerv(GL_TRANSFORM_FEEDBACK_BINDING, &boundTf);
+        if (!boundTf) return JSValueMakeNull(ctx);
+        return obj_track_lookup(ctx, C_, COUCH_GL_HANDLE_TRANSFORM_FEEDBACK, (uint32_t)boundTf);
+#else
+        return JSValueMakeNull(ctx);
+#endif
+    }
+    if (pname == 0x8E24 /* TRANSFORM_FEEDBACK_ACTIVE */ || pname == 0x8E23 /* TRANSFORM_FEEDBACK_PAUSED */) {
+        if (C_->version < 2) { raise_error(C_, COUCH_GL_INVALID_ENUM); return JSValueMakeNull(ctx); }
+#if COUCH_GL_HAS_GLES
+        if (!canvas_native_webgl_make_current(C_->state)) return JSValueMakeNull(ctx);
+        GLboolean val = GL_FALSE;
+        glGetBooleanv((GLenum)pname, &val);
+        return JSValueMakeBoolean(ctx, val != GL_FALSE);
+#else
+        return JSValueMakeNull(ctx);
+#endif
+    }
 #if COUCH_GL_HAS_GLES
     if (C_->version >= 2 && (pname == COUCH_GL_READ_BUFFER ||
                              (pname >= COUCH_GL_DRAW_BUFFER0 && pname < COUCH_GL_DRAW_BUFFER0 + C_->maxDrawBuffers))) {
@@ -4098,6 +4416,7 @@ static void delete_native_gl_handle(int kind, int64_t name, void *user) {
         case COUCH_GL_HANDLE_VERTEX_ARRAY:  if (c && c->version >= 2) glDeleteVertexArrays(1, &id); break;
         case COUCH_GL_HANDLE_SAMPLER:       if (c && c->version >= 2) glDeleteSamplers(1, &id); break;
         case COUCH_GL_HANDLE_QUERY:         if (c && c->version >= 2) glDeleteQueries(1, &id); break;
+        case COUCH_GL_HANDLE_TRANSFORM_FEEDBACK: if (c && c->version >= 2) glDeleteTransformFeedbacks(1, &id); break;
         default: break;
     }
 #else
@@ -4123,6 +4442,51 @@ static void end_active_native_queries(CouchGLContext *c) {
 #endif
 }
 
+static void end_active_native_transform_feedbacks(CouchGLContext *c) {
+#if COUCH_GL_HAS_GLES
+    if (!c || c->version < 2) return;
+    GLint active = 0;
+    glGetIntegerv(GL_TRANSFORM_FEEDBACK_ACTIVE, &active);
+    if (active) glEndTransformFeedback();
+    for (size_t i = 0; i < c->activeTFCount; i++) {
+        GLuint id = c->activeTFs[i].name;
+        if (!id || !glIsTransformFeedback(id)) continue;
+        glBindTransformFeedback(GL_TRANSFORM_FEEDBACK, id);
+        active = 0;
+        glGetIntegerv(GL_TRANSFORM_FEEDBACK_ACTIVE, &active);
+        if (active) glEndTransformFeedback();
+    }
+    for (size_t i = 0; i < c->unownedLiveCount; i++) {
+        if (c->unownedLive[i].kind != COUCH_GL_HANDLE_TRANSFORM_FEEDBACK) continue;
+        GLuint id = c->unownedLive[i].name;
+        if (!id || !glIsTransformFeedback(id)) continue;
+        glBindTransformFeedback(GL_TRANSFORM_FEEDBACK, id);
+        active = 0;
+        glGetIntegerv(GL_TRANSFORM_FEEDBACK_ACTIVE, &active);
+        if (active) glEndTransformFeedback();
+    }
+    glBindTransformFeedback(GL_TRANSFORM_FEEDBACK, 0);
+    active = 0;
+    glGetIntegerv(GL_TRANSFORM_FEEDBACK_ACTIVE, &active);
+    if (active) glEndTransformFeedback();
+    for (size_t i = 0; i < c->activeTFCount; i++) {
+        if (c->activeTFs[i].orphaned && c->activeTFs[i].name) {
+            GLuint id = c->activeTFs[i].name;
+            glDeleteTransformFeedbacks(1, &id);
+            if (c->activeTFs[i].handleId) couch_gl_handle_invalidate(c->activeTFs[i].handleId);
+        }
+    }
+    c->activeTFCount = 0;
+    c->defaultTFActive = false;
+    c->defaultTFPaused = false;
+    c->defaultTFBufCount = 0;
+    c->boundTransformFeedback = 0;
+    c->boundTransformFeedbackHandleId = 0;
+#else
+    (void)c;
+#endif
+}
+
 // CanvasNative 3.0.23's WEBGL_lose_context::restore_context only re-attaches the existing EAGLContext without
 // recreating it, so reset core GLES state back to WebGL defaults on restoration.
 static void reset_native_gl_state(CouchGLContext *c) {
@@ -4134,6 +4498,7 @@ static void reset_native_gl_state(CouchGLContext *c) {
         glDrawBuffers(1, &defBuf);
         glReadBuffer(defBuf);
         glBindVertexArray(0);
+        glBindTransformFeedback(GL_TRANSFORM_FEEDBACK, 0);
         glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
         glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
         glBindBuffer(GL_COPY_READ_BUFFER, 0);
@@ -4236,6 +4601,7 @@ static void reset_context_state(JSContextRef ctx, CouchGLContext *c, JSObjectRef
         bool current = canvas_native_webgl_make_current(c->state);
         if (current) {
             end_active_native_queries(c);
+            end_active_native_transform_feedbacks(c);
             for (size_t i = 0; i < c->unownedLiveCount; i++)
                 delete_native_gl_handle(c->unownedLive[i].kind, c->unownedLive[i].name, c);
             c->unownedLiveCount = 0;
@@ -4243,6 +4609,19 @@ static void reset_context_state(JSContextRef ctx, CouchGLContext *c, JSObjectRef
             for (int i = 0; i < 64 && glGetError() != GL_NO_ERROR; i++) {}
         } else {
             couch_gl_handle_retire_with(c->serial, record_unowned_live_void, c);
+            // Any active/orphaned TFs stayed in activeTFs; transfer them to unownedLive so restore ends and deletes them.
+            for (size_t i = 0; i < c->activeTFCount; i++) {
+                if (!c->activeTFs[i].name) continue;
+                if (c->unownedLiveCount == c->unownedLiveCap) {
+                    size_t nextCap = c->unownedLiveCap ? c->unownedLiveCap * 2 : 16;
+                    void *grown = realloc(c->unownedLive, nextCap * sizeof(*c->unownedLive));
+                    if (!grown) break;
+                    c->unownedLive = grown;
+                    c->unownedLiveCap = nextCap;
+                }
+                c->unownedLive[c->unownedLiveCount].kind = (uint8_t)COUCH_GL_HANDLE_TRANSFORM_FEEDBACK;
+                c->unownedLive[c->unownedLiveCount++].name = c->activeTFs[i].name;
+            }
         }
 #else
         c->unownedLiveCount = 0;
@@ -4277,6 +4656,13 @@ static void reset_context_state(JSContextRef ctx, CouchGLContext *c, JSObjectRef
     c->activeTFQuery = 0;
     c->activeTFHandleId = 0;
     c->resolvedQueryCount = 0;
+    c->boundTransformFeedback = 0;
+    c->boundTransformFeedbackHandleId = 0;
+    c->anyTFBufferEverBound = false;
+    c->defaultTFActive = false;
+    c->defaultTFPaused = false;
+    c->defaultTFBufCount = 0;
+    c->activeTFCount = 0;
     memset(c->currentAttribType, 0, sizeof(c->currentAttribType));
     obj_track_call(c, 6, 0, 0, NULL);
     // Clear cached extension objects on the context so post-restore getExtension returns fresh objects.
@@ -4679,6 +5065,7 @@ GLFN(readPixels) {
         if (!idl_number(ctx, argc, argv, 6, &offsetArg, exc)) UNDEF;
         int64_t offset = idl_i64(offsetArg);
         if (!C_->packBuffer) { raise_error(C_, COUCH_GL_INVALID_OPERATION); UNDEF; }
+        if (tf_buffer_is_bound_indexed(C_, C_->packBuffer)) { raise_error(C_, COUCH_GL_INVALID_OPERATION); UNDEF; }
         if (offset < 0) { raise_error(C_, COUCH_GL_INVALID_VALUE); UNDEF; }
         PackState p = pack_state(C_);
         uint32_t err = couch_gl_pack_byte_length(format, type, w, h, p.alignment, p.rowLength, p.skipPixels, p.skipRows, &needed);
@@ -5249,6 +5636,7 @@ static void compressed_tex_upload(JSContextRef ctx, CouchGLContext *C_, const Co
         int32_t imageSize = idl_i32(pbo[0]);
         int64_t offset = idl_i64(pbo[1]);
         if (!C_->unpackBuffer) { raise_error(C_, COUCH_GL_INVALID_OPERATION); return; }
+        if (tf_buffer_is_bound_indexed(C_, C_->unpackBuffer)) { raise_error(C_, COUCH_GL_INVALID_OPERATION); return; }
         if (u->is3D ? !is_3d_image_target(u->target) : !is_2d_image_target(u->target)) {
             raise_error(C_, COUCH_GL_INVALID_ENUM); return;
         }
@@ -5688,7 +6076,16 @@ GLFN(bindBufferBase) {
         UNDEF;
     }
     if (!buffer_status(C_, ctx, argv[2], &buffer)) UNDEF;
+    if (buffer && !check_buffer_target_kind(C_, (double)(uintptr_t)JSObjectGetPrivate((JSObjectRef)argv[2]), target)) UNDEF;
     canvas_native_webgl2_bind_buffer_base(target, index, buffer, S);  // GL checks the index
+#if COUCH_GL_HAS_GLES
+    if (target == COUCH_GL_TRANSFORM_FEEDBACK_BUFFER && canvas_native_webgl_make_current(C_->state)) {
+        if (buffer) C_->anyTFBufferEverBound = true;
+        GLint curGen = 0;
+        glGetIntegerv(GL_TRANSFORM_FEEDBACK_BUFFER_BINDING, &curGen);
+        obj_track_call(C_, 24, (uint32_t)curGen, 0, (buffer && (uint32_t)curGen == buffer) ? argv[2] : NULL);
+    }
+#endif
     UNDEF;
 }
 GLFN(bindBufferRange) {
@@ -5705,8 +6102,17 @@ GLFN(bindBufferRange) {
         UNDEF;
     }
     if (!buffer_status(C_, ctx, argv[2], &buffer)) UNDEF;
+    if (buffer && !check_buffer_target_kind(C_, (double)(uintptr_t)JSObjectGetPrivate((JSObjectRef)argv[2]), target)) UNDEF;
     // GL checks the index, a negative offset or size, and UNIFORM_BUFFER_OFFSET_ALIGNMENT.
     canvas_native_webgl2_bind_buffer_range(target, index, buffer, (intptr_t)idl_i64(offsetArg), (intptr_t)idl_i64(sizeArg), S);
+#if COUCH_GL_HAS_GLES
+    if (target == COUCH_GL_TRANSFORM_FEEDBACK_BUFFER && canvas_native_webgl_make_current(C_->state)) {
+        if (buffer) C_->anyTFBufferEverBound = true;
+        GLint curGen = 0;
+        glGetIntegerv(GL_TRANSFORM_FEEDBACK_BUFFER_BINDING, &curGen);
+        obj_track_call(C_, 24, (uint32_t)curGen, 0, (buffer && (uint32_t)curGen == buffer) ? argv[2] : NULL);
+    }
+#endif
     UNDEF;
 }
 
@@ -5869,6 +6275,273 @@ GLFN(getActiveUniforms) {
     return result;
 }
 
+// MARK: - WebGL 2 Transform Feedback
+
+static bool convert_string_sequence(JSContextRef ctx, CouchGLContext *C_, JSValueRef v, const char *fn, size_t param,
+                                    char ***outNames, size_t *outCount, JSValueRef *exc) {
+    *outNames = NULL;
+    *outCount = 0;
+    if (!C_->fbTrackFn) {
+        char msg[112];
+        snprintf(msg, sizeof(msg), "%s: parameter %zu is not a sequence.", fn, param);
+        throw_type_error(ctx, msg, exc);
+        return false;
+    }
+    JSValueRef args[4] = {
+        JSValueMakeNumber(ctx, 23), JSValueMakeNumber(ctx, 0), JSValueMakeNumber(ctx, 0), v
+    };
+    JSValueRef outVal = JSObjectCallAsFunction(ctx, C_->fbTrackFn, NULL, 4, args, exc);
+    if ((exc && *exc) || !outVal || !JSValueIsObject(ctx, outVal)) return false;
+    JSObjectRef outObj = (JSObjectRef)outVal;
+    double lenD = get_number_prop(ctx, outObj, "length", exc);
+    if ((exc && *exc) || !(lenD >= 0)) return false;
+    size_t count = (size_t)lenD;
+    char **names = calloc(count ? count : 1, sizeof(char *));
+    if (!names) {
+        raise_error(C_, COUCH_GL_OUT_OF_MEMORY);
+        return false;
+    }
+    for (size_t i = 0; i < count; i++) {
+        JSValueRef item = JSObjectGetPropertyAtIndex(ctx, outObj, (unsigned)i, exc);
+        if ((exc && *exc) || !(names[i] = value_cstring(ctx, item, exc))) {
+            for (size_t j = 0; j < i; j++) free(names[j]);
+            free(names);
+            if (!(exc && *exc)) raise_error(C_, COUCH_GL_OUT_OF_MEMORY);
+            return false;
+        }
+    }
+    *outNames = names;
+    *outCount = count;
+    return true;
+}
+
+GLFN(createTransformFeedback) {
+    STATE_RAW();
+    WEBGL2_ONLY("createTransformFeedback");
+    if (is_context_lost(C_)) return JSValueMakeNull(ctx);
+    uint32_t name = canvas_native_webgl2_create_transform_feedback(S);
+    if (!name) return JSValueMakeNull(ctx);
+    JSValueRef obj = wrap_object(ctx, gTransformFeedbackClass, name);
+    if (!obj || JSValueIsNull(ctx, obj)) {
+        canvas_native_webgl2_delete_transform_feedback(name, S);
+        return JSValueMakeNull(ctx);
+    }
+    return obj;
+}
+
+GLFN(deleteTransformFeedback) {
+    STATE_RAW();
+    WEBGL2_ONLY("deleteTransformFeedback");
+    if (!require_args(ctx, argc, 1, "deleteTransformFeedback", exc)) UNDEF;
+    if (JSValueIsNull(ctx, argv[0]) || JSValueIsUndefined(ctx, argv[0])) UNDEF;
+    if (!JSValueIsObjectOfClass(ctx, argv[0], gTransformFeedbackClass)) {
+        throw_type_error(ctx, "deleteTransformFeedback: parameter 1 is not of type 'WebGLTransformFeedback'.", exc);
+        UNDEF;
+    }
+    if (is_context_lost(C_)) UNDEF;
+    double id = (double)(uintptr_t)JSObjectGetPrivate((JSObjectRef)argv[0]);
+    int64_t name = 0;
+    switch (couch_gl_handle_status(id, COUCH_GL_HANDLE_TRANSFORM_FEEDBACK, C_->serial, &name)) {
+        case COUCH_GL_HANDLE_LIVE: break;
+        case COUCH_GL_HANDLE_FOREIGN: raise_error(C_, COUCH_GL_INVALID_OPERATION); UNDEF;
+        default: UNDEF;
+    }
+    if (name > 0 && is_tf_active(C_, (uint32_t)name)) {
+        // ES 3.0.6 §2.14: deleting an active (running or paused) transform feedback generates INVALID_OPERATION.
+        raise_error(C_, COUCH_GL_INVALID_OPERATION);
+        UNDEF;
+    }
+    if (name > 0 && (uint32_t)name == C_->boundTransformFeedback) {
+        C_->boundTransformFeedback = 0;
+        C_->boundTransformFeedbackHandleId = 0;
+    }
+    canvas_native_webgl2_delete_transform_feedback((uint32_t)name, S);
+    if (name > 0) obj_track_call(C_, 3, COUCH_GL_HANDLE_TRANSFORM_FEEDBACK, (uint32_t)name, argv[0]);
+    invalidate(ctx, argc, argv, 0, gTransformFeedbackClass);
+    sync_bound_tf_state(C_);
+    UNDEF;
+}
+
+GLFN(bindTransformFeedback) {
+    STATE_RAW();
+    WEBGL2_ONLY("bindTransformFeedback");
+    if (!require_args(ctx, argc, 2, "bindTransformFeedback", exc)) UNDEF;
+    IDL_NUM(targetArg, 0);
+    bool isNullish = JSValueIsNull(ctx, argv[1]) || JSValueIsUndefined(ctx, argv[1]);
+    if (!isNullish && !JSValueIsObjectOfClass(ctx, argv[1], gTransformFeedbackClass)) {
+        throw_type_error(ctx, "bindTransformFeedback: parameter 2 is not of type 'WebGLTransformFeedback'.", exc);
+        UNDEF;
+    }
+    if (is_context_lost(C_)) UNDEF;
+    uint32_t target = idl_u32(targetArg);
+    if (target != 0x8E22 /* TRANSFORM_FEEDBACK */) {
+        raise_error(C_, COUCH_GL_INVALID_ENUM);
+        UNDEF;
+    }
+    int64_t name = 0;
+    double handleId = 0;
+    if (!isNullish) {
+        handleId = (double)(uintptr_t)JSObjectGetPrivate((JSObjectRef)argv[1]);
+        if (couch_gl_handle_status(handleId, COUCH_GL_HANDLE_TRANSFORM_FEEDBACK, C_->serial, &name) != COUCH_GL_HANDLE_LIVE) {
+            raise_error(C_, COUCH_GL_INVALID_OPERATION);
+            UNDEF;
+        }
+    }
+#if COUCH_GL_HAS_GLES
+    if (canvas_native_webgl_make_current(C_->state)) {
+        GLint active = 0, paused = 0;
+        glGetIntegerv(GL_TRANSFORM_FEEDBACK_ACTIVE, &active);
+        glGetIntegerv(GL_TRANSFORM_FEEDBACK_PAUSED, &paused);
+        if (active && !paused) {
+            raise_error(C_, COUCH_GL_INVALID_OPERATION);
+            UNDEF;
+        }
+    }
+#endif
+    canvas_native_webgl2_bind_transform_feedback(target, (uint32_t)name, S);
+    C_->boundTransformFeedback = (uint32_t)name;
+    C_->boundTransformFeedbackHandleId = isNullish ? 0 : handleId;
+    obj_track_call(C_, 22, (uint32_t)name, 0, isNullish ? NULL : argv[1]);
+    sync_bound_tf_state(C_);
+    UNDEF;
+}
+
+static bool reserve_tf_slot(CouchGLContext *c, uint32_t name) {
+    if (!c || name == 0) return true;
+    for (size_t i = 0; i < c->activeTFCount; i++) {
+        if (c->activeTFs[i].name == name) return true;
+    }
+    if (c->activeTFCount < c->activeTFCap) return true;
+    size_t cap = c->activeTFCap ? c->activeTFCap * 2 : 4;
+    void *grown = realloc(c->activeTFs, cap * sizeof(*c->activeTFs));
+    if (!grown) {
+        raise_error(c, COUCH_GL_OUT_OF_MEMORY);
+        return false;
+    }
+    c->activeTFs = grown;
+    c->activeTFCap = cap;
+    return true;
+}
+
+GLFN(beginTransformFeedback) {
+    STATE_RAW();
+    WEBGL2_ONLY("beginTransformFeedback");
+    if (!require_args(ctx, argc, 1, "beginTransformFeedback", exc)) UNDEF;
+    IDL_NUM(modeArg, 0);
+    if (is_context_lost(C_)) UNDEF;
+    uint32_t mode = idl_u32(modeArg);
+    if (mode != 0x0000 /* POINTS */ && mode != 0x0001 /* LINES */ && mode != 0x0004 /* TRIANGLES */) {
+        raise_error(C_, COUCH_GL_INVALID_ENUM);
+        UNDEF;
+    }
+#if COUCH_GL_HAS_GLES
+    // WebGL 2 §5.14: in SEPARATE_ATTRIBS mode, binding the same buffer to multiple active output slots is INVALID_OPERATION.
+    if (canvas_native_webgl_make_current(C_->state)) {
+        GLint prog = 0;
+        glGetIntegerv(GL_CURRENT_PROGRAM, &prog);
+        if (prog > 0) {
+            GLint bufMode = 0, varyingCount = 0;
+            glGetProgramiv((GLuint)prog, GL_TRANSFORM_FEEDBACK_BUFFER_MODE, &bufMode);
+            glGetProgramiv((GLuint)prog, GL_TRANSFORM_FEEDBACK_VARYINGS, &varyingCount);
+            if (bufMode == GL_SEPARATE_ATTRIBS && varyingCount > 1) {
+                GLint maxAttribs = 0;
+                glGetIntegerv(GL_MAX_TRANSFORM_FEEDBACK_SEPARATE_ATTRIBS, &maxAttribs);
+                GLint n = varyingCount;
+                if (maxAttribs > 0 && n > maxAttribs) n = maxAttribs;
+                if (n > 64) n = 64;
+                GLint bufs[64] = {0};
+                for (GLint i = 0; i < n; i++) {
+                    glGetIntegeri_v(GL_TRANSFORM_FEEDBACK_BUFFER_BINDING, (GLuint)i, &bufs[i]);
+                    if (!bufs[i]) continue;
+                    for (GLint j = 0; j < i; j++) {
+                        if (bufs[j] == bufs[i]) {
+                            raise_error(C_, COUCH_GL_INVALID_OPERATION);
+                            UNDEF;
+                        }
+                    }
+                }
+            }
+        }
+    }
+#endif
+    if (!reserve_tf_slot(C_, C_->boundTransformFeedback)) UNDEF;
+    canvas_native_webgl2_begin_transform_feedback(mode, S);
+    sync_bound_tf_state(C_);
+    UNDEF;
+}
+
+GLFN(endTransformFeedback) {
+    STATE_RAW();
+    WEBGL2_ONLY("endTransformFeedback");
+    if (is_context_lost(C_)) UNDEF;
+    canvas_native_webgl2_end_transform_feedback(S);
+    sync_bound_tf_state(C_);
+    reap_orphaned_tfs(C_);
+    UNDEF;
+}
+
+GLFN(pauseTransformFeedback) {
+    STATE_RAW();
+    WEBGL2_ONLY("pauseTransformFeedback");
+    if (is_context_lost(C_)) UNDEF;
+    canvas_native_webgl2_pause_transform_feedback(S);
+    sync_bound_tf_state(C_);
+    reap_orphaned_tfs(C_);
+    UNDEF;
+}
+
+GLFN(resumeTransformFeedback) {
+    STATE_RAW();
+    WEBGL2_ONLY("resumeTransformFeedback");
+    if (is_context_lost(C_)) UNDEF;
+    canvas_native_webgl2_resume_transform_feedback(S);
+    sync_bound_tf_state(C_);
+    UNDEF;
+}
+
+GLFN(transformFeedbackVaryings) {
+    STATE_RAW();
+    WEBGL2_ONLY("transformFeedbackVaryings");
+    if (!require_args(ctx, argc, 3, "transformFeedbackVaryings", exc)) UNDEF;
+    if (!program_arg(ctx, argv[0], "transformFeedbackVaryings", exc)) UNDEF;
+    char **names = NULL;
+    size_t count = 0;
+    if (!convert_string_sequence(ctx, C_, argv[1], "transformFeedbackVaryings", 2, &names, &count, exc)) UNDEF;
+    double modeArg = 0;
+    if (idl_number(ctx, argc, argv, 2, &modeArg, exc) && !is_context_lost(C_)) {
+        uint32_t program = 0;
+        uint32_t bufferMode = idl_u32(modeArg);
+        if (live_program(C_, ctx, argv[0], &program)) {
+            if (bufferMode != 0x8C8C /* INTERLEAVED_ATTRIBS */ && bufferMode != 0x8C8D /* SEPARATE_ATTRIBS */) {
+                raise_error(C_, COUCH_GL_INVALID_ENUM);
+            } else {
+                canvas_native_webgl2_transform_feedback_varyings(program, (const char *const *)names, count, bufferMode, S);
+            }
+        }
+    }
+    for (size_t i = 0; i < count; i++) free(names[i]);
+    free(names);
+    UNDEF;
+}
+
+GLFN(getTransformFeedbackVarying) {
+    STATE_RAW();
+    WEBGL2_ONLY("getTransformFeedbackVarying");
+    if (!require_args(ctx, argc, 2, "getTransformFeedbackVarying", exc)) return JSValueMakeNull(ctx);
+    if (!program_arg(ctx, argv[0], "getTransformFeedbackVarying", exc)) return JSValueMakeNull(ctx);
+    IDL_NUM(indexArg, 1);
+    if (is_context_lost(C_)) return JSValueMakeNull(ctx);
+    uint32_t program = 0;
+    if (!live_program(C_, ctx, argv[0], &program)) return JSValueMakeNull(ctx);
+    uint32_t index = idl_u32(indexArg);
+    int32_t count = program_int(C_, program, 0x8C83 /* TRANSFORM_FEEDBACK_VARYINGS */);
+    if (count <= 0 || index >= (uint32_t)count) {
+        raise_error(C_, COUCH_GL_INVALID_VALUE);
+        return JSValueMakeNull(ctx);
+    }
+    return take_active_info(ctx, canvas_native_webgl2_get_transform_feedback_varying(program, index, S));
+}
+
 // WebGLSync: CanvasNative's handle box (freed when the wrapper is collected; it owns no GL call), the creating
 // context, and whether deleteSync ran. A sync collected without deleteSync keeps its GL fence until the context goes.
 typedef struct { struct WebGLSync *sync; uint32_t owner; bool deleted; } CouchGLSyncObject;
@@ -5980,18 +6653,6 @@ GLFN(getSyncParameter) {
 }
 
 // The binding a getBufferSubData target reads, or 0 for a target WebGL 2 does not have.
-static uint32_t buffer_binding_pname(uint32_t target) {
-    switch (target) {
-        case 0x8892: return 0x8894;  // ARRAY_BUFFER
-        case 0x8893: return 0x8895;  // ELEMENT_ARRAY_BUFFER
-        case 0x8F36: case 0x8F37: return target;  // COPY_READ / COPY_WRITE (binding pname == target)
-        case 0x88EB: return 0x88ED;  // PIXEL_PACK_BUFFER
-        case 0x88EC: return 0x88EF;  // PIXEL_UNPACK_BUFFER
-        case 0x8A11: return 0x8A28;  // UNIFORM_BUFFER
-        case 0x8C8E: return 0x8C8F;  // TRANSFORM_FEEDBACK_BUFFER
-        default: return 0;
-    }
-}
 // getBufferSubData(target, srcByteOffset, dstBuffer, dstOffset = 0, length = 0): copies length elements (or the
 // rest of the view) from the bound buffer. CanvasNative's own version never copies, so the shim maps the range
 // itself after checking it against both the view and the buffer's size.
@@ -6016,11 +6677,19 @@ GLFN(getBufferSubData) {
     }
     if (!binding) { raise_error(C_, COUCH_GL_INVALID_ENUM); UNDEF; }
     if (src < 0) { raise_error(C_, COUCH_GL_INVALID_VALUE); UNDEF; }
+    if (target == COUCH_GL_TRANSFORM_FEEDBACK_BUFFER && (C_->defaultTFActive || C_->activeTFCount > 0)) {
+        raise_error(C_, COUCH_GL_INVALID_OPERATION);
+        UNDEF;
+    }
 #if COUCH_GL_HAS_GLES
     if (!canvas_native_webgl_make_current(S)) UNDEF;
     GLint bound = 0;
     glGetIntegerv(binding, &bound);
     if (!bound) { raise_error(C_, COUCH_GL_INVALID_OPERATION); UNDEF; }
+    if (target != COUCH_GL_TRANSFORM_FEEDBACK_BUFFER && tf_buffer_is_bound_indexed(C_, (uint32_t)bound)) {
+        raise_error(C_, COUCH_GL_INVALID_OPERATION);
+        UNDEF;
+    }
     size_t es = element_size(b.type), count = b.byteLength / es, copy;
     if (dstOffset > count) { raise_error(C_, COUCH_GL_INVALID_VALUE); UNDEF; }
     if (length == 0) copy = count - (size_t)dstOffset;
@@ -6144,8 +6813,10 @@ static void exec_batch_op(const CouchGLBatchOp *r, void *user) {
         case COUCH_GL_OP_ACTIVE_TEXTURE: canvas_native_webgl_active_texture(BU(0), S); break;
         case COUCH_GL_OP_BIND_BUFFER: {
             uint32_t target = BU(0);
-            if (target == COUCH_GL_ARRAY_BUFFER) ((CouchGLContext *)c)->hadBatchedFbBind = true;
+            if (target == COUCH_GL_ARRAY_BUFFER || target == 0x8C8E /* TRANSFORM_FEEDBACK_BUFFER */)
+                ((CouchGLContext *)c)->hadBatchedFbBind = true;
             OBJ(buf, 1, COUCH_GL_HANDLE_BUFFER);
+            if (buf && !check_buffer_target_kind((CouchGLContext *)c, a[1], target)) break;
             canvas_native_webgl_bind_buffer(target, buf, S);
             track_bind_buffer(c, target, buf);
             break;
@@ -6198,6 +6869,7 @@ void couch_gl_flush(JSObjectRef gl) {
     drain_batch(c);
     // This context's queue is empty, so none of its records can still name a collected handle.
     couch_gl_handle_reap_with(c->serial, record_unowned_live, c);
+    reap_orphaned_tfs(c);
 }
 
 // MARK: - 2D overlay compositor
@@ -6525,6 +7197,7 @@ void couch_gl_overlay_shutdown(JSObjectRef gl) {
     release_seq_helper(c);
     if (!c->state || !canvas_native_webgl_make_current(c->state)) return;
     end_active_native_queries(c);
+    end_active_native_transform_feedbacks(c);
     c->activeOcclusionQuery = 0;
     c->activeOcclusionTarget = 0;
     c->activeOcclusionHandleId = 0;
@@ -6572,8 +7245,9 @@ bool couch_gl_overlay_surface_usable(JSObjectRef gl) {
 static bool overlay_composite(JSObjectRef gl, const CouchGLOverlay *o, bool stats, OverlayCall *call) {
     CouchGLContext *c = gl ? JSObjectGetPrivate(gl) : NULL;
     if (!c || c->overlayReady <= 0 || !o || !o->bytes || o->width <= 0 || o->height <= 0) return false;
-    // Drawing the compositor's fullscreen HUD triangle while a game occlusion query is active would pollute its result.
-    if (o->draw && c->activeOcclusionQuery) return false;
+    // Drawing the compositor's fullscreen HUD triangle while a game occlusion query or transform feedback is active
+    // would pollute query results, fail glUseProgram, or corrupt captured vertices.
+    if (o->draw && (c->activeOcclusionQuery || bound_tf_is_active(c))) return false;
     if ((size_t)o->rowBytes < (size_t)o->width * 4) return false;
     if (o->width > c->overlayMaxTextureSize || o->height > c->overlayMaxTextureSize) return false;
     if (o->target < 0 || o->target >= COUCH_GL_OVERLAY_TEXTURES) return false;
@@ -6815,6 +7489,7 @@ static void create_classes(void) {
     gUniformLocationClass = make_wrapper_class("WebGLUniformLocation");
     gSamplerClass = make_wrapper_class("WebGLSampler");
     gQueryClass = make_wrapper_class("WebGLQuery");
+    gTransformFeedbackClass = make_wrapper_class("WebGLTransformFeedback");
     JSClassDefinition info = kJSClassDefinitionEmpty;
     info.className = "WebGLActiveInfo";
     gActiveInfoClass = JSClassCreate(&info);
@@ -6932,20 +7607,22 @@ static void install_seq_helper(JSGlobalContextRef ctx, CouchGLContext *c) {
         "}finally{busy=false;}};})";
     static const char *kFbTrackHelper =
         "(function(){'use strict';"
-        "var Mp=Map,WM=WeakMap,K=[null,new Mp(),new Mp(),new Mp(),new Mp(),new Mp(),new Mp(),new Mp(),null,new Mp(),new Mp()];"
+        "var Mp=Map,WM=WeakMap,K=[null,new Mp(),new Mp(),new Mp(),new Mp(),new Mp(),new Mp(),new Mp(),null,new Mp(),new Mp(),new Mp()];"
         "var R=new Set(),AS=new WM(),FA=new WM(),VB=new WM(),DV=new Mp(),SU=new Mp(),AQ=new Mp(),WR=WeakRef,call=Function.prototype.call,bind=Function.prototype.bind;"
+        "var oCreate=Object.create,TE=TypeError,RE=RangeError;"
         "var mGet=bind.call(call,Mp.prototype.get),mSet=bind.call(call,Mp.prototype.set);"
         "var mDel=bind.call(call,Mp.prototype.delete),mClr=bind.call(call,Mp.prototype.clear),mForEach=bind.call(call,Mp.prototype.forEach);"
         "var mSize=bind.call(call,Object.getOwnPropertyDescriptor(Mp.prototype,'size').get);"
         "var wmGet=bind.call(call,WM.prototype.get),wmSet=bind.call(call,WM.prototype.set),wmDel=bind.call(call,WM.prototype.delete);"
         "var wDeref=bind.call(call,WeakRef.prototype.deref);"
         "var sAdd=bind.call(call,Set.prototype.add),sClr=bind.call(call,Set.prototype.clear);"
-        "var dN=0,dO=null,rN=0,rO=null,abN=0,abO=null,vaN=0,vaO=null;"
+        "var dN=0,dO=null,rN=0,rO=null,abN=0,abO=null,tfbN=0,tfbO=null,vaN=0,vaO=null,tfN=0,tfO=null;"
         "function deref(k,n){"
         "if(!n)return null;"
         "if(k===5){if(n===dN&&dO)return dO;if(n===rN&&rO)return rO;}"
-        "else if(k===3){if(n===abN&&abO)return abO;}"
+        "else if(k===3){if(n===abN&&abO)return abO;if(n===tfbN&&tfbO)return tfbO;}"
         "else if(k===7){if(n===vaN&&vaO)return vaO;}"
+        "else if(k===11){if(n===tfN&&tfO)return tfO;}"
         "var m=K[k];if(!m)return null;var w=mGet(m,n);return w?(wDeref(w)||null):null;}"
         "function vaoMap(a,create){if(a===0)return DV;var v=deref(7,a);if(!v)return null;var m=wmGet(VB,v);if(!m&&create){m=new Mp();wmSet(VB,v,m);}return m;}"
         "return function(op,a,b,c,d){"
@@ -6954,15 +7631,16 @@ static void install_seq_helper(JSGlobalContextRef ctx, CouchGLContext *c) {
         "if(op===2){var f=deref(5,a);if(b&1){dN=a;dO=f;}if(b&2){rN=a;rO=f;}return null;}"
         "if(op===3){var o3=deref(a,b);var m3=K[a];if(m3)mDel(m3,b);"
         "if(a===5){if(dN===b){dN=0;dO=null;}if(rN===b){rN=0;rO=null;}if(o3)wmDel(FA,o3);}"
-        "else if(a===3){if(abN===b){abN=0;abO=null;}}"
+        "else if(a===3){if(abN===b){abN=0;abO=null;}if(tfbN===b){tfbN=0;tfbO=null;}}"
         "else if(a===2){if(o3)wmDel(AS,o3);}"
         "else if(a===7){if(vaN===b){vaN=0;vaO=null;}if(o3)wmDel(VB,o3);}"
         "else if(a===9){var target3=c||o3;if(target3)mForEach(SU,function(v,u){if(v===target3)mDel(SU,u);});}"
         "else if(a===10){var q3=c||o3;if(q3)mForEach(AQ,function(v,t){if(v===q3)mDel(AQ,t);});}"
+        "else if(a===11){if(tfN===b){tfN=0;tfO=null;}}"
         "return null;}"
         "if(op===4){sClr(R);return null;}"
         "if(op===5){return function(x){if(x)sAdd(R,x);};}"
-        "if(op===6){for(var i=1;i<K.length;i++)if(K[i])mClr(K[i]);sClr(R);mClr(DV);mClr(SU);mClr(AQ);AS=new WM();FA=new WM();VB=new WM();dN=0;dO=null;rN=0;rO=null;abN=0;abO=null;vaN=0;vaO=null;return null;}"
+        "if(op===6){for(var i=1;i<K.length;i++)if(K[i])mClr(K[i]);sClr(R);mClr(DV);mClr(SU);mClr(AQ);AS=new WM();FA=new WM();VB=new WM();dN=0;dO=null;rN=0;rO=null;abN=0;abO=null;tfbN=0;tfbO=null;vaN=0;vaO=null;tfN=0;tfO=null;return null;}"
         "if(op===7){var o7=deref(3,a);abN=a;abO=o7;return null;}"
         "if(op===8){var p8=deref(2,a);if(!p8||!b||!c)return null;var ms=wmGet(AS,p8);if(!ms){ms=new Mp();wmSet(AS,p8,ms);}mSet(ms,b,c);return null;}"
         "if(op===9){var p9=deref(2,a);if(!p9)return null;var ms9=wmGet(AS,p9);if(ms9){mDel(ms9,b);if(mSize(ms9)===0)wmDel(AS,p9);}return null;}"
@@ -6978,6 +7656,9 @@ static void install_seq_helper(JSGlobalContextRef ctx, CouchGLContext *c) {
         "if(op===19){var su19=mGet(SU,a);return su19||deref(9,b);}"
         "if(op===20){if(b&&c)mSet(AQ,a,c);else mDel(AQ,a);return null;}"
         "if(op===21){var aq21=mGet(AQ,a);return aq21||deref(10,b);}"
+        "if(op===22){var o22=c||deref(11,a);tfN=a;tfO=a?o22:null;return null;}"
+        "if(op===23){if(c===null||(typeof c!=='object'&&typeof c!=='function'))throw new TE('parameter is not a sequence');var out=oCreate(null),i23=0;for(var x23 of c){if(i23>=16777216)throw new RE('sequence is too long');out[i23++]=`${x23}`;}out.length=i23;return out;}"
+        "if(op===24){var o24=c||deref(3,a);tfbN=a;tfbO=a?o24:null;return null;}"
         "return null;};})()";
     c->seqCtx = ctx;
     JSValueRef exc = NULL;
@@ -7108,7 +7789,16 @@ JSObjectRef couch_gl_install(JSGlobalContextRef ctx, void *webglState, int versi
         GLint defFb = 0;
         glGetIntegerv(v >= 2 ? GL_DRAW_FRAMEBUFFER_BINDING : GL_FRAMEBUFFER_BINDING, &defFb);
         c->defaultFramebuffer = defFb;
-        if (v >= 2) end_active_native_queries(c);
+        if (v >= 2) {
+            end_active_native_queries(c);
+            end_active_native_transform_feedbacks(c);
+            glDisable(GL_RASTERIZER_DISCARD);
+            glBindBuffer(GL_TRANSFORM_FEEDBACK_BUFFER, 0);
+            GLint maxTf = 0;
+            glGetIntegerv(GL_MAX_TRANSFORM_FEEDBACK_SEPARATE_ATTRIBS, &maxTf);
+            if (maxTf > 64) maxTf = 64;
+            for (GLint i = 0; i < maxTf; i++) glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, (GLuint)i, 0);
+        }
     }
 #endif
     struct WebGLResult *maxAttribs = canvas_native_webgl_get_parameter(COUCH_GL_MAX_VERTEX_ATTRIBS, c->state);
@@ -7248,6 +7938,7 @@ JSObjectRef couch_gl_install(JSGlobalContextRef ctx, void *webglState, int versi
     publish_constructor(ctx, "WebGLUniformLocation", gUniformLocationClass, 0);
     publish_constructor(ctx, "WebGLSampler", gSamplerClass, 0);
     publish_constructor(ctx, "WebGLQuery", gQueryClass, 0);
+    publish_constructor(ctx, "WebGLTransformFeedback", gTransformFeedbackClass, 0);
     publish_constructor(ctx, "WebGLActiveInfo", gActiveInfoClass, 0);
     publish_constructor(ctx, "WebGLShaderPrecisionFormat", gPrecisionFormatClass, 0);
     publish_constructor(ctx, "WebGLSync", gSyncClass, 0);

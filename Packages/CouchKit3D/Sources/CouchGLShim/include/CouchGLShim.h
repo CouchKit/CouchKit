@@ -225,6 +225,7 @@ typedef enum CouchGLHandleKind {
     COUCH_GL_HANDLE_UNIFORM_LOCATION,
     COUCH_GL_HANDLE_SAMPLER,
     COUCH_GL_HANDLE_QUERY,
+    COUCH_GL_HANDLE_TRANSFORM_FEEDBACK,
 } CouchGLHandleKind;
 
 /// Registers a live handle and returns its id (> 0, an exact integer below 2^53), or 0 when full.

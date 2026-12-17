@@ -207,7 +207,7 @@ public enum CouchGLBatch {
         var rawObj = o;
         o = o === null || o === undefined ? 0 : (+o.__id || NaN); if (o !== o) return;
         var i = H[0]; if (i > QCAP - 3) { nativeFlush(); i = 0; }
-        if (o && t === 0x8892 && retainFB) retainFB(rawObj);
+        if (o && (t === 0x8892 || t === 0x8C8E) && retainFB) retainFB(rawObj);
         Q[i] = 19; Q[i + 1] = t; Q[i + 2] = o; H[0] = i + 3; });
       var bindFBNative = native('bindFramebuffer'), bindFBRaw = raw('bindFramebuffer');
       if (bindFBNative) def('bindFramebuffer', function (t, o) {

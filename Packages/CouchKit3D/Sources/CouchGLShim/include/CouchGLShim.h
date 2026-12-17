@@ -237,6 +237,8 @@ void couch_gl_handle_set_meta(double id, uint32_t meta0, uint32_t meta1);
 bool couch_gl_handle_lookup(double id, int kind, uint32_t owner, int64_t *name);
 /// Like `couch_gl_handle_lookup`, also returning the metadata tags saved via `couch_gl_handle_set_meta`.
 bool couch_gl_handle_get_meta(double id, int kind, uint32_t owner, int64_t *name, uint32_t *meta0, uint32_t *meta1);
+/// Looks up metadata tags for a live handle of `kind` owned by `owner` by its native GL `name`.
+bool couch_gl_handle_get_meta_by_name(int kind, uint32_t owner, int64_t name, uint32_t *meta0, uint32_t *meta1);
 typedef enum CouchGLHandleStatus {
     COUCH_GL_HANDLE_INVALID = 0,  // not a handle of that kind (or never registered)
     COUCH_GL_HANDLE_LIVE,         // live and owned by `owner`; `*name` is set

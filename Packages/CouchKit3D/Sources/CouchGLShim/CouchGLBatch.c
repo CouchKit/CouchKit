@@ -247,7 +247,7 @@ CouchGLHandleStatus couch_gl_handle_status(double id, int kind, uint32_t owner, 
         if (decode_handle(id, &s) && gHandles[s].kind == kind) {
             const HandleSlot *h = &gHandles[s];
             if (h->owner != owner) status = COUCH_GL_HANDLE_FOREIGN;
-            else if (!h->alive) status = COUCH_GL_HANDLE_DELETED;
+            else if (!h->alive) { status = COUCH_GL_HANDLE_DELETED; *name = h->name; }
             else { status = COUCH_GL_HANDLE_LIVE; *name = h->name; }
         }
     });

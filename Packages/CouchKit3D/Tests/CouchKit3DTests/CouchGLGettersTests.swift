@@ -216,25 +216,33 @@ final class CouchGLGettersTests: XCTestCase {
         gl.validateProgram(p);
         const valid = [gl.getProgramParameter(p, gl.VALIDATE_STATUS), e()];
 
-        // Deleting a shader while still attached keeps it in getAttachedShaders(p) with === identity.
+        // Deleting a shader while still attached keeps it in getAttachedShaders(p) with === identity,
+        // and detachShader(p, vs) MUST still detach that flagged shader cleanly (ES 2.0 §2.10).
         gl.deleteShader(vs);
         __gc();
         const afterDelVs = gl.getAttachedShaders(p);
         const stillHasVs = afterDelVs.length === 2 && afterDelVs.includes(vs) && afterDelVs.includes(fs) && !gl.isShader(vs);
+        gl.detachShader(p, vs);
+        const afterDetachDeletedVs = gl.getAttachedShaders(p);
+        const detachedDeletedOk = afterDetachDeletedVs.length === 1 && afterDetachDeletedVs[0] === fs && e() === 0;
+        // Detaching an already-detached deleted shader must raise INVALID_OPERATION.
+        gl.detachShader(p, vs);
+        const doubleDetachDeletedErr = e();
 
         // Anonymous attached shader survives GC via program attachment tracking.
         const pGC = gl.createProgram();
         (() => {
           const s = gl.createShader(gl.VERTEX_SHADER);
+          s._tag = 'gc-sh';
           gl.attachShader(pGC, s);
         })();
         __gc();
         const gcAttached = gl.getAttachedShaders(pGC);
-        const gcAlive = gcAttached.length === 1 && (gcAttached[0] instanceof WebGLShader);
+        const gcAlive = gcAttached.length === 1 && (gcAttached[0] instanceof WebGLShader) && gcAttached[0]._tag === 'gc-sh';
 
         gl.detachShader(p, fs);
         const afterDetach = gl.getAttachedShaders(p);
-        const detachedOk = afterDetach.length === 1 && afterDetach[0] === vs;
+        const detachedOk = afterDetach.length === 0;
 
         // Foreign and deleted program errors + TypeErrors.
         const fProg = gl2.createProgram();
@@ -256,10 +264,10 @@ final class CouchGLGettersTests: XCTestCase {
           thrown(() => gl.getAttachedShaders({})),
         ];
 
-        return { initAttached, exactMatch, valid, stillHasVs, gcAlive, detachedOk, foreignAttach, foreignVal, delAttach, delVal, types };
+        return { initAttached, exactMatch, valid, stillHasVs, detachedDeletedOk, doubleDetachDeletedErr, gcAlive, detachedOk, foreignAttach, foreignVal, delAttach, delVal, types };
         """)
 
-        let expected = #"{"initAttached":0,"exactMatch":true,"valid":[true,0],"stillHasVs":true,"gcAlive":true,"detachedOk":true,"foreignAttach":[null,1282],"foreignVal":1282,"delAttach":[null,1281],"delVal":1281,"types":["TypeError","TypeError","TypeError","TypeError","TypeError","TypeError"]}"#
+        let expected = #"{"initAttached":0,"exactMatch":true,"valid":[true,0],"stillHasVs":true,"detachedDeletedOk":true,"doubleDetachDeletedErr":1282,"gcAlive":true,"detachedOk":true,"foreignAttach":[null,1282],"foreignVal":1282,"delAttach":[null,1281],"delVal":1281,"types":["TypeError","TypeError","TypeError","TypeError","TypeError","TypeError"]}"#
         XCTAssertEqual(got, expected)
     }
 
@@ -291,6 +299,7 @@ final class CouchGLGettersTests: XCTestCase {
           uniform mat2 uM2;
           uniform mat3 uM3;
           uniform mat4 uM4;
+          uniform mat2x3 uM23;
           uniform int uI;
           uniform ivec2 uIV2;
           uniform ivec3 uIV3;
@@ -307,7 +316,7 @@ final class CouchGLGettersTests: XCTestCase {
           uniform float uArr[3];
           out vec4 o;
           void main() {
-            float acc = uF + uV2.x + uV3.y + uV4.z + uM2[0][0] + uM3[0][0] + uM4[0][0]
+            float acc = uF + uV2.x + uV3.y + uV4.z + uM2[0][0] + uM3[0][0] + uM4[0][0] + uM23[1][2]
                       + float(uI + uIV2.x + uIV3.y + uIV4.z)
                       + float(uU + uUV2.x + uUV3.y + uUV4.z)
                       + (uB ? 1.0 : 0.0) + (uBV2.x ? 1.0 : 0.0) + (uBV3.y ? 1.0 : 0.0) + (uBV4.z ? 1.0 : 0.0)
@@ -348,6 +357,7 @@ final class CouchGLGettersTests: XCTestCase {
         const vM2 = gl.getUniform(p, L('uM2'));
         const vM3 = gl.getUniform(p, L('uM3'));
         const vM4 = gl.getUniform(p, L('uM4'));
+        const vM23 = gl.getUniform(p, L('uM23'));
         const vI = gl.getUniform(p, L('uI'));
         const vIV2 = gl.getUniform(p, L('uIV2'));
         const vIV3 = gl.getUniform(p, L('uIV3'));
@@ -372,7 +382,8 @@ final class CouchGLGettersTests: XCTestCase {
                     vV4 instanceof Float32Array && vV4.length === 4 && vV4[3] === 10,
                     vM2 instanceof Float32Array && vM2.length === 4 && vM2[3] === 4,
                     vM3 instanceof Float32Array && vM3.length === 9 && vM3[8] === 9,
-                    vM4 instanceof Float32Array && vM4.length === 16 && vM4[15] === 4];
+                    vM4 instanceof Float32Array && vM4.length === 16 && vM4[15] === 4,
+                    vM23 instanceof Float32Array && vM23.length === 6 && vM23[0] === 0 && vM23[5] === 0];
         r.ints = [vIV2 instanceof Int32Array && vIV2[0] === -1 && vIV2[1] === 2,
                   vIV3 instanceof Int32Array && vIV3[2] === -5,
                   vIV4 instanceof Int32Array && vIV4[3] === -9,
@@ -392,6 +403,23 @@ final class CouchGLGettersTests: XCTestCase {
         gl.linkProgram(p);
         r.staleLoc = [gl.getUniform(p, oldLoc), e()];
 
+        // Program-name reuse: deleting pTemp and immediately creating/linking pReused must not accept pTemp's old location.
+        const pTemp = buildProg('#version 300 es\\nprecision mediump float;uniform float uR;out vec4 o;void main(){o=vec4(uR);}');
+        const locTemp = gl.getUniformLocation(pTemp, 'uR');
+        gl.deleteProgram(pTemp);
+        const pReused = buildProg('#version 300 es\\nprecision mediump float;uniform float uR;out vec4 o;void main(){o=vec4(uR);}');
+        r.reusedProg = [gl.getUniform(pReused, locTemp), e()];
+
+        // Foreign WebGLUniformLocation on own program -> INVALID_OPERATION + null.
+        const fVs = gl2.createShader(gl2.VERTEX_SHADER);
+        gl2.shaderSource(fVs, '#version 300 es\\nvoid main(){gl_Position=vec4(0.0);}'); gl2.compileShader(fVs);
+        const fFs = gl2.createShader(gl2.FRAGMENT_SHADER);
+        gl2.shaderSource(fFs, '#version 300 es\\nprecision mediump float;uniform float uF;out vec4 o;void main(){o=vec4(uF);}'); gl2.compileShader(fFs);
+        const fProgLinked = gl2.createProgram();
+        gl2.attachShader(fProgLinked, fVs); gl2.attachShader(fProgLinked, fFs); gl2.linkProgram(fProgLinked);
+        const fLoc = gl2.getUniformLocation(fProgLinked, 'uF');
+        r.foreignLoc = [gl.getUniform(p, fLoc), e()];
+
         // Deleted program -> INVALID_VALUE; foreign program -> INVALID_OPERATION; TypeErrors on null/wrong type.
         gl.deleteProgram(pOther);
         r.deletedProg = [gl.getUniform(pOther, locOther), e()];
@@ -408,7 +436,7 @@ final class CouchGLGettersTests: XCTestCase {
         return r;
         """)
 
-        let expected = #"{"scalars":[true,true,true,true,true,true,true],"floats":[true,true,true,true,true,true],"ints":[true,true,true,true,true,true],"bools":[true,true,true],"cleanErr":0,"wrongProg":[null,1282],"staleLoc":[null,1282],"deletedProg":[null,1281],"foreignProg":[null,1282],"types":["TypeError","TypeError","TypeError","TypeError","TypeError","TypeError"]}"#
+        let expected = #"{"scalars":[true,true,true,true,true,true,true],"floats":[true,true,true,true,true,true,true],"ints":[true,true,true,true,true,true],"bools":[true,true,true],"cleanErr":0,"wrongProg":[null,1282],"staleLoc":[null,1282],"reusedProg":[null,1282],"foreignLoc":[null,1282],"deletedProg":[null,1281],"foreignProg":[null,1282],"types":["TypeError","TypeError","TypeError","TypeError","TypeError","TypeError"]}"#
         XCTAssertEqual(got, expected)
     }
 
@@ -456,9 +484,19 @@ final class CouchGLGettersTests: XCTestCase {
         const cur3 = gl.getVertexAttrib(3, gl.CURRENT_VERTEX_ATTRIB);
         const cur3Ok = cur3 instanceof Float32Array && cur3[0] === 1.5 && cur3[1] === 2.5 && cur3[2] === 3.5 && cur3[3] === 4.5;
 
-        // Anonymous buffer bound via batched bindBuffer survives GC both before vertexAttribPointer and after unbinding.
+        // Switching ARRAY_BUFFER directly from buf -> bufB without unbinding must return exact === bufB.
+        const bufB = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, bufB);
+        gl.bufferData(gl.ARRAY_BUFFER, 32, gl.STATIC_DRAW);
+        gl.vertexAttribPointer(5, 2, gl.FLOAT, false, 8, 0);
+        const switchOk = gl.getVertexAttrib(5, gl.VERTEX_ATTRIB_ARRAY_BUFFER_BINDING) === bufB &&
+                         gl.getVertexAttrib(1, gl.VERTEX_ATTRIB_ARRAY_BUFFER_BINDING) === buf;
+
+        // Anonymous buffer bound via batched bindBuffer survives GC both before vertexAttribPointer and after unbinding,
+        // preserving exact identity (_tag === 'gc-buf'), not the previously bound buffer.
         (() => {
           const anon = gl.createBuffer();
+          anon._tag = 'gc-buf';
           gl.bindBuffer(gl.ARRAY_BUFFER, anon);
         })();
         __gc();
@@ -467,7 +505,7 @@ final class CouchGLGettersTests: XCTestCase {
         gl.bindBuffer(gl.ARRAY_BUFFER, null);
         __gc();
         const gcBuf = gl.getVertexAttrib(4, gl.VERTEX_ATTRIB_ARRAY_BUFFER_BINDING);
-        const gcOk = gcBuf instanceof WebGLBuffer;
+        const gcOk = (gcBuf instanceof WebGLBuffer) && gcBuf._tag === 'gc-buf';
 
         const cleanErr = e();
         const maxA = gl.getParameter(gl.MAX_VERTEX_ATTRIBS);
@@ -481,18 +519,18 @@ final class CouchGLGettersTests: XCTestCase {
           thrown(() => gl.getVertexAttrib(0)),
           thrown(() => gl.getVertexAttribOffset(0)),
         ];
-        return { init, curInitOk, configured, cur3Ok, gcOk, cleanErr, errs, types };
+        return { init, curInitOk, configured, cur3Ok, switchOk, gcOk, cleanErr, errs, types };
         """)
 
-        let expected = #"{"init":[null,false,4,0,true,false,false,0,0],"curInitOk":true,"configured":[true,true,3,12,true,true,false,2,4,true,8],"cur3Ok":true,"gcOk":true,"cleanErr":0,"errs":[null,1281,null,1280,0,1281,0,1280],"types":["TypeError","TypeError"]}"#
+        let expected = #"{"init":[null,false,4,0,true,false,false,0,0],"curInitOk":true,"configured":[true,true,3,12,true,true,false,2,4,true,8],"cur3Ok":true,"switchOk":true,"gcOk":true,"cleanErr":0,"errs":[null,1281,null,1280,0,1281,0,1280],"types":["TypeError","TypeError"]}"#
         XCTAssertEqual(got, expected)
     }
 
     func testGetVertexAttribWebGL1RejectsWebGL2Pnames() throws {
         try makeGL(.webgl1)
         let got = json("""
-        const intRes = [gl.getVertexAttrib(0, gl.VERTEX_ATTRIB_ARRAY_INTEGER), e()];
-        const divRes = [gl.getVertexAttrib(0, gl.VERTEX_ATTRIB_ARRAY_DIVISOR), e()];
+        const intRes = [gl.getVertexAttrib(0, 0x88FD), e()];
+        const divRes = [gl.getVertexAttrib(0, 0x88FE), e()];
         return { intRes, divRes, hasIsVAO: 'isVertexArray' in gl };
         """)
         XCTAssertEqual(got, #"{"intRes":[null,1280],"divRes":[null,1280],"hasIsVAO":false}"#)
@@ -552,12 +590,13 @@ final class CouchGLGettersTests: XCTestCase {
     func testGetFramebufferAttachmentParameterWebGL2AndWebGL1() throws {
         try makeGL(.webgl2)
         let got = json("""
-        // Default framebuffer on WebGL 2.
+        // Default framebuffer on WebGL 2: FBO attachment token -> INVALID_OPERATION, unknown enum -> INVALID_ENUM.
         const defBackType = gl.getFramebufferAttachmentParameter(gl.FRAMEBUFFER, gl.BACK, gl.FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE);
         const defBackRed = gl.getFramebufferAttachmentParameter(gl.FRAMEBUFFER, gl.BACK, gl.FRAMEBUFFER_ATTACHMENT_RED_SIZE);
         const defCleanErr = e();
         const defBadName = [gl.getFramebufferAttachmentParameter(gl.FRAMEBUFFER, gl.BACK, gl.FRAMEBUFFER_ATTACHMENT_OBJECT_NAME), e()];
         const defBadAtt = [gl.getFramebufferAttachmentParameter(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE), e()];
+        const defUnknownAtt = [gl.getFramebufferAttachmentParameter(gl.FRAMEBUFFER, 0x9999, gl.FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE), e()];
 
         // User FBO with texture + renderbuffer + empty attachment.
         const fbo = gl.createFramebuffer();
@@ -594,11 +633,40 @@ final class CouchGLGettersTests: XCTestCase {
           e(),
         ];
 
-        // Anonymous attached texture survives GC.
+        // Excessive COLOR_ATTACHMENTi on user FBO -> INVALID_OPERATION (ES 3.0.6 §6.1.13).
+        const maxColor = gl.getParameter(gl.MAX_COLOR_ATTACHMENTS);
+        const excessColorAtt = [gl.getFramebufferAttachmentParameter(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0 + maxColor, gl.FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE), e()];
+
+        // DEPTH_STENCIL_ATTACHMENT with different mip levels of the same texture -> INVALID_OPERATION.
+        const fboMip = gl.createFramebuffer();
+        gl.bindFramebuffer(gl.FRAMEBUFFER, fboMip);
+        const dsTex = gl.createTexture();
+        gl.bindTexture(gl.TEXTURE_2D, dsTex);
+        gl.texStorage2D(gl.TEXTURE_2D, 2, gl.DEPTH24_STENCIL8, 8, 8);
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, dsTex, 0);
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.STENCIL_ATTACHMENT, gl.TEXTURE_2D, dsTex, 1);
+        const dsMipMismatch = [gl.getFramebufferAttachmentParameter(gl.FRAMEBUFFER, gl.DEPTH_STENCIL_ATTACHMENT, gl.FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE), e()];
+
+        // Split DRAW_FRAMEBUFFER / READ_FRAMEBUFFER queries return each target's exact attachment wrapper.
+        const fboRead = gl.createFramebuffer();
+        const texRead = gl.createTexture();
+        gl.bindFramebuffer(gl.READ_FRAMEBUFFER, fboRead);
+        gl.bindTexture(gl.TEXTURE_2D, texRead);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, 4, 4, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+        gl.framebufferTexture2D(gl.READ_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texRead, 0);
+        gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, fbo);
+        const splitOk = [
+          gl.getFramebufferAttachmentParameter(gl.DRAW_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.FRAMEBUFFER_ATTACHMENT_OBJECT_NAME) === tex,
+          gl.getFramebufferAttachmentParameter(gl.READ_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.FRAMEBUFFER_ATTACHMENT_OBJECT_NAME) === texRead,
+          e(),
+        ];
+
+        // Anonymous attached texture survives GC with exact identity (_tag === 'gc-tex').
         const fboGC = gl.createFramebuffer();
         gl.bindFramebuffer(gl.FRAMEBUFFER, fboGC);
         (() => {
           const t = gl.createTexture();
+          t._tag = 'gc-tex';
           gl.bindTexture(gl.TEXTURE_2D, t);
           gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, 4, 4, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
           gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0);
@@ -606,17 +674,17 @@ final class CouchGLGettersTests: XCTestCase {
         })();
         __gc();
         const gcTex = gl.getFramebufferAttachmentParameter(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.FRAMEBUFFER_ATTACHMENT_OBJECT_NAME);
-        const gcOk = gcTex instanceof WebGLTexture;
+        const gcOk = (gcTex instanceof WebGLTexture) && gcTex._tag === 'gc-tex';
 
         return {
           defBackType: defBackType === gl.FRAMEBUFFER_DEFAULT,
           defBackRed: defBackRed >= 8,
-          defCleanErr, defBadName, defBadAtt,
+          defCleanErr, defBadName, defBadAtt, defUnknownAtt, excessColorAtt, dsMipMismatch, splitOk,
           userTex, userDS, dsCompTypeErr, rbTexLevelErr, emptyAtt, gcOk,
         };
         """)
 
-        let expected = #"{"defBackType":true,"defBackRed":true,"defCleanErr":0,"defBadName":[null,1280],"defBadAtt":[null,1280],"userTex":[true,true,true,true,0],"userDS":[true,true,true,true,0],"dsCompTypeErr":[null,1282],"rbTexLevelErr":[null,1282],"emptyAtt":[true,true,0],"gcOk":true}"#
+        let expected = #"{"defBackType":true,"defBackRed":true,"defCleanErr":0,"defBadName":[null,1280],"defBadAtt":[null,1282],"defUnknownAtt":[null,1280],"excessColorAtt":[null,1282],"dsMipMismatch":[null,1282],"splitOk":[true,true,0],"userTex":[true,true,true,true,0],"userDS":[true,true,true,true,0],"dsCompTypeErr":[null,1282],"rbTexLevelErr":[null,1282],"emptyAtt":[true,true,0],"gcOk":true}"#
         XCTAssertEqual(got, expected)
 
         // Also check WebGL 1 default-framebuffer rejection.
@@ -669,6 +737,44 @@ final class CouchGLGettersTests: XCTestCase {
         };
         """)
         XCTAssertEqual(got, #"{"isAll":[false,false,false,false,false,false,false],"getters":[null,null,null,0,null,null,null]}"#)
+    }
+
+    func testPrototypeTamperingDoesNotBreakTrackingOrGetters() throws {
+        try makeGL(.webgl2)
+        let got = json("""
+        const origMapGet = Map.prototype.get;
+        const origWeakMapGet = WeakMap.prototype.get;
+        const origSetAdd = Set.prototype.add;
+        Map.prototype.get = () => { throw new Error('tampered Map.get'); };
+        WeakMap.prototype.get = () => { throw new Error('tampered WeakMap.get'); };
+        Set.prototype.add = () => { throw new Error('tampered Set.add'); };
+        try {
+          const buf = gl.createBuffer();
+          gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+          gl.bufferData(gl.ARRAY_BUFFER, 16, gl.STATIC_DRAW);
+          gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 8, 0);
+          const fbo = gl.createFramebuffer();
+          gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+          const tex = gl.createTexture();
+          gl.bindTexture(gl.TEXTURE_2D, tex);
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, 4, 4, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+          gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+          const vs = gl.createShader(gl.VERTEX_SHADER);
+          const p = gl.createProgram();
+          gl.attachShader(p, vs);
+          return {
+            bufOk: gl.getVertexAttrib(0, gl.VERTEX_ATTRIB_ARRAY_BUFFER_BINDING) === buf,
+            texOk: gl.getFramebufferAttachmentParameter(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.FRAMEBUFFER_ATTACHMENT_OBJECT_NAME) === tex,
+            shOk: gl.getAttachedShaders(p)[0] === vs,
+            err: e(),
+          };
+        } finally {
+          Map.prototype.get = origMapGet;
+          WeakMap.prototype.get = origWeakMapGet;
+          Set.prototype.add = origSetAdd;
+        }
+        """)
+        XCTAssertEqual(got, #"{"bufOk":true,"texOk":true,"shOk":true,"err":0}"#)
     }
 }
 #endif

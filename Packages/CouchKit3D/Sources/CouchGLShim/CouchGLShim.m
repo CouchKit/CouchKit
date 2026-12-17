@@ -574,9 +574,11 @@ typedef struct CouchGLContext {
     // own rewrite of the source (with a trailing newline) and fails on a shader that never had one.
     struct { uint32_t shader; JSStringRef source; } *shaderSources;
     size_t shaderSourceCount, shaderSourceCap;
-    // Per-program link generation bumped on every linkProgram(), so getUniform rejects stale locations.
+    // Per-program monotonic link serial bumped on every linkProgram(), so getUniform rejects stale locations
+    // even when a newly created program reuses a deleted program's GL name.
     struct { uint32_t program; uint32_t linkGen; } *programLinkGens;
     size_t programLinkGenCount, programLinkGenCap;
+    uint32_t nextLinkSerial;
     // Last generic vertex attribute type written per index (0 = float, 1 = int, 2 = uint) for getVertexAttrib(CURRENT_VERTEX_ATTRIB).
     uint8_t currentAttribType[COUCH_GL_MAX_ATTRIBS];
     // Upload scratch: image pixels read from the canvas engine, and repacked / converted texels.
@@ -773,7 +775,10 @@ static void track_delete_buffer(CouchGLContext *c, uint32_t buffer) {
     }
 }
 
-static void track_bind_vertex_array(CouchGLContext *c, uint32_t vao) { c->vertexArray = vao; }
+static void track_bind_vertex_array(CouchGLContext *c, uint32_t vao) {
+    c->vertexArray = vao;
+    obj_track_call(c, 16, vao, 0, NULL);
+}
 
 // True when a draw may reach GL: every enabled attribute has a buffer and, for indexed draws, the bound VAO
 // has an element buffer. Otherwise raises INVALID_OPERATION. O(1), no allocation: it runs on every draw.
@@ -1403,8 +1408,10 @@ static uint32_t program_link_gen(const CouchGLContext *c, uint32_t program) {
 }
 static void bump_program_link_gen(CouchGLContext *c, uint32_t program) {
     if (!program) return;
+    uint32_t next = ++c->nextLinkSerial;
+    if (next == 0) next = ++c->nextLinkSerial;
     for (size_t i = 0; i < c->programLinkGenCount; i++) {
-        if (c->programLinkGens[i].program == program) { c->programLinkGens[i].linkGen++; return; }
+        if (c->programLinkGens[i].program == program) { c->programLinkGens[i].linkGen = next; return; }
     }
     if (c->programLinkGenCount == c->programLinkGenCap) {
         size_t cap = c->programLinkGenCap ? c->programLinkGenCap * 2 : 16;
@@ -1414,7 +1421,7 @@ static void bump_program_link_gen(CouchGLContext *c, uint32_t program) {
         c->programLinkGenCap = cap;
     }
     c->programLinkGens[c->programLinkGenCount].program = program;
-    c->programLinkGens[c->programLinkGenCount++].linkGen = 1;
+    c->programLinkGens[c->programLinkGenCount++].linkGen = next;
 }
 static void forget_program_link_gen(CouchGLContext *c, uint32_t program) {
     for (size_t i = 0; i < c->programLinkGenCount; i++) {
@@ -1464,10 +1471,28 @@ GLFN(attachShader) {
 }
 GLFN(detachShader) {
     STATE();
-    uint32_t program = UNWRAP(0, gProgramClass), shader = UNWRAP(1, gShaderClass);
+    uint32_t program = UNWRAP(0, gProgramClass);
     if (is_context_lost(C_)) UNDEF;
-    canvas_native_webgl_detach_shader(program, shader, S);
-    if (program && shader) obj_track_call(C_, 9, program, shader, NULL);
+    if (argc < 2 || JSValueIsNull(ctx, argv[1]) || JSValueIsUndefined(ctx, argv[1])) UNDEF;
+    if (!JSValueIsObjectOfClass(ctx, argv[1], gShaderClass)) UNDEF;
+    int64_t shaderName = 0;
+    CouchGLHandleStatus st = couch_gl_handle_status((double)(uintptr_t)JSObjectGetPrivate((JSObjectRef)argv[1]),
+                                                    COUCH_GL_HANDLE_SHADER, C_->serial, &shaderName);
+    if (st == COUCH_GL_HANDLE_LIVE) {
+        canvas_native_webgl_detach_shader(program, (uint32_t)shaderName, S);
+        if (program && shaderName) obj_track_call(C_, 9, program, (uint32_t)shaderName, NULL);
+    } else if (st == COUCH_GL_HANDLE_DELETED && program && shaderName > 0) {
+        // A shader flagged for deletion by deleteShader() while still attached remains detachable until detached.
+        JSValueRef attached = obj_track_invoke(ctx, C_, 17, program, (uint32_t)shaderName, argv[1], 0);
+        if (attached && JSValueToBoolean(ctx, attached)) {
+            canvas_native_webgl_detach_shader(program, (uint32_t)shaderName, S);
+            obj_track_call(C_, 9, program, (uint32_t)shaderName, NULL);
+        } else {
+            raise_error(C_, COUCH_GL_INVALID_OPERATION);
+        }
+    } else if (st == COUCH_GL_HANDLE_FOREIGN) {
+        raise_error(C_, COUCH_GL_INVALID_OPERATION);
+    }
     UNDEF;
 }
 GLFN(bindAttribLocation) {
@@ -3102,9 +3127,16 @@ GLFN(getFramebufferAttachmentParameter) {
             case COUCH_GL_BACK: nativeAtt = C_->defaultFramebuffer ? GL_COLOR_ATTACHMENT0 : GL_BACK; break;
             case COUCH_GL_DEPTH: nativeAtt = C_->defaultFramebuffer ? GL_DEPTH_ATTACHMENT : GL_DEPTH; break;
             case COUCH_GL_STENCIL: nativeAtt = C_->defaultFramebuffer ? GL_STENCIL_ATTACHMENT : GL_STENCIL; break;
-            default:
-                raise_error(C_, COUCH_GL_INVALID_ENUM);
+            default: {
+                // ES 3.0.6 §6.1.13: FBO attachment tokens on the default framebuffer are INVALID_OPERATION;
+                // unrecognized tokens are INVALID_ENUM.
+                bool isFboToken = attachment == COUCH_GL_DEPTH_ATTACHMENT ||
+                                  attachment == COUCH_GL_STENCIL_ATTACHMENT ||
+                                  attachment == COUCH_GL_DEPTH_STENCIL_ATTACHMENT ||
+                                  (attachment >= COUCH_GL_COLOR_ATTACHMENT0 && attachment <= 0x8CFF);
+                raise_error(C_, isFboToken ? COUCH_GL_INVALID_OPERATION : COUCH_GL_INVALID_ENUM);
                 return JSValueMakeNull(ctx);
+            }
         }
         GLint objType = GL_NONE;
         glGetFramebufferAttachmentParameteriv((GLenum)target, nativeAtt, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &objType);
@@ -3143,7 +3175,11 @@ GLFN(getFramebufferAttachmentParameter) {
         }
     }
     if (!is_valid_user_fbo_attachment(C_, attachment)) {
-        raise_error(C_, COUCH_GL_INVALID_ENUM);
+        // ES 3.0.6 §6.1.13: on WebGL 2, BACK/DEPTH/STENCIL or COLOR_ATTACHMENTi >= MAX_COLOR_ATTACHMENTS is INVALID_OPERATION.
+        bool isWebGL2Op = C_->version >= 2 && (attachment == COUCH_GL_BACK || attachment == COUCH_GL_DEPTH ||
+                                               attachment == COUCH_GL_STENCIL ||
+                                               (attachment >= COUCH_GL_COLOR_ATTACHMENT0 && attachment <= 0x8CFF));
+        raise_error(C_, isWebGL2Op ? COUCH_GL_INVALID_OPERATION : COUCH_GL_INVALID_ENUM);
         return JSValueMakeNull(ctx);
     }
     bool validPname = false;
@@ -3180,7 +3216,22 @@ GLFN(getFramebufferAttachmentParameter) {
             glGetFramebufferAttachmentParameteriv((GLenum)target, GL_DEPTH_ATTACHMENT, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &dName);
         if (sType != GL_NONE)
             glGetFramebufferAttachmentParameteriv((GLenum)target, GL_STENCIL_ATTACHMENT, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &sName);
-        if (dType != sType || (dType != GL_NONE && dName != sName)) {
+        bool sameImage = (dType == sType) && (dType == GL_NONE || dName == sName);
+        if (sameImage && dType == GL_TEXTURE) {
+            GLint dLevel = 0, sLevel = 0, dFace = 0, sFace = 0;
+            glGetFramebufferAttachmentParameteriv((GLenum)target, GL_DEPTH_ATTACHMENT, GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_LEVEL, &dLevel);
+            glGetFramebufferAttachmentParameteriv((GLenum)target, GL_STENCIL_ATTACHMENT, GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_LEVEL, &sLevel);
+            glGetFramebufferAttachmentParameteriv((GLenum)target, GL_DEPTH_ATTACHMENT, GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_CUBE_MAP_FACE, &dFace);
+            glGetFramebufferAttachmentParameteriv((GLenum)target, GL_STENCIL_ATTACHMENT, GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_CUBE_MAP_FACE, &sFace);
+            if (dLevel != sLevel || dFace != sFace) sameImage = false;
+            if (sameImage && C_->version >= 2) {
+                GLint dLayer = 0, sLayer = 0;
+                glGetFramebufferAttachmentParameteriv((GLenum)target, GL_DEPTH_ATTACHMENT, GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_LAYER, &dLayer);
+                glGetFramebufferAttachmentParameteriv((GLenum)target, GL_STENCIL_ATTACHMENT, GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_LAYER, &sLayer);
+                if (dLayer != sLayer) sameImage = false;
+            }
+        }
+        if (!sameImage) {
             raise_error(C_, COUCH_GL_INVALID_OPERATION);
             return JSValueMakeNull(ctx);
         }
@@ -5536,6 +5587,7 @@ static void exec_batch_op(const CouchGLBatchOp *r, void *user) {
         case COUCH_GL_OP_USE_PROGRAM: { OBJ(program, 0, COUCH_GL_HANDLE_PROGRAM); canvas_native_webgl_use_program(program, S); break; }
         case COUCH_GL_OP_BIND_VERTEX_ARRAY: {
             if (c->version < 2) break;
+            ((CouchGLContext *)c)->hadBatchedFbBind = true;
             OBJ(vao, 0, COUCH_GL_HANDLE_VERTEX_ARRAY);
             canvas_native_webgl2_bind_vertex_array(vao, S);
             track_bind_vertex_array(c, vao);
@@ -6323,41 +6375,46 @@ static void install_seq_helper(JSGlobalContextRef ctx, CouchGLContext *c) {
         "}finally{busy=false;}};})";
     static const char *kFbTrackHelper =
         "(function(){'use strict';"
-        "var Mp=Map,K=[null,new Mp(),new Mp(),new Mp(),new Mp(),new Mp(),new Mp(),new Mp()];"
-        "var R=new Set(),AS=new Mp(),FA=new Mp(),VB=new Mp(),WR=WeakRef,call=Function.prototype.call,bind=Function.prototype.bind;"
+        "var Mp=Map,WM=WeakMap,K=[null,new Mp(),new Mp(),new Mp(),new Mp(),new Mp(),new Mp(),new Mp()];"
+        "var R=new Set(),AS=new WM(),FA=new WM(),VB=new WM(),DV=new Mp(),WR=WeakRef,call=Function.prototype.call,bind=Function.prototype.bind;"
         "var mGet=bind.call(call,Mp.prototype.get),mSet=bind.call(call,Mp.prototype.set);"
         "var mDel=bind.call(call,Mp.prototype.delete),mClr=bind.call(call,Mp.prototype.clear),mForEach=bind.call(call,Mp.prototype.forEach);"
         "var mSize=bind.call(call,Object.getOwnPropertyDescriptor(Mp.prototype,'size').get);"
+        "var wmGet=bind.call(call,WM.prototype.get),wmSet=bind.call(call,WM.prototype.set),wmDel=bind.call(call,WM.prototype.delete);"
         "var wDeref=bind.call(call,WeakRef.prototype.deref);"
         "var sAdd=bind.call(call,Set.prototype.add),sClr=bind.call(call,Set.prototype.clear);"
-        "var dN=0,dO=null,rN=0,rO=null,abN=0,abO=null;"
+        "var dN=0,dO=null,rN=0,rO=null,abN=0,abO=null,vaN=0,vaO=null;"
         "function deref(k,n){"
         "if(!n)return null;"
         "if(k===5){if(n===dN&&dO)return dO;if(n===rN&&rO)return rO;}"
         "else if(k===3){if(n===abN&&abO)return abO;}"
+        "else if(k===7){if(n===vaN&&vaO)return vaO;}"
         "var m=K[k];if(!m)return null;var w=mGet(m,n);return w?(wDeref(w)||null):null;}"
+        "function vaoMap(a,create){if(a===0)return DV;var v=deref(7,a);if(!v)return null;var m=wmGet(VB,v);if(!m&&create){m=new Mp();wmSet(VB,v,m);}return m;}"
         "return function(op,a,b,c,d){"
         "if(op===0){var m=K[a];if(!m)return null;if(mSize(m)>128)mForEach(m,function(w,k){if(!wDeref(w))mDel(m,k);});if(b&&c)mSet(m,b,new WR(c));return null;}"
         "if(op===1)return deref(a,b);"
         "if(op===2){var f=deref(5,a);if(b&1){dN=a;dO=f;}if(b&2){rN=a;rO=f;}return null;}"
-        "if(op===3){var m3=K[a];if(m3)mDel(m3,b);"
-        "if(a===5){if(dN===b){dN=0;dO=null;}if(rN===b){rN=0;rO=null;}mDel(FA,b);}"
+        "if(op===3){var o3=deref(a,b);var m3=K[a];if(m3)mDel(m3,b);"
+        "if(a===5){if(dN===b){dN=0;dO=null;}if(rN===b){rN=0;rO=null;}if(o3)wmDel(FA,o3);}"
         "else if(a===3){if(abN===b){abN=0;abO=null;}}"
-        "else if(a===2){mDel(AS,b);}"
-        "else if(a===7){mDel(VB,b);}"
+        "else if(a===2){if(o3)wmDel(AS,o3);}"
+        "else if(a===7){if(vaN===b){vaN=0;vaO=null;}if(o3)wmDel(VB,o3);}"
         "return null;}"
         "if(op===4){sClr(R);return null;}"
         "if(op===5){return function(x){if(x)sAdd(R,x);};}"
-        "if(op===6){for(var i=1;i<K.length;i++)mClr(K[i]);sClr(R);mClr(AS);mClr(FA);mClr(VB);dN=0;dO=null;rN=0;rO=null;abN=0;abO=null;return null;}"
-        "if(op===7){abN=a;abO=deref(3,a);return null;}"
-        "if(op===8){var ms=mGet(AS,a);if(!ms){ms=new Mp();mSet(AS,a,ms);}if(b&&c)mSet(ms,b,c);return null;}"
-        "if(op===9){var ms9=mGet(AS,a);if(ms9){mDel(ms9,b);if(mSize(ms9)===0)mDel(AS,a);}return null;}"
-        "if(op===10){var ms10=mGet(AS,a);return (ms10&&mGet(ms10,b))||deref(1,b);}"
-        "if(op===11){var mf=mGet(FA,a);if(c){if(!mf){mf=new Mp();mSet(FA,a,mf);}mSet(mf,b,c);}else if(mf){mDel(mf,b);if(mSize(mf)===0)mDel(FA,a);}return null;}"
-        "if(op===12){var o12=deref(a,b);if(o12)return o12;var mf12=mGet(FA,c);if(!mf12)return null;return mGet(mf12,d)||(d===0x821A?mGet(mf12,0x8D00):null)||null;}"
-        "if(op===13){var mv=mGet(VB,a);if(d){var ob=deref(3,d);if(ob){if(!mv){mv=new Mp();mSet(VB,a,mv);}mSet(mv,b,ob);}}else if(mv){mDel(mv,b);if(mSize(mv)===0)mDel(VB,a);}return null;}"
-        "if(op===14){var o14=deref(3,d);if(o14)return o14;var mv14=mGet(VB,a);return (mv14&&mGet(mv14,b))||null;}"
-        "if(op===15){var mv15=mGet(VB,a);if(mv15){mDel(mv15,b);if(mSize(mv15)===0)mDel(VB,a);}return null;}"
+        "if(op===6){for(var i=1;i<K.length;i++)mClr(K[i]);sClr(R);mClr(DV);AS=new WM();FA=new WM();VB=new WM();dN=0;dO=null;rN=0;rO=null;abN=0;abO=null;vaN=0;vaO=null;return null;}"
+        "if(op===7){var o7=deref(3,a);abN=a;abO=o7;return null;}"
+        "if(op===8){var p8=deref(2,a);if(!p8||!b||!c)return null;var ms=wmGet(AS,p8);if(!ms){ms=new Mp();wmSet(AS,p8,ms);}mSet(ms,b,c);return null;}"
+        "if(op===9){var p9=deref(2,a);if(!p9)return null;var ms9=wmGet(AS,p9);if(ms9){mDel(ms9,b);if(mSize(ms9)===0)wmDel(AS,p9);}return null;}"
+        "if(op===10){var p10=deref(2,a);var ms10=p10?wmGet(AS,p10):null;return (ms10&&mGet(ms10,b))||deref(1,b);}"
+        "if(op===11){var f11=deref(5,a);if(!f11)return null;var mf=wmGet(FA,f11);if(c){if(!mf){mf=new Mp();wmSet(FA,f11,mf);}mSet(mf,b,c);}else if(mf){mDel(mf,b);if(mSize(mf)===0)wmDel(FA,f11);}return null;}"
+        "if(op===12){var o12=deref(a,b);if(o12)return o12;var f12=deref(5,c);var mf12=f12?wmGet(FA,f12):null;if(!mf12)return null;return mGet(mf12,d)||(d===0x821A?mGet(mf12,0x8D00):null)||null;}"
+        "if(op===13){var mv=vaoMap(a,!!d);if(!mv)return null;if(d){var ob=deref(3,d);if(ob)mSet(mv,b,ob);}else{mDel(mv,b);}return null;}"
+        "if(op===14){var o14=deref(3,d);if(o14)return o14;var mv14=vaoMap(a,false);return (mv14&&mGet(mv14,b))||null;}"
+        "if(op===15){var mv15=vaoMap(a,false);if(mv15)mDel(mv15,b);return null;}"
+        "if(op===16){var o16=deref(7,a);vaN=a;vaO=o16;return null;}"
+        "if(op===17){var p17=deref(2,a);var ms17=p17?wmGet(AS,p17):null;return Boolean(ms17&&mGet(ms17,b)===c);}"
         "return null;};})()";
     c->seqCtx = ctx;
     JSValueRef exc = NULL;

@@ -550,9 +550,11 @@ typedef struct CouchGLContext {
     uint32_t unpackBuffer;
     // WebGL-level framebuffer bindings (0 = the default framebuffer, which CanvasNative backs with an FBO of its
     // own, so GL's binding is not 0 then). Kept by bindFramebuffer (direct and batched) and deleteFramebuffer.
+    int32_t defaultFramebuffer;
     uint32_t drawFramebuffer, readFramebuffer;
     uint32_t packBuffer;  // PIXEL_PACK_BUFFER, kept the same way
     uint32_t maxUniformBufferBindings;
+    uint32_t maxDrawBuffers, maxColorAttachments;
     // ARRAY_BUFFER binding (context state) and vertex arrays (VAO state, indexed by GL name; slot 0 is the
     // default VAO), kept by bindBuffer, vertexAttrib*Pointer, enable/disableVertexAttribArray, bindVertexArray and
     // the deletes, direct and batched. A VAO without a slot (allocation failed) fails every draw closed.
@@ -568,10 +570,13 @@ typedef struct CouchGLContext {
     // Upload scratch: image pixels read from the canvas engine, and repacked / converted texels.
     uint8_t *srcScratch, *outScratch;
     size_t srcScratchCap, outScratchCap;
-    // JS-side WebIDL sequence converter (one JSLock round-trip per call into seqStorage->buf).
+    // JS-side WebIDL sequence converter (one JSLock round-trip per call into seqStorage->buf)
+    // and weak/bound WebGLFramebuffer object registry (both unprotected in couch_gl_overlay_shutdown).
     SeqStorage *seqStorage;
     JSGlobalContextRef seqCtx;
     JSObjectRef seqFn;
+    JSObjectRef fbTrackFn;
+    bool hadBatchedFbBind;
     // Compressed texture extensions probed from GLES at install time and enabled via getExtension.
     uint32_t supportedExtensions, enabledExtensions;
     bool astcHdr;
@@ -628,22 +633,74 @@ static void vertex_state_reset(CouchGLContext *c, uint32_t vao) {
 }
 
 enum {
+    COUCH_GL_BACK = 0x0405, COUCH_GL_READ_BUFFER = 0x0C02,
     COUCH_GL_COLOR = 0x1800, COUCH_GL_DEPTH = 0x1801, COUCH_GL_STENCIL = 0x1802, COUCH_GL_DEPTH_STENCIL_BUF = 0x84F9,
+    COUCH_GL_DRAW_BUFFER0 = 0x8825, COUCH_GL_MAX_DRAW_BUFFERS = 0x8824, COUCH_GL_MAX_COLOR_ATTACHMENTS = 0x8CDF,
+    COUCH_GL_FRAMEBUFFER_BINDING = 0x8CA6, COUCH_GL_READ_FRAMEBUFFER_BINDING = 0x8CAA,
     COUCH_GL_COLOR_ATTACHMENT0 = 0x8CE0, COUCH_GL_DEPTH_ATTACHMENT = 0x8D00, COUCH_GL_STENCIL_ATTACHMENT = 0x8D20,
     COUCH_GL_DEPTH_STENCIL_ATTACHMENT = 0x821A, COUCH_GL_FRAMEBUFFER = 0x8D40, COUCH_GL_READ_FRAMEBUFFER = 0x8CA8,
     COUCH_GL_DRAW_FRAMEBUFFER = 0x8CA9,
 };
 
+static void fb_track_call(CouchGLContext *c, int op, uint32_t name, JSValueRef arg) {
+    if (!c || !c->fbTrackFn || !c->seqCtx) return;
+    JSValueRef args[3] = {
+        JSValueMakeNumber(c->seqCtx, op),
+        JSValueMakeNumber(c->seqCtx, name),
+        arg ? arg : JSValueMakeNull(c->seqCtx),
+    };
+    JSValueRef exc = NULL;
+    JSObjectCallAsFunction(c->seqCtx, c->fbTrackFn, NULL, 3, args, &exc);
+}
+
+static JSValueRef fb_track_lookup(JSContextRef ctx, CouchGLContext *c, uint32_t name) {
+    if (!name || !c || !c->fbTrackFn || c->seqCtx != JSContextGetGlobalContext(ctx)) return JSValueMakeNull(ctx);
+    JSValueRef args[3] = { JSValueMakeNumber(ctx, 1), JSValueMakeNumber(ctx, name), JSValueMakeNull(ctx) };
+    JSValueRef exc = NULL;
+    JSValueRef res = JSObjectCallAsFunction(ctx, c->fbTrackFn, NULL, 3, args, &exc);
+    return (!exc && res) ? res : JSValueMakeNull(ctx);
+}
+
+static JSValueRef fb_track_retainer(JSContextRef ctx, CouchGLContext *c) {
+    if (!c || !c->fbTrackFn || c->seqCtx != JSContextGetGlobalContext(ctx)) return JSValueMakeNull(ctx);
+    JSValueRef args[3] = { JSValueMakeNumber(ctx, 5), JSValueMakeNumber(ctx, 0), JSValueMakeNull(ctx) };
+    JSValueRef exc = NULL;
+    JSValueRef res = JSObjectCallAsFunction(ctx, c->fbTrackFn, NULL, 3, args, &exc);
+    return (!exc && res) ? res : JSValueMakeNull(ctx);
+}
+
+static bool is_valid_framebuffer_target(const CouchGLContext *c, uint32_t target) {
+    if (target == COUCH_GL_FRAMEBUFFER) return true;
+    return c->version >= 2 && (target == COUCH_GL_DRAW_FRAMEBUFFER || target == COUCH_GL_READ_FRAMEBUFFER);
+}
+
 static void track_bind_framebuffer(CouchGLContext *c, uint32_t target, uint32_t fb) {
-    if (target == COUCH_GL_FRAMEBUFFER) c->drawFramebuffer = c->readFramebuffer = fb;
+    int mask = 0;
+    if (target == COUCH_GL_FRAMEBUFFER) { c->drawFramebuffer = c->readFramebuffer = fb; mask = 3; }
     else if (c->version < 2) return;  // bindFramebuffer rejects the other targets on WebGL 1
-    else if (target == COUCH_GL_DRAW_FRAMEBUFFER) c->drawFramebuffer = fb;
-    else if (target == COUCH_GL_READ_FRAMEBUFFER) c->readFramebuffer = fb;
+    else if (target == COUCH_GL_DRAW_FRAMEBUFFER) { c->drawFramebuffer = fb; mask = 1; }
+    else if (target == COUCH_GL_READ_FRAMEBUFFER) { c->readFramebuffer = fb; mask = 2; }
+    if (mask && c->seqCtx) fb_track_call(c, 2, fb, JSValueMakeNumber(c->seqCtx, mask));
 }
 static void track_delete_framebuffer(CouchGLContext *c, uint32_t fb) {
     if (!fb) return;
     if (c->drawFramebuffer == fb) c->drawFramebuffer = 0;
     if (c->readFramebuffer == fb) c->readFramebuffer = 0;
+    fb_track_call(c, 3, fb, NULL);
+}
+// Binds `fb` to `target` (0 = WebGL default framebuffer). CanvasNative 3.0.23 ignores `target` on Apple
+// when binding framebuffer 0 (always binding GL_FRAMEBUFFER to its default FBO), which would clobber the
+// opposite draw/read binding on split WebGL 2 targets.
+static void bind_framebuffer_native(CouchGLContext *c, uint32_t target, uint32_t fb) {
+#if COUCH_GL_HAS_GLES
+    if (fb == 0 && c->version >= 2 &&
+        (target == COUCH_GL_DRAW_FRAMEBUFFER || target == COUCH_GL_READ_FRAMEBUFFER) &&
+        canvas_native_webgl_make_current(c->state)) {
+        glBindFramebuffer(target, (GLuint)c->defaultFramebuffer);
+        return;
+    }
+#endif
+    canvas_native_webgl_bind_frame_buffer(target, fb, c->state);
 }
 
 static void track_bind_buffer(CouchGLContext *c, uint32_t target, uint32_t buffer) {
@@ -688,8 +745,12 @@ static void overlay_release_surfaces(CouchGLContext *c);
 
 static void release_seq_helper(CouchGLContext *c) {
     if (!c) return;
-    if (c->seqFn && c->seqCtx) JSValueUnprotect(c->seqCtx, c->seqFn);
+    if (c->seqCtx) {
+        if (c->seqFn) JSValueUnprotect(c->seqCtx, c->seqFn);
+        if (c->fbTrackFn) JSValueUnprotect(c->seqCtx, c->fbTrackFn);
+    }
     c->seqFn = NULL;
+    c->fbTrackFn = NULL;
     c->seqCtx = NULL;
     if (c->extCtx) {
         for (size_t i = 0; i < COUNT_OF(c->extCache); i++) {
@@ -747,13 +808,21 @@ static inline struct WebGLState *ctx_state(JSContextRef ctx, JSObjectRef self) {
 // raw prototype, runs after everything queued before it) and marks itself as running, so hot ops reached
 // re-entrantly during its argument conversion call through instead of queueing behind it.
 static void exec_batch_op(const CouchGLBatchOp *r, void *user);
+static inline void drain_batch(CouchGLContext *c) {
+    if (!couch_gl_queue_pending(&c->queue)) return;
+    couch_gl_queue_drain(&c->queue, exec_batch_op, c);
+    if (c->hadBatchedFbBind) {
+        c->hadBatchedFbBind = false;
+        fb_track_call(c, 4, 0, NULL);
+    }
+}
 // The scope also holds a context reference, so a finalizer that runs while argument conversion executes
 // JS (and drops the last JS reference to the context) cannot free it under the call.
 typedef struct { CouchGLContext *context; int32_t *depth; } NativeScope;
 static inline NativeScope native_enter(CouchGLContext *c) {
     atomic_fetch_add(&c->refs, 1);
     NativeScope scope = { c, NULL };
-    if (couch_gl_queue_pending(&c->queue)) couch_gl_queue_drain(&c->queue, exec_batch_op, c);
+    drain_batch(c);
     // This context's queue is empty, so none of its records can still name a collected handle.
     couch_gl_handle_reap(c->serial);
     if (c->queue.header) {
@@ -2187,13 +2256,20 @@ GLFN(texSubImage2D) {
 
 // MARK: - Framebuffers & renderbuffers
 
-GLFN(createFramebuffer) { STATE(); return wrap_object(ctx, gFramebufferClass, canvas_native_webgl_create_framebuffer(S)); }
+GLFN(createFramebuffer) {
+    STATE();
+    uint32_t name = canvas_native_webgl_create_framebuffer(S);
+    JSValueRef obj = wrap_object(ctx, gFramebufferClass, name);
+    if (name && obj && JSValueIsObject(ctx, obj)) fb_track_call(C_, 0, name, obj);
+    return obj;
+}
 GLFN(bindFramebuffer) {
     STATE();
     uint32_t target = ARGU(0), fb = UNWRAP(1, gFramebufferClass);
-    // CanvasNative passes DRAW_ / READ_FRAMEBUFFER on to ES 3 even for WebGL 1, which has only FRAMEBUFFER.
-    if (C_->version < 2 && target != COUCH_GL_FRAMEBUFFER) { raise_error(C_, COUCH_GL_INVALID_ENUM); UNDEF; }
-    canvas_native_webgl_bind_frame_buffer(target, fb, S);
+    // Reject invalid targets before calling CanvasNative: on Apple, bind_frame_buffer(target, 0) ignores
+    // target and binds GL_FRAMEBUFFER to the default FBO, which would clobber split bindings on an invalid target.
+    if (!is_valid_framebuffer_target(C_, target)) { raise_error(C_, COUCH_GL_INVALID_ENUM); UNDEF; }
+    bind_framebuffer_native(C_, target, fb);
     track_bind_framebuffer(C_, target, fb);
     UNDEF;
 }
@@ -2204,10 +2280,11 @@ GLFN(deleteFramebuffer) {
     bool wasDraw = fb && C_->drawFramebuffer == fb, wasRead = fb && C_->readFramebuffer == fb;
     canvas_native_webgl_delete_framebuffer(fb, S);
     track_delete_framebuffer(C_, fb);
-    // GL falls back to framebuffer 0, which is not the canvas here: rebind CanvasNative's default framebuffer.
+    // GL falls back to framebuffer 0, which is not the canvas here: rebind CanvasNative's default framebuffer
+    // on only the target(s) that held `fb`, preserving the opposite split binding.
     if (wasDraw || wasRead)
-        canvas_native_webgl_bind_frame_buffer(wasDraw && wasRead ? COUCH_GL_FRAMEBUFFER
-                                              : wasDraw ? COUCH_GL_DRAW_FRAMEBUFFER : COUCH_GL_READ_FRAMEBUFFER, 0, S);
+        bind_framebuffer_native(C_, wasDraw && wasRead ? COUCH_GL_FRAMEBUFFER
+                                    : wasDraw ? COUCH_GL_DRAW_FRAMEBUFFER : COUCH_GL_READ_FRAMEBUFFER, 0);
     invalidate(ctx, argc, argv, 0, gFramebufferClass);
     UNDEF;
 }
@@ -2317,6 +2394,25 @@ GLFN(getParameter) {
         return typed_array_copy(ctx, kJSTypedArrayTypeUint32Array, formats, count, 4, exc);
     }
     if (C_->version >= 2 && pname == COUCH_GL_MAX_CLIENT_WAIT_TIMEOUT_WEBGL) return JSValueMakeNumber(ctx, 0);
+    // CanvasNative backs the default framebuffer with an FBO of its own and omits READ_FRAMEBUFFER_BINDING and
+    // DRAW_BUFFERi from its getParameter switch. Return the exact bound WebGLFramebuffer (or null on default)
+    // and query GL directly for draw/read buffer enums.
+    if (pname == COUCH_GL_FRAMEBUFFER_BINDING) return fb_track_lookup(ctx, C_, C_->drawFramebuffer);
+    if (C_->version >= 2 && pname == COUCH_GL_READ_FRAMEBUFFER_BINDING) return fb_track_lookup(ctx, C_, C_->readFramebuffer);
+#if COUCH_GL_HAS_GLES
+    if (C_->version >= 2 && (pname == COUCH_GL_READ_BUFFER ||
+                             (pname >= COUCH_GL_DRAW_BUFFER0 && pname < COUCH_GL_DRAW_BUFFER0 + C_->maxDrawBuffers))) {
+        if (!canvas_native_webgl_make_current(C_->state)) return JSValueMakeNull(ctx);
+        GLint val = 0;
+        glGetIntegerv((GLenum)pname, &val);
+        if (((pname == COUCH_GL_DRAW_BUFFER0 && C_->drawFramebuffer == 0) ||
+             (pname == COUCH_GL_READ_BUFFER && C_->readFramebuffer == 0)) &&
+            C_->defaultFramebuffer && (uint32_t)val == COUCH_GL_COLOR_ATTACHMENT0) {
+            val = (GLint)COUCH_GL_BACK;
+        }
+        return JSValueMakeNumber(ctx, (uint32_t)val);
+    }
+#endif
     return take_result(ctx, C_->version >= 2 ? canvas_native_webgl2_get_parameter(pname, S)
                                              : canvas_native_webgl_get_parameter(pname, S), exc);
 }
@@ -2584,14 +2680,79 @@ GLFN(drawElementsInstanced) {
 }
 GLFN(vertexAttribDivisor) { STATE(); canvas_native_webgl2_vertex_attrib_divisor(ARGU(0), ARGU(1), S); UNDEF; }
 GLFN(vertexAttribIPointer) { (void)fn; return attrib_pointer(ctx, self, argc, argv, exc, true); }
+static bool is_valid_draw_buffer_enum(const CouchGLContext *c, uint32_t b) {
+    if (b == COUCH_GL_NONE || b == COUCH_GL_BACK) return true;
+    return b >= COUCH_GL_COLOR_ATTACHMENT0 && b < COUCH_GL_COLOR_ATTACHMENT0 + c->maxColorAttachments;
+}
 GLFN(drawBuffers) {
     STATE();
-    IntArg ia;
-    if (int_arg(ctx, C_, argc, argv, 0, argc, &ia, exc)) canvas_native_webgl2_draw_buffers((const uint32_t *)NONNULL(ia.p), ia.n, S);
-    free(ia.heap);
+    WEBGL2_ONLY("drawBuffers");
+    if (!require_args(ctx, argc, 1, "drawBuffers", exc)) UNDEF;
+    // WebGL 2 §5.14.4: buffers is WebIDL `sequence<GLenum>`, so every iterable (including Int32Array) iterates.
+    NumberSeq q;
+    bool ok = sequence_numbers(ctx, C_, argv[0], &q, exc);
+    if (exc && *exc) { seq_free(&q); UNDEF; }
+    if (!ok) { raise_error(C_, COUCH_GL_INVALID_VALUE); seq_free(&q); UNDEF; }
+    uint32_t stackBufs[VEC_STACK];
+    uint32_t *heapBufs = NULL;
+    uint32_t *bufs = q.n <= VEC_STACK ? stackBufs : (heapBufs = malloc(q.n * sizeof(uint32_t)));
+    if (!bufs) { raise_error(C_, COUCH_GL_OUT_OF_MEMORY); seq_free(&q); UNDEF; }
+    for (size_t k = 0; k < q.n; k++) bufs[k] = idl_u32(q.p[k]);
+    size_t n = q.n;
+    seq_free(&q);
+    if (C_->drawFramebuffer == 0) {
+        // Default framebuffer (backed by CanvasNative's own FBO): WebGL 2 / ES 3.0 §4.2.1 allows only
+        // [BACK] or [NONE], mapping BACK to the backing FBO's COLOR_ATTACHMENT0.
+        if (n > C_->maxDrawBuffers) {
+            raise_error(C_, COUCH_GL_INVALID_VALUE);
+        } else {
+            bool badEnum = false;
+            for (size_t k = 0; k < n; k++) {
+                if (!is_valid_draw_buffer_enum(C_, bufs[k])) { badEnum = true; break; }
+            }
+            if (badEnum) {
+                raise_error(C_, COUCH_GL_INVALID_ENUM);
+            } else if (n != 1) {
+                raise_error(C_, COUCH_GL_INVALID_OPERATION);
+            } else {
+                uint32_t b = bufs[0];
+                if (b == COUCH_GL_BACK) {
+                    uint32_t mapped = C_->defaultFramebuffer ? COUCH_GL_COLOR_ATTACHMENT0 : COUCH_GL_BACK;
+                    canvas_native_webgl2_draw_buffers(&mapped, 1, S);
+                } else if (b == COUCH_GL_NONE) {
+                    uint32_t mapped = COUCH_GL_NONE;
+                    canvas_native_webgl2_draw_buffers(&mapped, 1, S);
+                } else {
+                    raise_error(C_, COUCH_GL_INVALID_OPERATION);
+                }
+            }
+        }
+    } else {
+        canvas_native_webgl2_draw_buffers(n ? bufs : (const uint32_t *)kEmptyBytes, n, S);
+    }
+    free(heapBufs);
     UNDEF;
 }
-GLFN(readBuffer) { STATE(); canvas_native_webgl2_read_buffer(ARGU(0), S); UNDEF; }
+GLFN(readBuffer) {
+    STATE();
+    WEBGL2_ONLY("readBuffer");
+    if (!require_args(ctx, argc, 1, "readBuffer", exc)) UNDEF;
+    IDL_NUM(srcArg, 0);
+    uint32_t src = idl_u32(srcArg);
+    if (C_->readFramebuffer == 0) {
+        if (src == COUCH_GL_BACK)
+            canvas_native_webgl2_read_buffer(C_->defaultFramebuffer ? COUCH_GL_COLOR_ATTACHMENT0 : COUCH_GL_BACK, S);
+        else if (src == COUCH_GL_NONE)
+            canvas_native_webgl2_read_buffer(COUCH_GL_NONE, S);
+        else if (src >= COUCH_GL_COLOR_ATTACHMENT0 && src < COUCH_GL_COLOR_ATTACHMENT0 + C_->maxColorAttachments)
+            raise_error(C_, COUCH_GL_INVALID_OPERATION);
+        else
+            raise_error(C_, COUCH_GL_INVALID_ENUM);
+    } else {
+        canvas_native_webgl2_read_buffer(src, S);
+    }
+    UNDEF;
+}
 GLFN(texStorage2D) { STATE(); canvas_native_webgl2_tex_storage2d(ARGU(0), ARGI(1), ARGU(2), ARGI(3), ARGI(4), S); UNDEF; }
 // texImage3D(target, level, internalformat, width, height, depth, border, format, type,
 //            srcData | null | pboOffset | source[, srcOffset])
@@ -3876,9 +4037,10 @@ static void exec_batch_op(const CouchGLBatchOp *r, void *user) {
             break;
         }
         case COUCH_GL_OP_BIND_FRAMEBUFFER: {
+            ((CouchGLContext *)c)->hadBatchedFbBind = true;
             OBJ(fb, 1, COUCH_GL_HANDLE_FRAMEBUFFER);
-            if (c->version < 2 && BU(0) != COUCH_GL_FRAMEBUFFER) { raise_error((CouchGLContext *)c, COUCH_GL_INVALID_ENUM); break; }
-            canvas_native_webgl_bind_frame_buffer(BU(0), fb, S);
+            if (!is_valid_framebuffer_target(c, BU(0))) { raise_error((CouchGLContext *)c, COUCH_GL_INVALID_ENUM); break; }
+            bind_framebuffer_native((CouchGLContext *)c, BU(0), fb);
             track_bind_framebuffer((CouchGLContext *)c, BU(0), fb);
             break;
         }
@@ -3903,14 +4065,15 @@ static void exec_batch_op(const CouchGLBatchOp *r, void *user) {
 #define BATCH_RECORDS 16384
 #define BATCH_PAYLOAD 32768
 
-// __registerBatch() -> [records, payload, header] once per context, null afterwards (arrays already handed
-// out stay valid until the context is finalized, so they are never replaced).
+// __registerBatch() -> [records, payload, header, retainFB] once per context, null afterwards (arrays already
+// handed out stay valid until the context is finalized, so they are never replaced).
 GLFN(__registerBatch) {
     STATE();
     if (C_->queue.header) return JSValueMakeNull(ctx);
-    JSValueRef arrays[3];
+    JSValueRef arrays[4];
     if (!couch_gl_queue_create(&C_->queue, ctx, BATCH_RECORDS, BATCH_PAYLOAD, arrays, exc)) return JSValueMakeNull(ctx);
-    return JSObjectMakeArray(ctx, 3, arrays, exc);
+    arrays[3] = fb_track_retainer(ctx, C_);
+    return JSObjectMakeArray(ctx, 4, arrays, exc);
 }
 // __flushBatch(): entering any native method drains the queue.
 GLFN(__flushBatch) { STATE(); UNDEF; }
@@ -3918,7 +4081,7 @@ GLFN(__flushBatch) { STATE(); UNDEF; }
 void couch_gl_flush(JSObjectRef gl) {
     CouchGLContext *c = gl ? JSObjectGetPrivate(gl) : NULL;
     if (!c) return;
-    if (couch_gl_queue_pending(&c->queue)) couch_gl_queue_drain(&c->queue, exec_batch_op, c);
+    drain_batch(c);
     // This context's queue is empty, so none of its records can still name a collected handle.
     couch_gl_handle_reap(c->serial);
 }
@@ -4570,7 +4733,7 @@ static void publish_constructor(JSContextRef ctx, const char *name, JSClassRef c
 static void install_seq_helper(JSGlobalContextRef ctx, CouchGLContext *c) {
     static const char *kSeqHelper =
         "(function(buf){'use strict';"
-        "var toNumber=Number,Float64=Float64Array,TypeErr=TypeError;"
+        "var Float64=Float64Array,TypeErr=TypeError;"
         "var isArray=Array.isArray,apply=Reflect.apply,empty=[];"
         "var symIter=Symbol.iterator,arrayIter=Array.prototype[symIter];"
         "var iterProto=Object.getPrototypeOf([][symIter]()),iterNext=iterProto.next;"
@@ -4589,7 +4752,7 @@ static void install_seq_helper(JSGlobalContextRef ctx, CouchGLContext *c) {
         "if((typeof r!=='object'||r===null)&&typeof r!=='function')throw new TypeErr('The provided value cannot be converted to a sequence.');"
         "if(r.done)return new Float64(f64Buf(sp),0,i);"
         "var x=r.value,d;"
-        "try{d=typeof x==='number'?x:toNumber(x);}catch(e){closeIt(it);throw e;}"
+        "try{d=typeof x==='number'?x:+x;}catch(e){closeIt(it);throw e;}"
         "sp=writeTo(sp,i,d);if(sp===null){closeIt(it);return null;}i++;}}"
         "return function(v){"
         "if((typeof v!=='object'||v===null)&&typeof v!=='function')throw new TypeErr('The provided value cannot be converted to a sequence.');"
@@ -4602,10 +4765,10 @@ static void install_seq_helper(JSGlobalContextRef ctx, CouchGLContext *c) {
         "try{var i=0,sp=null;"
         "for(;;i++){"
         "var len=v.length;"
-        "if(typeof len!=='number')len=toNumber(len);"
+        "if(typeof len!=='number')len=+len;"
         "if(len!==(len|0))len=len>0?(len>=9007199254740991?9007199254740991:len-(len%1)):0;"
         "if(!(i<len))break;"
-        "var x=v[i],d=typeof x==='number'?x:toNumber(x);"
+        "var x=v[i],d=typeof x==='number'?x:+x;"
         "if(sp!==null){sp=writeTo(sp,i,d);if(sp===null)return null;}"
         "else if(i<cap){buf[i]=d;}"
         "else{sp=new Float64(cap*2);f64Set(sp,buf);sp[i]=d;}}"
@@ -4621,22 +4784,49 @@ static void install_seq_helper(JSGlobalContextRef ctx, CouchGLContext *c) {
         "return stepIt(it,nf);}"
         "if(busy){"
         "var sp2=new Float64(64),i2=0;"
-        "for(var x2 of v){var d2=typeof x2==='number'?x2:toNumber(x2);sp2=writeTo(sp2,i2,d2);if(sp2===null)return null;i2++;}"
+        "for(var x2 of v){var d2=typeof x2==='number'?x2:+x2;sp2=writeTo(sp2,i2,d2);if(sp2===null)return null;i2++;}"
         "return new Float64(f64Buf(sp2),0,i2);}"
         "busy=true;"
         "try{var cap3=buf.length,sp3=null,i3=0;"
         "for(var x3 of v){"
-        "var d3=typeof x3==='number'?x3:toNumber(x3);"
+        "var d3=typeof x3==='number'?x3:+x3;"
         "if(sp3!==null){sp3=writeTo(sp3,i3,d3);if(sp3===null)return null;}"
         "else if(i3<cap3){buf[i3]=d3;}"
         "else{sp3=new Float64(cap3*2);f64Set(sp3,buf);sp3[i3]=d3;}"
         "i3++;}"
         "return sp3!==null?new Float64(f64Buf(sp3),0,i3):i3;"
         "}finally{busy=false;}};})";
+    static const char *kFbTrackHelper =
+        "(function(){'use strict';"
+        "var M=new Map(),R=new Set(),WR=WeakRef,call=Function.prototype.call,bind=Function.prototype.bind;"
+        "var mGet=bind.call(call,Map.prototype.get),mSet=bind.call(call,Map.prototype.set);"
+        "var mDel=bind.call(call,Map.prototype.delete),mForEach=bind.call(call,Map.prototype.forEach);"
+        "var mSize=bind.call(call,Object.getOwnPropertyDescriptor(Map.prototype,'size').get);"
+        "var wDeref=bind.call(call,WeakRef.prototype.deref);"
+        "var sAdd=bind.call(call,Set.prototype.add),sClr=bind.call(call,Set.prototype.clear);"
+        "var dN=0,dO=null,rN=0,rO=null;"
+        "function deref(n){if(!n)return null;if(n===dN&&dO)return dO;if(n===rN&&rO)return rO;var w=mGet(M,n);return w?(wDeref(w)||null):null;}"
+        "return function(op,n,o){"
+        "if(op===0){if(mSize(M)>128)mForEach(M,function(w,k){if(!wDeref(w))mDel(M,k);});if(n&&o)mSet(M,n,new WR(o));return null;}"
+        "if(op===1)return deref(n);"
+        "if(op===2){var f=deref(n);if(o&1){dN=n;dO=f;}if(o&2){rN=n;rO=f;}return null;}"
+        "if(op===3){mDel(M,n);if(dN===n){dN=0;dO=null;}if(rN===n){rN=0;rO=null;}return null;}"
+        "if(op===4){sClr(R);return null;}"
+        "if(op===5){return function(x){if(x)sAdd(R,x);};}"
+        "return null;};})()";
+    c->seqCtx = ctx;
+    JSValueRef exc = NULL;
+    JSStringRef fbSrc = JSStringCreateWithUTF8CString(kFbTrackHelper);
+    JSValueRef fbFn = JSEvaluateScript(ctx, fbSrc, NULL, NULL, 1, &exc);
+    JSStringRelease(fbSrc);
+    if (fbFn && !exc && JSValueIsObject(ctx, fbFn) && JSObjectIsFunction(ctx, (JSObjectRef)fbFn)) {
+        JSValueProtect(ctx, fbFn);
+        c->fbTrackFn = (JSObjectRef)fbFn;
+    }
+    exc = NULL;
     SeqStorage *st = calloc(1, sizeof(SeqStorage));
     if (!st) return;
     atomic_init(&st->refs, 2);
-    JSValueRef exc = NULL;
     JSObjectRef view = JSObjectMakeTypedArrayWithBytesNoCopy(
         ctx, kJSTypedArrayTypeFloat64Array, st->buf, sizeof(st->buf),
         seq_storage_deallocate, st, &exc);
@@ -4659,7 +4849,6 @@ static void install_seq_helper(JSGlobalContextRef ctx, CouchGLContext *c) {
     }
     JSValueProtect(ctx, fn);
     c->seqStorage = st;
-    c->seqCtx = ctx;
     c->seqFn = (JSObjectRef)fn;
 }
 
@@ -4703,7 +4892,21 @@ JSObjectRef couch_gl_install(JSGlobalContextRef ctx, void *webglState, int versi
     c->vertexStateCount = c->vertexStates ? 16 : 0;
     if (c->vertexStates) c->vertexStates[0].tracked = true;
     c->attribLimit = v >= 2 ? 16 : 8;  // the ES 3.0 / 2.0 minimum, if GL cannot say
-    if (v >= 2) c->maxUniformBufferBindings = (uint32_t)int_parameter(c, COUCH_GL_MAX_UNIFORM_BUFFER_BINDINGS, 24);
+    if (v >= 2) {
+        c->maxUniformBufferBindings = (uint32_t)int_parameter(c, COUCH_GL_MAX_UNIFORM_BUFFER_BINDINGS, 24);
+        c->maxDrawBuffers = (uint32_t)int_parameter(c, COUCH_GL_MAX_DRAW_BUFFERS, 4);
+        c->maxColorAttachments = (uint32_t)int_parameter(c, COUCH_GL_MAX_COLOR_ATTACHMENTS, 4);
+    }
+#if COUCH_GL_HAS_GLES
+    // Restore CanvasNative's default framebuffer first so reinstalling into an existing surface cannot
+    // capture a previously bound user FBO as `defaultFramebuffer`.
+    canvas_native_webgl_bind_frame_buffer(COUCH_GL_FRAMEBUFFER, 0, c->state);
+    if (canvas_native_webgl_make_current(c->state)) {
+        GLint defFb = 0;
+        glGetIntegerv(v >= 2 ? GL_DRAW_FRAMEBUFFER_BINDING : GL_FRAMEBUFFER_BINDING, &defFb);
+        c->defaultFramebuffer = defFb;
+    }
+#endif
     struct WebGLResult *maxAttribs = canvas_native_webgl_get_parameter(COUCH_GL_MAX_VERTEX_ATTRIBS, c->state);
     if (maxAttribs) {
         if (canvas_native_webgl_result_get_type(maxAttribs) == WebGLResultTypeI32) {

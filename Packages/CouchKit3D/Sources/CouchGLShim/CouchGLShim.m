@@ -6148,6 +6148,23 @@ GLFN(bindTransformFeedback) {
     UNDEF;
 }
 
+static bool reserve_tf_slot(CouchGLContext *c, uint32_t name) {
+    if (!c || name == 0) return true;
+    for (size_t i = 0; i < c->activeTFCount; i++) {
+        if (c->activeTFs[i].name == name) return true;
+    }
+    if (c->activeTFCount < c->activeTFCap) return true;
+    size_t cap = c->activeTFCap ? c->activeTFCap * 2 : 4;
+    void *grown = realloc(c->activeTFs, cap * sizeof(*c->activeTFs));
+    if (!grown) {
+        raise_error(c, COUCH_GL_OUT_OF_MEMORY);
+        return false;
+    }
+    c->activeTFs = grown;
+    c->activeTFCap = cap;
+    return true;
+}
+
 GLFN(beginTransformFeedback) {
     STATE_RAW();
     WEBGL2_ONLY("beginTransformFeedback");
@@ -6159,6 +6176,37 @@ GLFN(beginTransformFeedback) {
         raise_error(C_, COUCH_GL_INVALID_ENUM);
         UNDEF;
     }
+#if COUCH_GL_HAS_GLES
+    // WebGL 2 §5.14: in SEPARATE_ATTRIBS mode, binding the same buffer to multiple active output slots is INVALID_OPERATION.
+    if (canvas_native_webgl_make_current(C_->state)) {
+        GLint prog = 0;
+        glGetIntegerv(GL_CURRENT_PROGRAM, &prog);
+        if (prog > 0) {
+            GLint bufMode = 0, varyingCount = 0;
+            glGetProgramiv((GLuint)prog, GL_TRANSFORM_FEEDBACK_BUFFER_MODE, &bufMode);
+            glGetProgramiv((GLuint)prog, GL_TRANSFORM_FEEDBACK_VARYINGS, &varyingCount);
+            if (bufMode == GL_SEPARATE_ATTRIBS && varyingCount > 1) {
+                GLint maxAttribs = 0;
+                glGetIntegerv(GL_MAX_TRANSFORM_FEEDBACK_SEPARATE_ATTRIBS, &maxAttribs);
+                GLint n = varyingCount;
+                if (maxAttribs > 0 && n > maxAttribs) n = maxAttribs;
+                if (n > 64) n = 64;
+                GLint bufs[64] = {0};
+                for (GLint i = 0; i < n; i++) {
+                    glGetIntegeri_v(GL_TRANSFORM_FEEDBACK_BUFFER_BINDING, (GLuint)i, &bufs[i]);
+                    if (!bufs[i]) continue;
+                    for (GLint j = 0; j < i; j++) {
+                        if (bufs[j] == bufs[i]) {
+                            raise_error(C_, COUCH_GL_INVALID_OPERATION);
+                            UNDEF;
+                        }
+                    }
+                }
+            }
+        }
+    }
+#endif
+    if (!reserve_tf_slot(C_, C_->boundTransformFeedback)) UNDEF;
     canvas_native_webgl2_begin_transform_feedback(mode, S);
     sync_bound_tf_state(C_);
     UNDEF;
@@ -6381,6 +6429,10 @@ GLFN(getBufferSubData) {
     }
     if (!binding) { raise_error(C_, COUCH_GL_INVALID_ENUM); UNDEF; }
     if (src < 0) { raise_error(C_, COUCH_GL_INVALID_VALUE); UNDEF; }
+    if (target == COUCH_GL_TRANSFORM_FEEDBACK_BUFFER && (C_->defaultTFActive || C_->activeTFCount > 0)) {
+        raise_error(C_, COUCH_GL_INVALID_OPERATION);
+        UNDEF;
+    }
 #if COUCH_GL_HAS_GLES
     if (!canvas_native_webgl_make_current(S)) UNDEF;
     GLint bound = 0;
@@ -7484,6 +7536,12 @@ JSObjectRef couch_gl_install(JSGlobalContextRef ctx, void *webglState, int versi
         if (v >= 2) {
             end_active_native_queries(c);
             end_active_native_transform_feedbacks(c);
+            glDisable(GL_RASTERIZER_DISCARD);
+            glBindBuffer(GL_TRANSFORM_FEEDBACK_BUFFER, 0);
+            GLint maxTf = 0;
+            glGetIntegerv(GL_MAX_TRANSFORM_FEEDBACK_SEPARATE_ATTRIBS, &maxTf);
+            if (maxTf > 64) maxTf = 64;
+            for (GLint i = 0; i < maxTf; i++) glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, (GLuint)i, 0);
         }
     }
 #endif

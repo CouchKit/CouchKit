@@ -310,24 +310,51 @@ final class CouchGLTransformFeedbackTests: XCTestCase {
         gl.bindBuffer(gl.TRANSFORM_FEEDBACK_BUFFER, bufB);
         gl.bufferData(gl.TRANSFORM_FEEDBACK_BUFFER, 3 * 4, gl.STATIC_READ);
         gl.bindBuffer(gl.TRANSFORM_FEEDBACK_BUFFER, null);
+        // Duplicate indexed output buffers in SEPARATE_ATTRIBS must raise INVALID_OPERATION without activating.
         gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER, 0, bufA);
-        gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER, 1, bufB);
+        gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER, 1, bufA);
         gl.useProgram(p2);
         gl.enable(gl.RASTERIZER_DISCARD);
+        gl.beginTransformFeedback(gl.POINTS);
+        const dupSeparateBase = [e(), gl.getParameter(gl.TRANSFORM_FEEDBACK_ACTIVE)];
+        gl.bindBufferRange(gl.TRANSFORM_FEEDBACK_BUFFER, 0, bufA, 0, 4);
+        gl.bindBufferRange(gl.TRANSFORM_FEEDBACK_BUFFER, 1, bufA, 4, 4);
+        gl.beginTransformFeedback(gl.POINTS);
+        const dupSeparateRange = [e(), gl.getParameter(gl.TRANSFORM_FEEDBACK_ACTIVE)];
+
+        gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER, 0, bufA);
+        gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER, 1, bufB);
         gl.beginTransformFeedback(gl.POINTS);
         const defaultActive = [
           gl.getParameter(gl.TRANSFORM_FEEDBACK_BINDING),
           gl.getParameter(gl.TRANSFORM_FEEDBACK_ACTIVE),
         ];
         gl.drawArrays(gl.POINTS, 0, 3);
+        // getBufferSubData on TRANSFORM_FEEDBACK_BUFFER while active (running, paused, or paused+unbound) must fail with INVALID_OPERATION.
+        const sentinel = new Float32Array([77, 88, 99]);
+        gl.bindBuffer(gl.TRANSFORM_FEEDBACK_BUFFER, bufA);
+        gl.getBufferSubData(gl.TRANSFORM_FEEDBACK_BUFFER, 0, sentinel);
+        const readWhileRunning = [e(), Array.from(sentinel)];
+        gl.getBufferSubData(gl.TRANSFORM_FEEDBACK_BUFFER, 0, new Float32Array(0));
+        const zeroReadWhileRunning = e();
+        gl.pauseTransformFeedback();
+        const tfOther = gl.createTransformFeedback();
+        gl.bindTransformFeedback(gl.TRANSFORM_FEEDBACK, tfOther);
+        gl.bindBuffer(gl.TRANSFORM_FEEDBACK_BUFFER, bufA);
+        gl.getBufferSubData(gl.TRANSFORM_FEEDBACK_BUFFER, 0, sentinel);
+        const readWhilePausedUnbound = [e(), Array.from(sentinel)];
+        gl.getBufferSubData(gl.TRANSFORM_FEEDBACK_BUFFER, 0, new Float32Array(0));
+        const zeroReadWhilePausedUnbound = e();
+        gl.bindTransformFeedback(gl.TRANSFORM_FEEDBACK, null);
+        gl.deleteTransformFeedback(tfOther);
         gl.endTransformFeedback();
         gl.disable(gl.RASTERIZER_DISCARD);
         gl.finish();
         gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER, 0, null);
         gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER, 1, null);
         const outA = new Float32Array(3), outB = new Float32Array(3);
-        gl.bindBuffer(gl.COPY_READ_BUFFER, bufA);
-        gl.getBufferSubData(gl.COPY_READ_BUFFER, 0, outA);
+        gl.bindBuffer(gl.TRANSFORM_FEEDBACK_BUFFER, bufA);
+        gl.getBufferSubData(gl.TRANSFORM_FEEDBACK_BUFFER, 0, outA);
         gl.bindBuffer(gl.COPY_READ_BUFFER, bufB);
         gl.getBufferSubData(gl.COPY_READ_BUFFER, 0, outB);
 
@@ -335,12 +362,14 @@ final class CouchGLTransformFeedbackTests: XCTestCase {
           beforeLink, vOob, meta, activeState, bindWhileRunning, deleteWhileRunning,
           pausedState, switchedToTf2, deleteWhilePausedUnbound, backToTf1,
           resumedState, endedState, out1: Array.from(out1), deletedAfterEnd,
-          defaultActive, outA: Array.from(outA), outB: Array.from(outB), err: e(),
+          dupSeparateBase, dupSeparateRange, defaultActive,
+          readWhileRunning, zeroReadWhileRunning, readWhilePausedUnbound, zeroReadWhilePausedUnbound,
+          outA: Array.from(outA), outB: Array.from(outB), err: e(),
         };
         """)
         XCTAssertEqual(
             setupAndCapture,
-            #"{"beforeLink":[null,1281],"vOob":[null,1281],"meta":[true,2,true,["vPos",1,true],true,["vScale",1,true],0],"activeState":[true,false,0],"bindWhileRunning":[1282,true],"deleteWhileRunning":[1282,true,true],"pausedState":[true,true,0],"switchedToTf2":[true,false,false,0],"deleteWhilePausedUnbound":[1282,true],"backToTf1":[true,true,true,0],"resumedState":[true,false,0],"endedState":[false,false,0],"out1":[0,10,100,1,11,101,2,12,102],"deletedAfterEnd":[false,0],"defaultActive":[null,true],"outA":[1,2,3],"outB":[10,20,30],"err":0}"#
+            #"{"beforeLink":[null,1281],"vOob":[null,1281],"meta":[true,2,true,["vPos",1,true],true,["vScale",1,true],0],"activeState":[true,false,0],"bindWhileRunning":[1282,true],"deleteWhileRunning":[1282,true,true],"pausedState":[true,true,0],"switchedToTf2":[true,false,false,0],"deleteWhilePausedUnbound":[1282,true],"backToTf1":[true,true,true,0],"resumedState":[true,false,0],"endedState":[false,false,0],"out1":[0,10,100,1,11,101,2,12,102],"deletedAfterEnd":[false,0],"dupSeparateBase":[1282,false],"dupSeparateRange":[1282,false],"defaultActive":[null,true],"readWhileRunning":[1282,[77,88,99]],"zeroReadWhileRunning":1282,"readWhilePausedUnbound":[1282,[77,88,99]],"zeroReadWhilePausedUnbound":1282,"outA":[1,2,3],"outB":[10,20,30],"err":0}"#
         )
 
         // Next event loop turn: TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN query must report 3 captured points.
@@ -677,14 +706,45 @@ final class CouchGLTransformFeedbackTests: XCTestCase {
           gl.getParameter(gl.TRANSFORM_FEEDBACK_BINDING),
           gl.getParameter(gl.TRANSFORM_FEEDBACK_ACTIVE),
           gl.getParameter(gl.TRANSFORM_FEEDBACK_PAUSED),
+          gl.isEnabled(gl.RASTERIZER_DISCARD),
+          gl.getParameter(gl.TRANSFORM_FEEDBACK_BUFFER_BINDING),
         ];
+        // Verify rasterization actually produces pixels after reinstall (RASTERIZER_DISCARD cleared).
+        function compile(type, src) {
+          const s = gl.createShader(type);
+          gl.shaderSource(s, src);
+          gl.compileShader(s);
+          return s;
+        }
+        const vs = compile(gl.VERTEX_SHADER, `#version 300 es
+          void main() {
+            vec2 p[3] = vec2[3](vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
+            gl_Position = vec4(p[gl_VertexID], 0.0, 1.0);
+          }
+        `);
+        const fs = compile(gl.FRAGMENT_SHADER, `#version 300 es
+          precision mediump float;
+          out vec4 o;
+          void main() { o = vec4(1.0, 0.0, 0.0, 1.0); }
+        `);
+        const prog = gl.createProgram();
+        gl.attachShader(prog, vs); gl.attachShader(prog, fs);
+        gl.linkProgram(prog);
+        gl.viewport(0, 0, 16, 16);
+        gl.clearColor(0, 0, 0, 1);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        gl.useProgram(prog);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+        const px = new Uint8Array(4);
+        gl.readPixels(4, 4, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+
         const tf2 = gl.createTransformFeedback();
         gl.bindTransformFeedback(gl.TRANSFORM_FEEDBACK, tf2);
         const bound = gl.getParameter(gl.TRANSFORM_FEEDBACK_BINDING) === tf2;
         gl.deleteTransformFeedback(tf2);
-        return { init, bound, err: e() };
+        return { init, px: Array.from(px), bound, err: e() };
         """)
-        XCTAssertEqual(afterReinstall, #"{"init":[null,false,false],"bound":true,"err":0}"#)
+        XCTAssertEqual(afterReinstall, #"{"init":[null,false,false,false,null],"px":[255,0,0,255],"bound":true,"err":0}"#)
     }
 
     func testActiveTransformFeedbackUnpollutedAcrossHUDComposite() throws {

@@ -96,7 +96,8 @@ bool couch_gl_mask_right_shift_active(void) {
     X(uniform1uiv) X(uniform2uiv) X(uniform3uiv) X(uniform4uiv) X(vertexAttribDivisor) X(vertexAttribIPointer) \
     X(bindBufferBase) X(bindBufferRange) X(getUniformBlockIndex) X(uniformBlockBinding) \
     X(getActiveUniformBlockParameter) X(getActiveUniformBlockName) X(getUniformIndices) X(getActiveUniforms) \
-    X(fenceSync) X(clientWaitSync) X(waitSync) X(deleteSync) X(isSync) X(getSyncParameter) X(getBufferSubData)
+    X(fenceSync) X(clientWaitSync) X(waitSync) X(deleteSync) X(isSync) X(getSyncParameter) X(getBufferSubData) \
+    X(createSampler) X(deleteSampler) X(isSampler) X(bindSampler) X(samplerParameteri) X(samplerParameterf) X(getSamplerParameter)
 
 #define COUCH_GL_NAME(name) #name,
 static const char *const kGL1MethodNames[] = { COUCH_GL1_METHODS(COUCH_GL_NAME) NULL };
@@ -561,7 +562,7 @@ typedef struct CouchGLContext {
     uint32_t drawFramebuffer, readFramebuffer;
     uint32_t packBuffer;  // PIXEL_PACK_BUFFER, kept the same way
     uint32_t maxUniformBufferBindings;
-    uint32_t maxDrawBuffers, maxColorAttachments;
+    uint32_t maxDrawBuffers, maxColorAttachments, maxCombinedTextureUnits;
     // ARRAY_BUFFER binding (context state) and vertex arrays (VAO state, indexed by GL name; slot 0 is the
     // default VAO), kept by bindBuffer, vertexAttrib*Pointer, enable/disableVertexAttribArray, bindVertexArray and
     // the deletes, direct and batched. A VAO without a slot (allocation failed) fails every draw closed.
@@ -837,8 +838,8 @@ static atomic_uint gNextSerial = 1;
 // prototype level, while neither context class inherits the other's prototype.
 static JSClassRef gGLContextClass, gGL1Class, gGL2Class;
 static JSClassRef gShaderClass, gProgramClass, gBufferClass, gTextureClass, gFramebufferClass,
-    gRenderbufferClass, gVertexArrayClass, gUniformLocationClass, gActiveInfoClass, gPrecisionFormatClass, gSyncClass,
-    gLoseContextExtClass, gContextTaskClass;
+    gRenderbufferClass, gVertexArrayClass, gUniformLocationClass, gSamplerClass, gActiveInfoClass,
+    gPrecisionFormatClass, gSyncClass, gLoseContextExtClass, gContextTaskClass;
 
 // Rust's slice::from_raw_parts rejects NULL even for empty slices.
 _Alignas(16) static const uint8_t kEmptyBytes[16] = {0};
@@ -883,6 +884,17 @@ static inline void drain_batch(CouchGLContext *c) {
 static bool record_unowned_live(int kind, int64_t name, void *user) {
     CouchGLContext *c = user;
     if (!c || name <= 0 || kind == COUCH_GL_HANDLE_UNIFORM_LOCATION) return true;
+#if COUCH_GL_HAS_GLES
+    // Bound samplers stay strongly retained in SU, so a collected sampler is guaranteed unbound and can be
+    // deleted immediately on the live context (WebGL 2 §3.7.14). If the context is lost or cannot be made
+    // current, fall through to unownedLive for deferred cleanup on restore.
+    if (kind == COUCH_GL_HANDLE_SAMPLER && c->version >= 2 && !is_context_lost(c) &&
+        canvas_native_webgl_make_current(c->state)) {
+        GLuint id = (GLuint)name;
+        glDeleteSamplers(1, &id);
+        return true;
+    }
+#endif
     if (c->unownedLiveCount == c->unownedLiveCap) {
         size_t nextCap = c->unownedLiveCap ? c->unownedLiveCap * 2 : 16;
         void *grown = realloc(c->unownedLive, nextCap * sizeof(*c->unownedLive));
@@ -1003,6 +1015,7 @@ static int handle_kind(JSClassRef cls) {
     if (cls == gVertexArrayClass) return COUCH_GL_HANDLE_VERTEX_ARRAY;
     if (cls == gFramebufferClass) return COUCH_GL_HANDLE_FRAMEBUFFER;
     if (cls == gRenderbufferClass) return COUCH_GL_HANDLE_RENDERBUFFER;
+    if (cls == gSamplerClass) return COUCH_GL_HANDLE_SAMPLER;
     return COUCH_GL_HANDLE_SHADER;
 }
 static void wrapper_finalize(JSObjectRef obj) {
@@ -1022,7 +1035,8 @@ static JSValueRef wrap_object_tracked(JSContextRef ctx, CouchGLContext *c, JSCla
     JSValueRef obj = wrap_owned(ctx, cls, name, c->serial);
     if (obj && JSValueIsObject(ctx, obj)) {
         int kind = handle_kind(cls);
-        if (kind >= COUCH_GL_HANDLE_SHADER && kind <= COUCH_GL_HANDLE_VERTEX_ARRAY)
+        if ((kind >= COUCH_GL_HANDLE_SHADER && kind <= COUCH_GL_HANDLE_VERTEX_ARRAY) ||
+            kind == COUCH_GL_HANDLE_SAMPLER)
             obj_track_call(c, 0, (uint32_t)kind, name, obj);
     }
     return obj;
@@ -3343,6 +3357,7 @@ static JSValueRef is_object_query(JSContextRef ctx, JSObjectRef self, size_t arg
         case COUCH_GL_HANDLE_SHADER:       ok = canvas_native_webgl_is_shader((uint32_t)name, S); break;
         case COUCH_GL_HANDLE_TEXTURE:      ok = canvas_native_webgl_is_texture((uint32_t)name, S); break;
         case COUCH_GL_HANDLE_VERTEX_ARRAY: ok = canvas_native_webgl2_is_vertex_array((uint32_t)name, S); break;
+        case COUCH_GL_HANDLE_SAMPLER:      ok = canvas_native_webgl2_is_sampler((uint32_t)name, S); break;
         default: break;
     }
     return JSValueMakeBoolean(ctx, ok);
@@ -3354,6 +3369,196 @@ GLFN(isRenderbuffer) { (void)fn; return is_object_query(ctx, self, argc, argv, e
 GLFN(isShader)       { (void)fn; return is_object_query(ctx, self, argc, argv, exc, "isShader", gShaderClass, "WebGLShader", COUCH_GL_HANDLE_SHADER, false); }
 GLFN(isTexture)      { (void)fn; return is_object_query(ctx, self, argc, argv, exc, "isTexture", gTextureClass, "WebGLTexture", COUCH_GL_HANDLE_TEXTURE, false); }
 GLFN(isVertexArray)  { (void)fn; return is_object_query(ctx, self, argc, argv, exc, "isVertexArray", gVertexArrayClass, "WebGLVertexArrayObject", COUCH_GL_HANDLE_VERTEX_ARRAY, true); }
+GLFN(isSampler)      { (void)fn; return is_object_query(ctx, self, argc, argv, exc, "isSampler", gSamplerClass, "WebGLSampler", COUCH_GL_HANDLE_SAMPLER, true); }
+
+// MARK: - WebGL 2 Samplers
+
+static bool is_core_sampler_pname(uint32_t pname) {
+    switch (pname) {
+        case 0x2800: case 0x2801: // TEXTURE_MAG_FILTER, TEXTURE_MIN_FILTER
+        case 0x2802: case 0x2803: case 0x8072: // TEXTURE_WRAP_S, T, R
+        case 0x813A: case 0x813B: // TEXTURE_MIN_LOD, TEXTURE_MAX_LOD
+        case 0x884C: case 0x884D: // TEXTURE_COMPARE_MODE, TEXTURE_COMPARE_FUNC
+            return true;
+        default:
+            return false;
+    }
+}
+
+GLFN(createSampler) {
+    STATE_RAW();
+    WEBGL2_ONLY("createSampler");
+    if (is_context_lost(C_)) return JSValueMakeNull(ctx);
+    uint32_t name = canvas_native_webgl2_create_sampler(S);
+    if (!name) return JSValueMakeNull(ctx);
+    JSValueRef obj = wrap_object(ctx, gSamplerClass, name);
+    if (!obj || JSValueIsNull(ctx, obj)) {
+        canvas_native_webgl2_delete_sampler_with_sampler(name, S);
+        return JSValueMakeNull(ctx);
+    }
+    return obj;
+}
+
+GLFN(deleteSampler) {
+    STATE_RAW();
+    WEBGL2_ONLY("deleteSampler");
+    if (!require_args(ctx, argc, 1, "deleteSampler", exc)) UNDEF;
+    if (JSValueIsNull(ctx, argv[0]) || JSValueIsUndefined(ctx, argv[0])) UNDEF;
+    if (!JSValueIsObjectOfClass(ctx, argv[0], gSamplerClass)) {
+        throw_type_error(ctx, "deleteSampler: parameter 1 is not of type 'WebGLSampler'.", exc);
+        UNDEF;
+    }
+    if (is_context_lost(C_)) UNDEF;
+    int64_t name = 0;
+    switch (couch_gl_handle_status((double)(uintptr_t)JSObjectGetPrivate((JSObjectRef)argv[0]),
+                                   COUCH_GL_HANDLE_SAMPLER, C_->serial, &name)) {
+        case COUCH_GL_HANDLE_LIVE: break;
+        case COUCH_GL_HANDLE_FOREIGN: raise_error(C_, COUCH_GL_INVALID_OPERATION); UNDEF;
+        default: UNDEF; // deleting an already-deleted sampler is a no-op
+    }
+    canvas_native_webgl2_delete_sampler_with_sampler((uint32_t)name, S);
+    if (name > 0) obj_track_call(C_, 3, COUCH_GL_HANDLE_SAMPLER, (uint32_t)name, argv[0]);
+    invalidate(ctx, argc, argv, 0, gSamplerClass);
+    UNDEF;
+}
+
+GLFN(bindSampler) {
+    STATE_RAW();
+    WEBGL2_ONLY("bindSampler");
+    if (!require_args(ctx, argc, 2, "bindSampler", exc)) UNDEF;
+    IDL_NUM(unitArg, 0);
+    bool isNullish = JSValueIsNull(ctx, argv[1]) || JSValueIsUndefined(ctx, argv[1]);
+    if (!isNullish && !JSValueIsObjectOfClass(ctx, argv[1], gSamplerClass)) {
+        throw_type_error(ctx, "bindSampler: parameter 2 is not of type 'WebGLSampler'.", exc);
+        UNDEF;
+    }
+    if (is_context_lost(C_)) UNDEF;
+    uint32_t unit = idl_u32(unitArg);
+    if (unit >= C_->maxCombinedTextureUnits) {
+        raise_error(C_, COUCH_GL_INVALID_VALUE);
+        UNDEF;
+    }
+    int64_t sampler = 0;
+    if (!isNullish) {
+        if (couch_gl_handle_status((double)(uintptr_t)JSObjectGetPrivate((JSObjectRef)argv[1]),
+                                   COUCH_GL_HANDLE_SAMPLER, C_->serial, &sampler) != COUCH_GL_HANDLE_LIVE) {
+            raise_error(C_, COUCH_GL_INVALID_OPERATION);
+            UNDEF;
+        }
+    }
+    canvas_native_webgl2_bind_sampler(unit, (uint32_t)sampler, S);
+    obj_track_call(C_, 18, unit, (uint32_t)sampler, isNullish ? NULL : argv[1]);
+    UNDEF;
+}
+
+static JSValueRef set_sampler_param(JSContextRef ctx, JSObjectRef self, size_t argc, const JSValueRef argv[],
+                                    JSValueRef *exc, bool isFloat) {
+    STATE_RAW();
+    const char *fn = isFloat ? "samplerParameterf" : "samplerParameteri";
+    if (C_->version < 2) {
+        char msg[96];
+        snprintf(msg, sizeof(msg), "%s: Illegal invocation", fn);
+        throw_type_error(ctx, msg, exc);
+        UNDEF;
+    }
+    if (!require_args(ctx, argc, 3, fn, exc)) UNDEF;
+    if (!JSValueIsObjectOfClass(ctx, argv[0], gSamplerClass)) {
+        char msg[128];
+        snprintf(msg, sizeof(msg), "%s: parameter 1 is not of type 'WebGLSampler'.", fn);
+        throw_type_error(ctx, msg, exc);
+        UNDEF;
+    }
+    IDL_NUM(pnameArg, 1);
+    double paramArg;
+    if (!idl_number(ctx, argc, argv, 2, &paramArg, exc)) UNDEF;
+    if (is_context_lost(C_)) UNDEF;
+    int64_t sampler = 0;
+    if (couch_gl_handle_status((double)(uintptr_t)JSObjectGetPrivate((JSObjectRef)argv[0]),
+                               COUCH_GL_HANDLE_SAMPLER, C_->serial, &sampler) != COUCH_GL_HANDLE_LIVE) {
+        raise_error(C_, COUCH_GL_INVALID_OPERATION);
+        UNDEF;
+    }
+    uint32_t pname = idl_u32(pnameArg);
+    if (pname == COUCH_GL_TEXTURE_MAX_ANISOTROPY_EXT) {
+        if (!(C_->enabledExtensions & COUCH_GL_EXT_ANISOTROPIC)) {
+            raise_error(C_, COUCH_GL_INVALID_ENUM);
+            UNDEF;
+        }
+        float fp = isFloat ? (float)paramArg : (float)idl_i32(paramArg);
+        if (!(fp >= 1.0f)) {
+            raise_error(C_, COUCH_GL_INVALID_VALUE);
+            UNDEF;
+        }
+#if COUCH_GL_HAS_GLES
+        if (canvas_native_webgl_make_current(C_->state)) {
+            GLfloat maxAniso = 1.0f;
+            glGetFloatv((GLenum)COUCH_GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT, &maxAniso);
+            if (fp > maxAniso) fp = maxAniso;
+            glSamplerParameterf((GLuint)sampler, (GLenum)COUCH_GL_TEXTURE_MAX_ANISOTROPY_EXT, fp);
+        }
+#endif
+        UNDEF;
+    }
+    if (!is_core_sampler_pname(pname)) {
+        raise_error(C_, COUCH_GL_INVALID_ENUM);
+        UNDEF;
+    }
+    if (isFloat) canvas_native_webgl2_sampler_parameterf((uint32_t)sampler, pname, (float)paramArg, S);
+    else canvas_native_webgl2_sampler_parameteri((uint32_t)sampler, pname, idl_i32(paramArg), S);
+    UNDEF;
+}
+GLFN(samplerParameteri) { (void)fn; return set_sampler_param(ctx, self, argc, argv, exc, false); }
+GLFN(samplerParameterf) { (void)fn; return set_sampler_param(ctx, self, argc, argv, exc, true); }
+
+GLFN(getSamplerParameter) {
+    STATE_RAW();
+    WEBGL2_ONLY("getSamplerParameter");
+    if (!require_args(ctx, argc, 2, "getSamplerParameter", exc)) return JSValueMakeNull(ctx);
+    if (!JSValueIsObjectOfClass(ctx, argv[0], gSamplerClass)) {
+        throw_type_error(ctx, "getSamplerParameter: parameter 1 is not of type 'WebGLSampler'.", exc);
+        return JSValueMakeNull(ctx);
+    }
+    IDL_NUM(pnameArg, 1);
+    if (is_context_lost(C_)) return JSValueMakeNull(ctx);
+    int64_t sampler = 0;
+    if (couch_gl_handle_status((double)(uintptr_t)JSObjectGetPrivate((JSObjectRef)argv[0]),
+                               COUCH_GL_HANDLE_SAMPLER, C_->serial, &sampler) != COUCH_GL_HANDLE_LIVE) {
+        raise_error(C_, COUCH_GL_INVALID_OPERATION);
+        return JSValueMakeNull(ctx);
+    }
+    uint32_t pname = idl_u32(pnameArg);
+    if (pname == COUCH_GL_TEXTURE_MAX_ANISOTROPY_EXT) {
+        if (!(C_->enabledExtensions & COUCH_GL_EXT_ANISOTROPIC)) {
+            raise_error(C_, COUCH_GL_INVALID_ENUM);
+            return JSValueMakeNull(ctx);
+        }
+#if COUCH_GL_HAS_GLES
+        if (!canvas_native_webgl_make_current(C_->state)) return JSValueMakeNull(ctx);
+        GLfloat v = 1.0f;
+        glGetSamplerParameterfv((GLuint)sampler, (GLenum)COUCH_GL_TEXTURE_MAX_ANISOTROPY_EXT, &v);
+        return JSValueMakeNumber(ctx, (double)v);
+#else
+        return JSValueMakeNull(ctx);
+#endif
+    }
+    if (!is_core_sampler_pname(pname)) {
+        raise_error(C_, COUCH_GL_INVALID_ENUM);
+        return JSValueMakeNull(ctx);
+    }
+#if COUCH_GL_HAS_GLES
+    if (!canvas_native_webgl_make_current(C_->state)) return JSValueMakeNull(ctx);
+    if (pname == GL_TEXTURE_MIN_LOD || pname == GL_TEXTURE_MAX_LOD) {
+        GLfloat v = 0.0f;
+        glGetSamplerParameterfv((GLuint)sampler, (GLenum)pname, &v);
+        return JSValueMakeNumber(ctx, (double)v);
+    }
+    GLint v = 0;
+    glGetSamplerParameteriv((GLuint)sampler, (GLenum)pname, &v);
+    return JSValueMakeNumber(ctx, (double)(uint32_t)v);
+#else
+    return take_result(ctx, canvas_native_webgl2_get_sampler_parameter((uint32_t)sampler, pname, S), exc);
+#endif
+}
 
 // MARK: - Frame state, split-screen, draw
 
@@ -3498,6 +3703,20 @@ GLFN(getParameter) {
     // and query GL directly for draw/read buffer enums.
     if (pname == COUCH_GL_FRAMEBUFFER_BINDING) return fb_track_lookup(ctx, C_, C_->drawFramebuffer);
     if (C_->version >= 2 && pname == COUCH_GL_READ_FRAMEBUFFER_BINDING) return fb_track_lookup(ctx, C_, C_->readFramebuffer);
+    if (pname == 0x8919 /* SAMPLER_BINDING */) {
+        if (C_->version < 2) { raise_error(C_, COUCH_GL_INVALID_ENUM); return JSValueMakeNull(ctx); }
+#if COUCH_GL_HAS_GLES
+        if (!canvas_native_webgl_make_current(C_->state)) return JSValueMakeNull(ctx);
+        GLint activeTex = GL_TEXTURE0, boundSampler = 0;
+        glGetIntegerv(GL_ACTIVE_TEXTURE, &activeTex);
+        glGetIntegerv(GL_SAMPLER_BINDING, &boundSampler);
+        if (!boundSampler) return JSValueMakeNull(ctx);
+        uint32_t unit = activeTex >= GL_TEXTURE0 ? (uint32_t)(activeTex - GL_TEXTURE0) : 0;
+        return obj_track_invoke(ctx, C_, 19, unit, (uint32_t)boundSampler, NULL, 0);
+#else
+        return JSValueMakeNull(ctx);
+#endif
+    }
 #if COUCH_GL_HAS_GLES
     if (C_->version >= 2 && (pname == COUCH_GL_READ_BUFFER ||
                              (pname >= COUCH_GL_DRAW_BUFFER0 && pname < COUCH_GL_DRAW_BUFFER0 + C_->maxDrawBuffers))) {
@@ -3591,6 +3810,7 @@ static void delete_native_gl_handle(int kind, int64_t name, void *user) {
         case COUCH_GL_HANDLE_SHADER:        glDeleteShader(id); break;
         case COUCH_GL_HANDLE_PROGRAM:       glDeleteProgram(id); break;
         case COUCH_GL_HANDLE_VERTEX_ARRAY:  if (c && c->version >= 2) glDeleteVertexArrays(1, &id); break;
+        case COUCH_GL_HANDLE_SAMPLER:       if (c && c->version >= 2) glDeleteSamplers(1, &id); break;
         default: break;
     }
 #else
@@ -3652,6 +3872,7 @@ static void reset_native_gl_state(CouchGLContext *c) {
         if (c->version >= 2) {
             glBindTexture(GL_TEXTURE_3D, 0);
             glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
+            glBindSampler((GLuint)u, 0);
         }
     }
     glActiveTexture(GL_TEXTURE0);
@@ -6272,6 +6493,7 @@ static void create_classes(void) {
     gRenderbufferClass = make_wrapper_class("WebGLRenderbuffer");
     gVertexArrayClass = make_wrapper_class("WebGLVertexArrayObject");
     gUniformLocationClass = make_wrapper_class("WebGLUniformLocation");
+    gSamplerClass = make_wrapper_class("WebGLSampler");
     JSClassDefinition info = kJSClassDefinitionEmpty;
     info.className = "WebGLActiveInfo";
     gActiveInfoClass = JSClassCreate(&info);
@@ -6389,8 +6611,8 @@ static void install_seq_helper(JSGlobalContextRef ctx, CouchGLContext *c) {
         "}finally{busy=false;}};})";
     static const char *kFbTrackHelper =
         "(function(){'use strict';"
-        "var Mp=Map,WM=WeakMap,K=[null,new Mp(),new Mp(),new Mp(),new Mp(),new Mp(),new Mp(),new Mp()];"
-        "var R=new Set(),AS=new WM(),FA=new WM(),VB=new WM(),DV=new Mp(),WR=WeakRef,call=Function.prototype.call,bind=Function.prototype.bind;"
+        "var Mp=Map,WM=WeakMap,K=[null,new Mp(),new Mp(),new Mp(),new Mp(),new Mp(),new Mp(),new Mp(),null,new Mp()];"
+        "var R=new Set(),AS=new WM(),FA=new WM(),VB=new WM(),DV=new Mp(),SU=new Mp(),WR=WeakRef,call=Function.prototype.call,bind=Function.prototype.bind;"
         "var mGet=bind.call(call,Mp.prototype.get),mSet=bind.call(call,Mp.prototype.set);"
         "var mDel=bind.call(call,Mp.prototype.delete),mClr=bind.call(call,Mp.prototype.clear),mForEach=bind.call(call,Mp.prototype.forEach);"
         "var mSize=bind.call(call,Object.getOwnPropertyDescriptor(Mp.prototype,'size').get);"
@@ -6414,10 +6636,11 @@ static void install_seq_helper(JSGlobalContextRef ctx, CouchGLContext *c) {
         "else if(a===3){if(abN===b){abN=0;abO=null;}}"
         "else if(a===2){if(o3)wmDel(AS,o3);}"
         "else if(a===7){if(vaN===b){vaN=0;vaO=null;}if(o3)wmDel(VB,o3);}"
+        "else if(a===9){var target3=c||o3;if(target3)mForEach(SU,function(v,u){if(v===target3)mDel(SU,u);});}"
         "return null;}"
         "if(op===4){sClr(R);return null;}"
         "if(op===5){return function(x){if(x)sAdd(R,x);};}"
-        "if(op===6){for(var i=1;i<K.length;i++)mClr(K[i]);sClr(R);mClr(DV);AS=new WM();FA=new WM();VB=new WM();dN=0;dO=null;rN=0;rO=null;abN=0;abO=null;vaN=0;vaO=null;return null;}"
+        "if(op===6){for(var i=1;i<K.length;i++)if(K[i])mClr(K[i]);sClr(R);mClr(DV);mClr(SU);AS=new WM();FA=new WM();VB=new WM();dN=0;dO=null;rN=0;rO=null;abN=0;abO=null;vaN=0;vaO=null;return null;}"
         "if(op===7){var o7=deref(3,a);abN=a;abO=o7;return null;}"
         "if(op===8){var p8=deref(2,a);if(!p8||!b||!c)return null;var ms=wmGet(AS,p8);if(!ms){ms=new Mp();wmSet(AS,p8,ms);}mSet(ms,b,c);return null;}"
         "if(op===9){var p9=deref(2,a);if(!p9)return null;var ms9=wmGet(AS,p9);if(ms9){mDel(ms9,b);if(mSize(ms9)===0)wmDel(AS,p9);}return null;}"
@@ -6429,6 +6652,8 @@ static void install_seq_helper(JSGlobalContextRef ctx, CouchGLContext *c) {
         "if(op===15){var mv15=vaoMap(a,false);if(!mv15)return true;var cur15=mGet(mv15,b);if(!cur15||!c||cur15===c){mDel(mv15,b);return true;}return false;}"
         "if(op===16){var o16=deref(7,a);vaN=a;vaO=o16;return null;}"
         "if(op===17){var p17=deref(2,a);var ms17=p17?wmGet(AS,p17):null;return !!(ms17&&mGet(ms17,b)===c);}"
+        "if(op===18){if(b&&c)mSet(SU,a,c);else mDel(SU,a);return null;}"
+        "if(op===19){var su19=mGet(SU,a);return su19||deref(9,b);}"
         "return null;};})()";
     c->seqCtx = ctx;
     JSValueRef exc = NULL;
@@ -6546,6 +6771,8 @@ JSObjectRef couch_gl_install(JSGlobalContextRef ctx, void *webglState, int versi
         c->maxUniformBufferBindings = (uint32_t)int_parameter(c, COUCH_GL_MAX_UNIFORM_BUFFER_BINDINGS, 24);
         c->maxDrawBuffers = (uint32_t)int_parameter(c, COUCH_GL_MAX_DRAW_BUFFERS, 4);
         c->maxColorAttachments = (uint32_t)int_parameter(c, COUCH_GL_MAX_COLOR_ATTACHMENTS, 4);
+        int32_t maxUnits = int_parameter(c, 0x8B4D /* MAX_COMBINED_TEXTURE_IMAGE_UNITS */, 32);
+        c->maxCombinedTextureUnits = maxUnits > 0 ? (uint32_t)maxUnits : 32;
     }
 #if COUCH_GL_HAS_GLES
     // Restore CanvasNative's default framebuffer first so reinstalling into an existing surface cannot
@@ -6692,6 +6919,7 @@ JSObjectRef couch_gl_install(JSGlobalContextRef ctx, void *webglState, int versi
     publish_constructor(ctx, "WebGLRenderbuffer", gRenderbufferClass, 0);
     publish_constructor(ctx, "WebGLVertexArrayObject", gVertexArrayClass, 0);
     publish_constructor(ctx, "WebGLUniformLocation", gUniformLocationClass, 0);
+    publish_constructor(ctx, "WebGLSampler", gSamplerClass, 0);
     publish_constructor(ctx, "WebGLActiveInfo", gActiveInfoClass, 0);
     publish_constructor(ctx, "WebGLShaderPrecisionFormat", gPrecisionFormatClass, 0);
     publish_constructor(ctx, "WebGLSync", gSyncClass, 0);

@@ -601,6 +601,12 @@ typedef struct CouchGLContext {
     // Active WebGL 2 queries (occlusion targets are mutually exclusive; TF target is independent).
     uint32_t activeOcclusionQuery, activeOcclusionTarget, activeTFQuery;
     double activeOcclusionHandleId, activeTFHandleId;
+    // WebGL 2 §3.7.12: query availability stays false until control returns to the event loop and stays stable
+    // within a task. `queryTaskEpoch` advances via a coalesced main-queue async task.
+    atomic_uint queryTaskEpoch;
+    atomic_bool queryEpochScheduled;
+    struct { double handleId; uint32_t result; } *resolvedQueries;
+    size_t resolvedQueryCount, resolvedQueryCap;
     // Live GL objects whose JS wrappers were GC'd without gl.delete*, kept only so loseContext can delete them.
     struct { uint8_t kind; uint32_t name; } *unownedLive;
     size_t unownedLiveCount, unownedLiveCap;
@@ -833,6 +839,7 @@ static void context_release(CouchGLContext *c) {
     free(c->programLinkGens);
     free(c->srcScratch);
     free(c->outScratch);
+    free(c->resolvedQueries);
     free(c->unownedLive);
     free(c);
 }
@@ -3576,6 +3583,64 @@ static bool is_valid_query_target(uint32_t target) {
            target == 0x8C88 /* TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN */;
 }
 
+static void schedule_query_epoch_advance(CouchGLContext *c) {
+    bool expected = false;
+    if (!atomic_compare_exchange_strong(&c->queryEpochScheduled, &expected, true)) return;
+    atomic_fetch_add(&c->refs, 1);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        uint32_t next = atomic_load(&c->queryTaskEpoch) + 1;
+        if (next == 0) next = 1;
+        atomic_store(&c->queryTaskEpoch, next);
+        atomic_store(&c->queryEpochScheduled, false);
+        context_release(c);
+    });
+}
+
+static bool find_resolved_query(const CouchGLContext *c, double handleId, uint32_t *outResult) {
+    for (size_t i = 0; i < c->resolvedQueryCount; i++) {
+        if (c->resolvedQueries[i].handleId == handleId) {
+            if (outResult) *outResult = c->resolvedQueries[i].result;
+            return true;
+        }
+    }
+    return false;
+}
+
+static void forget_resolved_query(CouchGLContext *c, double handleId) {
+    for (size_t i = 0; i < c->resolvedQueryCount; i++) {
+        if (c->resolvedQueries[i].handleId != handleId) continue;
+        c->resolvedQueries[i] = c->resolvedQueries[--c->resolvedQueryCount];
+        return;
+    }
+}
+
+static void store_resolved_query(CouchGLContext *c, double handleId, uint32_t result) {
+    for (size_t i = 0; i < c->resolvedQueryCount; i++) {
+        if (c->resolvedQueries[i].handleId == handleId) {
+            c->resolvedQueries[i].result = result;
+            return;
+        }
+    }
+    if (c->resolvedQueryCount >= 64) {
+        size_t kept = 0;
+        for (size_t i = 0; i < c->resolvedQueryCount; i++) {
+            int64_t dummy = 0;
+            if (couch_gl_handle_lookup(c->resolvedQueries[i].handleId, COUCH_GL_HANDLE_QUERY, c->serial, &dummy))
+                c->resolvedQueries[kept++] = c->resolvedQueries[i];
+        }
+        c->resolvedQueryCount = kept;
+    }
+    if (c->resolvedQueryCount == c->resolvedQueryCap) {
+        size_t cap = c->resolvedQueryCap ? c->resolvedQueryCap * 2 : 16;
+        void *grown = realloc(c->resolvedQueries, cap * sizeof(*c->resolvedQueries));
+        if (!grown) return;
+        c->resolvedQueries = grown;
+        c->resolvedQueryCap = cap;
+    }
+    c->resolvedQueries[c->resolvedQueryCount].handleId = handleId;
+    c->resolvedQueries[c->resolvedQueryCount++].result = result;
+}
+
 GLFN(createQuery) {
     STATE_RAW();
     WEBGL2_ONLY("createQuery");
@@ -3607,6 +3672,7 @@ GLFN(deleteQuery) {
         case COUCH_GL_HANDLE_FOREIGN: raise_error(C_, COUCH_GL_INVALID_OPERATION); UNDEF;
         default: UNDEF; // deleting an already-deleted query is a no-op
     }
+    forget_resolved_query(C_, id);
     if (name > 0) {
         if ((uint32_t)name == C_->activeOcclusionQuery) {
             uint32_t target = C_->activeOcclusionTarget;
@@ -3657,6 +3723,7 @@ GLFN(beginQuery) {
         raise_error(C_, COUCH_GL_INVALID_OPERATION);
         UNDEF;
     }
+    forget_resolved_query(C_, id);
     canvas_native_webgl2_begin_query(target, (uint32_t)name, S);
     couch_gl_handle_set_meta(id, target, 0);
     if (isTF) {
@@ -3682,11 +3749,13 @@ GLFN(endQuery) {
         raise_error(C_, COUCH_GL_INVALID_ENUM);
         UNDEF;
     }
+    uint32_t epoch = atomic_load(&C_->queryTaskEpoch);
+    if (epoch == 0) epoch = 1;
     bool isTF = (target == 0x8C88);
     if (isTF) {
         if (!C_->activeTFQuery) { raise_error(C_, COUCH_GL_INVALID_OPERATION); UNDEF; }
         canvas_native_webgl2_end_query(target, S);
-        couch_gl_handle_set_meta(C_->activeTFHandleId, target, 1);
+        couch_gl_handle_set_meta(C_->activeTFHandleId, target, epoch);
         C_->activeTFQuery = 0;
         C_->activeTFHandleId = 0;
     } else {
@@ -3695,11 +3764,12 @@ GLFN(endQuery) {
             UNDEF;
         }
         canvas_native_webgl2_end_query(target, S);
-        couch_gl_handle_set_meta(C_->activeOcclusionHandleId, target, 1);
+        couch_gl_handle_set_meta(C_->activeOcclusionHandleId, target, epoch);
         C_->activeOcclusionQuery = 0;
         C_->activeOcclusionTarget = 0;
         C_->activeOcclusionHandleId = 0;
     }
+    schedule_query_epoch_advance(C_);
     obj_track_call(C_, 20, target, 0, NULL);
     UNDEF;
 }
@@ -3739,18 +3809,38 @@ GLFN(getQueryParameter) {
     }
     double id = (double)(uintptr_t)JSObjectGetPrivate((JSObjectRef)argv[0]);
     int64_t name = 0;
-    uint32_t qTarget = 0, ended = 0;
-    if (!couch_gl_handle_get_meta(id, COUCH_GL_HANDLE_QUERY, C_->serial, &name, &qTarget, &ended) ||
-        name <= 0 || qTarget == 0 || ended == 0) {
+    uint32_t qTarget = 0, endedEpoch = 0;
+    if (!couch_gl_handle_get_meta(id, COUCH_GL_HANDLE_QUERY, C_->serial, &name, &qTarget, &endedEpoch) ||
+        name <= 0 || qTarget == 0 || endedEpoch == 0) {
         raise_error(C_, COUCH_GL_INVALID_OPERATION);
         return JSValueMakeNull(ctx);
     }
+    uint32_t cached = 0;
+    if (find_resolved_query(C_, id, &cached)) {
+        if (pname == 0x8867) return JSValueMakeBoolean(ctx, true);
+        return JSValueMakeNumber(ctx, (double)cached);
+    }
+    uint32_t curEpoch = atomic_load(&C_->queryTaskEpoch);
+    if (curEpoch == endedEpoch) {
+        // WebGL 2 §3.7.12: results remain unavailable until control returns to the event loop and stay stable within a task.
+        if (pname == 0x8867) return JSValueMakeBoolean(ctx, false);
+        return JSValueMakeNumber(ctx, 0);
+    }
 #if COUCH_GL_HAS_GLES
     if (!canvas_native_webgl_make_current(C_->state)) return JSValueMakeNull(ctx);
-    GLuint val = 0;
-    glGetQueryObjectuiv((GLuint)name, (GLenum)pname, &val);
-    if (pname == GL_QUERY_RESULT_AVAILABLE) return JSValueMakeBoolean(ctx, val != 0);
-    return JSValueMakeNumber(ctx, (double)val);
+    GLuint avail = 0;
+    glGetQueryObjectuiv((GLuint)name, GL_QUERY_RESULT_AVAILABLE, &avail);
+    if (!avail) {
+        couch_gl_handle_set_meta(id, qTarget, curEpoch);
+        schedule_query_epoch_advance(C_);
+        if (pname == GL_QUERY_RESULT_AVAILABLE) return JSValueMakeBoolean(ctx, false);
+        return JSValueMakeNumber(ctx, 0);
+    }
+    GLuint res = 0;
+    glGetQueryObjectuiv((GLuint)name, GL_QUERY_RESULT, &res);
+    store_resolved_query(C_, id, res);
+    if (pname == GL_QUERY_RESULT_AVAILABLE) return JSValueMakeBoolean(ctx, true);
+    return JSValueMakeNumber(ctx, (double)res);
 #else
     return take_result(ctx, canvas_native_webgl2_get_query_parameter((uint32_t)name, pname, S), exc);
 #endif
@@ -4186,6 +4276,7 @@ static void reset_context_state(JSContextRef ctx, CouchGLContext *c, JSObjectRef
     c->activeOcclusionHandleId = 0;
     c->activeTFQuery = 0;
     c->activeTFHandleId = 0;
+    c->resolvedQueryCount = 0;
     memset(c->currentAttribType, 0, sizeof(c->currentAttribType));
     obj_track_call(c, 6, 0, 0, NULL);
     // Clear cached extension objects on the context so post-restore getExtension returns fresh objects.
@@ -6433,6 +6524,12 @@ void couch_gl_overlay_shutdown(JSObjectRef gl) {
     if (!c) return;
     release_seq_helper(c);
     if (!c->state || !canvas_native_webgl_make_current(c->state)) return;
+    end_active_native_queries(c);
+    c->activeOcclusionQuery = 0;
+    c->activeOcclusionTarget = 0;
+    c->activeOcclusionHandleId = 0;
+    c->activeTFQuery = 0;
+    c->activeTFHandleId = 0;
     overlay_stash_errors(c);
     if (c->overlayInFlightCount) glFinish();
     overlay_poll_fences(c);
@@ -6988,6 +7085,8 @@ JSObjectRef couch_gl_install(JSGlobalContextRef ctx, void *webglState, int versi
     c->version = v;
     c->serial = atomic_fetch_add(&gNextSerial, 1);
     atomic_init(&c->refs, 1);
+    atomic_init(&c->queryTaskEpoch, 1);
+    atomic_init(&c->queryEpochScheduled, false);
     c->vertexStates = calloc(16, sizeof(CouchGLVertexState));
     c->vertexStateCount = c->vertexStates ? 16 : 0;
     if (c->vertexStates) c->vertexStates[0].tracked = true;
@@ -7007,6 +7106,7 @@ JSObjectRef couch_gl_install(JSGlobalContextRef ctx, void *webglState, int versi
         GLint defFb = 0;
         glGetIntegerv(v >= 2 ? GL_DRAW_FRAMEBUFFER_BINDING : GL_FRAMEBUFFER_BINDING, &defFb);
         c->defaultFramebuffer = defFb;
+        if (v >= 2) end_active_native_queries(c);
     }
 #endif
     struct WebGLResult *maxAttribs = canvas_native_webgl_get_parameter(COUCH_GL_MAX_VERTEX_ATTRIBS, c->state);

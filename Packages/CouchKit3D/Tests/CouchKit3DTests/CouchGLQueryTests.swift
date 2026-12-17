@@ -138,19 +138,38 @@ final class CouchGLQueryTests: XCTestCase {
         gl.beginQuery(gl.ANY_SAMPLES_PASSED_CONSERVATIVE, q2);
         const q2BegunOk = gl.getQuery(gl.ANY_SAMPLES_PASSED_CONSERVATIVE, gl.CURRENT_QUERY) === q2 && e() === 0;
         gl.endQuery(gl.ANY_SAMPLES_PASSED_CONSERVATIVE);
-        gl.deleteQuery(q2);
+        // Deleting an active TF query also ends it so a fresh TF query can begin immediately.
+        const qTF2 = gl.createQuery();
+        gl.beginQuery(gl.TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN, qTF);
         gl.deleteQuery(qTF);
+        const tfAfterDel = [
+          gl.isQuery(qTF),
+          gl.getQuery(gl.TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN, gl.CURRENT_QUERY),
+          (gl.beginQuery(gl.TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN, qTF2),
+           gl.getQuery(gl.TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN, gl.CURRENT_QUERY) === qTF2),
+          (gl.endQuery(gl.TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN), e()),
+        ];
+
+        // Deleted-query misuse raises INVALID_OPERATION (and null for getQueryParameter).
+        const deletedMisuse = [
+          (gl.beginQuery(gl.ANY_SAMPLES_PASSED, q1), e()),
+          gl.getQueryParameter(q1, gl.QUERY_RESULT_AVAILABLE), e(),
+          gl.getQueryParameter(q1, gl.QUERY_RESULT), e(),
+        ];
+
+        gl.deleteQuery(q2);
+        gl.deleteQuery(qTF2);
         gl.deleteQuery(q1); // double delete no-op
         gl.deleteQuery(null);
 
         return {
           isInst, beforeBegin, neverBegun, whileActive, mutualExclErr, activeParamErr,
           wrongEndErr, stillActive, tfSimultaneous, afterEnd, rebindTargetErr,
-          afterDelActive, endAfterDelErr, q2BegunOk, finalErr: e(),
+          afterDelActive, endAfterDelErr, q2BegunOk, tfAfterDel, deletedMisuse, finalErr: e(),
         };
         """)
 
-        let expected = #"{"isInst":true,"beforeBegin":[false,null,null,null,0],"neverBegun":[null,1282],"whileActive":[true,true,null,null,0],"mutualExclErr":1282,"activeParamErr":[null,1282],"wrongEndErr":1282,"stillActive":true,"tfSimultaneous":[true,true,0],"afterEnd":[null,null,0],"rebindTargetErr":1282,"afterDelActive":[false,null,0],"endAfterDelErr":1282,"q2BegunOk":true,"finalErr":0}"#
+        let expected = #"{"isInst":true,"beforeBegin":[false,null,null,null,0],"neverBegun":[null,1282],"whileActive":[true,true,null,null,0],"mutualExclErr":1282,"activeParamErr":[null,1282],"wrongEndErr":1282,"stillActive":true,"tfSimultaneous":[true,true,0],"afterEnd":[null,null,0],"rebindTargetErr":1282,"afterDelActive":[false,null,0],"endAfterDelErr":1282,"q2BegunOk":true,"tfAfterDel":[false,null,true,0],"deletedMisuse":[1282,null,1282,null,1282],"finalErr":0}"#
         XCTAssertEqual(got, expected)
     }
 
@@ -196,10 +215,27 @@ final class CouchGLQueryTests: XCTestCase {
 
         gl.finish();
 
-        const availVis = gl.getQueryParameter(qVis, gl.QUERY_RESULT_AVAILABLE);
-        const resVis = gl.getQueryParameter(qVis, gl.QUERY_RESULT);
-        const availCulled = gl.getQueryParameter(qCulled, gl.QUERY_RESULT_AVAILABLE);
-        const resCulled = gl.getQueryParameter(qCulled, gl.QUERY_RESULT);
+        // WebGL 2 §3.7.12: results must remain unavailable during the same task even after gl.finish().
+        const sameTask = [
+          gl.getQueryParameter(qVis, gl.QUERY_RESULT_AVAILABLE),
+          gl.getQueryParameter(qVis, gl.QUERY_RESULT_AVAILABLE),
+          gl.getQueryParameter(qVis, gl.QUERY_RESULT),
+          gl.getQueryParameter(qCulled, gl.QUERY_RESULT_AVAILABLE),
+          e(),
+        ];
+        globalThis.__qVis = qVis;
+        globalThis.__qCulled = qCulled;
+        return sameTask;
+        """)
+        XCTAssertEqual(got, "[false,false,0,false,0]")
+
+        // After returning to the event loop, results become available and return exact GPU outcomes.
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+        let nextTurn = json("""
+        const availVis = gl.getQueryParameter(globalThis.__qVis, gl.QUERY_RESULT_AVAILABLE);
+        const resVis = gl.getQueryParameter(globalThis.__qVis, gl.QUERY_RESULT);
+        const availCulled = gl.getQueryParameter(globalThis.__qCulled, gl.QUERY_RESULT_AVAILABLE);
+        const resCulled = gl.getQueryParameter(globalThis.__qCulled, gl.QUERY_RESULT);
         return {
           availTypes: [typeof availVis, typeof availCulled],
           availVals: [availVis, availCulled],
@@ -208,7 +244,7 @@ final class CouchGLQueryTests: XCTestCase {
           err: e(),
         };
         """)
-        XCTAssertEqual(got, #"{"availTypes":["boolean","boolean"],"availVals":[true,true],"resTypes":["number","number"],"resVals":[1,0],"err":0}"#)
+        XCTAssertEqual(nextTurn, #"{"availTypes":["boolean","boolean"],"availVals":[true,true],"resTypes":["number","number"],"resVals":[1,0],"err":0}"#)
     }
 
     func testQueryErrorsForeignContextWebGL1AndGC() throws {
@@ -293,7 +329,9 @@ final class CouchGLQueryTests: XCTestCase {
         try makeGL(.webgl2)
         let got = json("""
         const q = gl.createQuery();
+        const qTF = gl.createQuery();
         gl.beginQuery(gl.ANY_SAMPLES_PASSED, q);
+        gl.beginQuery(gl.TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN, qTF);
         const ext = gl.getExtension('WEBGL_lose_context');
         let lostFired = false, restoredFired = false;
         gl.canvas.addEventListener('webglcontextlost', (ev) => { lostFired = true; ev.preventDefault(); });
@@ -301,12 +339,15 @@ final class CouchGLQueryTests: XCTestCase {
         ext.loseContext();
         globalThis.__lostState = {
           isQ: gl.isQuery(q),
+          isQTF: gl.isQuery(qTF),
           create: gl.createQuery(),
           cur: gl.getQuery(gl.ANY_SAMPLES_PASSED, gl.CURRENT_QUERY),
+          curTF: gl.getQuery(gl.TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN, gl.CURRENT_QUERY),
           param: gl.getQueryParameter(q, gl.QUERY_RESULT_AVAILABLE),
         };
         globalThis.__ext = ext;
         globalThis.__oldQ = q;
+        globalThis.__oldQTF = qTF;
         globalThis.__flags = () => ({ lostFired, restoredFired });
         return true;
         """)
@@ -318,15 +359,61 @@ final class CouchGLQueryTests: XCTestCase {
 
         let restored = json("""
         const flags = globalThis.__flags();
-        const curAfterRestore = gl.getQuery(gl.ANY_SAMPLES_PASSED, gl.CURRENT_QUERY);
-        const oldStillDead = gl.isQuery(globalThis.__oldQ);
+        const curAfterRestore = [
+          gl.getQuery(gl.ANY_SAMPLES_PASSED, gl.CURRENT_QUERY),
+          gl.getQuery(gl.TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN, gl.CURRENT_QUERY),
+        ];
+        const oldStillDead = [gl.isQuery(globalThis.__oldQ), gl.isQuery(globalThis.__oldQTF)];
         const fresh = gl.createQuery();
+        const freshTF = gl.createQuery();
         gl.beginQuery(gl.ANY_SAMPLES_PASSED, fresh);
-        const freshActive = gl.getQuery(gl.ANY_SAMPLES_PASSED, gl.CURRENT_QUERY) === fresh;
+        gl.beginQuery(gl.TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN, freshTF);
+        const freshActive = [
+          gl.getQuery(gl.ANY_SAMPLES_PASSED, gl.CURRENT_QUERY) === fresh,
+          gl.getQuery(gl.TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN, gl.CURRENT_QUERY) === freshTF,
+        ];
         gl.endQuery(gl.ANY_SAMPLES_PASSED);
+        gl.endQuery(gl.TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN);
         return { lost: globalThis.__lostState, flags, curAfterRestore, oldStillDead, freshActive, err: e() };
         """)
-        XCTAssertEqual(restored, #"{"lost":{"isQ":false,"create":null,"cur":null,"param":null},"flags":{"lostFired":true,"restoredFired":true},"curAfterRestore":null,"oldStillDead":false,"freshActive":true,"err":0}"#)
+        XCTAssertEqual(restored, #"{"lost":{"isQ":false,"isQTF":false,"create":null,"cur":null,"curTF":null,"param":null},"flags":{"lostFired":true,"restoredFired":true},"curAfterRestore":[null,null],"oldStillDead":[false,false],"freshActive":[true,true],"err":0}"#)
+    }
+
+    func testSurfaceReinstallEndsActiveNativeQueries() throws {
+        try makeGL(.webgl2)
+        let started = json("""
+        const q1 = gl.createQuery();
+        const qTF1 = gl.createQuery();
+        gl.beginQuery(gl.ANY_SAMPLES_PASSED, q1);
+        gl.beginQuery(gl.TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN, qTF1);
+        return e();
+        """)
+        XCTAssertEqual(started, "0")
+
+        // Reinstall the same native surface into a brand new JSContext without ending the prior queries.
+        let ctx2 = JSContext()!
+        ctx2.exceptionHandler = { [weak self] _, exc in self?.exceptions.append(exc?.toString() ?? "unknown") }
+        surface.install(into: ctx2)
+        ctx = ctx2
+
+        let afterReinstall = json("""
+        const init = [
+          gl.getQuery(gl.ANY_SAMPLES_PASSED, gl.CURRENT_QUERY),
+          gl.getQuery(gl.TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN, gl.CURRENT_QUERY),
+        ];
+        const q2 = gl.createQuery();
+        const qTF2 = gl.createQuery();
+        gl.beginQuery(gl.ANY_SAMPLES_PASSED, q2);
+        gl.beginQuery(gl.TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN, qTF2);
+        const active = [
+          gl.getQuery(gl.ANY_SAMPLES_PASSED, gl.CURRENT_QUERY) === q2,
+          gl.getQuery(gl.TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN, gl.CURRENT_QUERY) === qTF2,
+        ];
+        gl.endQuery(gl.ANY_SAMPLES_PASSED);
+        gl.endQuery(gl.TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN);
+        return { init, active, err: e() };
+        """)
+        XCTAssertEqual(afterReinstall, #"{"init":[null,null],"active":[true,true],"err":0}"#)
     }
 }
 #endif

@@ -240,6 +240,21 @@ bool couch_gl_handle_get_meta(double id, int kind, uint32_t owner, int64_t *name
     });
     return ok;
 }
+bool couch_gl_handle_get_meta_by_name(int kind, uint32_t owner, int64_t name, uint32_t *meta0, uint32_t *meta1) {
+    bool ok = false;
+    LOCKED({
+        for (uint32_t s = 0; s < gHandleCount; s++) {
+            const HandleSlot *h = &gHandles[s];
+            if (h->used && h->alive && h->kind == kind && h->owner == owner && h->name == name) {
+                if (meta0) *meta0 = h->meta0;
+                if (meta1) *meta1 = h->meta1;
+                ok = true;
+                break;
+            }
+        }
+    });
+    return ok;
+}
 CouchGLHandleStatus couch_gl_handle_status(double id, int kind, uint32_t owner, int64_t *name) {
     CouchGLHandleStatus status = COUCH_GL_HANDLE_INVALID;
     LOCKED({

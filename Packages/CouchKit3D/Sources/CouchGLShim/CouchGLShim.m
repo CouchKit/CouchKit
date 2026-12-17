@@ -851,12 +851,12 @@ static uint32_t buffer_binding_pname(uint32_t target) {
 }
 
 // WebGL 1 §5.14.5 / WebGL 2 §5.14: a buffer's binding kind is permanently either ELEMENT_ARRAY_BUFFER (1)
-// or non-element (2) once bound to a valid target.
+// or non-element (2) once bound to a classifying target; COPY_READ_BUFFER / COPY_WRITE_BUFFER are neutral
+// targets that accept and preserve any existing buffer kind without classifying.
 static uint32_t buffer_target_kind_for(const CouchGLContext *c, uint32_t target) {
     if (target == COUCH_GL_ELEMENT_ARRAY_BUFFER) return 1;
     if (target == COUCH_GL_ARRAY_BUFFER ||
-        (c->version >= 2 && (target == 0x8F36 || target == 0x8F37 ||
-                             target == 0x88EB || target == 0x88EC ||
+        (c->version >= 2 && (target == 0x88EB || target == 0x88EC ||
                              target == 0x8A11 || target == 0x8C8E))) {
         return 2;
     }
@@ -913,17 +913,54 @@ static bool tf_buffer_is_bound_indexed(CouchGLContext *c, uint32_t buf) {
     return false;
 }
 
+static bool tf_buffer_is_double_bound(CouchGLContext *c, uint32_t buf) {
+#if COUCH_GL_HAS_GLES
+    if (!c || c->version < 2 || !c->anyTFBufferEverBound || !buf) return false;
+    if (!tf_buffer_is_bound_indexed(c, buf)) return false;
+    if (!canvas_native_webgl_make_current(c->state)) return false;
+    static const GLenum kNonTFBindings[] = {
+        GL_ARRAY_BUFFER_BINDING, GL_ELEMENT_ARRAY_BUFFER_BINDING,
+        GL_COPY_READ_BUFFER_BINDING, GL_COPY_WRITE_BUFFER_BINDING,
+        GL_PIXEL_PACK_BUFFER_BINDING, GL_PIXEL_UNPACK_BUFFER_BINDING,
+        GL_UNIFORM_BUFFER_BINDING,
+    };
+    for (size_t i = 0; i < COUNT_OF(kNonTFBindings); i++) {
+        GLint b = 0;
+        glGetIntegerv(kNonTFBindings[i], &b);
+        if ((uint32_t)b == buf) return true;
+    }
+    uint32_t maxUbo = c->maxUniformBufferBindings;
+    if (maxUbo > 256) maxUbo = 256;
+    for (uint32_t u = 0; u < maxUbo; u++) {
+        GLint ub = 0;
+        glGetIntegeri_v(GL_UNIFORM_BUFFER_BINDING, u, &ub);
+        if ((uint32_t)ub == buf) return true;
+    }
+    for (uint32_t i = 0; i < c->attribLimit; i++) {
+        GLint en = 0;
+        glGetVertexAttribiv(i, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &en);
+        if (!en) continue;
+        GLint vb = 0;
+        glGetVertexAttribiv(i, GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING, &vb);
+        if ((uint32_t)vb == buf) return true;
+    }
+#else
+    (void)c; (void)buf;
+#endif
+    return false;
+}
+
 static bool tf_target_write_conflicts(CouchGLContext *c, uint32_t target) {
 #if COUCH_GL_HAS_GLES
     if (!c || c->version < 2 || !c->anyTFBufferEverBound) return false;
     uint32_t binding = buffer_binding_pname(target);
     if (!binding) return false;
-    if (target == 0x8C8E /* TRANSFORM_FEEDBACK_BUFFER */) {
-        return c->defaultTFActive || c->activeTFCount > 0;
-    }
     if (!canvas_native_webgl_make_current(c->state)) return false;
     GLint bound = 0;
     glGetIntegerv(binding, &bound);
+    if (target == 0x8C8E /* TRANSFORM_FEEDBACK_BUFFER */) {
+        return c->defaultTFActive || c->activeTFCount > 0 || (bound > 0 && tf_buffer_is_double_bound(c, (uint32_t)bound));
+    }
     return bound > 0 && tf_buffer_is_bound_indexed(c, (uint32_t)bound);
 #else
     (void)c; (void)target;
@@ -5198,6 +5235,59 @@ GLFN(drawElementsInstanced) {
     if (draw_ready(C_, true)) canvas_native_webgl2_draw_elements_instanced(mode, count, type, offset, instances, S);
     UNDEF;
 }
+static bool draw_program_attribs_compatible(CouchGLContext *c, GLuint prog) {
+#if COUCH_GL_HAS_GLES
+    GLint linked = GL_FALSE;
+    glGetProgramiv(prog, GL_LINK_STATUS, &linked);
+    if (!linked) return false;
+    GLint activeCount = 0, maxLen = 0;
+    glGetProgramiv(prog, GL_ACTIVE_ATTRIBUTES, &activeCount);
+    glGetProgramiv(prog, GL_ACTIVE_ATTRIBUTE_MAX_LENGTH, &maxLen);
+    if (activeCount <= 0 || maxLen <= 0) return true;
+    char stackName[128];
+    char *nameBuf = maxLen <= (GLint)sizeof(stackName) ? stackName : malloc((size_t)maxLen);
+    if (!nameBuf) return true;
+    bool ok = true;
+    for (GLint i = 0; i < activeCount; i++) {
+        GLsizei len = 0;
+        GLint size = 0;
+        GLenum type = 0;
+        glGetActiveAttrib(prog, (GLuint)i, maxLen, &len, &size, &type, nameBuf);
+        if (len <= 0) continue;
+        GLint loc = glGetAttribLocation(prog, nameBuf);
+        if (loc < 0 || (uint32_t)loc >= c->attribLimit) continue;
+        uint8_t wantKind = 0;
+        if (type == GL_INT || type == GL_INT_VEC2 || type == GL_INT_VEC3 || type == GL_INT_VEC4) wantKind = 1;
+        else if (type == GL_UNSIGNED_INT || type == GL_UNSIGNED_INT_VEC2 ||
+                 type == GL_UNSIGNED_INT_VEC3 || type == GL_UNSIGNED_INT_VEC4) wantKind = 2;
+        GLint enabled = GL_FALSE;
+        glGetVertexAttribiv((GLuint)loc, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &enabled);
+        if (enabled) {
+            GLint isInt = GL_FALSE, arrType = 0;
+            glGetVertexAttribiv((GLuint)loc, GL_VERTEX_ATTRIB_ARRAY_INTEGER, &isInt);
+            glGetVertexAttribiv((GLuint)loc, GL_VERTEX_ATTRIB_ARRAY_TYPE, &arrType);
+            if (wantKind == 0) {
+                if (isInt) { ok = false; break; }
+            } else if (wantKind == 1) {
+                bool signedArr = (arrType == GL_BYTE || arrType == GL_SHORT || arrType == GL_INT);
+                if (!isInt || !signedArr) { ok = false; break; }
+            } else {
+                bool unsignedArr = (arrType == GL_UNSIGNED_BYTE || arrType == GL_UNSIGNED_SHORT || arrType == GL_UNSIGNED_INT);
+                if (!isInt || !unsignedArr) { ok = false; break; }
+            }
+        } else if (c->currentAttribType[loc] != wantKind) {
+            ok = false;
+            break;
+        }
+    }
+    if (nameBuf != stackName) free(nameBuf);
+    return ok;
+#else
+    (void)c; (void)prog;
+    return true;
+#endif
+}
+
 GLFN(drawRangeElements) {
     STATE_RAW();
     WEBGL2_ONLY("drawRangeElements");
@@ -5208,13 +5298,47 @@ GLFN(drawRangeElements) {
     uint32_t mode = idl_u32(modeArg), start = idl_u32(startArg), end = idl_u32(endArg), type = idl_u32(typeArg);
     int32_t count = idl_i32(countArg);
     int64_t offset = idl_i64(offsetArg);
+    if (mode > 0x0006 /* TRIANGLE_FAN */) {
+        raise_error(C_, COUCH_GL_INVALID_ENUM);
+        UNDEF;
+    }
+    uint64_t indexSize = 0;
+    if (type == 0x1401 /* UNSIGNED_BYTE */) indexSize = 1;
+    else if (type == 0x1403 /* UNSIGNED_SHORT */) indexSize = 2;
+    else if (type == 0x1405 /* UNSIGNED_INT */) indexSize = 4;
+    else {
+        raise_error(C_, COUCH_GL_INVALID_ENUM);
+        UNDEF;
+    }
     if (end < start || count < 0 || offset < 0) {
         raise_error(C_, COUCH_GL_INVALID_VALUE);
         UNDEF;
     }
+    if ((uint64_t)offset % indexSize != 0) {
+        raise_error(C_, COUCH_GL_INVALID_OPERATION);
+        UNDEF;
+    }
     gStats.drawCalls++;
-    if (draw_ready(C_, true))
-        canvas_native_webgl2_draw_range_elements(mode, start, end, count, type, (intptr_t)offset, S);
+    if (!draw_ready(C_, true)) UNDEF;
+#if COUCH_GL_HAS_GLES
+    if (!canvas_native_webgl_make_current(S)) UNDEF;
+    GLint curProg = 0;
+    glGetIntegerv(GL_CURRENT_PROGRAM, &curProg);
+    if (curProg <= 0 || !draw_program_attribs_compatible(C_, (GLuint)curProg)) {
+        raise_error(C_, COUCH_GL_INVALID_OPERATION);
+        UNDEF;
+    }
+    if (count > 0) {
+        GLint64 eabSize = 0;
+        glGetBufferParameteri64v(GL_ELEMENT_ARRAY_BUFFER, GL_BUFFER_SIZE, &eabSize);
+        uint64_t byteCount = (uint64_t)count * indexSize;
+        if (eabSize < 0 || (uint64_t)offset > (uint64_t)eabSize || byteCount > (uint64_t)eabSize - (uint64_t)offset) {
+            raise_error(C_, COUCH_GL_INVALID_OPERATION);
+            UNDEF;
+        }
+    }
+#endif
+    canvas_native_webgl2_draw_range_elements(mode, start, end, count, type, (intptr_t)offset, S);
     UNDEF;
 }
 GLFN(vertexAttribDivisor) { STATE(); canvas_native_webgl2_vertex_attrib_divisor(ARGU(0), ARGU(1), S); UNDEF; }
@@ -5482,6 +5606,27 @@ static JSValueRef uniform_matrix_rect(JSContextRef ctx, JSObjectRef self, size_t
     if (status == LOC_FOREIGN) { raise_error(C_, COUCH_GL_INVALID_OPERATION); free(fa.heap); UNDEF; }
     if (!ok || fa.n == 0 || fa.n % width) { raise_error(C_, COUCH_GL_INVALID_VALUE); free(fa.heap); UNDEF; }
     if (loc < 0) { free(fa.heap); UNDEF; }
+#if COUCH_GL_HAS_GLES
+    // Validate that the uniform location belongs to the currently bound program and its active link generation.
+    {
+        double id = (double)(uintptr_t)JSObjectGetPrivate((JSObjectRef)argv[0]);
+        int64_t locName = 0;
+        uint32_t locProg = 0, locGen = 0;
+        if (!couch_gl_handle_get_meta(id, COUCH_GL_HANDLE_UNIFORM_LOCATION, C_->serial, &locName, &locProg, &locGen) ||
+            !canvas_native_webgl_make_current(S)) {
+            raise_error(C_, COUCH_GL_INVALID_OPERATION);
+            free(fa.heap);
+            UNDEF;
+        }
+        GLint curProg = 0;
+        glGetIntegerv(GL_CURRENT_PROGRAM, &curProg);
+        if (curProg <= 0 || (uint32_t)curProg != locProg || locGen != program_link_gen(C_, (uint32_t)curProg)) {
+            raise_error(C_, COUCH_GL_INVALID_OPERATION);
+            free(fa.heap);
+            UNDEF;
+        }
+    }
+#endif
     cfn(loc, transpose, fa.p, fa.n, S);
     free(fa.heap);
     UNDEF;
@@ -6265,22 +6410,31 @@ GLFN(copyBufferSubData) {
     if (!rBind || !wBind) { raise_error(C_, COUCH_GL_INVALID_ENUM); UNDEF; }
     int64_t ro = idl_i64(roArg), wo = idl_i64(woArg), sz = idl_i64(szArg);
     if (ro < 0 || wo < 0 || sz < 0) { raise_error(C_, COUCH_GL_INVALID_VALUE); UNDEF; }
-    if ((rt == COUCH_GL_ELEMENT_ARRAY_BUFFER) != (wt == COUCH_GL_ELEMENT_ARRAY_BUFFER)) {
-        raise_error(C_, COUCH_GL_INVALID_OPERATION);
-        UNDEF;
-    }
 #if COUCH_GL_HAS_GLES
     if (!canvas_native_webgl_make_current(S)) UNDEF;
     GLint rBuf = 0, wBuf = 0;
     glGetIntegerv(rBind, &rBuf);
     glGetIntegerv(wBind, &wBuf);
     if (!rBuf || !wBuf) { raise_error(C_, COUCH_GL_INVALID_OPERATION); UNDEF; }
+    // WebGL 2 §5.14: compare the buffers' actual binding kinds (element=1 vs non-element=2),
+    // allowing neutral COPY_READ/COPY_WRITE buffers and rejecting element <-> non-element copies.
+    uint32_t rKind = 0, wKind = 0;
+    couch_gl_handle_get_meta_by_name(COUCH_GL_HANDLE_BUFFER, C_->serial, (int64_t)rBuf, &rKind, NULL);
+    couch_gl_handle_get_meta_by_name(COUCH_GL_HANDLE_BUFFER, C_->serial, (int64_t)wBuf, &wKind, NULL);
+    if (rKind == 0) rKind = buffer_target_kind_for(C_, rt);
+    if (wKind == 0) wKind = buffer_target_kind_for(C_, wt);
+    if (rKind != 0 && wKind != 0 && rKind != wKind) {
+        raise_error(C_, COUCH_GL_INVALID_OPERATION);
+        UNDEF;
+    }
     if ((rt == COUCH_GL_TRANSFORM_FEEDBACK_BUFFER || wt == COUCH_GL_TRANSFORM_FEEDBACK_BUFFER) &&
         (C_->defaultTFActive || C_->activeTFCount > 0)) {
         raise_error(C_, COUCH_GL_INVALID_OPERATION);
         UNDEF;
     }
-    if ((rt != COUCH_GL_TRANSFORM_FEEDBACK_BUFFER && tf_buffer_is_bound_indexed(C_, (uint32_t)rBuf)) ||
+    if ((rt == COUCH_GL_TRANSFORM_FEEDBACK_BUFFER && tf_buffer_is_double_bound(C_, (uint32_t)rBuf)) ||
+        (wt == COUCH_GL_TRANSFORM_FEEDBACK_BUFFER && tf_buffer_is_double_bound(C_, (uint32_t)wBuf)) ||
+        (rt != COUCH_GL_TRANSFORM_FEEDBACK_BUFFER && tf_buffer_is_bound_indexed(C_, (uint32_t)rBuf)) ||
         (wt != COUCH_GL_TRANSFORM_FEEDBACK_BUFFER && tf_buffer_is_bound_indexed(C_, (uint32_t)wBuf))) {
         raise_error(C_, COUCH_GL_INVALID_OPERATION);
         UNDEF;
@@ -7647,7 +7801,6 @@ uploaded:
         glDisable(GL_POLYGON_OFFSET_FILL);
         glDisable(GL_SAMPLE_ALPHA_TO_COVERAGE);
         glDisable(GL_SAMPLE_COVERAGE);
-    glSampleCoverage(1.0f, GL_FALSE);
         glDisable(GL_RASTERIZER_DISCARD);
         glEnable(GL_BLEND);
         glBlendEquation(GL_FUNC_ADD);

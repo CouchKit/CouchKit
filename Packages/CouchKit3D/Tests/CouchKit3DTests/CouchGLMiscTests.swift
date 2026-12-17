@@ -88,6 +88,7 @@ final class CouchGLMiscSurfaceTests: XCTestCase {
 }
 
 #if canImport(UIKit) && canImport(CanvasNative)
+@testable import CouchKit
 import JavaScriptCore
 import UIKit
 
@@ -104,8 +105,8 @@ final class CouchGLMiscTests: XCTestCase {
         super.tearDown()
     }
 
-    private func makeGL(_ version: Couch3DSurfaceConfig.Version) throws {
-        surface = Couch3DSurface(config: Couch3DSurfaceConfig(version: version, antialias: false))
+    private func makeGL(_ version: Couch3DSurfaceConfig.Version, compositeHUD: Bool = false) throws {
+        surface = Couch3DSurface(config: Couch3DSurfaceConfig(version: version, antialias: false, compositeHUD: compositeHUD))
         host = UIView(frame: CGRect(x: 0, y: 0, width: 16, height: 16))
         surface.mount(in: host)
         ctx = JSContext()!
@@ -148,6 +149,34 @@ final class CouchGLMiscTests: XCTestCase {
                 "Failed for \(version)"
             )
         }
+    }
+
+    func testSampleCoveragePreservedAcrossHUDComposite() throws {
+        try makeGL(.webgl2, compositeHUD: true)
+        try XCTSkipIf(!surface.compositesHUD, "HUD compositing unavailable here")
+
+        let set = json("""
+        gl.sampleCoverage(0.25, true);
+        return [gl.getParameter(gl.SAMPLE_COVERAGE_VALUE), gl.getParameter(gl.SAMPLE_COVERAGE_INVERT), e()];
+        """)
+        XCTAssertEqual(set, "[0.25,true,0]")
+
+        var pixels = [UInt8](repeating: 255, count: 4 * 4 * 4)
+        let composited = pixels.withUnsafeBufferPointer { buf -> Bool in
+            let frame = CouchOverlayFrame(
+                bytes: buf.baseAddress!, width: 4, height: 4, rowBytes: 16,
+                changed: [CouchOverlayRect(x: 0, y: 0, width: 4, height: 4)],
+                reallocate: true, isBlank: false, target: 0,
+                damagePixels: 16, damageTilePixels: 16, surface: nil
+            )
+            return surface.present(overlay: frame)
+        }
+        XCTAssertTrue(composited, "HUD compositor should composite normally here")
+
+        let after = json("""
+        return [gl.getParameter(gl.SAMPLE_COVERAGE_VALUE), gl.getParameter(gl.SAMPLE_COVERAGE_INVERT), e()];
+        """)
+        XCTAssertEqual(after, "[0.25,true,0]")
     }
 
     func testDrawRangeElementsAndValidation() throws {
@@ -196,17 +225,47 @@ final class CouchGLMiscTests: XCTestCase {
         const negOffset = e();
         const missing = thrown(() => gl.drawRangeElements(gl.TRIANGLES, 0, 2, 3, gl.UNSIGNED_SHORT));
 
+        // Unaligned offset, out-of-bounds element range, no current program, and attribute-type mismatch -> INVALID_OPERATION.
+        gl.drawRangeElements(gl.TRIANGLES, 0, 2, 3, gl.UNSIGNED_SHORT, 1);
+        const unalignedOffset = e();
+        gl.drawRangeElements(gl.TRIANGLES, 0, 2, 4, gl.UNSIGNED_SHORT, 0);
+        const oobCount = e();
+        gl.drawRangeElements(gl.TRIANGLES, 0, 2, 3, gl.UNSIGNED_SHORT, 4);
+        const oobOffset = e();
+        gl.useProgram(null);
+        gl.drawRangeElements(gl.TRIANGLES, 0, 2, 3, gl.UNSIGNED_SHORT, 0);
+        const noProg = e();
+
+        // Integer shader attribute paired with float generic attribute -> INVALID_OPERATION.
+        const vsInt = compile(gl.VERTEX_SHADER, `#version 300 es
+          layout(location = 0) in vec2 aPos;
+          layout(location = 1) in ivec4 aInt;
+          void main() { gl_Position = vec4(aPos + float(aInt.x) * 0.0, 0.0, 1.0); }
+        `);
+        const pInt = gl.createProgram();
+        gl.attachShader(pInt, vsInt); gl.attachShader(pInt, fs);
+        gl.linkProgram(pInt);
+        gl.useProgram(pInt);
+        gl.vertexAttrib4f(1, 1, 2, 3, 4);
+        gl.drawRangeElements(gl.TRIANGLES, 0, 2, 3, gl.UNSIGNED_SHORT, 0);
+        const attrMismatch = e();
+
+        gl.useProgram(p);
         gl.viewport(0, 0, 16, 16);
         gl.clearColor(0, 0, 0, 1);
         gl.clear(gl.COLOR_BUFFER_BIT);
         gl.drawRangeElements(gl.TRIANGLES, 0, 2, 3, gl.UNSIGNED_SHORT, 0);
         const px = new Uint8Array(4);
         gl.readPixels(4, 4, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
-        return { noEab, badRange, negCount, negOffset, missing, px: Array.from(px), err: e() };
+        return {
+          noEab, badRange, negCount, negOffset, missing,
+          unalignedOffset, oobCount, oobOffset, noProg, attrMismatch,
+          px: Array.from(px), err: e(),
+        };
         """)
         XCTAssertEqual(
             got,
-            #"{"noEab":1282,"badRange":1281,"negCount":1281,"negOffset":1281,"missing":"TypeError","px":[0,255,0,255],"err":0}"#
+            #"{"noEab":1282,"badRange":1281,"negCount":1281,"negOffset":1281,"missing":"TypeError","unalignedOffset":1282,"oobCount":1282,"oobOffset":1282,"noProg":1282,"attrMismatch":1282,"px":[0,255,0,255],"err":0}"#
         )
     }
 
@@ -285,11 +344,24 @@ final class CouchGLMiscTests: XCTestCase {
         const badType = thrown(() => gl.uniformMatrix2x3fv({}, false, [1, 2, 3, 4, 5, 6]));
         const badSeq = thrown(() => gl.uniformMatrix2x3fv(l23, false, 42));
 
-        return { readbacks, nullValid, nullBadLen, badOffset, badSliceLen, badType, badSeq };
+        // Wrong-program location and stale relinked location must raise INVALID_OPERATION without mutating uniforms.
+        const pOther = gl.createProgram();
+        gl.attachShader(pOther, vs); gl.attachShader(pOther, fs);
+        gl.linkProgram(pOther);
+        const l23Other = gl.getUniformLocation(pOther, 'u23');
+        gl.uniformMatrix2x3fv(l23Other, false, [9, 9, 9, 9, 9, 9]);
+        const wrongProg = [e(), Array.from(gl.getUniform(p, l23))];
+
+        gl.linkProgram(p);
+        gl.useProgram(p);
+        gl.uniformMatrix2x3fv(l23, false, [8, 8, 8, 8, 8, 8]);
+        const staleGen = e();
+
+        return { readbacks, nullValid, nullBadLen, badOffset, badSliceLen, badType, badSeq, wrongProg, staleGen };
         """)
         XCTAssertEqual(
             got,
-            #"{"readbacks":{"u23":[1,2,3,4,5,6],"u32":[1,4,2,5,3,6],"u24":[1,2,3,4,5,6,7,8],"u42":[1,2,3,4,5,6,7,8],"u34":[1,2,3,4,5,6,7,8,9,10,11,12],"u43":[1,2,3,4,5,6,7,8,9,10,11,12],"err":0},"nullValid":0,"nullBadLen":1281,"badOffset":1281,"badSliceLen":1281,"badType":"TypeError","badSeq":"TypeError"}"#
+            #"{"readbacks":{"u23":[1,2,3,4,5,6],"u32":[1,4,2,5,3,6],"u24":[1,2,3,4,5,6,7,8],"u42":[1,2,3,4,5,6,7,8],"u34":[1,2,3,4,5,6,7,8,9,10,11,12],"u43":[1,2,3,4,5,6,7,8,9,10,11,12],"err":0},"nullValid":0,"nullBadLen":1281,"badOffset":1281,"badSliceLen":1281,"badType":"TypeError","badSeq":"TypeError","wrongProg":[1282,[1,2,3,4,5,6]],"staleGen":1282}"#
         )
     }
 
@@ -412,26 +484,49 @@ final class CouchGLMiscTests: XCTestCase {
         gl.copyBufferSubData(0x9999, gl.COPY_WRITE_BUFFER, 0, 0, 4);
         const badTarget = e();
 
-        // ELEMENT_ARRAY_BUFFER <-> non-element copy -> INVALID_OPERATION; ELEMENT <-> ELEMENT non-overlapping -> OK.
-        const eb = gl.createBuffer();
-        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, eb);
+        // Classified ELEMENT_ARRAY_BUFFERs may bind to COPY_READ/COPY_WRITE and copy to each other,
+        // while copying between an element buffer and a non-element buffer (even via COPY_* targets) raises INVALID_OPERATION.
+        const eb1 = gl.createBuffer();
+        const eb2 = gl.createBuffer();
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, eb1);
         gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array([1, 2, 3, 4]), gl.STATIC_DRAW);
-        gl.copyBufferSubData(gl.ELEMENT_ARRAY_BUFFER, gl.COPY_WRITE_BUFFER, 0, 0, 4);
-        const elemMismatch = e();
-        gl.copyBufferSubData(gl.ELEMENT_ARRAY_BUFFER, gl.ELEMENT_ARRAY_BUFFER, 0, 4, 4);
-        const elemSelf = e();
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, eb2);
+        gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, 8, gl.STATIC_DRAW);
+        gl.bindBuffer(gl.COPY_READ_BUFFER, eb1);
+        gl.bindBuffer(gl.COPY_WRITE_BUFFER, eb2);
+        gl.copyBufferSubData(gl.COPY_READ_BUFFER, gl.COPY_WRITE_BUFFER, 0, 0, 8);
+        const elemViaCopyOut = new Uint16Array(4);
+        gl.getBufferSubData(gl.COPY_WRITE_BUFFER, 0, elemViaCopyOut);
+        const elemViaCopy = [Array.from(elemViaCopyOut), e()];
 
-        // Indexed TF buffer conflict -> INVALID_OPERATION even while TF is inactive.
+        // Non-element buffer `dst` (classify via ARRAY_BUFFER) vs element buffer `eb1` on COPY_READ_BUFFER -> INVALID_OPERATION.
+        gl.bindBuffer(gl.ARRAY_BUFFER, dst);
+        gl.bindBuffer(gl.COPY_WRITE_BUFFER, dst);
+        gl.copyBufferSubData(gl.COPY_READ_BUFFER, gl.COPY_WRITE_BUFFER, 0, 0, 4);
+        const elemToNonElemViaCopy = e();
+
+        // Restore non-element `src`/`dst` on COPY_READ/COPY_WRITE and test indexed TF + double-bound generic TF conflicts.
+        gl.bindBuffer(gl.COPY_READ_BUFFER, src);
+        gl.bindBuffer(gl.COPY_WRITE_BUFFER, dst);
         gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER, 0, src);
         gl.copyBufferSubData(gl.COPY_READ_BUFFER, gl.COPY_WRITE_BUFFER, 0, 0, 4);
         const tfConflict = e();
+        // Double-bound `src` (indexed TF + generic TF + ARRAY_BUFFER/COPY_READ_BUFFER) copied via generic TF -> INVALID_OPERATION.
+        gl.bindBuffer(gl.ARRAY_BUFFER, src);
+        gl.copyBufferSubData(gl.TRANSFORM_FEEDBACK_BUFFER, gl.COPY_WRITE_BUFFER, 0, 0, 4);
+        const tfDoubleBoundGeneric = e();
+        gl.bindBuffer(gl.ARRAY_BUFFER, null);
+        gl.bindBuffer(gl.COPY_READ_BUFFER, null);
         gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER, 0, null);
 
-        return { crossCopy, selfCopy, zeroCopy, overlapErr, negErr, oobErr, badTarget, elemMismatch, elemSelf, tfConflict };
+        return {
+          crossCopy, selfCopy, zeroCopy, overlapErr, negErr, oobErr, badTarget,
+          elemViaCopy, elemToNonElemViaCopy, tfConflict, tfDoubleBoundGeneric,
+        };
         """)
         XCTAssertEqual(
             got,
-            #"{"crossCopy":[[0,20,30,0],0],"selfCopy":[[10,20,10,20],0],"zeroCopy":0,"overlapErr":1281,"negErr":1281,"oobErr":1281,"badTarget":1280,"elemMismatch":1282,"elemSelf":0,"tfConflict":1282}"#
+            #"{"crossCopy":[[0,20,30,0],0],"selfCopy":[[10,20,10,20],0],"zeroCopy":0,"overlapErr":1281,"negErr":1281,"oobErr":1281,"badTarget":1280,"elemViaCopy":[[1,2,3,4],0],"elemToNonElemViaCopy":1282,"tfConflict":1282,"tfDoubleBoundGeneric":1282}"#
         )
     }
 
@@ -630,21 +725,36 @@ final class CouchGLMiscTests: XCTestCase {
             #"{"unlinked":[-1,1282],"linked":[0,1,-1,-1,0],"badType":"TypeError","deleted":[-1,1281]}"#
         )
 
-        // All 16 WebGL 2-only PR5 methods must be absent on WebGL 1 and throw TypeError if borrowed.
+        // All 15 WebGL 2-only PR5 methods must be absent on WebGL 1 and throw Illegal invocation even with full valid arity.
         try makeGL(.webgl1)
         let gl1Got = json("""
-        const methods = [
-          'drawRangeElements', 'copyBufferSubData', 'getIndexedParameter',
-          'getInternalformatParameter', 'getFragDataLocation',
-          'uniformMatrix2x3fv', 'uniformMatrix3x2fv', 'uniformMatrix2x4fv',
-          'uniformMatrix4x2fv', 'uniformMatrix3x4fv', 'uniformMatrix4x3fv',
-          'vertexAttribI4i', 'vertexAttribI4ui', 'vertexAttribI4iv', 'vertexAttribI4uiv',
+        const p1 = gl.createProgram();
+        const cases = [
+          ['drawRangeElements', [gl.TRIANGLES, 0, 2, 3, gl.UNSIGNED_SHORT, 0]],
+          ['copyBufferSubData', [gl.ARRAY_BUFFER, gl.ARRAY_BUFFER, 0, 0, 4]],
+          ['getIndexedParameter', [0x8A28, 0]],
+          ['getInternalformatParameter', [gl.RENDERBUFFER, 0x8058, 0x80A9]],
+          ['getFragDataLocation', [p1, 'oColor']],
+          ['uniformMatrix2x3fv', [null, false, new Float32Array(6)]],
+          ['uniformMatrix3x2fv', [null, false, new Float32Array(6)]],
+          ['uniformMatrix2x4fv', [null, false, new Float32Array(8)]],
+          ['uniformMatrix4x2fv', [null, false, new Float32Array(8)]],
+          ['uniformMatrix3x4fv', [null, false, new Float32Array(12)]],
+          ['uniformMatrix4x3fv', [null, false, new Float32Array(12)]],
+          ['vertexAttribI4i', [0, 1, 2, 3, 4]],
+          ['vertexAttribI4ui', [0, 1, 2, 3, 4]],
+          ['vertexAttribI4iv', [0, [1, 2, 3, 4]]],
+          ['vertexAttribI4uiv', [0, [1, 2, 3, 4]]],
         ];
-        const absent = methods.every((m) => gl[m] === undefined);
-        const borrowed = methods.map((m) => thrown(() => WebGL2RenderingContext.prototype[m].call(gl)));
-        return { absent, allTypeErr: borrowed.every((x) => x === 'TypeError') };
+        const absent = cases.every(([m]) => gl[m] === undefined);
+        const illegal = cases.every(([m, args]) => {
+          try { WebGL2RenderingContext.prototype[m].apply(gl, args); return false; }
+          catch (x) { return x && x.name === 'TypeError' && String(x.message).includes('Illegal invocation'); }
+        });
+        gl.deleteProgram(p1);
+        return { absent, illegal };
         """)
-        XCTAssertEqual(gl1Got, #"{"absent":true,"allTypeErr":true}"#)
+        XCTAssertEqual(gl1Got, #"{"absent":true,"illegal":true}"#)
     }
 }
 #endif

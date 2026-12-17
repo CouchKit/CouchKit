@@ -6572,6 +6572,8 @@ bool couch_gl_overlay_surface_usable(JSObjectRef gl) {
 static bool overlay_composite(JSObjectRef gl, const CouchGLOverlay *o, bool stats, OverlayCall *call) {
     CouchGLContext *c = gl ? JSObjectGetPrivate(gl) : NULL;
     if (!c || c->overlayReady <= 0 || !o || !o->bytes || o->width <= 0 || o->height <= 0) return false;
+    // Drawing the compositor's fullscreen HUD triangle while a game occlusion query is active would pollute its result.
+    if (o->draw && c->activeOcclusionQuery) return false;
     if ((size_t)o->rowBytes < (size_t)o->width * 4) return false;
     if (o->width > c->overlayMaxTextureSize || o->height > c->overlayMaxTextureSize) return false;
     if (o->target < 0 || o->target >= COUCH_GL_OVERLAY_TEXTURES) return false;

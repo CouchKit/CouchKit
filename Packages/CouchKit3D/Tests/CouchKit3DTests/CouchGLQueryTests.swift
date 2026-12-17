@@ -28,6 +28,7 @@ final class CouchGLQuerySurfaceTests: XCTestCase {
 }
 
 #if canImport(UIKit) && canImport(CanvasNative)
+@testable import CouchKit
 import JavaScriptCore
 import UIKit
 
@@ -245,6 +246,33 @@ final class CouchGLQueryTests: XCTestCase {
         };
         """)
         XCTAssertEqual(nextTurn, #"{"availTypes":["boolean","boolean"],"availVals":[true,true],"resTypes":["number","number"],"resVals":[1,0],"err":0}"#)
+
+        // Reusing a resolved query (qVis, previously 1) with a culled draw must invalidate the cached result.
+        let reusedSameTask = json("""
+        gl.enable(gl.SCISSOR_TEST);
+        gl.scissor(0, 0, 0, 0);
+        gl.beginQuery(gl.ANY_SAMPLES_PASSED, globalThis.__qVis);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+        gl.endQuery(gl.ANY_SAMPLES_PASSED);
+        gl.disable(gl.SCISSOR_TEST);
+        gl.finish();
+        return [
+          gl.getQueryParameter(globalThis.__qVis, gl.QUERY_RESULT_AVAILABLE),
+          gl.getQueryParameter(globalThis.__qVis, gl.QUERY_RESULT),
+          e(),
+        ];
+        """)
+        XCTAssertEqual(reusedSameTask, "[false,0,0]")
+
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+        let reusedNextTurn = json("""
+        return [
+          gl.getQueryParameter(globalThis.__qVis, gl.QUERY_RESULT_AVAILABLE),
+          gl.getQueryParameter(globalThis.__qVis, gl.QUERY_RESULT),
+          e(),
+        ];
+        """)
+        XCTAssertEqual(reusedNextTurn, "[true,0,0]")
     }
 
     func testQueryErrorsForeignContextWebGL1AndGC() throws {
@@ -414,6 +442,53 @@ final class CouchGLQueryTests: XCTestCase {
         return { init, active, err: e() };
         """)
         XCTAssertEqual(afterReinstall, #"{"init":[null,null],"active":[true,true],"err":0}"#)
+    }
+
+    func testEmptyOcclusionQueryUnpollutedAcrossHUDComposite() throws {
+        surface = Couch3DSurface(config: Couch3DSurfaceConfig(version: .webgl2, antialias: false, compositeHUD: true))
+        host = UIView(frame: CGRect(x: 0, y: 0, width: 16, height: 16))
+        surface.mount(in: host)
+        ctx = JSContext()!
+        ctx.exceptionHandler = { [weak self] _, exc in self?.exceptions.append(exc?.toString() ?? "unknown") }
+        surface.install(into: ctx)
+        try XCTSkipIf(surface.activeVersion != .webgl2 || !surface.compositesHUD, "HUD compositing unavailable here")
+
+        let began = json("""
+        globalThis.__qHud = gl.createQuery();
+        gl.beginQuery(gl.ANY_SAMPLES_PASSED, globalThis.__qHud);
+        return e();
+        """)
+        XCTAssertEqual(began, "0")
+
+        // Present a non-blank HUD frame while the empty occlusion query is active: compositor must fall back to layer.
+        var pixels = [UInt8](repeating: 255, count: 4 * 4 * 4)
+        let composited = pixels.withUnsafeBufferPointer { buf -> Bool in
+            let frame = CouchOverlayFrame(
+                bytes: buf.baseAddress!, width: 4, height: 4, rowBytes: 16,
+                changed: [CouchOverlayRect(x: 0, y: 0, width: 4, height: 4)],
+                reallocate: true, isBlank: false, target: 0,
+                damagePixels: 16, damageTilePixels: 16, surface: nil
+            )
+            return surface.present(overlay: frame)
+        }
+        XCTAssertFalse(composited, "HUD compositor must fall back to layer while an occlusion query is active")
+
+        let ended = json("""
+        gl.endQuery(gl.ANY_SAMPLES_PASSED);
+        gl.finish();
+        return e();
+        """)
+        XCTAssertEqual(ended, "0")
+
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+        let result = json("""
+        return [
+          gl.getQueryParameter(globalThis.__qHud, gl.QUERY_RESULT_AVAILABLE),
+          gl.getQueryParameter(globalThis.__qHud, gl.QUERY_RESULT),
+          e(),
+        ];
+        """)
+        XCTAssertEqual(result, "[true,0,0]")
     }
 }
 #endif

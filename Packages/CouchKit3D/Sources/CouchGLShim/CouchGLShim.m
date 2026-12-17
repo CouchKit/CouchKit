@@ -76,7 +76,7 @@ bool couch_gl_mask_right_shift_active(void) {
     X(getSupportedExtensions) X(getTexParameter) X(getUniform) X(getUniformLocation) \
     X(getVertexAttrib) X(getVertexAttribOffset) X(hint) X(isBuffer) X(isContextLost) X(isEnabled) \
     X(isFramebuffer) X(isProgram) X(isRenderbuffer) X(isShader) X(isTexture) X(lineWidth) \
-    X(linkProgram) X(pixelStorei) X(polygonOffset) X(readPixels) X(renderbufferStorage) X(scissor) \
+    X(linkProgram) X(pixelStorei) X(polygonOffset) X(readPixels) X(renderbufferStorage) X(sampleCoverage) X(scissor) \
     X(shaderSource) X(stencilFunc) X(stencilFuncSeparate) X(stencilMask) X(stencilMaskSeparate) \
     X(stencilOp) X(stencilOpSeparate) X(texImage2D) X(texParameterf) X(texParameteri) X(texSubImage2D) \
     X(uniform1f) X(uniform1fv) X(uniform1i) X(uniform1iv) X(uniform2f) X(uniform2fv) X(uniform2i) \
@@ -90,10 +90,15 @@ bool couch_gl_mask_right_shift_active(void) {
     X(bindVertexArray) X(blitFramebuffer) X(clearBufferfi) X(clearBufferfv) X(clearBufferiv) X(clearBufferuiv) \
     X(compressedTexImage3D) X(compressedTexSubImage3D) \
     X(copyTexSubImage3D) X(framebufferTextureLayer) X(invalidateFramebuffer) X(invalidateSubFramebuffer) X(createVertexArray) X(deleteVertexArray) X(isVertexArray) \
-    X(drawArraysInstanced) X(drawBuffers) X(drawElementsInstanced) X(readBuffer) \
+    X(drawArraysInstanced) X(drawBuffers) X(drawElementsInstanced) X(drawRangeElements) X(readBuffer) \
     X(renderbufferStorageMultisample) X(texImage3D) X(texStorage2D) X(texStorage3D) X(texSubImage3D) \
     X(uniform1ui) X(uniform2ui) X(uniform3ui) X(uniform4ui) \
-    X(uniform1uiv) X(uniform2uiv) X(uniform3uiv) X(uniform4uiv) X(vertexAttribDivisor) X(vertexAttribIPointer) \
+    X(uniform1uiv) X(uniform2uiv) X(uniform3uiv) X(uniform4uiv) \
+    X(uniformMatrix2x3fv) X(uniformMatrix3x2fv) X(uniformMatrix2x4fv) \
+    X(uniformMatrix4x2fv) X(uniformMatrix3x4fv) X(uniformMatrix4x3fv) \
+    X(vertexAttribDivisor) X(vertexAttribIPointer) \
+    X(vertexAttribI4i) X(vertexAttribI4ui) X(vertexAttribI4iv) X(vertexAttribI4uiv) \
+    X(copyBufferSubData) X(getIndexedParameter) X(getInternalformatParameter) X(getFragDataLocation) \
     X(bindBufferBase) X(bindBufferRange) X(getUniformBlockIndex) X(uniformBlockBinding) \
     X(getActiveUniformBlockParameter) X(getActiveUniformBlockName) X(getUniformIndices) X(getActiveUniforms) \
     X(fenceSync) X(clientWaitSync) X(waitSync) X(deleteSync) X(isSync) X(getSyncParameter) X(getBufferSubData) \
@@ -565,7 +570,7 @@ typedef struct CouchGLContext {
     int32_t defaultFramebuffer;
     uint32_t drawFramebuffer, readFramebuffer;
     uint32_t packBuffer;  // PIXEL_PACK_BUFFER, kept the same way
-    uint32_t maxUniformBufferBindings;
+    uint32_t maxUniformBufferBindings, maxTransformFeedbackSeparateAttribs;
     uint32_t maxDrawBuffers, maxColorAttachments, maxCombinedTextureUnits;
     // ARRAY_BUFFER binding (context state) and vertex arrays (VAO state, indexed by GL name; slot 0 is the
     // default VAO), kept by bindBuffer, vertexAttrib*Pointer, enable/disableVertexAttribArray, bindVertexArray and
@@ -787,7 +792,7 @@ static void track_delete_buffer(JSContextRef ctx, CouchGLContext *c, uint32_t bu
     if (buffer == c->unpackBuffer) c->unpackBuffer = 0;
     if (buffer == c->packBuffer) c->packBuffer = 0;
     if (buffer == c->arrayBuffer) c->arrayBuffer = 0;
-    obj_track_call(c, 3, COUCH_GL_HANDLE_BUFFER, buffer, NULL);
+    obj_track_call(c, 3, COUCH_GL_HANDLE_BUFFER, buffer, bufObj);
     CouchGLVertexState *v = vertex_state(c);
     if (!v) return;
     if (v->elementBuffer == buffer) v->elementBuffer = 0;
@@ -847,19 +852,21 @@ static uint32_t buffer_binding_pname(uint32_t target) {
 
 // WebGL 1 §5.14.5 / WebGL 2 §5.14: a buffer's binding kind is permanently either ELEMENT_ARRAY_BUFFER (1)
 // or non-element (2) once bound to a valid target.
-static bool check_buffer_target_kind(CouchGLContext *c, double handleId, uint32_t target) {
-    if (handleId == 0) return true;
-    uint32_t wantKind = 0;
-    if (target == COUCH_GL_ELEMENT_ARRAY_BUFFER) {
-        wantKind = 1;
-    } else if (target == COUCH_GL_ARRAY_BUFFER ||
-               (c->version >= 2 && (target == 0x8F36 || target == 0x8F37 ||
-                                    target == 0x88EB || target == 0x88EC ||
-                                    target == 0x8A11 || target == 0x8C8E))) {
-        wantKind = 2;
-    } else {
-        return true;
+static uint32_t buffer_target_kind_for(const CouchGLContext *c, uint32_t target) {
+    if (target == COUCH_GL_ELEMENT_ARRAY_BUFFER) return 1;
+    if (target == COUCH_GL_ARRAY_BUFFER ||
+        (c->version >= 2 && (target == 0x8F36 || target == 0x8F37 ||
+                             target == 0x88EB || target == 0x88EC ||
+                             target == 0x8A11 || target == 0x8C8E))) {
+        return 2;
     }
+    return 0;
+}
+
+static bool buffer_target_kind_compatible(CouchGLContext *c, double handleId, uint32_t target) {
+    if (handleId == 0) return true;
+    uint32_t wantKind = buffer_target_kind_for(c, target);
+    if (!wantKind) return true;
     int64_t dummy = 0;
     uint32_t curKind = 0, meta1 = 0;
     if (!couch_gl_handle_get_meta(handleId, COUCH_GL_HANDLE_BUFFER, c->serial, &dummy, &curKind, &meta1)) return true;
@@ -867,7 +874,23 @@ static bool check_buffer_target_kind(CouchGLContext *c, double handleId, uint32_
         raise_error(c, COUCH_GL_INVALID_OPERATION);
         return false;
     }
-    if (curKind == 0) couch_gl_handle_set_meta(handleId, wantKind, 0);
+    return true;
+}
+
+static void latch_buffer_target_kind(const CouchGLContext *c, double handleId, uint32_t target) {
+    if (handleId == 0) return;
+    uint32_t wantKind = buffer_target_kind_for(c, target);
+    if (!wantKind) return;
+    int64_t dummy = 0;
+    uint32_t curKind = 0, meta1 = 0;
+    if (couch_gl_handle_get_meta(handleId, COUCH_GL_HANDLE_BUFFER, c->serial, &dummy, &curKind, &meta1) && curKind == 0) {
+        couch_gl_handle_set_meta(handleId, wantKind, 0);
+    }
+}
+
+static bool check_buffer_target_kind(CouchGLContext *c, double handleId, uint32_t target) {
+    if (!buffer_target_kind_compatible(c, handleId, target)) return false;
+    latch_buffer_target_kind(c, handleId, target);
     return true;
 }
 
@@ -4155,6 +4178,15 @@ GLFN(blendEquation) { STATE(); canvas_native_webgl_blend_equation(ARGU(0), S); U
 GLFN(blendEquationSeparate) { STATE(); canvas_native_webgl_blend_equation_separate(ARGU(0), ARGU(1), S); UNDEF; }
 GLFN(blendColor) { STATE(); canvas_native_webgl_blend_color(ARGF(0), ARGF(1), ARGF(2), ARGF(3), S); UNDEF; }
 GLFN(polygonOffset) { STATE(); canvas_native_webgl_polygon_offset(ARGF(0), ARGF(1), S); UNDEF; }
+GLFN(sampleCoverage) {
+    STATE_RAW();
+    if (!require_args(ctx, argc, 2, "sampleCoverage", exc)) UNDEF;
+    IDL_NUM(valArg, 0);
+    bool invert = ARGB(1);
+    if (is_context_lost(C_)) UNDEF;
+    canvas_native_webgl_sample_coverage((float)valArg, invert, S);
+    UNDEF;
+}
 GLFN(colorMask) { STATE(); canvas_native_webgl_color_mask(ARGB(0), ARGB(1), ARGB(2), ARGB(3), S); UNDEF; }
 GLFN(lineWidth) { STATE(); canvas_native_webgl_line_width(ARGF(0), S); UNDEF; }
 GLFN(hint) { STATE(); canvas_native_webgl_hint(ARGU(0), ARGU(1), S); UNDEF; }
@@ -4558,6 +4590,7 @@ static void reset_native_gl_state(CouchGLContext *c) {
     glDisable(GL_POLYGON_OFFSET_FILL);
     glDisable(GL_SAMPLE_ALPHA_TO_COVERAGE);
     glDisable(GL_SAMPLE_COVERAGE);
+    glSampleCoverage(1.0f, GL_FALSE);
     glDisable(GL_SCISSOR_TEST);
     glDisable(GL_STENCIL_TEST);
     glEnable(GL_DITHER);
@@ -5165,8 +5198,82 @@ GLFN(drawElementsInstanced) {
     if (draw_ready(C_, true)) canvas_native_webgl2_draw_elements_instanced(mode, count, type, offset, instances, S);
     UNDEF;
 }
+GLFN(drawRangeElements) {
+    STATE_RAW();
+    WEBGL2_ONLY("drawRangeElements");
+    if (!require_args(ctx, argc, 6, "drawRangeElements", exc)) UNDEF;
+    IDL_NUM(modeArg, 0); IDL_NUM(startArg, 1); IDL_NUM(endArg, 2);
+    IDL_NUM(countArg, 3); IDL_NUM(typeArg, 4); IDL_NUM(offsetArg, 5);
+    if (is_context_lost(C_)) UNDEF;
+    uint32_t mode = idl_u32(modeArg), start = idl_u32(startArg), end = idl_u32(endArg), type = idl_u32(typeArg);
+    int32_t count = idl_i32(countArg);
+    int64_t offset = idl_i64(offsetArg);
+    if (end < start || count < 0 || offset < 0) {
+        raise_error(C_, COUCH_GL_INVALID_VALUE);
+        UNDEF;
+    }
+    gStats.drawCalls++;
+    if (draw_ready(C_, true))
+        canvas_native_webgl2_draw_range_elements(mode, start, end, count, type, (intptr_t)offset, S);
+    UNDEF;
+}
 GLFN(vertexAttribDivisor) { STATE(); canvas_native_webgl2_vertex_attrib_divisor(ARGU(0), ARGU(1), S); UNDEF; }
 GLFN(vertexAttribIPointer) { (void)fn; return attrib_pointer(ctx, self, argc, argv, exc, true); }
+GLFN(vertexAttribI4i) {
+    STATE_RAW();
+    WEBGL2_ONLY("vertexAttribI4i");
+    if (!require_args(ctx, argc, 5, "vertexAttribI4i", exc)) UNDEF;
+    IDL_NUM(iArg, 0); IDL_NUM(xArg, 1); IDL_NUM(yArg, 2); IDL_NUM(zArg, 3); IDL_NUM(wArg, 4);
+    if (is_context_lost(C_)) UNDEF;
+    uint32_t idx = idl_u32(iArg);
+    if (idx >= C_->attribLimit) { raise_error(C_, COUCH_GL_INVALID_VALUE); UNDEF; }
+    canvas_native_webgl2_vertex_attrib_i4i(idx, idl_i32(xArg), idl_i32(yArg), idl_i32(zArg), idl_i32(wArg), S);
+    C_->currentAttribType[idx] = 1;
+    UNDEF;
+}
+GLFN(vertexAttribI4ui) {
+    STATE_RAW();
+    WEBGL2_ONLY("vertexAttribI4ui");
+    if (!require_args(ctx, argc, 5, "vertexAttribI4ui", exc)) UNDEF;
+    IDL_NUM(iArg, 0); IDL_NUM(xArg, 1); IDL_NUM(yArg, 2); IDL_NUM(zArg, 3); IDL_NUM(wArg, 4);
+    if (is_context_lost(C_)) UNDEF;
+    uint32_t idx = idl_u32(iArg);
+    if (idx >= C_->attribLimit) { raise_error(C_, COUCH_GL_INVALID_VALUE); UNDEF; }
+    canvas_native_webgl2_vertex_attrib_i4ui(idx, idl_u32(xArg), idl_u32(yArg), idl_u32(zArg), idl_u32(wArg), S);
+    C_->currentAttribType[idx] = 2;
+    UNDEF;
+}
+static bool webgl2_receiver(JSContextRef ctx, CouchGLContext *C_, const char *fn, JSValueRef *exc) {
+    if (C_->version >= 2) return true;
+    char msg[96];
+    snprintf(msg, sizeof(msg), "%s: Illegal invocation", fn);
+    throw_type_error(ctx, msg, exc);
+    return false;
+}
+static JSValueRef attrib_i4v(JSContextRef ctx, JSObjectRef self, size_t argc, const JSValueRef argv[], JSValueRef *exc,
+                             bool isUnsigned, const char *fn) {
+    STATE_RAW();
+    if (!webgl2_receiver(ctx, C_, fn, exc) || !require_args(ctx, argc, 2, fn, exc)) UNDEF;
+    IDL_NUM(iArg, 0);
+    uint32_t idx = idl_u32(iArg);
+    IntArg ia;
+    bool ok = int32_arg(ctx, C_, argc, argv, 1, argc,
+                        isUnsigned ? kJSTypedArrayTypeUint32Array : kJSTypedArrayTypeInt32Array, &ia, exc);
+    if (exc && *exc) { free(ia.heap); UNDEF; }
+    if (is_context_lost(C_)) { free(ia.heap); UNDEF; }
+    if (!ok || ia.n < 4 || idx >= C_->attribLimit) {
+        raise_error(C_, COUCH_GL_INVALID_VALUE);
+        free(ia.heap);
+        UNDEF;
+    }
+    if (isUnsigned) canvas_native_webgl2_vertex_attrib_i4uiv(idx, (const uint32_t *)ia.p, 4, S);
+    else canvas_native_webgl2_vertex_attrib_i4iv(idx, ia.p, 4, S);
+    C_->currentAttribType[idx] = isUnsigned ? 2 : 1;
+    free(ia.heap);
+    UNDEF;
+}
+GLFN(vertexAttribI4iv) { (void)fn; return attrib_i4v(ctx, self, argc, argv, exc, false, "vertexAttribI4iv"); }
+GLFN(vertexAttribI4uiv) { (void)fn; return attrib_i4v(ctx, self, argc, argv, exc, true, "vertexAttribI4uiv"); }
 static bool is_valid_draw_buffer_enum(const CouchGLContext *c, uint32_t b) {
     if (b == COUCH_GL_NONE || b == COUCH_GL_BACK) return true;
     return b >= COUCH_GL_COLOR_ATTACHMENT0 && b < COUCH_GL_COLOR_ATTACHMENT0 + c->maxColorAttachments;
@@ -5299,13 +5406,6 @@ static LocationStatus location_arg(JSContextRef ctx, CouchGLContext *C_, size_t 
     *loc = (int32_t)name;
     return LOC_OK;
 }
-static bool webgl2_receiver(JSContextRef ctx, CouchGLContext *C_, const char *fn, JSValueRef *exc) {
-    if (C_->version >= 2) return true;
-    char msg[96];
-    snprintf(msg, sizeof(msg), "%s: Illegal invocation", fn);
-    throw_type_error(ctx, msg, exc);
-    return false;
-}
 
 // uniform{1,2,3,4}ui(WebGLUniformLocation? location, GLuint v0, ...), WebGL 2.
 static JSValueRef uniform_ui(JSContextRef ctx, JSObjectRef self, size_t argc, const JSValueRef argv[], JSValueRef *exc,
@@ -5365,6 +5465,33 @@ GLFN(uniform1uiv) { (void)fn; return uniform_uiv(ctx, self, argc, argv, exc, 1, 
 GLFN(uniform2uiv) { (void)fn; return uniform_uiv(ctx, self, argc, argv, exc, 2, "uniform2uiv"); }
 GLFN(uniform3uiv) { (void)fn; return uniform_uiv(ctx, self, argc, argv, exc, 3, "uniform3uiv"); }
 GLFN(uniform4uiv) { (void)fn; return uniform_uiv(ctx, self, argc, argv, exc, 4, "uniform4uiv"); }
+
+static JSValueRef uniform_matrix_rect(JSContextRef ctx, JSObjectRef self, size_t argc, const JSValueRef argv[],
+                                      JSValueRef *exc, size_t width, const char *fn,
+                                      void (*cfn)(int32_t, bool, const float *, uintptr_t, struct WebGLState *)) {
+    STATE_RAW();
+    if (!webgl2_receiver(ctx, C_, fn, exc) || !require_args(ctx, argc, 3, fn, exc)) UNDEF;
+    int32_t loc;
+    LocationStatus status = location_arg(ctx, C_, argc, argv, 0, fn, &loc, exc);
+    if (status == LOC_THREW) UNDEF;
+    bool transpose = ARGB(1);
+    FloatArg fa;
+    bool ok = float_arg(ctx, C_, argc, argv, 2, 3, &fa, exc);
+    if (exc && *exc) { free(fa.heap); UNDEF; }
+    if (is_context_lost(C_)) { free(fa.heap); UNDEF; }
+    if (status == LOC_FOREIGN) { raise_error(C_, COUCH_GL_INVALID_OPERATION); free(fa.heap); UNDEF; }
+    if (!ok || fa.n == 0 || fa.n % width) { raise_error(C_, COUCH_GL_INVALID_VALUE); free(fa.heap); UNDEF; }
+    if (loc < 0) { free(fa.heap); UNDEF; }
+    cfn(loc, transpose, fa.p, fa.n, S);
+    free(fa.heap);
+    UNDEF;
+}
+GLFN(uniformMatrix2x3fv) { (void)fn; return uniform_matrix_rect(ctx, self, argc, argv, exc, 6, "uniformMatrix2x3fv", canvas_native_webgl2_uniform_matrix2x3fv); }
+GLFN(uniformMatrix3x2fv) { (void)fn; return uniform_matrix_rect(ctx, self, argc, argv, exc, 6, "uniformMatrix3x2fv", canvas_native_webgl2_uniform_matrix3x2fv); }
+GLFN(uniformMatrix2x4fv) { (void)fn; return uniform_matrix_rect(ctx, self, argc, argv, exc, 8, "uniformMatrix2x4fv", canvas_native_webgl2_uniform_matrix2x4fv); }
+GLFN(uniformMatrix4x2fv) { (void)fn; return uniform_matrix_rect(ctx, self, argc, argv, exc, 8, "uniformMatrix4x2fv", canvas_native_webgl2_uniform_matrix4x2fv); }
+GLFN(uniformMatrix3x4fv) { (void)fn; return uniform_matrix_rect(ctx, self, argc, argv, exc, 12, "uniformMatrix3x4fv", canvas_native_webgl2_uniform_matrix3x4fv); }
+GLFN(uniformMatrix4x3fv) { (void)fn; return uniform_matrix_rect(ctx, self, argc, argv, exc, 12, "uniformMatrix4x3fv", canvas_native_webgl2_uniform_matrix4x3fv); }
 
 // MARK: - Render-target extras (copies, layered attachments, typed clears, invalidation)
 
@@ -6063,6 +6190,29 @@ static bool buffer_status(CouchGLContext *C_, JSContextRef ctx, JSValueRef v, ui
     return true;
 }
 
+static void track_indexed_buffer_bind(CouchGLContext *C_, uint32_t target, uint32_t index, uint32_t buffer,
+                                      double handleId, JSValueRef bufObj) {
+#if COUCH_GL_HAS_GLES
+    bool isTF = (target == COUCH_GL_TRANSFORM_FEEDBACK_BUFFER);
+    uint32_t maxSlots = isTF ? C_->maxTransformFeedbackSeparateAttribs : C_->maxUniformBufferBindings;
+    if (index >= maxSlots || !canvas_native_webgl_make_current(C_->state)) return;
+    GLint actualSlot = 0;
+    glGetIntegeri_v(isTF ? GL_TRANSFORM_FEEDBACK_BUFFER_BINDING : GL_UNIFORM_BUFFER_BINDING, index, &actualSlot);
+    if ((uint32_t)actualSlot == buffer) {
+        if (buffer && handleId) latch_buffer_target_kind(C_, handleId, target);
+        if (isTF && buffer) C_->anyTFBufferEverBound = true;
+        obj_track_call(C_, 25, isTF ? 1u : 0u, index, buffer ? bufObj : NULL);
+    }
+    if (isTF) {
+        GLint curGen = 0;
+        glGetIntegerv(GL_TRANSFORM_FEEDBACK_BUFFER_BINDING, &curGen);
+        obj_track_call(C_, 24, (uint32_t)curGen, 0, (buffer && (uint32_t)curGen == buffer) ? bufObj : NULL);
+    }
+#else
+    (void)C_; (void)target; (void)index; (void)buffer; (void)handleId; (void)bufObj;
+#endif
+}
+
 GLFN(bindBufferBase) {
     STATE();
     WEBGL2_ONLY("bindBufferBase");
@@ -6076,16 +6226,10 @@ GLFN(bindBufferBase) {
         UNDEF;
     }
     if (!buffer_status(C_, ctx, argv[2], &buffer)) UNDEF;
-    if (buffer && !check_buffer_target_kind(C_, (double)(uintptr_t)JSObjectGetPrivate((JSObjectRef)argv[2]), target)) UNDEF;
+    double handleId = buffer ? (double)(uintptr_t)JSObjectGetPrivate((JSObjectRef)argv[2]) : 0;
+    if (buffer && !buffer_target_kind_compatible(C_, handleId, target)) UNDEF;
     canvas_native_webgl2_bind_buffer_base(target, index, buffer, S);  // GL checks the index
-#if COUCH_GL_HAS_GLES
-    if (target == COUCH_GL_TRANSFORM_FEEDBACK_BUFFER && canvas_native_webgl_make_current(C_->state)) {
-        if (buffer) C_->anyTFBufferEverBound = true;
-        GLint curGen = 0;
-        glGetIntegerv(GL_TRANSFORM_FEEDBACK_BUFFER_BINDING, &curGen);
-        obj_track_call(C_, 24, (uint32_t)curGen, 0, (buffer && (uint32_t)curGen == buffer) ? argv[2] : NULL);
-    }
-#endif
+    track_indexed_buffer_bind(C_, target, index, buffer, handleId, argv[2]);
     UNDEF;
 }
 GLFN(bindBufferRange) {
@@ -6102,18 +6246,166 @@ GLFN(bindBufferRange) {
         UNDEF;
     }
     if (!buffer_status(C_, ctx, argv[2], &buffer)) UNDEF;
-    if (buffer && !check_buffer_target_kind(C_, (double)(uintptr_t)JSObjectGetPrivate((JSObjectRef)argv[2]), target)) UNDEF;
+    double handleId = buffer ? (double)(uintptr_t)JSObjectGetPrivate((JSObjectRef)argv[2]) : 0;
+    if (buffer && !buffer_target_kind_compatible(C_, handleId, target)) UNDEF;
     // GL checks the index, a negative offset or size, and UNIFORM_BUFFER_OFFSET_ALIGNMENT.
     canvas_native_webgl2_bind_buffer_range(target, index, buffer, (intptr_t)idl_i64(offsetArg), (intptr_t)idl_i64(sizeArg), S);
-#if COUCH_GL_HAS_GLES
-    if (target == COUCH_GL_TRANSFORM_FEEDBACK_BUFFER && canvas_native_webgl_make_current(C_->state)) {
-        if (buffer) C_->anyTFBufferEverBound = true;
-        GLint curGen = 0;
-        glGetIntegerv(GL_TRANSFORM_FEEDBACK_BUFFER_BINDING, &curGen);
-        obj_track_call(C_, 24, (uint32_t)curGen, 0, (buffer && (uint32_t)curGen == buffer) ? argv[2] : NULL);
+    track_indexed_buffer_bind(C_, target, index, buffer, handleId, argv[2]);
+    UNDEF;
+}
+
+GLFN(copyBufferSubData) {
+    STATE_RAW();
+    WEBGL2_ONLY("copyBufferSubData");
+    if (!require_args(ctx, argc, 5, "copyBufferSubData", exc)) UNDEF;
+    IDL_NUM(rtArg, 0); IDL_NUM(wtArg, 1); IDL_NUM(roArg, 2); IDL_NUM(woArg, 3); IDL_NUM(szArg, 4);
+    if (is_context_lost(C_)) UNDEF;
+    uint32_t rt = idl_u32(rtArg), wt = idl_u32(wtArg);
+    uint32_t rBind = buffer_binding_pname(rt), wBind = buffer_binding_pname(wt);
+    if (!rBind || !wBind) { raise_error(C_, COUCH_GL_INVALID_ENUM); UNDEF; }
+    int64_t ro = idl_i64(roArg), wo = idl_i64(woArg), sz = idl_i64(szArg);
+    if (ro < 0 || wo < 0 || sz < 0) { raise_error(C_, COUCH_GL_INVALID_VALUE); UNDEF; }
+    if ((rt == COUCH_GL_ELEMENT_ARRAY_BUFFER) != (wt == COUCH_GL_ELEMENT_ARRAY_BUFFER)) {
+        raise_error(C_, COUCH_GL_INVALID_OPERATION);
+        UNDEF;
     }
+#if COUCH_GL_HAS_GLES
+    if (!canvas_native_webgl_make_current(S)) UNDEF;
+    GLint rBuf = 0, wBuf = 0;
+    glGetIntegerv(rBind, &rBuf);
+    glGetIntegerv(wBind, &wBuf);
+    if (!rBuf || !wBuf) { raise_error(C_, COUCH_GL_INVALID_OPERATION); UNDEF; }
+    if ((rt == COUCH_GL_TRANSFORM_FEEDBACK_BUFFER || wt == COUCH_GL_TRANSFORM_FEEDBACK_BUFFER) &&
+        (C_->defaultTFActive || C_->activeTFCount > 0)) {
+        raise_error(C_, COUCH_GL_INVALID_OPERATION);
+        UNDEF;
+    }
+    if ((rt != COUCH_GL_TRANSFORM_FEEDBACK_BUFFER && tf_buffer_is_bound_indexed(C_, (uint32_t)rBuf)) ||
+        (wt != COUCH_GL_TRANSFORM_FEEDBACK_BUFFER && tf_buffer_is_bound_indexed(C_, (uint32_t)wBuf))) {
+        raise_error(C_, COUCH_GL_INVALID_OPERATION);
+        UNDEF;
+    }
+    GLint64 rSize = 0, wSize = 0;
+    glGetBufferParameteri64v(rt, GL_BUFFER_SIZE, &rSize);
+    glGetBufferParameteri64v(wt, GL_BUFFER_SIZE, &wSize);
+    if (rSize < 0 || wSize < 0 || ro > rSize || sz > rSize - ro || wo > wSize || sz > wSize - wo) {
+        raise_error(C_, COUCH_GL_INVALID_VALUE);
+        UNDEF;
+    }
+    if (rBuf == wBuf && sz > 0 && ro < wo + sz && wo < ro + sz) {
+        raise_error(C_, COUCH_GL_INVALID_VALUE);
+        UNDEF;
+    }
+    canvas_native_webgl2_copy_buffer_sub_data(rt, wt, (intptr_t)ro, (intptr_t)wo, (intptr_t)sz, S);
+#else
+    raise_error(C_, COUCH_GL_INVALID_OPERATION);
 #endif
     UNDEF;
+}
+
+GLFN(getIndexedParameter) {
+    STATE_RAW();
+    WEBGL2_ONLY("getIndexedParameter");
+    if (!require_args(ctx, argc, 2, "getIndexedParameter", exc)) return JSValueMakeNull(ctx);
+    IDL_NUM(targetArg, 0); IDL_NUM(indexArg, 1);
+    if (is_context_lost(C_)) return JSValueMakeNull(ctx);
+    uint32_t target = idl_u32(targetArg), index = idl_u32(indexArg);
+    bool isBuffer = false, isTF = false;
+    switch (target) {
+        case 0x8A28: isBuffer = true;  isTF = false; break; // UNIFORM_BUFFER_BINDING
+        case 0x8A29: isBuffer = false; isTF = false; break; // UNIFORM_BUFFER_START
+        case 0x8A2A: isBuffer = false; isTF = false; break; // UNIFORM_BUFFER_SIZE
+        case 0x8C8F: isBuffer = true;  isTF = true;  break; // TRANSFORM_FEEDBACK_BUFFER_BINDING
+        case 0x8C84: isBuffer = false; isTF = true;  break; // TRANSFORM_FEEDBACK_BUFFER_START
+        case 0x8C85: isBuffer = false; isTF = true;  break; // TRANSFORM_FEEDBACK_BUFFER_SIZE
+        default: raise_error(C_, COUCH_GL_INVALID_ENUM); return JSValueMakeNull(ctx);
+    }
+    uint32_t limit = isTF ? C_->maxTransformFeedbackSeparateAttribs : C_->maxUniformBufferBindings;
+    if (index >= limit) {
+        raise_error(C_, COUCH_GL_INVALID_VALUE);
+        return JSValueMakeNull(ctx);
+    }
+#if COUCH_GL_HAS_GLES
+    if (!canvas_native_webgl_make_current(S)) return JSValueMakeNull(ctx);
+    if (isBuffer) {
+        GLint bound = 0;
+        glGetIntegeri_v((GLenum)target, index, &bound);
+        if (!bound) return JSValueMakeNull(ctx);
+        return obj_track_invoke(ctx, C_, 26, isTF ? 1u : 0u, index, NULL, (uint32_t)bound);
+    }
+    GLint64 val = 0;
+    glGetInteger64i_v((GLenum)target, index, &val);
+    return JSValueMakeNumber(ctx, (double)val);
+#else
+    return JSValueMakeNull(ctx);
+#endif
+}
+
+static bool is_valid_webgl2_renderbuffer_internalformat(const CouchGLContext *c, uint32_t fmt) {
+    switch (fmt) {
+        // Core color-renderable sized formats (ES 3.0 Table 3.12)
+        case 0x8229: case 0x822B: case 0x8051: case 0x8058: case 0x8C43: // R8, RG8, RGB8, RGBA8, SRGB8_ALPHA8
+        case 0x8D62: case 0x8056: case 0x8057: case 0x8059: case 0x906F: // RGB565, RGBA4, RGB5_A1, RGB10_A2, RGB10_A2UI
+        case 0x8231: case 0x8232: case 0x8233: case 0x8234: case 0x8235: case 0x8236: // R8I..R32UI
+        case 0x8237: case 0x8238: case 0x8239: case 0x823A: case 0x823B: case 0x823C: // RG8I..RG32UI
+        case 0x8D8E: case 0x8D7C: case 0x8D88: case 0x8D76: case 0x8D82: case 0x8D70: // RGBA8I..RGBA32UI
+        // Core depth / stencil renderable formats
+        case 0x81A5: case 0x81A6: case 0x8CAC: // DEPTH_COMPONENT16, 24, 32F
+        case 0x88F0: case 0x8CAD: case 0x8D48: // DEPTH24_STENCIL8, DEPTH32F_STENCIL8, STENCIL_INDEX8
+            return true;
+        // Extension-gated half-float color-renderable formats
+        case 0x822D: case 0x822F: case 0x881A: // R16F, RG16F, RGBA16F
+            return (c->enabledExtensions & (COUCH_GL_EXT_COLOR_BUFFER_FLOAT | COUCH_GL_EXT_COLOR_BUFFER_HALF_FLOAT)) != 0;
+        // Extension-gated float / packed-float color-renderable formats
+        case 0x822E: case 0x8230: case 0x8814: case 0x8C3A: // R32F, RG32F, RGBA32F, R11F_G11F_B10F
+            return (c->enabledExtensions & COUCH_GL_EXT_COLOR_BUFFER_FLOAT) != 0;
+        default:
+            return false;
+    }
+}
+
+GLFN(getInternalformatParameter) {
+    STATE_RAW();
+    WEBGL2_ONLY("getInternalformatParameter");
+    if (!require_args(ctx, argc, 3, "getInternalformatParameter", exc)) return JSValueMakeNull(ctx);
+    IDL_NUM(targetArg, 0); IDL_NUM(fmtArg, 1); IDL_NUM(pnameArg, 2);
+    if (is_context_lost(C_)) return JSValueMakeNull(ctx);
+    uint32_t target = idl_u32(targetArg), fmt = idl_u32(fmtArg), pname = idl_u32(pnameArg);
+    if (target != 0x8D41 /* RENDERBUFFER */ || pname != 0x80A9 /* SAMPLES */ ||
+        !is_valid_webgl2_renderbuffer_internalformat(C_, fmt)) {
+        raise_error(C_, COUCH_GL_INVALID_ENUM);
+        return JSValueMakeNull(ctx);
+    }
+#if COUCH_GL_HAS_GLES
+    if (!canvas_native_webgl_make_current(S)) return JSValueMakeNull(ctx);
+    GLint num = 0;
+    glGetInternalformativ(GL_RENDERBUFFER, (GLenum)fmt, GL_NUM_SAMPLE_COUNTS, 1, &num);
+    if (num < 0) num = 0;
+    if (num > 64) num = 64;
+    GLint samples[64] = {0};
+    if (num > 0) glGetInternalformativ(GL_RENDERBUFFER, (GLenum)fmt, GL_SAMPLES, num, samples);
+    return typed_array_copy(ctx, kJSTypedArrayTypeInt32Array, samples, (size_t)num, sizeof(int32_t), exc);
+#else
+    return JSValueMakeNull(ctx);
+#endif
+}
+
+GLFN(getFragDataLocation) {
+    STATE_RAW();
+    WEBGL2_ONLY("getFragDataLocation");
+    if (!require_args(ctx, argc, 2, "getFragDataLocation", exc)) return JSValueMakeNumber(ctx, -1);
+    if (!program_arg(ctx, argv[0], "getFragDataLocation", exc)) return JSValueMakeNumber(ctx, -1);
+    char *name = value_cstring(ctx, argv[1], exc);
+    if (!name) return JSValueMakeNumber(ctx, -1);
+    int32_t loc = -1;
+    if (!is_context_lost(C_)) {
+        uint32_t program = 0;
+        if (live_program(C_, ctx, argv[0], &program) && linked_program(C_, program)) {
+            loc = canvas_native_webgl2_get_frag_data_location(program, name, S);
+        }
+    }
+    free(name);
+    return JSValueMakeNumber(ctx, loc);
 }
 
 GLFN(getUniformBlockIndex) {
@@ -7355,6 +7647,7 @@ uploaded:
         glDisable(GL_POLYGON_OFFSET_FILL);
         glDisable(GL_SAMPLE_ALPHA_TO_COVERAGE);
         glDisable(GL_SAMPLE_COVERAGE);
+    glSampleCoverage(1.0f, GL_FALSE);
         glDisable(GL_RASTERIZER_DISCARD);
         glEnable(GL_BLEND);
         glBlendEquation(GL_FUNC_ADD);
@@ -7608,7 +7901,7 @@ static void install_seq_helper(JSGlobalContextRef ctx, CouchGLContext *c) {
     static const char *kFbTrackHelper =
         "(function(){'use strict';"
         "var Mp=Map,WM=WeakMap,K=[null,new Mp(),new Mp(),new Mp(),new Mp(),new Mp(),new Mp(),new Mp(),null,new Mp(),new Mp(),new Mp()];"
-        "var R=new Set(),AS=new WM(),FA=new WM(),VB=new WM(),DV=new Mp(),SU=new Mp(),AQ=new Mp(),WR=WeakRef,call=Function.prototype.call,bind=Function.prototype.bind;"
+        "var R=new Set(),AS=new WM(),FA=new WM(),VB=new WM(),DV=new Mp(),SU=new Mp(),AQ=new Mp(),UB=new Mp(),TFB=new WM(),DTFB=new Mp(),WR=WeakRef,call=Function.prototype.call,bind=Function.prototype.bind;"
         "var oCreate=Object.create,TE=TypeError,RE=RangeError;"
         "var mGet=bind.call(call,Mp.prototype.get),mSet=bind.call(call,Mp.prototype.set);"
         "var mDel=bind.call(call,Mp.prototype.delete),mClr=bind.call(call,Mp.prototype.clear),mForEach=bind.call(call,Mp.prototype.forEach);"
@@ -7625,22 +7918,23 @@ static void install_seq_helper(JSGlobalContextRef ctx, CouchGLContext *c) {
         "else if(k===11){if(n===tfN&&tfO)return tfO;}"
         "var m=K[k];if(!m)return null;var w=mGet(m,n);return w?(wDeref(w)||null):null;}"
         "function vaoMap(a,create){if(a===0)return DV;var v=deref(7,a);if(!v)return null;var m=wmGet(VB,v);if(!m&&create){m=new Mp();wmSet(VB,v,m);}return m;}"
+        "function tfMap(a,create){if(a===0)return DTFB;var t=deref(11,a);if(!t)return null;var m=wmGet(TFB,t);if(!m&&create){m=new Mp();wmSet(TFB,t,m);}return m;}"
         "return function(op,a,b,c,d){"
         "if(op===0){var m=K[a];if(!m)return null;if(mSize(m)>128)mForEach(m,function(w,k){if(!wDeref(w))mDel(m,k);});if(b&&c)mSet(m,b,new WR(c));return null;}"
         "if(op===1)return deref(a,b);"
         "if(op===2){var f=deref(5,a);if(b&1){dN=a;dO=f;}if(b&2){rN=a;rO=f;}return null;}"
         "if(op===3){var o3=deref(a,b);var m3=K[a];if(m3)mDel(m3,b);"
         "if(a===5){if(dN===b){dN=0;dO=null;}if(rN===b){rN=0;rO=null;}if(o3)wmDel(FA,o3);}"
-        "else if(a===3){if(abN===b){abN=0;abO=null;}if(tfbN===b){tfbN=0;tfbO=null;}}"
+        "else if(a===3){var b3=c||o3;if(abN===b){abN=0;abO=null;}if(tfbN===b){tfbN=0;tfbO=null;}if(b3){mForEach(UB,function(v,u){if(v===b3)mDel(UB,u);});var mt3=tfMap(tfN,false);if(mt3)mForEach(mt3,function(v,u){if(v===b3)mDel(mt3,u);});}}"
         "else if(a===2){if(o3)wmDel(AS,o3);}"
         "else if(a===7){if(vaN===b){vaN=0;vaO=null;}if(o3)wmDel(VB,o3);}"
         "else if(a===9){var target3=c||o3;if(target3)mForEach(SU,function(v,u){if(v===target3)mDel(SU,u);});}"
         "else if(a===10){var q3=c||o3;if(q3)mForEach(AQ,function(v,t){if(v===q3)mDel(AQ,t);});}"
-        "else if(a===11){if(tfN===b){tfN=0;tfO=null;}}"
+        "else if(a===11){if(tfN===b){tfN=0;tfO=null;}if(o3)wmDel(TFB,o3);}"
         "return null;}"
         "if(op===4){sClr(R);return null;}"
         "if(op===5){return function(x){if(x)sAdd(R,x);};}"
-        "if(op===6){for(var i=1;i<K.length;i++)if(K[i])mClr(K[i]);sClr(R);mClr(DV);mClr(SU);mClr(AQ);AS=new WM();FA=new WM();VB=new WM();dN=0;dO=null;rN=0;rO=null;abN=0;abO=null;tfbN=0;tfbO=null;vaN=0;vaO=null;tfN=0;tfO=null;return null;}"
+        "if(op===6){for(var i=1;i<K.length;i++)if(K[i])mClr(K[i]);sClr(R);mClr(DV);mClr(SU);mClr(AQ);mClr(UB);mClr(DTFB);AS=new WM();FA=new WM();VB=new WM();TFB=new WM();dN=0;dO=null;rN=0;rO=null;abN=0;abO=null;tfbN=0;tfbO=null;vaN=0;vaO=null;tfN=0;tfO=null;return null;}"
         "if(op===7){var o7=deref(3,a);abN=a;abO=o7;return null;}"
         "if(op===8){var p8=deref(2,a);if(!p8||!b||!c)return null;var ms=wmGet(AS,p8);if(!ms){ms=new Mp();wmSet(AS,p8,ms);}mSet(ms,b,c);return null;}"
         "if(op===9){var p9=deref(2,a);if(!p9)return null;var ms9=wmGet(AS,p9);if(ms9){mDel(ms9,b);if(mSize(ms9)===0)wmDel(AS,p9);}return null;}"
@@ -7659,6 +7953,8 @@ static void install_seq_helper(JSGlobalContextRef ctx, CouchGLContext *c) {
         "if(op===22){var o22=c||deref(11,a);tfN=a;tfO=a?o22:null;return null;}"
         "if(op===23){if(c===null||(typeof c!=='object'&&typeof c!=='function'))throw new TE('parameter is not a sequence');var out=oCreate(null),i23=0;for(var x23 of c){if(i23>=16777216)throw new RE('sequence is too long');out[i23++]=`${x23}`;}out.length=i23;return out;}"
         "if(op===24){var o24=c||deref(3,a);tfbN=a;tfbO=a?o24:null;return null;}"
+        "if(op===25){var m25=a?tfMap(tfN,!!c):UB;if(m25){if(c)mSet(m25,b,c);else mDel(m25,b);}return null;}"
+        "if(op===26){var m26=a?tfMap(tfN,false):UB;var o26=m26?mGet(m26,b):null;return o26||deref(3,d);}"
         "return null;};})()";
     c->seqCtx = ctx;
     JSValueRef exc = NULL;
@@ -7776,6 +8072,8 @@ JSObjectRef couch_gl_install(JSGlobalContextRef ctx, void *webglState, int versi
     c->attribLimit = v >= 2 ? 16 : 8;  // the ES 3.0 / 2.0 minimum, if GL cannot say
     if (v >= 2) {
         c->maxUniformBufferBindings = (uint32_t)int_parameter(c, COUCH_GL_MAX_UNIFORM_BUFFER_BINDINGS, 24);
+        int32_t maxTfAttribs = int_parameter(c, 0x8C8B /* MAX_TRANSFORM_FEEDBACK_SEPARATE_ATTRIBS */, 4);
+        c->maxTransformFeedbackSeparateAttribs = maxTfAttribs > 0 ? (uint32_t)maxTfAttribs : 4;
         c->maxDrawBuffers = (uint32_t)int_parameter(c, COUCH_GL_MAX_DRAW_BUFFERS, 4);
         c->maxColorAttachments = (uint32_t)int_parameter(c, COUCH_GL_MAX_COLOR_ATTACHMENTS, 4);
         int32_t maxUnits = int_parameter(c, 0x8B4D /* MAX_COMBINED_TEXTURE_IMAGE_UNITS */, 32);

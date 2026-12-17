@@ -769,7 +769,10 @@ static void track_delete_buffer(JSContextRef ctx, CouchGLContext *c, uint32_t bu
         uint32_t i = (uint32_t)__builtin_ctz(bits);
         if (v->buffer[i] == buffer) {
             JSValueRef cleared = obj_track_invoke(ctx, c, 15, c->vertexArray, i, bufObj, 0);
-            if (!bufObj || !c->fbTrackFn || (cleared && JSValueToBoolean(ctx, cleared))) {
+            // Fail closed: preserve backing state only on an explicit boolean `false` (distinct wrapper identity).
+            bool preserve = bufObj && c->fbTrackFn && cleared &&
+                            JSValueIsBoolean(ctx, cleared) && !JSValueToBoolean(ctx, cleared);
+            if (!preserve) {
                 v->buffer[i] = 0;
                 v->backed &= ~(1u << i);
             }

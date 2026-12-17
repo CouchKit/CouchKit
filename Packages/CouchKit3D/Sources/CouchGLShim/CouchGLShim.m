@@ -3703,8 +3703,9 @@ GLFN(getParameter) {
     // and query GL directly for draw/read buffer enums.
     if (pname == COUCH_GL_FRAMEBUFFER_BINDING) return fb_track_lookup(ctx, C_, C_->drawFramebuffer);
     if (C_->version >= 2 && pname == COUCH_GL_READ_FRAMEBUFFER_BINDING) return fb_track_lookup(ctx, C_, C_->readFramebuffer);
+    if (pname == 0x8919 /* SAMPLER_BINDING */) {
+        if (C_->version < 2) { raise_error(C_, COUCH_GL_INVALID_ENUM); return JSValueMakeNull(ctx); }
 #if COUCH_GL_HAS_GLES
-    if (C_->version >= 2 && pname == 0x8919 /* SAMPLER_BINDING */) {
         if (!canvas_native_webgl_make_current(C_->state)) return JSValueMakeNull(ctx);
         GLint activeTex = GL_TEXTURE0, boundSampler = 0;
         glGetIntegerv(GL_ACTIVE_TEXTURE, &activeTex);
@@ -3712,7 +3713,11 @@ GLFN(getParameter) {
         if (!boundSampler) return JSValueMakeNull(ctx);
         uint32_t unit = activeTex >= GL_TEXTURE0 ? (uint32_t)(activeTex - GL_TEXTURE0) : 0;
         return obj_track_invoke(ctx, C_, 19, unit, (uint32_t)boundSampler, NULL, 0);
+#else
+        return JSValueMakeNull(ctx);
+#endif
     }
+#if COUCH_GL_HAS_GLES
     if (C_->version >= 2 && (pname == COUCH_GL_READ_BUFFER ||
                              (pname >= COUCH_GL_DRAW_BUFFER0 && pname < COUCH_GL_DRAW_BUFFER0 + C_->maxDrawBuffers))) {
         if (!canvas_native_webgl_make_current(C_->state)) return JSValueMakeNull(ctx);

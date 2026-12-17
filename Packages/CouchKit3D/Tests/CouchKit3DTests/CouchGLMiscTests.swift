@@ -236,19 +236,74 @@ final class CouchGLMiscTests: XCTestCase {
         gl.drawRangeElements(gl.TRIANGLES, 0, 2, 3, gl.UNSIGNED_SHORT, 0);
         const noProg = e();
 
-        // Integer shader attribute paired with float generic attribute -> INVALID_OPERATION.
+        // Integer shader attribute (used in fragment output so it cannot be optimized out) paired with float generic attribute -> INVALID_OPERATION.
         const vsInt = compile(gl.VERTEX_SHADER, `#version 300 es
           layout(location = 0) in vec2 aPos;
           layout(location = 1) in ivec4 aInt;
-          void main() { gl_Position = vec4(aPos + float(aInt.x) * 0.0, 0.0, 1.0); }
+          flat out int vInt;
+          void main() { vInt = aInt.x; gl_Position = vec4(aPos, 0.0, 1.0); }
+        `);
+        const fsInt = compile(gl.FRAGMENT_SHADER, `#version 300 es
+          precision mediump float;
+          flat in int vInt;
+          out vec4 o;
+          void main() { o = vec4(float(vInt & 1), 1.0, 0.0, 1.0); }
         `);
         const pInt = gl.createProgram();
-        gl.attachShader(pInt, vsInt); gl.attachShader(pInt, fs);
+        gl.attachShader(pInt, vsInt); gl.attachShader(pInt, fsInt);
         gl.linkProgram(pInt);
         gl.useProgram(pInt);
         gl.vertexAttrib4f(1, 1, 2, 3, 4);
         gl.drawRangeElements(gl.TRIANGLES, 0, 2, 3, gl.UNSIGNED_SHORT, 0);
         const attrMismatch = e();
+
+        // Matrix attribute column 1 (location 2) with integer generic attribute -> INVALID_OPERATION.
+        const vsMat = compile(gl.VERTEX_SHADER, `#version 300 es
+          layout(location = 0) in vec2 aPos;
+          layout(location = 1) in mat2 aMat;
+          out vec2 vM;
+          void main() { vM = aMat * aPos; gl_Position = vec4(aPos, 0.0, 1.0); }
+        `);
+        const fsMat = compile(gl.FRAGMENT_SHADER, `#version 300 es
+          precision mediump float;
+          in vec2 vM;
+          out vec4 o;
+          void main() { o = vec4(vM, 0.0, 1.0); }
+        `);
+        const pMat = gl.createProgram();
+        gl.attachShader(pMat, vsMat); gl.attachShader(pMat, fsMat);
+        gl.linkProgram(pMat);
+        gl.useProgram(pMat);
+        gl.vertexAttrib4f(1, 1, 0, 0, 1);
+        gl.vertexAttribI4i(2, 0, 1, 0, 1);
+        gl.drawRangeElements(gl.TRIANGLES, 0, 2, 3, gl.UNSIGNED_SHORT, 0);
+        const matColMismatch = e();
+        gl.vertexAttrib4f(2, 0, 1, 0, 1);
+
+        // Active uniform block backing validation: missing UBO & undersized UBO -> INVALID_OPERATION, valid UBO -> OK.
+        const fsUbo = compile(gl.FRAGMENT_SHADER, `#version 300 es
+          precision mediump float;
+          layout(std140) uniform Block { vec4 uColor; vec4 uExtra; };
+          out vec4 o;
+          void main() { o = uColor + uExtra * 0.001; }
+        `);
+        const pUbo = gl.createProgram();
+        gl.attachShader(pUbo, vs); gl.attachShader(pUbo, fsUbo);
+        gl.linkProgram(pUbo);
+        gl.uniformBlockBinding(pUbo, gl.getUniformBlockIndex(pUbo, 'Block'), 0);
+        gl.useProgram(pUbo);
+        gl.drawRangeElements(gl.TRIANGLES, 0, 2, 3, gl.UNSIGNED_SHORT, 0);
+        const uboMissing = e();
+        const smallUbo = gl.createBuffer();
+        gl.bindBuffer(gl.UNIFORM_BUFFER, smallUbo);
+        gl.bufferData(gl.UNIFORM_BUFFER, 16, gl.STATIC_DRAW); // Block needs 32 bytes
+        gl.bindBufferBase(gl.UNIFORM_BUFFER, 0, smallUbo);
+        gl.drawRangeElements(gl.TRIANGLES, 0, 2, 3, gl.UNSIGNED_SHORT, 0);
+        const uboTooSmall = e();
+        gl.bufferData(gl.UNIFORM_BUFFER, 32, gl.STATIC_DRAW);
+        gl.drawRangeElements(gl.TRIANGLES, 0, 2, 3, gl.UNSIGNED_SHORT, 0);
+        const uboValid = e();
+        gl.bindBufferBase(gl.UNIFORM_BUFFER, 0, null);
 
         gl.useProgram(p);
         gl.viewport(0, 0, 16, 16);
@@ -259,13 +314,14 @@ final class CouchGLMiscTests: XCTestCase {
         gl.readPixels(4, 4, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
         return {
           noEab, badRange, negCount, negOffset, missing,
-          unalignedOffset, oobCount, oobOffset, noProg, attrMismatch,
+          unalignedOffset, oobCount, oobOffset, noProg, attrMismatch, matColMismatch,
+          uboMissing, uboTooSmall, uboValid,
           px: Array.from(px), err: e(),
         };
         """)
         XCTAssertEqual(
             got,
-            #"{"noEab":1282,"badRange":1281,"negCount":1281,"negOffset":1281,"missing":"TypeError","unalignedOffset":1282,"oobCount":1282,"oobOffset":1282,"noProg":1282,"attrMismatch":1282,"px":[0,255,0,255],"err":0}"#
+            #"{"noEab":1282,"badRange":1281,"negCount":1281,"negOffset":1281,"missing":"TypeError","unalignedOffset":1282,"oobCount":1282,"oobOffset":1282,"noProg":1282,"attrMismatch":1282,"matColMismatch":1282,"uboMissing":1282,"uboTooSmall":1282,"uboValid":0,"px":[0,255,0,255],"err":0}"#
         )
     }
 
@@ -499,8 +555,15 @@ final class CouchGLMiscTests: XCTestCase {
         gl.getBufferSubData(gl.COPY_WRITE_BUFFER, 0, elemViaCopyOut);
         const elemViaCopy = [Array.from(elemViaCopyOut), e()];
 
-        // Non-element buffer `dst` (classify via ARRAY_BUFFER) vs element buffer `eb1` on COPY_READ_BUFFER -> INVALID_OPERATION.
-        gl.bindBuffer(gl.ARRAY_BUFFER, dst);
+        // Fresh buffer first bound to COPY_READ_BUFFER is assigned other-data kind and cannot subsequently bind to ELEMENT_ARRAY_BUFFER.
+        const copyFirst = gl.createBuffer();
+        gl.bindBuffer(gl.COPY_READ_BUFFER, copyFirst);
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, copyFirst);
+        const copyFirstThenElem = e();
+        gl.deleteBuffer(copyFirst);
+
+        // Non-element buffer `dst` (already classified other-data by COPY_WRITE_BUFFER) vs element buffer `eb1` on COPY_READ_BUFFER -> INVALID_OPERATION.
+        gl.bindBuffer(gl.COPY_READ_BUFFER, eb1);
         gl.bindBuffer(gl.COPY_WRITE_BUFFER, dst);
         gl.copyBufferSubData(gl.COPY_READ_BUFFER, gl.COPY_WRITE_BUFFER, 0, 0, 4);
         const elemToNonElemViaCopy = e();
@@ -521,12 +584,12 @@ final class CouchGLMiscTests: XCTestCase {
 
         return {
           crossCopy, selfCopy, zeroCopy, overlapErr, negErr, oobErr, badTarget,
-          elemViaCopy, elemToNonElemViaCopy, tfConflict, tfDoubleBoundGeneric,
+          elemViaCopy, copyFirstThenElem, elemToNonElemViaCopy, tfConflict, tfDoubleBoundGeneric,
         };
         """)
         XCTAssertEqual(
             got,
-            #"{"crossCopy":[[0,20,30,0],0],"selfCopy":[[10,20,10,20],0],"zeroCopy":0,"overlapErr":1281,"negErr":1281,"oobErr":1281,"badTarget":1280,"elemViaCopy":[[1,2,3,4],0],"elemToNonElemViaCopy":1282,"tfConflict":1282,"tfDoubleBoundGeneric":1282}"#
+            #"{"crossCopy":[[0,20,30,0],0],"selfCopy":[[10,20,10,20],0],"zeroCopy":0,"overlapErr":1281,"negErr":1281,"oobErr":1281,"badTarget":1280,"elemViaCopy":[[1,2,3,4],0],"copyFirstThenElem":1282,"elemToNonElemViaCopy":1282,"tfConflict":1282,"tfDoubleBoundGeneric":1282}"#
         )
     }
 

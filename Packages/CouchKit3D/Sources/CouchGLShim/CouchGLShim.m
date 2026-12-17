@@ -851,8 +851,12 @@ static uint32_t buffer_binding_pname(uint32_t target) {
 }
 
 // WebGL 1 §5.14.5 / WebGL 2 §5.14: a buffer's binding kind is permanently either ELEMENT_ARRAY_BUFFER (1)
-// or non-element (2) once bound to a classifying target; COPY_READ_BUFFER / COPY_WRITE_BUFFER are neutral
-// targets that accept and preserve any existing buffer kind without classifying.
+// or other-data (2). COPY_READ_BUFFER / COPY_WRITE_BUFFER accept and preserve any existing kind, and assign
+// other-data (2) on a fresh unclassified buffer.
+static bool is_copy_buffer_target(const CouchGLContext *c, uint32_t target) {
+    return c->version >= 2 && (target == 0x8F36 || target == 0x8F37);
+}
+
 static uint32_t buffer_target_kind_for(const CouchGLContext *c, uint32_t target) {
     if (target == COUCH_GL_ELEMENT_ARRAY_BUFFER) return 1;
     if (target == COUCH_GL_ARRAY_BUFFER ||
@@ -864,7 +868,7 @@ static uint32_t buffer_target_kind_for(const CouchGLContext *c, uint32_t target)
 }
 
 static bool buffer_target_kind_compatible(CouchGLContext *c, double handleId, uint32_t target) {
-    if (handleId == 0) return true;
+    if (handleId == 0 || is_copy_buffer_target(c, target)) return true;
     uint32_t wantKind = buffer_target_kind_for(c, target);
     if (!wantKind) return true;
     int64_t dummy = 0;
@@ -879,7 +883,7 @@ static bool buffer_target_kind_compatible(CouchGLContext *c, double handleId, ui
 
 static void latch_buffer_target_kind(const CouchGLContext *c, double handleId, uint32_t target) {
     if (handleId == 0) return;
-    uint32_t wantKind = buffer_target_kind_for(c, target);
+    uint32_t wantKind = is_copy_buffer_target(c, target) ? 2 : buffer_target_kind_for(c, target);
     if (!wantKind) return;
     int64_t dummy = 0;
     uint32_t curKind = 0, meta1 = 0;
@@ -5235,55 +5239,100 @@ GLFN(drawElementsInstanced) {
     if (draw_ready(C_, true)) canvas_native_webgl2_draw_elements_instanced(mode, count, type, offset, instances, S);
     UNDEF;
 }
-static bool draw_program_attribs_compatible(CouchGLContext *c, GLuint prog) {
+static bool draw_program_ready(CouchGLContext *c, uint32_t progId) {
 #if COUCH_GL_HAS_GLES
+    GLuint prog = (GLuint)progId;
     GLint linked = GL_FALSE;
     glGetProgramiv(prog, GL_LINK_STATUS, &linked);
     if (!linked) return false;
+
+    // 1) Check active vertex attribute float/int/uint compatibility across all matrix/array column slots.
     GLint activeCount = 0, maxLen = 0;
     glGetProgramiv(prog, GL_ACTIVE_ATTRIBUTES, &activeCount);
     glGetProgramiv(prog, GL_ACTIVE_ATTRIBUTE_MAX_LENGTH, &maxLen);
-    if (activeCount <= 0 || maxLen <= 0) return true;
-    char stackName[128];
-    char *nameBuf = maxLen <= (GLint)sizeof(stackName) ? stackName : malloc((size_t)maxLen);
-    if (!nameBuf) return true;
-    bool ok = true;
-    for (GLint i = 0; i < activeCount; i++) {
-        GLsizei len = 0;
-        GLint size = 0;
-        GLenum type = 0;
-        glGetActiveAttrib(prog, (GLuint)i, maxLen, &len, &size, &type, nameBuf);
-        if (len <= 0) continue;
-        GLint loc = glGetAttribLocation(prog, nameBuf);
-        if (loc < 0 || (uint32_t)loc >= c->attribLimit) continue;
-        uint8_t wantKind = 0;
-        if (type == GL_INT || type == GL_INT_VEC2 || type == GL_INT_VEC3 || type == GL_INT_VEC4) wantKind = 1;
-        else if (type == GL_UNSIGNED_INT || type == GL_UNSIGNED_INT_VEC2 ||
-                 type == GL_UNSIGNED_INT_VEC3 || type == GL_UNSIGNED_INT_VEC4) wantKind = 2;
-        GLint enabled = GL_FALSE;
-        glGetVertexAttribiv((GLuint)loc, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &enabled);
-        if (enabled) {
-            GLint isInt = GL_FALSE, arrType = 0;
-            glGetVertexAttribiv((GLuint)loc, GL_VERTEX_ATTRIB_ARRAY_INTEGER, &isInt);
-            glGetVertexAttribiv((GLuint)loc, GL_VERTEX_ATTRIB_ARRAY_TYPE, &arrType);
-            if (wantKind == 0) {
-                if (isInt) { ok = false; break; }
-            } else if (wantKind == 1) {
-                bool signedArr = (arrType == GL_BYTE || arrType == GL_SHORT || arrType == GL_INT);
-                if (!isInt || !signedArr) { ok = false; break; }
-            } else {
-                bool unsignedArr = (arrType == GL_UNSIGNED_BYTE || arrType == GL_UNSIGNED_SHORT || arrType == GL_UNSIGNED_INT);
-                if (!isInt || !unsignedArr) { ok = false; break; }
+    if (activeCount > 0 && maxLen > 0) {
+        char stackName[128];
+        char *nameBuf = maxLen <= (GLint)sizeof(stackName) ? stackName : malloc((size_t)maxLen);
+        if (!nameBuf) return false;
+        bool ok = true;
+        for (GLint i = 0; i < activeCount && ok; i++) {
+            GLsizei len = 0;
+            GLint size = 0;
+            GLenum type = 0;
+            glGetActiveAttrib(prog, (GLuint)i, maxLen, &len, &size, &type, nameBuf);
+            if (len <= 0) continue;
+            GLint loc = glGetAttribLocation(prog, nameBuf);
+            if (loc < 0 || (uint32_t)loc >= c->attribLimit) continue;
+            uint8_t wantKind = 0;
+            if (type == GL_INT || type == GL_INT_VEC2 || type == GL_INT_VEC3 || type == GL_INT_VEC4) wantKind = 1;
+            else if (type == GL_UNSIGNED_INT || type == GL_UNSIGNED_INT_VEC2 ||
+                     type == GL_UNSIGNED_INT_VEC3 || type == GL_UNSIGNED_INT_VEC4) wantKind = 2;
+            GLint cols = 1;
+            switch (type) {
+                case GL_FLOAT_MAT2: case GL_FLOAT_MAT2x3: case GL_FLOAT_MAT2x4: cols = 2; break;
+                case GL_FLOAT_MAT3: case GL_FLOAT_MAT3x2: case GL_FLOAT_MAT3x4: cols = 3; break;
+                case GL_FLOAT_MAT4: case GL_FLOAT_MAT4x2: case GL_FLOAT_MAT4x3: cols = 4; break;
+                default: break;
             }
-        } else if (c->currentAttribType[loc] != wantKind) {
-            ok = false;
-            break;
+            GLint slots = cols * (size > 1 ? size : 1);
+            for (GLint col = 0; col < slots; col++) {
+                uint32_t slotLoc = (uint32_t)(loc + col);
+                if (slotLoc >= c->attribLimit) break;
+                GLint enabled = GL_FALSE;
+                glGetVertexAttribiv(slotLoc, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &enabled);
+                if (enabled) {
+                    GLint isInt = GL_FALSE, arrType = 0;
+                    glGetVertexAttribiv(slotLoc, GL_VERTEX_ATTRIB_ARRAY_INTEGER, &isInt);
+                    glGetVertexAttribiv(slotLoc, GL_VERTEX_ATTRIB_ARRAY_TYPE, &arrType);
+                    if (wantKind == 0) {
+                        if (isInt) { ok = false; break; }
+                    } else if (wantKind == 1) {
+                        bool signedArr = (arrType == GL_BYTE || arrType == GL_SHORT || arrType == GL_INT);
+                        if (!isInt || !signedArr) { ok = false; break; }
+                    } else {
+                        bool unsignedArr = (arrType == GL_UNSIGNED_BYTE || arrType == GL_UNSIGNED_SHORT || arrType == GL_UNSIGNED_INT);
+                        if (!isInt || !unsignedArr) { ok = false; break; }
+                    }
+                } else if (c->currentAttribType[slotLoc] != wantKind) {
+                    ok = false;
+                    break;
+                }
+            }
         }
+        if (nameBuf != stackName) free(nameBuf);
+        if (!ok) return false;
     }
-    if (nameBuf != stackName) free(nameBuf);
-    return ok;
+
+    // 2) Check active uniform block backing buffers (WebGL 2 §5.14 ACTIVE_UNIFORM_BLOCK_BACKING).
+    GLint blockCount = 0;
+    glGetProgramiv(prog, GL_ACTIVE_UNIFORM_BLOCKS, &blockCount);
+    if (blockCount > 0) {
+        GLint prevUbo = 0;
+        glGetIntegerv(GL_UNIFORM_BUFFER_BINDING, &prevUbo);
+        bool uboOk = true;
+        for (GLint b = 0; b < blockCount; b++) {
+            GLint binding = 0, dataSize = 0;
+            glGetActiveUniformBlockiv(prog, (GLuint)b, GL_UNIFORM_BLOCK_BINDING, &binding);
+            glGetActiveUniformBlockiv(prog, (GLuint)b, GL_UNIFORM_BLOCK_DATA_SIZE, &dataSize);
+            if (binding < 0 || (uint32_t)binding >= c->maxUniformBufferBindings) { uboOk = false; break; }
+            GLint ubo = 0;
+            glGetIntegeri_v(GL_UNIFORM_BUFFER_BINDING, (GLuint)binding, &ubo);
+            if (ubo <= 0) { uboOk = false; break; }
+            GLint64 boundStart = 0, boundSize = 0, bufSize = 0;
+            glGetInteger64i_v(GL_UNIFORM_BUFFER_START, (GLuint)binding, &boundStart);
+            glGetInteger64i_v(GL_UNIFORM_BUFFER_SIZE, (GLuint)binding, &boundSize);
+            glBindBuffer(GL_UNIFORM_BUFFER, (GLuint)ubo);
+            glGetBufferParameteri64v(GL_UNIFORM_BUFFER, GL_BUFFER_SIZE, &bufSize);
+            GLint64 avail = (boundStart >= 0 && boundStart < bufSize) ? (bufSize - boundStart) : 0;
+            if (boundSize > 0 && boundSize < avail) avail = boundSize;
+            if (avail < (GLint64)dataSize) { uboOk = false; break; }
+        }
+        glBindBuffer(GL_UNIFORM_BUFFER, (GLuint)prevUbo);
+        if (!uboOk) return false;
+    }
+    return true;
 #else
-    (void)c; (void)prog;
+    (void)c; (void)progId;
     return true;
 #endif
 }
@@ -5324,7 +5373,7 @@ GLFN(drawRangeElements) {
     if (!canvas_native_webgl_make_current(S)) UNDEF;
     GLint curProg = 0;
     glGetIntegerv(GL_CURRENT_PROGRAM, &curProg);
-    if (curProg <= 0 || !draw_program_attribs_compatible(C_, (GLuint)curProg)) {
+    if (curProg <= 0 || !draw_program_ready(C_, (uint32_t)curProg)) {
         raise_error(C_, COUCH_GL_INVALID_OPERATION);
         UNDEF;
     }

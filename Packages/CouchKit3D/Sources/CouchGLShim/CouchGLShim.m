@@ -570,6 +570,8 @@ typedef struct CouchGLContext {
     int32_t defaultFramebuffer;
     uint32_t drawFramebuffer, readFramebuffer;
     uint32_t packBuffer;  // PIXEL_PACK_BUFFER, kept the same way
+    uint32_t copyReadBuffer, copyWriteBuffer;
+    uint8_t copyReadKind, copyWriteKind;  // preserved across wrapper GC for copyBufferSubData kind validation
     uint32_t maxUniformBufferBindings, maxTransformFeedbackSeparateAttribs;
     uint32_t maxDrawBuffers, maxColorAttachments, maxCombinedTextureUnits;
     // ARRAY_BUFFER binding (context state) and vertex arrays (VAO state, indexed by GL name; slot 0 is the
@@ -779,6 +781,28 @@ static void track_bind_buffer(CouchGLContext *c, uint32_t target, uint32_t buffe
     else if (target == 0x8C8E /* TRANSFORM_FEEDBACK_BUFFER */) {
         if (c->version >= 2) obj_track_call(c, 24, buffer, 0, NULL);
     }
+    else if (target == 0x8F36 /* COPY_READ_BUFFER */) {
+        if (c->version >= 2) {
+            uint32_t k = 0;
+            if (buffer) {
+                couch_gl_handle_get_meta_by_name(COUCH_GL_HANDLE_BUFFER, c->serial, (int64_t)buffer, &k, NULL);
+                if (!k) k = 2;
+            }
+            c->copyReadBuffer = buffer;
+            c->copyReadKind = (uint8_t)k;
+        }
+    }
+    else if (target == 0x8F37 /* COPY_WRITE_BUFFER */) {
+        if (c->version >= 2) {
+            uint32_t k = 0;
+            if (buffer) {
+                couch_gl_handle_get_meta_by_name(COUCH_GL_HANDLE_BUFFER, c->serial, (int64_t)buffer, &k, NULL);
+                if (!k) k = 2;
+            }
+            c->copyWriteBuffer = buffer;
+            c->copyWriteKind = (uint8_t)k;
+        }
+    }
     else if (target == COUCH_GL_ELEMENT_ARRAY_BUFFER) {
         CouchGLVertexState *v = vertex_state(c);
         if (v) v->elementBuffer = buffer;
@@ -791,6 +815,8 @@ static void track_delete_buffer(JSContextRef ctx, CouchGLContext *c, uint32_t bu
     if (!buffer) return;
     if (buffer == c->unpackBuffer) c->unpackBuffer = 0;
     if (buffer == c->packBuffer) c->packBuffer = 0;
+    if (buffer == c->copyReadBuffer) { c->copyReadBuffer = 0; c->copyReadKind = 0; }
+    if (buffer == c->copyWriteBuffer) { c->copyWriteBuffer = 0; c->copyWriteKind = 0; }
     if (buffer == c->arrayBuffer) c->arrayBuffer = 0;
     obj_track_call(c, 3, COUCH_GL_HANDLE_BUFFER, buffer, bufObj);
     CouchGLVertexState *v = vertex_state(c);
@@ -4712,6 +4738,10 @@ static void reset_context_state(JSContextRef ctx, CouchGLContext *c, JSObjectRef
     c->unpackColorspace = COUCH_GL_BROWSER_DEFAULT_WEBGL;
     c->unpackBuffer = 0;
     c->packBuffer = 0;
+    c->copyReadBuffer = 0;
+    c->copyWriteBuffer = 0;
+    c->copyReadKind = 0;
+    c->copyWriteKind = 0;
     c->drawFramebuffer = 0;
     c->readFramebuffer = 0;
     c->arrayBuffer = 0;
@@ -6470,6 +6500,10 @@ GLFN(copyBufferSubData) {
     uint32_t rKind = 0, wKind = 0;
     couch_gl_handle_get_meta_by_name(COUCH_GL_HANDLE_BUFFER, C_->serial, (int64_t)rBuf, &rKind, NULL);
     couch_gl_handle_get_meta_by_name(COUCH_GL_HANDLE_BUFFER, C_->serial, (int64_t)wBuf, &wKind, NULL);
+    if (rKind == 0 && rt == 0x8F36 && (uint32_t)rBuf == C_->copyReadBuffer) rKind = C_->copyReadKind;
+    if (rKind == 0 && rt == 0x8F37 && (uint32_t)rBuf == C_->copyWriteBuffer) rKind = C_->copyWriteKind;
+    if (wKind == 0 && wt == 0x8F36 && (uint32_t)wBuf == C_->copyReadBuffer) wKind = C_->copyReadKind;
+    if (wKind == 0 && wt == 0x8F37 && (uint32_t)wBuf == C_->copyWriteBuffer) wKind = C_->copyWriteKind;
     if (rKind == 0) rKind = buffer_target_kind_for(C_, rt);
     if (wKind == 0) wKind = buffer_target_kind_for(C_, wt);
     if (rKind != 0 && wKind != 0 && rKind != wKind) {

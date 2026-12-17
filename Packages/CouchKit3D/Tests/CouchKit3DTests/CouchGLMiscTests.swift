@@ -253,6 +253,7 @@ final class CouchGLMiscTests: XCTestCase {
         gl.attachShader(pInt, vsInt); gl.attachShader(pInt, fsInt);
         gl.linkProgram(pInt);
         gl.useProgram(pInt);
+        const pIntReady = gl.getProgramParameter(pInt, gl.LINK_STATUS) === true && e() === 0;
         gl.vertexAttrib4f(1, 1, 2, 3, 4);
         gl.drawRangeElements(gl.TRIANGLES, 0, 2, 3, gl.UNSIGNED_SHORT, 0);
         const attrMismatch = e();
@@ -274,6 +275,7 @@ final class CouchGLMiscTests: XCTestCase {
         gl.attachShader(pMat, vsMat); gl.attachShader(pMat, fsMat);
         gl.linkProgram(pMat);
         gl.useProgram(pMat);
+        const pMatReady = gl.getProgramParameter(pMat, gl.LINK_STATUS) === true && e() === 0;
         gl.vertexAttrib4f(1, 1, 0, 0, 1);
         gl.vertexAttribI4i(2, 0, 1, 0, 1);
         gl.drawRangeElements(gl.TRIANGLES, 0, 2, 3, gl.UNSIGNED_SHORT, 0);
@@ -292,6 +294,7 @@ final class CouchGLMiscTests: XCTestCase {
         gl.linkProgram(pUbo);
         gl.uniformBlockBinding(pUbo, gl.getUniformBlockIndex(pUbo, 'Block'), 0);
         gl.useProgram(pUbo);
+        const pUboReady = gl.getProgramParameter(pUbo, gl.LINK_STATUS) === true && e() === 0;
         gl.drawRangeElements(gl.TRIANGLES, 0, 2, 3, gl.UNSIGNED_SHORT, 0);
         const uboMissing = e();
         const smallUbo = gl.createBuffer();
@@ -314,14 +317,15 @@ final class CouchGLMiscTests: XCTestCase {
         gl.readPixels(4, 4, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
         return {
           noEab, badRange, negCount, negOffset, missing,
-          unalignedOffset, oobCount, oobOffset, noProg, attrMismatch, matColMismatch,
-          uboMissing, uboTooSmall, uboValid,
+          unalignedOffset, oobCount, oobOffset, noProg,
+          pIntReady, attrMismatch, pMatReady, matColMismatch,
+          pUboReady, uboMissing, uboTooSmall, uboValid,
           px: Array.from(px), err: e(),
         };
         """)
         XCTAssertEqual(
             got,
-            #"{"noEab":1282,"badRange":1281,"negCount":1281,"negOffset":1281,"missing":"TypeError","unalignedOffset":1282,"oobCount":1282,"oobOffset":1282,"noProg":1282,"attrMismatch":1282,"matColMismatch":1282,"uboMissing":1282,"uboTooSmall":1282,"uboValid":0,"px":[0,255,0,255],"err":0}"#
+            #"{"noEab":1282,"badRange":1281,"negCount":1281,"negOffset":1281,"missing":"TypeError","unalignedOffset":1282,"oobCount":1282,"oobOffset":1282,"noProg":1282,"pIntReady":true,"attrMismatch":1282,"pMatReady":true,"matColMismatch":1282,"pUboReady":true,"uboMissing":1282,"uboTooSmall":1282,"uboValid":0,"px":[0,255,0,255],"err":0}"#
         )
     }
 
@@ -591,6 +595,46 @@ final class CouchGLMiscTests: XCTestCase {
             got,
             #"{"crossCopy":[[0,20,30,0],0],"selfCopy":[[10,20,10,20],0],"zeroCopy":0,"overlapErr":1281,"negErr":1281,"oobErr":1281,"badTarget":1280,"elemViaCopy":[[1,2,3,4],0],"copyFirstThenElem":1282,"elemToNonElemViaCopy":1282,"tfConflict":1282,"tfDoubleBoundGeneric":1282}"#
         )
+    }
+
+    func testCopyBufferSubDataPreservesKindAcrossWrapperGC() throws {
+        try makeGL(.webgl2)
+        let setup = json("""
+        const dst = gl.createBuffer();
+        gl.bindBuffer(gl.COPY_WRITE_BUFFER, dst);
+        gl.bufferData(gl.COPY_WRITE_BUFFER, 16, gl.STATIC_COPY);
+        globalThis.__copyDst = dst;
+
+        globalThis.__elemCopyRef = (function () {
+          const eb = gl.createBuffer();
+          gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, eb);
+          gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array([1, 2, 3, 4]), gl.STATIC_DRAW);
+          gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, null);
+          gl.bindBuffer(gl.COPY_READ_BUFFER, eb);
+          return new WeakRef(eb);
+        })();
+        return e();
+        """)
+        XCTAssertEqual(setup, "0")
+
+        for _ in 0..<16 {
+            autoreleasepool {
+                ctx.evaluateScript("(() => { var a = []; for (let i = 0; i < 50000; i++) a.push({ i }); a = null; })()")
+            }
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
+            JSGarbageCollect(ctx.jsGlobalContextRef)
+            if ctx.evaluateScript("globalThis.__elemCopyRef.deref() === undefined")?.toBool() == true {
+                break
+            }
+        }
+
+        let afterGC = json("""
+        const collected = globalThis.__elemCopyRef.deref() === undefined;
+        // Reap collected handles before copying; element kind on COPY_READ_BUFFER must still reject copy into non-element COPY_WRITE_BUFFER.
+        gl.copyBufferSubData(gl.COPY_READ_BUFFER, gl.COPY_WRITE_BUFFER, 0, 0, 4);
+        return { collected, err: e() };
+        """)
+        XCTAssertEqual(afterGC, #"{"collected":true,"err":1282}"#)
     }
 
     func testGetIndexedParameterIdentityRangeGCAndFailedBindKind() throws {

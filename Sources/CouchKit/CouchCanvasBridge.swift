@@ -179,6 +179,7 @@ extension CouchCanvasEngine {
             if cv.recorder != nil { return }
             guard let c = cv.ctx else { return }
             while cv.stateStack.popLast() != nil { c.restoreGState() }
+            c.resetClip()
             cv.state = CouchBitmapCanvas.GState()
             cv.pathStash.removeAll(keepingCapacity: true)
             cv.hasPendingRect = false

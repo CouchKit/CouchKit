@@ -1547,11 +1547,73 @@ final class CouchBitmapCanvas {
         return true
     }
 
+    private func drawLighter2x(src: CouchBitmapCanvas, dx: Double, dy: Double) -> Bool {
+        guard !state.smooth, !state.clipped, !state.hasClipRect, !state.shadowActive,
+              state.filter == nil, state.simpleCtm, !state.singular, state.sx == 2, state.sy == 2,
+              state.tx == 0, state.ty == 0, id != src.id, let dst = pixels32,
+              let x = Self.exactInt(dx), let y = Self.exactInt(dy),
+              width % 2 == 0, height % 2 == 0,
+              ctx?.ctm == CGAffineTransform(a: 2, b: 0, c: 0, d: -2, tx: 0, ty: CGFloat(height)),
+              (0...1).contains(state.alpha) else { return false }
+        let scaledAlpha = state.alpha * 255
+        let alpha = scaledAlpha.rounded()
+        // Core Graphics can round neighboring Floats up even when both Float and Double round down.
+        let midpointMargin = 4 * Double(Float.ulpOfOne) * 255
+        guard abs(scaledAlpha - alpha) < 0.5 - midpointMargin else { return false }
+        let x0 = max(0, -x), y0 = max(0, -y)
+        let x1 = min(src.width, width / 2 - x), y1 = min(src.height, height / 2 - y)
+        if x0 >= x1 || y0 >= y1 { return true }
+        // The slow path crops outward before scaling. Reject floating point spill into adjacent texels.
+        func exactCrop(_ lo: Int, _ hi: Int, _ size: Int) -> Bool {
+            let a = Double(lo) / Double(size), b = Double(hi) / Double(size)
+            return a * Double(size) == Double(lo) && (b - a) * Double(size) == Double(hi - lo)
+        }
+        guard exactCrop(x0, x1, src.width), exactCrop(y0, y1, src.height) else { return false }
+        return src.withReadPixels32 { pixels in
+            guard let pixels, pixels != dst else { return false }
+            ensureBackSynced()
+            let factor = UInt64(alpha)
+            // Put alternating bytes into four independent 16-bit lanes.
+            let lanes: UInt64 = 0x00ff00ff00ff00ff
+            @inline(__always) func spread(_ p: UInt32) -> UInt64 {
+                (UInt64(p) | (UInt64(p) << 24)) & lanes
+            }
+            @inline(__always) func add(_ p: UInt32, _ light: UInt64) -> UInt32 {
+                let sum = spread(p) &+ light
+                let overflow = (sum >> 8) & 0x0001000100010001
+                let saturated = (sum | (overflow &* 255)) & lanes
+                return UInt32(truncatingIfNeeded: saturated | (saturated >> 24))
+            }
+            for row in y0..<y1 {
+                let source = pixels + row * src.width
+                let top = dst + (row + y) * 2 * width + (x0 + x) * 2
+                for col in x0..<x1 {
+                    let pixel = source[col]
+                    if pixel == 0 { continue }
+                    let scaled = spread(pixel) &* factor &+ 0x0080008000800080
+                    let light = ((scaled &+ ((scaled >> 8) & lanes)) >> 8) & lanes
+                    let i = (col - x0) * 2
+                    top[i] = add(top[i], light)
+                    top[i + 1] = add(top[i + 1], light)
+                    top[i + width] = add(top[i + width], light)
+                    top[i + width + 1] = add(top[i + width + 1], light)
+                }
+            }
+            markDirty(device: CGRect(x: (x0 + x) * 2, y: (y0 + y) * 2,
+                                     width: (x1 - x0) * 2, height: (y1 - y0) * 2))
+            return true
+        }
+    }
+
     // Fast-path nearest-neighbor 1:1 or 16.16 fixed-point scaled/mirrored premultiplied RGBA32 blit.
     // Avoids CGContext.makeImage(), CGImage.cropping(to:), and GState save/restore per sprite/glyph!
     @inline(__always)
     func drawImageFast(src: CouchBitmapCanvas, sx: Double, sy: Double, sw: Double, sh: Double,
                        dx: Double, dy: Double, dw: Double, dh: Double) -> Bool {
+        if state.composite == .lighter, sx == 0, sy == 0, sw == Double(src.width), sh == Double(src.height),
+           dw == sw, dh == sh {
+            return drawLighter2x(src: src, dx: dx, dy: dy)
+        }
         guard state.allowsDirectPixelDraw, (!state.clipped || state.hasClipRect),
               id != src.id, sw > 0, sh > 0, dw > 0, dh > 0 else { return false }
         return src.withReadPixels32 { src32 in

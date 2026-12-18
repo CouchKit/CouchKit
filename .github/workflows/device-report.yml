@@ -1,7 +1,7 @@
 name: Device test report
 
 # Checks that PRs touching runtime code carry the Apple TV device test report in their description.
-# It reads the PR body only; device runs happen on contributors' and maintainers' TVs (docs/guide/testing-on-apple-tv.md).
+# It reads changed paths and the PR body; device runs happen on contributors' and maintainers' TVs (docs/guide/testing-on-apple-tv.md).
 on:
   pull_request:
     types: [opened, edited, synchronize, reopened]
@@ -18,7 +18,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
       - name: Check the PR body
         env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_PATHS: ${{ runner.temp }}/device-test-paths
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
           PR_BODY: ${{ github.event.pull_request.body }}
-        run: printf '%s' "$PR_BODY" | python3 scripts/device-test/check-pr-body.py
+        run: |
+          git diff --no-renames --name-only -z "$PR_BASE...$PR_HEAD" -- > "$PR_PATHS"
+          printf '%s' "$PR_BODY" | python3 scripts/device-test/check-pr-body.py

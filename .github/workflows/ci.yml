@@ -38,6 +38,8 @@ jobs:
           node --check Sources/CouchKit/Resources/couchkit-shim.js
           node --check Sources/CouchKit/Resources/couchkit-phone.js
           node --check Examples/Tsumiki/game.js
+          node --jitless Tests/Bench/canvas-hotpath.mjs --check
+          node Tests/Bench/game-sample.test.mjs
 
       - name: Device test kit and issue-form checks
         run: python3 -m unittest discover -s scripts/device-test -p 'test_*.py'

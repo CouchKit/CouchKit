@@ -1,4 +1,4 @@
-// Manual only. From the repository root run node [--jitless] Tests/Bench/canvas-hotpath.mjs (README.md says which mode gates).
+// Timing is manual. CI uses --check for deterministic bridge parity. From the repository root run node [--jitless] Tests/Bench/canvas-hotpath.mjs (README.md says which mode gates).
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -9,7 +9,8 @@ import { performance } from 'node:perf_hooks';
 const shim = 'Sources/CouchKit/Resources/couchkit-shim.js';
 const dir = mkdtempSync(join(tmpdir(), 'canvas-hotpath-'));
 const main = join(dir, 'main.js');
-const iterations = 300_000, runs = 12;
+const check = process.argv.includes('--check');
+const iterations = check ? 32 : 300_000, runs = check ? 2 : 12;
 
 function load(file) {
   // Keep the checksum in the small integer range throughout warmup and timing.
@@ -26,6 +27,7 @@ function load(file) {
     // No-op stash bridges, so stroke(path) measures the shim's own Path2D cost.
     __CK_C_PATH_STASH() {},
     __CK_C_PATH_UNSTASH() {},
+    __CK_C_CLEAR_RECT(id, x, y, w, h) { sum = (sum + id + x + y + w + h) & 0x3fffffff; },
     __CK_C_FILL_RECT(id, x, y, w, h) { sum = (sum + id + x + y + w + h) & 0x3fffffff; },
     __CK_C_SET_FILL(id, r, g, b, a) { sum = (sum + id + r + g + b + a) & 0x3fffffff; },
     __CK_C_SET_STROKE(id, r, g, b, a) { sum = (sum + id + r + g + b + a) & 0x3fffffff; },
@@ -54,13 +56,17 @@ function median(values) {
 }
 
 try {
-  writeFileSync(main, execFileSync('git', ['show', 'origin/main:' + shim]));
+  const baseline = process.env.CK_BENCH_BASE_SHIM;
+  writeFileSync(main, baseline ? readFileSync(baseline) : check ? readFileSync(shim)
+    : execFileSync('git', ['show', 'origin/main:' + shim]));
+  console.log('baseline:', baseline || (check ? 'self (smoke only)' : 'origin/main'));
   const hosts = [load(main), load(shim)];
-  console.log(process.version, process.execArgv, iterations, 'iterations,', runs, 'runs, median ms');
-  console.log('operation | main | branch | delta');
+  if (!check) console.log(process.version, process.execArgv, iterations, 'iterations,', runs, 'runs, median ms');
+  if (!check) console.log('operation | main | branch | delta');
   for (const [name, body] of [
     ['lineTo', 'c.lineTo(i, i)'],
     ['moveTo+lineTo+stroke', 'c.moveTo(i, 0); c.lineTo(i, i); c.stroke()'],
+    ['clearRect (full frame)', 'c.clearRect(0, 0, 1280, 720)'],
     ['fillRect', 'c.fillRect(i, 1, 2, 3)'],
     ['drawImage (sprite)', 'c.drawImage(sprite[0], i, 1, 32, 32)'],
     ['drawImage (atlas)', 'c.drawImage(sprite[0], 0, 0, 16, 16, i, 1, 32, 32)'],
@@ -90,6 +96,7 @@ try {
     }
     for (const {ctx} of hosts) ctx.stroke();
     if (hosts[0].checksum() !== hosts[1].checksum()) throw Error(name + ' bridge mismatch');
+    if (check) { console.log(name, 'OK'); continue; }
     const [base, branch] = samples.map(median);
     console.log([name, base.toFixed(3), branch.toFixed(3), ((branch / base - 1) * 100).toFixed(2) + '%'].join(' | '));
   }

@@ -13,14 +13,17 @@
 
 <!--
 Required when the PR changes Sources/, Packages/ or Tools/DeviceTest/. Run the suite on at least one real Apple TV
-and paste the report.md it prints, replacing this comment (docs/guide/testing-on-apple-tv.md):
+and paste the current head’s report.md, replacing this comment (docs/guide/testing-on-apple-tv.md):
 
   scripts/device-test/run-all --device "<your TV>"                 # smoke: every iteration, ~2 min
   scripts/device-test/run-all --device "<your TV>" --tier merge    # before merge: perf A/B + memory soak
 
+Rendering changes only — link the fixture and benchmark rows in Tests/Bench/README.md.
+For optimizations include parity, hot calls and clean before/after frame results per game.
+
 Several TVs, or reports from several machines: scripts/device-test/report merge <run>/*/bundle.json
 Maintainers run the models you don't have (Apple TV HD A8, Apple TV 4K A10X) before merging.
 
-A PR that changes no runtime behaviour can replace this section with one line:
+A Markdown-only PR can replace this section with one line:
 Device tests: not applicable — <reason>
 -->

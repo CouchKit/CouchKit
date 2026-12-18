@@ -22,7 +22,7 @@ scripts/device-test/run-all --device "My TV" --tier merge   # before merge: ~20 
 
 `--device` takes the TV's name or UDID, as `xcrun devicectl list devices` shows them. Separate several TVs with commas; they run in parallel.
 
-When it finishes, it prints `report.md`. The file and each TV's bundle are written under `~/.local/state/couchkit/device-test/<time>/`, or the directory you pass with `--out`. Paste that into the PR's **Device tests** section. The PR template has the section, and a GitHub check verifies that it's there and well formed; the check doesn't run anything itself. It fails when a TV's result is `FAIL`: fix the gate, or, if the failure is a known runtime bug, list it in `scenes.json` with its issue.
+When it finishes, it prints `report.md`. The file and each TV's bundle are written under `~/.local/state/couchkit/device-test/<time>/`, or the directory you pass with `--out`. Paste that into the PR's **Device tests** section. The PR template has the section, and a GitHub check checks the full PR head SHA, tier, TV results and gate rows; the check doesn't run anything itself. The template exemption applies when every changed path ends in `.md`. CI checks changed paths against the PR merge base, including both sides of renames. A known failure needs a scene-specific issue and a matching observed error. For example, the glTF exception covers the missing TextDecoder reference in #27. A different crash still fails.
 
 ## The tiers
 
@@ -52,12 +52,13 @@ Run them alone with `scripts/device-test/memory`, or skip them with `--no-host`.
 
 **Perf A/B.**
 - The base arm builds the same test app against the base commit's runtime: `origin/main`'s merge base, or `--base <ref>`.
-- Head and base alternate on the TV: base, head, base, head.
-- Per arm it reports p50/p95/p99 frame time, dropped frames per minute, render CPU time, and the average JS tick (`CouchKit.perf().avgTickMs`), which includes the time spent in native calls.
+- The TV alternates base, head, base, head. Each scene and round needs a distinct launch token.
+- Per arm it reports p50/p95/p99 and worst frame interval, dropped frames per minute, render CPU time, and the average JS tick (`CouchKit.perf().avgTickMs`), which includes the time spent in native calls.
 
 **Pad load.**
 - `scripts/device-test/pad-load.mjs` runs on the Mac and joins the TV's pad server as 4 phones (`padLoad` in `scenes.json`). The Mac and the TV must be on the same network; `--no-pad-load` skips the gate.
 - Each phone streams stick samples at 60 Hz, taps A for 6 ms (shorter than a frame) every 250 ms, and pings every 250 ms.
+- The report checks the generator settings against `scripts/device-test/pad-load.json`. The generator timeout includes a 60 s margin. A valid run needs measured RTT and sample age. To allow scheduling jitter, each seat must sustain at least 80% of the configured activity. For the 30 s window that means at least 1,440 samples received, 48 samples/s and 96 taps sent per seat.
 - The app plays the fog scene and polls `navigator.getGamepads()` every frame, as a game does. It counts the taps it sees and reports `CouchKit.padStats()`.
 - The gate passes when:
   - frame p95 stays within 0.8 ms of the plain smoke run;
@@ -73,7 +74,7 @@ Run them alone with `scripts/device-test/memory`, or skip them with `--no-host`.
 **Memory soak.**
 - Every frame creates, uses and deletes textures, buffers, framebuffers, renderbuffers, shaders and programs.
 - Every 30 frames it also creates and disposes a Three.js mesh, material and render target.
-- The footprint is sampled every 10 s after a GC hint. The slope is fitted over the samples taken after a 60 s warmup.
+- The footprint is sampled every 10 s after a GC hint. The checker recomputes the slope from samples at or after the 60 s warmup, including the final sample. It checks elapsed time against the frame counts and interval percentiles in each chunk.
 
 ## Input latency by hand
 
@@ -112,7 +113,30 @@ scripts/device-test/report merge ~/runs/a/*/bundle.json ~/runs/b/*/bundle.json -
 ## Contributors and maintainers
 
 - **Contributors:** run `smoke` on at least one Apple TV for every PR that changes runtime code, and `merge` before asking for the final review. A long `soak` run is welcome.
-- **Maintainers:** before merging, run `merge` on the models the contributor didn't cover. At minimum that is an Apple TV HD (A8) and an Apple TV 4K (A10X or newer). Maintainers also run `soak` nightly on main.
+- **Maintainers:** before merging, run `merge` on the models the contributor didn't cover. Cover both Apple TV HD (A8) and first-generation Apple TV 4K (A10X). Newer models add coverage. Maintainers also run `soak` nightly on main.
+
+## Rendering release evidence
+
+Keep contributor smoke fast. A single TV with the current head's smoke report suffices for the PR check. For release, run the merge tier from a clean checkout into a fresh directory. Keep each TV folder under its run directory with the host report alongside. Combine only runs with the same tier and full head and base IDs. For a renderer change, include the per-game evidence described below.
+
+```bash
+base=$(git merge-base HEAD origin/main)
+head=$(git rev-parse HEAD)
+scripts/device-test/run-all --tier merge --base "$base" --device "HD,4K" --out "$run"
+scripts/device-test/report merge "$run"/*/bundle.json --release --base "$base" --head "$head" \
+  --rendering "$run/rendering.json" --out "$run/release.md"
+```
+
+Set `run` outside the checkout and replace the TV names. Omit `--rendering` for unrelated changes. Release validation requires both target models, merge gates including pad load, passing host checks, and verified signed Release identities for both arms. The merge run preserves its signed inputs under `apps/`. Keep those apps and the build logs private. A new commit or rebuild requires fresh evidence. Ordinary `report merge` combines compatible reports without imposing release coverage. Regenerate older bundles from their raw runs when they lack per-round metadata, seat activity or launch evidence. Keep the original artifacts for comparison.
+
+For rendering work, prepare `rendering.json` alongside the raw artifacts using the [bench workflow](https://github.com/CouchKit/CouchKit/blob/main/Tests/Bench/README.md). The synthetic `rendering()` fixture in `scripts/device-test/test_evidence.py` shows the full JSON shape. Use real measurements only.
+
+- Top-level `base` and `head` are the same full CouchKit SHAs as the bundles.
+- `apis` maps each affected operation to `fixture`, `benchmark`, `parity` (true after comparison), `baseMs` and `headMs` (medians in ms). Only a new operation uses `new: true` in place of `baseMs`.
+- `games` maps each game, revision and scenario label to entries for `AppleTV5,3` and `AppleTV6,2`. Each has `base` and `head` objects with `build`, `profile` and `clean`. Save the two separate game sample results verbatim. Profile rows contain call counts and cumulative CPU milliseconds. Clean rows contain frame interval p95 and max in ms. Check the +2% gate separately for each comparable benchmark and clean p95.
+- Each game build records `sha` (CouchKit revision), `configuration` (Release) and `cdhash` from `codesign -dv --verbose=4 Game.app` after `codesign --verify --strict Game.app`. Keep the app, signing verification and install log for review. DeviceTest records its own app identities separately.
+
+The offline check validates supplied records. Reviewers still verify coverage against the diff, match signed artifacts to installs and inspect raw measurements and parity outputs. Keep device details private when sharing evidence.
 
 ## Shared TVs
 

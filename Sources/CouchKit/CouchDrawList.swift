@@ -664,6 +664,60 @@ extension CouchBitmapCanvas {
         (pendingClipX0, pendingClipY0, pendingClipX1, pendingClipY1) = entry.clip
     }
 
+    // A single font and a fixed number of slots per dash pattern. Never retain
+    // strings, shaped lines or glyph paths. Collisions simply replace a slot.
+    final class GlyphDashCache {
+        private struct Entry {
+            var glyph: CGGlyph = 0
+            var count: CGFloat = -1
+            var tight = false
+        }
+        private let font: CTFont
+        private var entries = [Entry](repeating: Entry(), count: 256)
+
+        init(_ font: CTFont) { self.font = font }
+
+        func matches(_ other: CTFont) -> Bool { font === other }
+
+        func count(_ glyph: CGGlyph, bound: DashBound, coarse: Bool) -> CGFloat {
+            let index = Int(glyph) & 255
+            let entry = entries[index]
+            if entry.glyph == glyph, entry.count >= 0, coarse || entry.tight { return entry.count }
+            let value = bound.count(path: CTFontCreatePathForGlyph(font, glyph, nil), coarse: coarse)
+            entries[index] = Entry(glyph: glyph, count: value, tight: !coarse)
+            return value
+        }
+    }
+
+    private static func textDashCount(_ line: CTLine, bound: DashBound, coarse: Bool) -> CGFloat {
+        var total: CGFloat = 0
+        let runs = CTLineGetGlyphRuns(line)
+        for i in 0..<CFArrayGetCount(runs) {
+            let run = Unmanaged<CTRun>.fromOpaque(CFArrayGetValueAtIndex(runs, i)).takeUnretainedValue()
+            let attributes = CTRunGetAttributes(run)
+            guard let value = CFDictionaryGetValue(attributes, Unmanaged.passUnretained(kCTFontAttributeName).toOpaque()) else {
+                return .infinity
+            }
+            let font = Unmanaged<CTFont>.fromOpaque(value).takeUnretainedValue()
+            let cache: GlyphDashCache
+            if let cached = bound.glyphs, cached.matches(font) {
+                cache = cached
+            } else {
+                cache = GlyphDashCache(font)
+                bound.glyphs = cache
+            }
+            let count = CTRunGetGlyphCount(run)
+            if let glyphs = CTRunGetGlyphsPtr(run) {
+                for j in 0..<count { total += cache.count(glyphs[j], bound: bound, coarse: coarse) }
+            } else if count > 0 {
+                var glyphs = [CGGlyph](repeating: 0, count: count)
+                CTRunGetGlyphs(run, CFRange(location: 0, length: 0), &glyphs)
+                for glyph in glyphs { total += cache.count(glyph, bound: bound, coarse: coarse) }
+            }
+        }
+        return total
+    }
+
     func drawText(_ text: String, x: Double, y: Double, maxWidth: Double, isStroke: Bool) {
         guard !text.isEmpty, x.isFinite, y.isFinite, !state.singular, let c = ctx else { return }
         let timed = CouchHUDDiagnostics.enabled && state.filter == nil
@@ -713,14 +767,20 @@ extension CouchBitmapCanvas {
         c.textPosition = .zero
         withComposite(c, layerForShadow: paint != nil) { c in
             c.concatenate(placement)
-            if let paint = paint {
-                c.setTextDrawingMode(isStroke ? .strokeClip : .clip)
+            if isStroke {
+                c.setTextDrawingMode(paint == nil ? .stroke : .strokeClip)
+                withBoundedDash(c, estimate: { bound in
+                    let upper = Self.textDashCount(line, bound: bound, coarse: true)
+                    if upper <= self.maxDashCount { return upper }
+                    return Self.textDashCount(line, bound: bound, coarse: false)
+                }) { CTLineDraw(line, c) }
+            } else {
+                c.setTextDrawingMode(paint == nil ? .fill : .clip)
                 CTLineDraw(line, c)
+            }
+            if let paint {
                 c.concatenate(placement.inverted())
                 drawPaint(paint, in: c)
-            } else {
-                c.setTextDrawingMode(isStroke ? .stroke : .fill)
-                CTLineDraw(line, c)
             }
         }
         c.restoreGState()

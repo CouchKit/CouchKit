@@ -687,47 +687,139 @@ final class CouchBitmapCanvas {
 
     // CoreGraphics builds every dash of a stroke, including those far outside the canvas, so a short dash along
     // a very long path would build an unbounded path. Past this many painted dashes the stroke is drawn undashed.
-    static let maxDashCount: CGFloat = 1_000_000
+    var maxDashCount: CGFloat = 1_000_000
 
-    /// Runs `stroke` with the line dash switched off when the stroked length would need more than `maxDashCount`
-    /// painted dashes. The length is `pathLength`, or else the current path's (its control polygon for curves).
-    func withBoundedDash(_ c: CGContext, pathLength: CGFloat? = nil, _ stroke: () -> Void) {
-        let period = state.lineDash.reduce(CGFloat(0), +)
-        guard period > 0 else { return stroke() }
-        let length = pathLength ?? Self.controlPolygonLength(c.path)
-        // state.lineDash is always even-length (alternating painted dash and gap), so half its entries are painted dashes.
-        let paintedDashes = length / period * CGFloat(state.lineDash.count / 2)
-        if paintedDashes <= Self.maxDashCount { return stroke() }
+    // Key by value so restored and replayed states can share the last pattern.
+    private var cachedDash: (segments: [CGFloat], bound: DashBound)?
+
+    final class DashBound {
+        var glyphs: GlyphDashCache?
+        private let period: CGFloat
+        private let thresholds: [CGFloat]
+
+        // FastTwoSum recovers the rounding residual for nonnegative inputs.
+        // Round down only when the addition rounded up, preserving exact sums and zeros.
+        private static func lowerSum(_ a: CGFloat, _ b: CGFloat) -> CGFloat {
+            let sum = a + b
+            guard sum.isFinite else { return .infinity }
+            let residual = min(a, b) - (sum - max(a, b))
+            return residual < 0 ? sum.nextDown : sum
+        }
+
+        init(_ segments: [CGFloat]) {
+            period = segments.reduce(0, Self.lowerSum)
+            let indices = stride(from: 0, to: segments.count, by: 2)
+            let paints = indices.map { segments[$0] }.sorted()
+            let gaps = indices.map { segments[$0 + 1] }.sorted()
+            // At any phase the first painted interval may already be in progress.
+            // To touch k more requires k gaps and k-1 complete paints. The shortest
+            // such entries give a lower bound on distance, even with zero lengths.
+            var distance: CGFloat = 0
+            var minima: [CGFloat] = []
+            for i in gaps.indices {
+                if i > 0 { distance = Self.lowerSum(distance, paints[i - 1]) }
+                distance = Self.lowerSum(distance, gaps[i])
+                minima.append(distance)
+            }
+            thresholds = minima
+        }
+
+        func count(length: CGFloat) -> CGFloat {
+            guard period.isFinite, period > 0, length.isFinite, length >= 0 else { return .infinity }
+            let cycles = floor(length / period)
+            guard cycles.isFinite else { return .infinity }
+            // A rounded-up quotient crossing an integer already charges a whole
+            // extra period. Otherwise the fused remainder needs at most one ulp.
+            let remainder = length.addingProduct(-cycles, period).nextUp
+            var low = 0, high = thresholds.count
+            while low < high {
+                let mid = (low + high) / 2
+                if thresholds[mid] <= remainder { low = mid + 1 } else { high = mid }
+            }
+            return cycles * CGFloat(thresholds.count) + 1 + CGFloat(low)
+        }
+
+        func count(path: CGPath?, coarse: Bool = false) -> CGFloat {
+            guard let path else { return 0 }
+            var walk = ContourWalk(bound: self, coarse: coarse)
+            withUnsafeMutablePointer(to: &walk) { pointer in
+                path.apply(info: pointer) { info, element in
+                    info!.assumingMemoryBound(to: ContourWalk.self).pointee.visit(element.pointee)
+                }
+            }
+            walk.finish()
+            return walk.total
+        }
+
+        private struct ContourWalk {
+            let bound: DashBound
+            let coarse: Bool
+            var total: CGFloat = 0
+            var length: CGFloat = 0
+            var start = CGPoint.zero, last = CGPoint.zero
+            var edges = 0
+            mutating func finish() {
+                guard edges > 0 else { return }
+                if coarse {
+                    // Manhattan distance bounds the control polygon. Doubling leaves
+                    // room for rounding over up to 2^30 edges, with a unit floor for
+                    // subnormals. Charge every paint in the partial period.
+                    guard edges <= 1 << 30, length.isFinite, bound.period.isFinite, bound.period > 0 else {
+                        total = .infinity
+                        return
+                    }
+                    let cycles = floor(2 * max(1, length) / bound.period)
+                    total += cycles * CGFloat(bound.thresholds.count) + 1 + CGFloat(bound.thresholds.count)
+                } else {
+                    total += bound.count(length: length)
+                }
+                length = 0
+                edges = 0
+            }
+            mutating func walk(_ p: CGPoint) {
+                edges += 1
+                if coarse {
+                    length += abs(p.x - last.x) + abs(p.y - last.y)
+                } else if p != last {
+                    let dx = abs(p.x - last.x).nextUp
+                    let dy = abs(p.y - last.y).nextUp
+                    length = (length + hypot(dx, dy).nextUp.nextUp).nextUp
+                }
+                last = p
+            }
+            mutating func visit(_ e: CGPathElement) {
+                switch e.type {
+                case .moveToPoint: finish(); start = e.points[0]; last = start
+                case .addLineToPoint: walk(e.points[0])
+                case .addQuadCurveToPoint: walk(e.points[0]); walk(e.points[1])
+                case .addCurveToPoint: walk(e.points[0]); walk(e.points[1]); walk(e.points[2])
+                case .closeSubpath: walk(start); finish()
+                @unknown default: total = .infinity
+                }
+            }
+        }
+    }
+
+    func withBoundedDash(_ c: CGContext, path: CGPath? = nil, estimate: ((DashBound) -> CGFloat)? = nil, _ stroke: () -> Void) {
+        guard !state.lineDash.isEmpty else { return stroke() }
+        let bound: DashBound
+        if let cachedDash, cachedDash.segments == state.lineDash {
+            bound = cachedDash.bound
+        } else {
+            guard state.lineDash.contains(where: { $0 > 0 }) else { return stroke() }
+            bound = DashBound(state.lineDash)
+            cachedDash = (state.lineDash, bound)
+        }
+        let count = estimate?(bound) ?? bound.count(path: path ?? c.path)
+        if count <= maxDashCount { return stroke() }
         c.setLineDash(phase: 0, lengths: [])
         stroke()
         applyLineDash(c)
     }
 
-    private static func controlPolygonLength(_ path: CGPath?) -> CGFloat {
-        guard let path else { return 0 }
-        var length: CGFloat = 0
-        var start = CGPoint.zero, last = CGPoint.zero
-        func walk(_ p: CGPoint) {
-            length += hypot(p.x - last.x, p.y - last.y)
-            last = p
-        }
-        path.applyWithBlock { element in
-            let e = element.pointee
-            switch e.type {
-            case .moveToPoint: start = e.points[0]; last = start
-            case .addLineToPoint: walk(e.points[0])
-            case .addQuadCurveToPoint: walk(e.points[0]); walk(e.points[1])
-            case .addCurveToPoint: walk(e.points[0]); walk(e.points[1]); walk(e.points[2])
-            case .closeSubpath: walk(start)
-            @unknown default: break
-            }
-        }
-        return length
-    }
-
     func applyLineDash(_ c: CGContext) {
         let total = state.lineDash.reduce(CGFloat(0), +)
-        if state.lineDash.isEmpty || total <= 0 {
+        if !total.isFinite || total <= 0 {
             c.setLineDash(phase: 0, lengths: [])
         } else {
             // CoreGraphics steps through the pattern to reach the phase, so reduce it to within one period first
@@ -955,9 +1047,9 @@ final class CouchBitmapCanvas {
         }
         ensureBackSynced()
         let saved = c.path
-        let touched = deviceBounds(c.boundingBoxOfPath, outset: strokeOutset)
+        let touched = deviceBounds(saved?.boundingBox ?? c.boundingBoxOfPath, outset: strokeOutset)
         if state.strokePaint == nil && !state.composite.isUnbounded {
-            withBoundedDash(c) { c.strokePath() }
+            withBoundedDash(c, path: saved) { c.strokePath() }
         } else {
             scopedPaint(c) { paintStrokeConsumingPath(c) }
         }
@@ -996,7 +1088,9 @@ final class CouchBitmapCanvas {
         ensureBackSynced()
         let saved = c.isPathEmpty ? nil : c.path
         if w != 0 && h != 0 && state.strokePaint == nil && !state.composite.isUnbounded {
-            withBoundedDash(c, pathLength: 2 * CGFloat(abs(w) + abs(h))) { c.stroke(CGRect(x: x, y: y, width: w, height: h)) }
+            withBoundedDash(c, estimate: { $0.count(length: 2 * CGFloat(abs(w) + abs(h)).nextUp) }) {
+                c.stroke(CGRect(x: x, y: y, width: w, height: h))
+            }
             restorePath(c, saved)
             markDirty(device: deviceBounds(CGRect(x: x, y: y, width: w, height: h), outset: strokeOutset))
             return

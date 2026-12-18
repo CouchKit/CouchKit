@@ -17,6 +17,8 @@ CI runs the deterministic checks. The short bench exercises bridge calls on two 
 
 The bench alternates both shims in one process after warmup. Compare the median of several invocations per row. Every comparable JIT-less row must be within **+2%** of base. Default Node JIT results are advisory because code tiering can dwarf the change. For a genuinely new call, record its first baseline in a separate head-only case and still run all common rows. Never substitute zero for a missing measurement. The [device gates](../../docs/guide/testing-on-apple-tv.md#rendering-release-evidence) apply independently.
 
+For native dashed strokes use `CK_DASH_BENCH=1 swift test -j 2 -c release --filter DashBenchTests`. Run the same fixture on each revision, alternating order on a quiet host. Each row reports the segment count, operation and nanoseconds per stroke after warmup. Compare each row separately. The path is recreated per stroke. Text rows use a fixed label and 2,000 changing scores, each with a plain stroke and a linear gradient. The fixture sets each dash pattern once. It excludes bridge and pattern setup costs.
+
 ## Coverage and backfill
 
 This inventory groups existing APIs by family. Rows name representative tests under `Tests/CouchKitTests` or `Packages/CouchKit3D/Tests/CouchKit3DTests`. Only the listed shim cases have microbench coverage here. Golden scenes, harness budgets and aggregate counters leave individual calls unmeasured.
@@ -24,12 +26,12 @@ This inventory groups existing APIs by family. Rows name representative tests un
 | Surface | Correctness anchor | Current microbench | Next missing cases |
 |---|---|---|---|
 | Canvas rects and colors | Canvas2DParityTests, CouchCanvasTelemetryTests | fillRect, clearRect (full frame), cached and alternating fillStyle, cached strokeStyle | native full vs partial clear, strokeRect, alternate stroke, clip and composite fallback |
-| Paths and Path2D | Canvas2DParityTests, CouchDrawListTests | lineTo, moveTo+lineTo+stroke, stroke(reused Path2D) | construct, curves, fill, clip, hit tests, dashed raster |
+| Paths and Path2D | Canvas2DParityTests.testDashRestartsAtEachContour, CouchDrawListTests | lineTo, moveTo+lineTo+stroke, stroke(reused Path2D), DashBenchTests native dashed line | construct, curves, fill, clip, hit tests, painted paths |
 | Native Canvas Batch | CouchCanvasBridgeValidationTests.testPathBatchReadsMutatedViewAfterReentrantCountCoercion | `CK_CANVAS_BENCH=1 swift test -j 2 -c release --filter CanvasBatchBench` · 200 short arc fills or 256-segment strokes with final readback per sample | device profiles |
 | Images and pixels | CouchImageSourceTests, CouchCanvasBridgeValidationTests | drawImage sprite and atlas, fixed and alternating handles and Image objects | scaled blits, bitmap decode, pixel read/write and disposal |
 | State, transforms, filters, gradients and patterns | Canvas2DFilterAndMatrixTests, Canvas2DParityTests | gap | save/restore, setTransform, cached paints vs rebuilds, blur and shadows |
 | Native Canvas Reset | Canvas2DParityTests.testResetClearsTransformedBaseClip | `CK_CANVAS_BENCH=1 swift test -j 2 -c release --filter CanvasResetBench` · 100 transformed clips, resets and pixel reads per sample | device profiles |
-| Text and draw lists | Canvas2DPolishTests, CouchDrawListTests | gap | measureText, fillText, strokeText, record vs replay and dispose |
+| Text and draw lists | Canvas2DParityTests.testStrokeTextGlyphCacheFollowsFontPatternAndOccurrences, Canvas2DPolishTests, CouchDrawListTests | DashBenchTests native dashed strokeText | measureText, fillText, undashed strokeText, record vs replay and dispose |
 | Offscreen canvases and presentation | CouchCanvasTelemetryTests | gap | allocation, resize, swap vs copy, compositor pressure |
 | WebGL draw, state, uniforms, attributes and extensions | CouchGLBatchTests, CouchGLDrawValidationTests, CouchGLAttribUniformTests | gap | batched vs direct draws, instancing, state churn and queries |
 | WebGL buffers, textures, shaders and targets | CouchGLUploadValidationTests, CouchGLShaderQueryTests, CouchGLReadbackTests | gap | upload sizes, compile/link, framebuffer switches, readPixels and sync |

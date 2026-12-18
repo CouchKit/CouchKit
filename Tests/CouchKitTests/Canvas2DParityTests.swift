@@ -141,6 +141,194 @@ final class Canvas2DParityTests: XCTestCase {
 
     // MARK: Dashes & line state
 
+    func testDashCoarseBoundPreservesTightDecisions() {
+        let path = CGMutablePath()
+        path.move(to: .zero)
+        path.addLine(to: CGPoint(x: 299_999.9, y: 0))
+        path.move(to: CGPoint(x: 4, y: 5))
+        path.addCurve(to: CGPoint(x: 7, y: 3), control1: .zero, control2: CGPoint(x: 8, y: 4))
+        path.closeSubpath()
+        let dot = CGMutablePath()
+        dot.move(to: .zero)
+        dot.addLine(to: .zero)
+        let patterns: [[CGFloat]] = [
+            [0.1, 0.2], [0, 0, 0.1, 0.2], [2, 2, 2, 1000], [0, 0],
+            [.leastNonzeroMagnitude, 0], [.greatestFiniteMagnitude, .greatestFiniteMagnitude]
+        ]
+        for segments in patterns {
+            let bound = CouchBitmapCanvas.DashBound(segments)
+            for fixture in [path, dot] {
+                let tight = bound.count(path: fixture)
+                let coarse = bound.count(path: fixture, coarse: true)
+                XCTAssertGreaterThanOrEqual(coarse, tight)
+                for limit: CGFloat in [0, 1, 2, 5, 1_000_000, tight.nextDown, tight] {
+                    XCTAssertEqual(coarse <= limit || tight <= limit, tight <= limit)
+                }
+            }
+        }
+    }
+
+    func testAllZeroDashRendersSolid() {
+        makeCanvas(100, 120)
+        js("""
+        g.lineWidth = 2;
+        g.font = '32px Helvetica';
+        function sample(segments) {
+            g.clearRect(0, 0, 100, 120);
+            g.setLineDash(segments);
+            g.beginPath(); g.moveTo(0, 4); g.lineTo(32, 4); g.stroke();
+            g.strokeText('OO', 4, 48);
+            return g.getImageData(0, 0, 100, 60).data;
+        }
+        var solid = sample([]), dashed = sample([2, 2]), zeros = sample([0, 0, 0, 0]);
+        """)
+        XCTAssertTrue(bool("solid.some((v, i) => v !== dashed[i])"))
+        XCTAssertTrue(bool("solid.every((v, i) => v === zeros[i])"))
+        XCTAssertEqual(px(3, 4)[3], 255)
+        XCTAssertTrue(bool("zeros.slice(100 * 10 * 4).some(v => v !== 0)"))
+    }
+
+    func testDashFractionalRounding() {
+        let bound = CouchBitmapCanvas.DashBound([0.1, 0.2])
+        let length: CGFloat = 299_999.9
+        XCTAssertEqual(bound.count(length: length.nextDown), 1_000_000)
+        XCTAssertEqual(bound.count(length: length), 1_000_001)
+        XCTAssertEqual(bound.count(length: length.nextUp), 1_000_001)
+        let dots = CouchBitmapCanvas.DashBound([0, 0, 0.1, 0.2])
+        XCTAssertEqual(dots.count(length: 0), 2)
+        XCTAssertEqual(dots.count(length: length), 2_000_001)
+    }
+
+    func testDashCacheFollowsCanvasState() {
+        makeCanvas(100, 120)
+        setDashBudget(3)
+        js("""
+        function line() {
+            g.beginPath(); g.moveTo(0, 4); g.lineTo(16, 4); g.stroke();
+        }
+        function replay() { g.clearRect(0, 0, 100, 120); g.drawList(lines); }
+        g.beginDrawList(); line(); var lines = g.endDrawList();
+        g.lineWidth = 2; g.setLineDash([2, 10]); replay();
+        """)
+        XCTAssertEqual(px(3, 4)[3], 0)
+        js("g.save(); g.setLineDash([2, 2]); replay()")
+        XCTAssertEqual(px(3, 4)[3], 255)
+        js("g.restore(); replay()")
+        XCTAssertEqual(px(3, 4)[3], 0)
+        js("gCanvas.width = 100; g.lineWidth = 2; line()")
+        XCTAssertEqual(px(3, 4)[3], 255)
+        js("g.clearRect(0, 0, 100, 120); g.setLineDash([2, 2]); line()")
+        XCTAssertEqual(px(3, 4)[3], 255)
+    }
+
+    func testDashBoundAtProductionLimit() {
+        let limit = CouchBitmapCanvas(id: 0).maxDashCount
+        XCTAssertEqual(limit, 1_000_000)
+        let dense = CouchBitmapCanvas.DashBound([2, 2, 2, 1000])
+        XCTAssertEqual(dense.count(length: 7) * 500_000, limit)
+        XCTAssertGreaterThan(dense.count(length: 7) * 500_001, limit)
+        XCTAssertGreaterThan(dense.count(length: 499_999 * 1006 + 7) + 1, limit)
+        let uniform = CouchBitmapCanvas.DashBound([2, 2])
+        XCTAssertEqual(uniform.count(length: 3_999_997), limit)
+        XCTAssertGreaterThan(uniform.count(length: 3_999_999), limit)
+        XCTAssertEqual(CouchBitmapCanvas.DashBound([0, 0, 0, 10]).count(length: 0), 2)
+        XCTAssertEqual(CouchBitmapCanvas.DashBound([1, 0, 1, 0]).count(length: 1), 3)
+        XCTAssertEqual(dense.count(length: .nan), .infinity)
+        XCTAssertEqual(dense.count(length: .infinity), .infinity)
+        XCTAssertEqual(CouchBitmapCanvas.DashBound([.greatestFiniteMagnitude, .greatestFiniteMagnitude])
+            .count(length: 1), .infinity)
+        XCTAssertEqual(CouchBitmapCanvas.DashBound([.leastNonzeroMagnitude, 0]).count(length: 1), .infinity)
+    }
+
+    private func setDashBudget(_ limit: CGFloat) {
+        let canvases = engine.canvases.compactMap { $0 }.filter { $0.width == 100 && $0.height == 120 }
+        XCTAssertEqual(canvases.count, 1)
+        canvases.first?.maxDashCount = limit
+    }
+
+    func testDashRestartsAtEachContour() {
+        makeCanvas(100, 120)
+        js("""
+        g.lineWidth = 2;
+        g.setLineDash([2, 2, 2, 1000]);
+        function rows() {
+            g.clearRect(0, 0, 100, 120);
+            g.beginPath();
+            for (let y of [4, 8, 12]) { g.moveTo(0, y); g.lineTo(7, y); }
+            g.stroke();
+        }
+        rows();
+        """)
+        for y in [4, 8, 12] {
+            XCTAssertEqual(px(2, y)[3], 0)
+            XCTAssertEqual(px(4, y)[3], 255)
+        }
+        setDashBudget(5)
+        js("rows()")
+        for y in [4, 8, 12] { XCTAssertEqual(px(2, y)[3], 255) }
+    }
+
+    func testStrokeTextGlyphCacheFollowsFontPatternAndOccurrences() {
+        makeCanvas(100, 120)
+        setDashBudget(35)
+        js("""
+        g.lineWidth = 2;
+        function label(size, text) {
+            g.clearRect(0, 0, 100, 120);
+            g.font = size + 'px Helvetica';
+            g.strokeText(text, 2, 90);
+            return g.getImageData(0, 0, 100, 120).data;
+        }
+        function equal(a, b) { return a.every((v, i) => v === b[i]); }
+        var small = label(16, 'H'), large = label(96, 'H'), repeated = label(16, 'HHHH');
+        g.setLineDash([2, 2]);
+        """)
+        XCTAssertFalse(bool("equal(small, label(16, 'H'))"))
+        XCTAssertTrue(bool("equal(repeated, label(16, 'HHHH'))"))
+        XCTAssertTrue(bool("equal(large, label(96, 'H'))"))
+        js("g.save(); g.setLineDash([10, 10])")
+        XCTAssertFalse(bool("equal(large, label(96, 'H'))"))
+        js("g.restore()")
+        XCTAssertTrue(bool("equal(large, label(96, 'H'))"))
+        XCTAssertFalse(bool("equal(small, label(16, 'H'))"))
+    }
+
+    func testStrokeTextBoundsPaintedDashes() {
+        makeCanvas(100, 120)
+        js("""
+        g.font = '96px Helvetica';
+        g.lineWidth = 2;
+        g.lineDashOffset = 1;
+        function sampleText(text, dashed, fill) {
+            g.clearRect(0, 0, 100, 120);
+            g.setLineDash(dashed ? [2, 2, 2, 1000] : []);
+            g[fill ? 'fillText' : 'strokeText'](text, 4, 84);
+            return g.getImageData(0, 0, 64, 92).data;
+        }
+        function samePixels(a, b) { return a.every((v, i) => v === b[i]); }
+        """)
+        for painted in [false, true] {
+            if painted {
+                js("""
+                var gradient = g.createLinearGradient(0, 0, 100, 0);
+                gradient.addColorStop(0, 'red'); gradient.addColorStop(1, 'blue');
+                g.strokeStyle = gradient;
+                """)
+            }
+            setDashBudget(100)
+            js("var solid = sampleText('OO', false, false), dashed = sampleText('OO', true, false);")
+            XCTAssertTrue(bool("solid.some(v => v !== 0)"))
+            XCTAssertFalse(bool("samePixels(solid, dashed)"))
+            // Two O glyphs have four contours, each restarting with two painted dashes.
+            setDashBudget(5)
+            XCTAssertTrue(bool("samePixels(solid, sampleText('OO', true, false))"), "painted = \(painted)")
+            js("g.beginPath(); g.moveTo(0, 104); g.lineTo(20, 104); g.stroke();")
+            XCTAssertEqual(px(0, 104)[3], 255)
+            XCTAssertEqual(px(2, 104)[3], 0)
+        }
+        XCTAssertTrue(bool("samePixels(sampleText('OO', false, true), sampleText('OO', true, true))"))
+    }
+
     func testLineDashRenderingOffsetAndValidation() {
         makeCanvas(100, 20)
         XCTAssertEqual(js("g.getLineDash()").toArray() as? [Int], [])

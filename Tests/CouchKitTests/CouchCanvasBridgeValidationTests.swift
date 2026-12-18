@@ -113,6 +113,57 @@ final class CouchCanvasBridgeValidationTests: XCTestCase {
 
     // MARK: Path batch
 
+    func testPathBatchPropagatesCountExceptionWithoutChangingPath() {
+        let caught = js("""
+        (() => {
+            __CK_C_SET_FILL(\(id), 0, 255, 0, 255);
+            __CK_C_PATH_BATCH(new Float64Array([1, \(id), 8, \(id), 0, 0, 2, 2]), 8);
+            const marker = {};
+            try {
+                __CK_C_PATH_BATCH(new Float64Array([1, \(id), 8, \(id), 4, 4, 2, 2]),
+                                  { valueOf() { throw marker; } });
+            } catch (error) { return error === marker; }
+            return false;
+        })()
+        """)
+        XCTAssertTrue(caught.toBool())
+        js("__CK_C_FILL(\(id), 0)")
+        XCTAssertEqual(pixel(1, 1), [0, 255, 0, 255])
+        XCTAssertEqual(pixel(5, 5), [0, 0, 0, 0])
+    }
+
+    func testPathBatchReadsMutatedViewAfterReentrantCountCoercion() {
+        let calls = js("""
+        (() => {
+            let calls = 0;
+            const outer = new Float64Array([8, \(id), 3, 0, 2, 2]);
+            __CK_C_SET_FILL(\(id), 0, 255, 0, 255);
+            __CK_C_PATH_BATCH(outer, { valueOf() {
+                calls++;
+                __CK_C_RECT(\(id), 0, 0, 2, 2);
+                outer[2] = 6;
+                return outer.length;
+            } });
+            __CK_C_FILL(\(id), 0);
+            return calls;
+        })()
+        """)
+        XCTAssertEqual(calls.toInt32(), 1)
+        XCTAssertEqual(pixel(1, 1), [0, 255, 0, 255])
+        XCTAssertEqual(pixel(4, 1), [0, 0, 0, 0])
+        XCTAssertEqual(pixel(7, 1), [0, 255, 0, 255])
+    }
+
+    func testPathBatchAcceptsViewFromAnotherContextInSameVM() throws {
+        let other = try XCTUnwrap(JSContext(virtualMachine: ctx.virtualMachine))
+        other.setObject(js("__CK_C_PATH_BATCH"), forKeyedSubscript: "batch" as NSString)
+        other.evaluateScript("batch(new Float64Array([1, \(id), 8, \(id), 4, 4, 2, 2]), 8)")
+        XCTAssertNil(other.exception)
+        js("__CK_C_SET_FILL(\(id), 0, 255, 0, 255); __CK_C_FILL(\(id), 0)")
+        XCTAssertEqual(pixel(5, 5), [0, 255, 0, 255])
+        XCTAssertEqual(pixel(1, 1), [0, 0, 0, 0])
+    }
+
     func testPathBatchRejectsNonFiniteOrOutOfRangeOpcodesAndIds() {
         assertBridgeWorks("(before)")
         for v in Self.hostile {

@@ -485,9 +485,9 @@ extension CouchCanvasEngine {
         // Only a Float64Array is read, never past its end or the given count; decoding stops at the first record
         // whose opcode or canvas id is not an exact integer, whose opcode is unknown, or that is cut short.
         let pathBatchArity = [-1, 0, 2, 2, 0, 4, 6, 5, 4, 6, 8, 5, 8]
-        let pathBatchFn: @convention(block) (JSValue, Int) -> Void = { [weak self, weak jsCtx] arrVal, count in
-            guard let self = self, count > 0, let ctxRef = jsCtx?.jsGlobalContextRef,
-                  let batch = CouchTypedArrayBytes(ctxRef, arrVal.jsValueRef),
+        let pathBatchFn: (CouchJSArgs) -> Void = { [weak self] args in
+            guard let count = args.int(1), count > 0, let self,
+                  let batch = CouchTypedArrayBytes(args.ctx, args.raw(0)),
                   batch.type == kJSTypedArrayTypeFloat64Array,
                   Int(bitPattern: batch.base) % MemoryLayout<Double>.alignment == 0 else { return }
             let q = batch.base.assumingMemoryBound(to: Double.self)
@@ -581,8 +581,9 @@ extension CouchCanvasEngine {
             }
             flushRecorded()
         }
+
         if ProcessInfo.processInfo.environment["COUCHKIT_PATH_BATCH"] != "0" {
-            jsCtx.setObject(pathBatchFn, forKeyedSubscript: "__CK_C_PATH_BATCH" as NSString)
+            CouchFastFunction.define(jsCtx, "__CK_C_PATH_BATCH", pathBatchFn)
         }
 
         CouchFastFunction.define(jsCtx, "__CK_C_FILL") { [weak self] args in

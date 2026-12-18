@@ -666,6 +666,39 @@ final class Canvas2DParityTests: XCTestCase {
         assertPixel(1, 38, [255, 0, 0, 255])
     }
 
+    func testResetClearsTransformedBaseClip() {
+        makeCanvas(16, 12)
+        js("""
+        function paintPolygon() {
+            g.beginPath();
+            g.moveTo(0, 0); g.lineTo(16, 0);
+            g.lineTo(16, 12); g.lineTo(0, 12);
+            g.fill();
+        }
+        g.setTransform(2, 0, 0, 2, 4, 2);
+        g.beginPath(); g.rect(0, 0, 3, 4); g.clip();
+        g.fillStyle = 'red'; paintPolygon();
+        """)
+        assertPixel(6, 5, [255, 0, 0, 255])
+        assertPixel(13, 5, [0, 0, 0, 0])
+
+        js("g.reset()")
+        assertPixel(6, 5, [0, 0, 0, 0])
+        js("paintPolygon()")
+        let black = [0, 0, 0, 255]
+        assertPixel(1, 1, black)
+        assertPixel(13, 5, black)
+
+        js("""
+        g.translate(10, 3);
+        g.beginPath(); g.rect(1, 1, 4, 4); g.clip();
+        g.fillStyle = 'blue'; paintPolygon();
+        """)
+        assertPixel(13, 5, [0, 0, 255, 255])
+        assertPixel(10, 5, black)
+        assertPixel(13, 9, black)
+    }
+
     func testCanvasResizeResetsContextState() {
         makeCanvas(10, 10)
         js("g.fillStyle = 'red'; g.lineWidth = 7; g.save(); gCanvas.width = 12;")

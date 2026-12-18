@@ -58,6 +58,59 @@ final class CouchCanvasBridgeValidationTests: XCTestCase {
         js("__CK_C_BEGIN_PATH(\(id))")
     }
 
+    func testResetClearsClipAndSavedStates() {
+        // A polygon forces CoreGraphics drawing even when a direct pixel fill would be possible.
+        let paint = """
+        __CK_C_BEGIN_PATH(\(id));
+        __CK_C_MOVE_TO(\(id), 0, 0);
+        __CK_C_LINE_TO(\(id), 8, 0);
+        __CK_C_LINE_TO(\(id), 8, 8);
+        __CK_C_LINE_TO(\(id), 0, 8);
+        __CK_C_FILL(\(id), 0);
+        """
+        func clip(left: Int) {
+            js("""
+            __CK_C_BEGIN_PATH(\(id));
+            __CK_C_RECT(\(id), \(left), 0, 4, 8);
+            __CK_C_CLIP(\(id), 0);
+            """)
+        }
+
+        let red = [255, 0, 0, 255]
+        let clear = [0, 0, 0, 0]
+        js("__CK_C_SET_FILL(\(id), 255, 0, 0, 255)")
+        clip(left: 0)
+        js(paint)
+        XCTAssertEqual(pixel(1, 4), red)
+        XCTAssertEqual(pixel(6, 4), clear)
+
+        js("__CK_C_SAVE(\(id))")
+        clip(left: 4)
+        js("__CK_C_SAVE(\(id)); __CK_C_RESET(\(id))")
+        XCTAssertEqual(pixel(1, 4), clear)
+        js("__CK_C_RESTORE(\(id)); __CK_C_RESTORE(\(id))")
+        js(paint)
+        XCTAssertEqual(pixel(1, 4), [0, 0, 0, 255])
+        XCTAssertEqual(pixel(6, 4), [0, 0, 0, 255])
+
+        js("__CK_C_SAVE(\(id)); __CK_C_SET_FILL(\(id), 255, 0, 0, 255)")
+        clip(left: 4)
+        js(paint)
+        XCTAssertEqual(pixel(1, 4), [0, 0, 0, 255])
+        XCTAssertEqual(pixel(6, 4), red)
+        js("__CK_C_RESTORE(\(id))")
+        js(paint)
+        XCTAssertEqual(pixel(6, 4), [0, 0, 0, 255])
+
+        clip(left: 4)
+        js("__CK_C_RESET(\(id)); __CK_C_RESET(\(id))")
+        XCTAssertEqual(pixel(1, 4), clear)
+        XCTAssertEqual(pixel(6, 4), clear)
+        js(paint)
+        XCTAssertEqual(pixel(1, 4), [0, 0, 0, 255])
+        XCTAssertEqual(pixel(6, 4), [0, 0, 0, 255])
+    }
+
     // MARK: Path batch
 
     func testPathBatchRejectsNonFiniteOrOutOfRangeOpcodesAndIds() {

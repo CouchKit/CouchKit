@@ -62,6 +62,7 @@ public final class CouchCanvasEngine {
     let prefersIOSurface: Bool
     public var frameTimingEnabled: Bool = false
     var rasterTicks: UInt64 = 0
+    var qrCacheHitCount = 0
     private var presentedFrameCount: Int = 0
     private var windowStartRasterTicks: UInt64 = 0
     private var windowStartSurfaceWaitTicks: UInt64 = 0

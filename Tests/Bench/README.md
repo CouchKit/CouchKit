@@ -27,6 +27,7 @@ This inventory groups existing APIs by family. Rows name representative tests un
 | Paths and Path2D | Canvas2DParityTests, CouchDrawListTests | lineTo, moveTo+lineTo+stroke, stroke(reused Path2D) | construct, curves, fill, clip, hit tests, dashed raster |
 | Images and pixels | CouchImageSourceTests, CouchCanvasBridgeValidationTests | drawImage sprite and atlas, fixed and alternating handles and Image objects | scaled blits, bitmap decode, pixel read/write and disposal |
 | State, transforms, filters, gradients and patterns | Canvas2DFilterAndMatrixTests, Canvas2DParityTests | gap | save/restore, setTransform, cached paints vs rebuilds, blur and shadows |
+| Native Canvas Reset | Canvas2DParityTests.testResetClearsTransformedBaseClip | `CK_CANVAS_BENCH=1 swift test -j 2 -c release --filter CanvasResetBench` · 100 transformed clips, resets and pixel reads per sample | device profiles |
 | Text and draw lists | Canvas2DPolishTests, CouchDrawListTests | gap | measureText, fillText, strokeText, record vs replay and dispose |
 | Offscreen canvases and presentation | CouchCanvasTelemetryTests | gap | allocation, resize, swap vs copy, compositor pressure |
 | WebGL draw, state, uniforms, attributes and extensions | CouchGLBatchTests, CouchGLDrawValidationTests, CouchGLAttribUniformTests | gap | batched vs direct draws, instancing, state churn and queries |

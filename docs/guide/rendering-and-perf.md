@@ -324,6 +324,10 @@ The counters are maintained incrementally, so `perf()` is O(1) and safe to call 
 
 `perf()` returns `null` when the host doesn't provide `__CK_PERF`. Hosts that do: `CouchGameViewController` and `couchkit-harness`. In the harness, `fps` reports the effective synthetic target frame rate (`setFrameRate`, default `60`) immediately, wall-clock `avgTickMs` / `maxTickMs` / `avgPresentMs` / `hitches` remain fixed placeholders in `perf()`, and canvas memory plus `avgRasterMs` (and `avgSurfaceWaitMs`, `surfaceWaitCount`, `surfaceFallbackCount` when `--iosurface` is passed) are real.
 
+### Interpreting timings
+
+A timed WebGL draw measures CPU submission, including any blocking or queued work it flushes. GPU execution may happen later. DeviceTest measures intervals between frame callbacks. A callback or tick may miss presentation, so visible FPS needs a presentation trace or external capture. For renderer changes follow the [fixture and microbenchmark inventory](https://github.com/CouchKit/CouchKit/blob/main/Tests/Bench/README.md) and [release evidence check](./testing-on-apple-tv#rendering-release-evidence).
+
 ## Release-only rules for tvOS
 
 1. **Always build Release.** `CouchGameViewController` logs `WARNING: Debug (-Onone) build — use Release (-O) for 60fps tvOS testing` at launch in `DEBUG`. Debug timings are meaningless for this engine.

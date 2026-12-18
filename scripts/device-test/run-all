@@ -40,8 +40,11 @@ done
 [[ "$TIER" =~ ^(smoke|merge|soak)$ ]] || dt_die "--tier must be smoke, merge or soak"
 OUT=${OUT:-"$HOME/.local/state/couchkit/device-test/$(date +%Y%m%d-%H%M%S)"}
 mkdir -p "$OUT"
+[[ -z "$(ls -A "$OUT")" ]] || dt_die "use an empty --out directory to avoid stale evidence"
+BUILD_ARGS=()
 HEAD_SHA=$(git -C "$DT_ROOT" rev-parse HEAD)
 if [[ "$TIER" == merge ]]; then
+  CLEAN=$(git -C "$DT_ROOT" status --porcelain)
   BASE=${BASE:-$(git -C "$DT_ROOT" merge-base HEAD origin/main)}
   BASE_SHA=$(git -C "$DT_ROOT" rev-parse "$BASE^{commit}")
 fi
@@ -78,6 +81,16 @@ if [[ "$TIER" == merge ]]; then
   mkdir -p "$BASE_TREE/Tools/DeviceTest/build"
   cp "$DT_TOOL/build/devicetest.js" "$BASE_TREE/Tools/DeviceTest/build/"
   BASE_APP=$(dt_build_app "$BASE_TREE/Tools/DeviceTest" "$DT_TOOL/build/dd-base" "$OUT/xcodebuild-base.log")
+  # Keep the signed inputs private and stable while other sessions reuse DerivedData.
+  mkdir -m 700 "$OUT/apps"
+  ditto "$HEAD_APP" "$OUT/apps/head.app"
+  ditto "$BASE_APP" "$OUT/apps/base.app"
+  HEAD_APP="$OUT/apps/head.app"
+  BASE_APP="$OUT/apps/base.app"
+  BUILD_ARGS=(--head-app "$HEAD_APP" --base-app "$BASE_APP")
+  if [[ -z "$CLEAN" && -z "$(git -C "$DT_ROOT" status --porcelain)" && "$(git -C "$DT_ROOT" rev-parse HEAD)" == "$HEAD_SHA" ]]; then
+    BUILD_ARGS+=(--clean)
+  fi
 fi
 
 GOLDEN=() SCREEN=()
@@ -133,5 +146,6 @@ HOST_ARGS=()
 PAD_ARGS=()
 [[ $PADLOAD == 1 && "$TIER" != soak ]] && PAD_ARGS=(--require-pad-load)
 /usr/bin/python3 "$HERE/report.py" build "$OUT" --tier "$TIER" --head "$HEAD_SHA" ${BASE_SHA:+--base "$BASE_SHA"} --manifest "$DT_MANIFEST" \
+  ${BUILD_ARGS[@]+"${BUILD_ARGS[@]}"} \
   ${PAD_ARGS[@]+"${PAD_ARGS[@]}"} \
   --expect-tvs "${#TVS[@]}" ${HOST_ARGS[@]+"${HOST_ARGS[@]}"}

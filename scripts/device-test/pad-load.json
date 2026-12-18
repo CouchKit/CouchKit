@@ -1,0 +1,4 @@
+{
+  "generator": { "hz": 60, "tapEveryMs": 250, "tapMs": 6, "pingMs": 250 },
+  "minActivityFraction": 0.8
+}

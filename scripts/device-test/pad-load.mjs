@@ -9,14 +9,15 @@
 // --join http://<tv>:7742/... is accepted in place of --url. Needs Node 22+ (global WebSocket). The run ends after
 // --seconds, or earlier when the TV sends {couchkitPadLoad: 'done'} (the DeviceTest app's padload mode does).
 // Exit 1 when a seat never got one, or a socket dropped during the run.
-import { writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 
 const FRAME_MS = 1000 / 60;
 
 function parseArgs(argv) {
-  const opts = { seats: 4, hz: 60, seconds: 60, tapEvery: 250, tapMs: 6, pingMs: 250, url: '', out: '' };
+  const { generator } = JSON.parse(readFileSync(new URL('./pad-load.json', import.meta.url), 'utf8'));
+  const opts = { seats: 4, seconds: 60, ...generator, url: '', out: '' };
   for (let i = 0; i < argv.length; i++) {
     const key = argv[i].replace(/^--/, '');
     const val = argv[i + 1];
@@ -26,7 +27,7 @@ function parseArgs(argv) {
       case 'seats': opts.seats = +val; i++; break;
       case 'hz': opts.hz = +val; i++; break;
       case 'seconds': opts.seconds = +val; i++; break;
-      case 'tap-every': opts.tapEvery = +val; i++; break;
+      case 'tap-every': opts.tapEveryMs = +val; i++; break;
       case 'tap-ms': opts.tapMs = +val; i++; break;
       case 'ping-ms': opts.pingMs = +val; i++; break;
       case 'out': opts.out = val; i++; break;
@@ -38,7 +39,7 @@ function parseArgs(argv) {
     }
   }
   if (!/^wss?:\/\//.test(opts.url)) throw new Error('--url ws://<tv>:<port>/ws (or --join http://...) is required');
-  for (const k of ['seats', 'hz', 'seconds', 'tapEvery', 'tapMs', 'pingMs']) {
+  for (const k of ['seats', 'hz', 'seconds', 'tapEveryMs', 'tapMs', 'pingMs']) {
     if (!Number.isFinite(opts[k]) || opts[k] <= 0) throw new Error(`--${k} must be a positive number`);
   }
   return opts;
@@ -190,7 +191,7 @@ async function main() {
     timers.push(setInterval(() => { const t = performance.now(); seats.forEach((s) => s.sample(t)); }, 1000 / opts.hz));
     seats.forEach((s, i) => {
       // Stagger taps and pings so seats don't all fire on one tick.
-      timers.push(setTimeout(() => timers.push(setInterval(() => s.tap(), opts.tapEvery)), (i * opts.tapEvery) / opts.seats));
+      timers.push(setTimeout(() => timers.push(setInterval(() => s.tap(), opts.tapEveryMs)), (i * opts.tapEveryMs) / opts.seats));
       timers.push(setTimeout(() => timers.push(setInterval(() => s.ping(), opts.pingMs)), (i * opts.pingMs) / opts.seats));
     });
     let limit;
@@ -208,7 +209,7 @@ async function main() {
     tool: 'pad-load',
     startedAt,
     url: opts.url,
-    config: { seats: opts.seats, hz: opts.hz, seconds: opts.seconds, tapEveryMs: opts.tapEvery, tapMs: opts.tapMs, pingMs: opts.pingMs },
+    config: { seats: opts.seats, hz: opts.hz, seconds: opts.seconds, tapEveryMs: opts.tapEveryMs, tapMs: opts.tapMs, pingMs: opts.pingMs },
     error: joinError,
     seats: perSeat,
     totals: {

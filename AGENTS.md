@@ -47,6 +47,10 @@ scripts/device-test/memory                                # ASan/UBSan sim tests
 cd docs && DOCS_BASE=/CouchKit/ npm run build && npm run build
 ```
 
+## Rendering changes
+
+Follow [Tests/Bench](Tests/Bench/README.md) for every new or changed rendering API. Add the correctness fixture and representative microbenchmark together, update the coverage inventory and verify optimizations against per-game profiles and clean runs. Use the [release evidence check](docs/guide/testing-on-apple-tv.md#rendering-release-evidence) before shipping.
+
 ## Non-Obvious Invariants
 
 1. **No DOM or `fetch` on Apple TV.** tvOS has no `WKWebView`. TV scripts draw strictly through the Canvas2D context (`document.getElementById('game').getContext('2d')`) and `CouchKit.*` APIs. Full HTML/CSS runs on connected phones via `CouchKit.setPadLayout()` or `CouchKit.setPadHTML()`.

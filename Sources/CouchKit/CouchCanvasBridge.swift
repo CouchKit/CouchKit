@@ -4,6 +4,35 @@ import CoreImage
 import CoreText
 import JavaScriptCore
 
+private final class CouchQRRasterCache {
+    // Swift String equality merges canonically equivalent text, but QR payloads preserve the UTF-8 bytes.
+    private struct Key: Hashable {
+        let data: Data
+        let size: Int
+        let dark: Int
+        let light: Int
+    }
+
+    private let limit = 8
+    private var order: [Key] = []
+    private var images: [Key: CGImage] = [:]
+
+    func image(for data: Data, size: Int, dark: Int, light: Int) -> CGImage? {
+        let key = Key(data: data, size: size, dark: dark, light: light)
+        return images[key]
+    }
+
+    func insert(_ image: CGImage, for data: Data, size: Int, dark: Int, light: Int) {
+        let key = Key(data: data, size: size, dark: dark, light: light)
+        if let idx = order.firstIndex(of: key) { order.remove(at: idx) }
+        images[key] = image
+        order.append(key)
+        while order.count > limit {
+            images[order.removeFirst()] = nil
+        }
+    }
+}
+
 // Wires the CouchCanvasEngine's internal canvas model to the shim's `__CK_C_*` JS globals. Every binding here
 // is a thin bridge: argument validation + a call into a method on CouchCanvasEngine or CouchBitmapCanvas.
 // The helpers are grouped so that each one owns a single Canvas2D surface area (lifecycle, GState, paths, etc.).
@@ -910,6 +939,7 @@ extension CouchCanvasEngine {
         jsCtx.setObject(toDataURLFn, forKeyedSubscript: "__CK_C_TO_DATA_URL" as NSString)
 
         let ciContext = CIContext(options: [.useSoftwareRenderer: false])
+        let qrCache = CouchQRRasterCache()
         // Pack dark/light RGB as 24-bit ints (7 args instead of 11); the 11-arg @convention(block)
         // zeroed the 11th parameter (lb) under JSC, turning ivory/white QR backgrounds neon yellow.
         let drawQRFn: @convention(block) (Int, String, Double, Double, Double, Int, Int) -> Bool = {
@@ -924,23 +954,34 @@ extension CouchCanvasEngine {
                 let lb = lightRGB & 0xFF
                 guard let cv = self.canvas(for: id), cv.recorder == nil, let c = cv.ctx,
                       !text.isEmpty, x.isFinite, y.isFinite, size.isFinite, size > 0,
-                      let data = text.data(using: .utf8),
-                      let qrFilter = CIFilter(name: "CIQRCodeGenerator") else { return false }
-                qrFilter.setValue(data, forKey: "inputMessage")
-                qrFilter.setValue("M", forKey: "inputCorrectionLevel")
-                guard let rawQR = qrFilter.outputImage else { return false }
-
-                let colored: CIImage
-                if let falseColor = CIFilter(name: "CIFalseColor") {
-                    falseColor.setValue(rawQR, forKey: kCIInputImageKey)
-                    falseColor.setValue(CIColor(red: CGFloat(dr) / 255.0, green: CGFloat(dg) / 255.0, blue: CGFloat(db) / 255.0), forKey: "inputColor0")
-                    falseColor.setValue(CIColor(red: CGFloat(lr) / 255.0, green: CGFloat(lg) / 255.0, blue: CGFloat(lb) / 255.0), forKey: "inputColor1")
-                    colored = falseColor.outputImage ?? rawQR
+                      let data = text.data(using: .utf8) else { return false }
+                let cacheSize = Int(exactly: size.rounded())
+                let cgImg: CGImage
+                if let cacheSize, let cached = qrCache.image(for: data, size: cacheSize, dark: darkRGB, light: lightRGB) {
+                    self.qrCacheHitCount &+= 1
+                    cgImg = cached
                 } else {
-                    colored = rawQR
-                }
+                    guard let qrFilter = CIFilter(name: "CIQRCodeGenerator") else { return false }
+                    qrFilter.setValue(data, forKey: "inputMessage")
+                    qrFilter.setValue("M", forKey: "inputCorrectionLevel")
+                    guard let rawQR = qrFilter.outputImage else { return false }
 
-                guard let cgImg = ciContext.createCGImage(colored, from: colored.extent) else { return false }
+                    let colored: CIImage
+                    if let falseColor = CIFilter(name: "CIFalseColor") {
+                        falseColor.setValue(rawQR, forKey: kCIInputImageKey)
+                        falseColor.setValue(CIColor(red: CGFloat(dr) / 255.0, green: CGFloat(dg) / 255.0, blue: CGFloat(db) / 255.0), forKey: "inputColor0")
+                        falseColor.setValue(CIColor(red: CGFloat(lr) / 255.0, green: CGFloat(lg) / 255.0, blue: CGFloat(lb) / 255.0), forKey: "inputColor1")
+                        colored = falseColor.outputImage ?? rawQR
+                    } else {
+                        colored = rawQR
+                    }
+
+                    guard let fresh = ciContext.createCGImage(colored, from: colored.extent) else { return false }
+                    if let cacheSize {
+                        qrCache.insert(fresh, for: data, size: cacheSize, dark: darkRGB, light: lightRGB)
+                    }
+                    cgImg = fresh
+                }
                 cv.ensureBackSynced()
                 c.saveGState()
                 c.interpolationQuality = .none

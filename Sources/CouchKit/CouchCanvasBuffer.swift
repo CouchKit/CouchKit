@@ -1564,7 +1564,7 @@ final class CouchBitmapCanvas {
     private func drawImageFast(src: CouchBitmapCanvas, src32: UnsafeMutablePointer<UInt32>,
                                sx: Double, sy: Double, sw: Double, sh: Double,
                                dx: Double, dy: Double, dw: Double, dh: Double) -> Bool {
-        guard let dst32 = pixels32 else { return false }
+        guard let dst32 = pixels32, dst32 != src32 else { return false }
         guard let isx = Self.exactInt(sx), let isy = Self.exactInt(sy),
               let isw = Self.exactInt(sw), let ish = Self.exactInt(sh) else { return false }
         if isx < 0 || isy < 0 || isw <= 0 || ish <= 0 || isw > 32767 || ish > 32767 ||
@@ -1612,6 +1612,15 @@ final class CouchBitmapCanvas {
                 for py in cy0..<cy1 {
                     let sRow = src32 + (py + yOff) * swStride + (cx0 + xOff)
                     let dRow = dst32 + py * dwStride + cx0
+                    // Recheck each clipped row because the source can change between draws.
+                    if count >= 128 {
+                        var all = UInt32.max
+                        for i in 0..<count { all &= sRow[i] }
+                        if all >> 24 == 255 {
+                            memcpy(dRow, sRow, count * 4)
+                            continue
+                        }
+                    }
                     for i in 0..<count {
                         let spx = sRow[i]
                         let sa = spx >> 24

@@ -52,7 +52,7 @@ const PAGE_DESCRIPTIONS: Record<string, string> = {
   'reference/cli-and-ci.md':
     'Command-line flags and exit codes for couchkit-preview (macOS live preview) and couchkit-harness (headless CI frame-budget runner).',
   'architecture.md':
-    'Internal architecture of CouchKit across JavaScriptCore, CoreGraphics IOSurface Canvas2D, AVAudioEngine, and Network.framework.',
+    'Internal architecture of CouchKit across JavaScriptCore, Metal and CoreGraphics Canvas2D, AVAudioEngine, and Network.framework.',
 }
 
 const referenceSidebar = [

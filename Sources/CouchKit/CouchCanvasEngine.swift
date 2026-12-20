@@ -2,6 +2,7 @@ import Foundation
 import CoreGraphics
 import CoreText
 import ImageIO
+import JavaScriptCore
 #if os(macOS)
 import AppKit
 #else
@@ -21,6 +22,22 @@ final class CanvasPattern {
     // Pattern-local transform (DOMMatrix 2D) applied on top of the pattern's own user-space flip. Identity by
     // default; `setTransform(matrix)` on the JS side updates it without touching the context CTM.
     var transform: CGAffineTransform
+
+    lazy var isOpaqueBitmap: Bool = {
+        guard (1...256).contains(image.width), (1...256).contains(image.height),
+              image.bitsPerComponent == 8, image.bitsPerPixel == 32,
+              image.bitmapInfo == CouchBitmapCanvas.bitmapInfo,
+              image.bytesPerRow >= image.width * 4,
+              let data = image.dataProvider?.data, let pixels = CFDataGetBytePtr(data),
+              CFDataGetLength(data) >= image.bytesPerRow * image.height
+        else { return false }
+        for row in 0..<image.height {
+            for column in 0..<image.width where pixels[row * image.bytesPerRow + column * 4 + 3] != 255 {
+                return false
+            }
+        }
+        return true
+    }()
 
     init(image: CGImage, repetition: CanvasPatternRepetition, transform: CGAffineTransform = .identity) {
         self.image = image
@@ -55,6 +72,11 @@ public struct CanvasFrameTiming: Equatable, Sendable {
 }
 
 public final class CouchCanvasEngine {
+    var discovery: CanvasMetalDiscovery?
+    var resident: ImmediateMetalSession?
+    var metalPresenter: ResidentMetalPresenter?
+    var metalConfig: CouchMetalCanvasConfig = .disabled
+    var metalDegraded: Bool = false
     var canvases: [CouchBitmapCanvas?] = [nil, nil]
     var freeIds: [Int] = []
     var nextId: Int = 2
@@ -82,6 +104,35 @@ public final class CouchCanvasEngine {
     var nextDrawListId: Int = 1
     /// Largest path-batch run buffered for a recorder; tests use it to check the buffer stays within one list.
     var pathBatchRecordedWordsHighWater: Int = 0
+
+    /// Opt-in command batching: the shim queues consecutive fillRect, drawImage, fillStyle and globalAlpha calls in
+    /// its path queue and crosses once per run instead of once per call. Configured via `MetalRendererOptions`
+    /// before `install(into:)` (requires path batching enabled).
+    var drawBatchEnabled: Bool = false
+
+    /// Queue live graphics state alongside draws. Requires `drawBatchEnabled` and must be set before `install(into:)`.
+    var drawStateBatchEnabled: Bool = false
+
+    /// JS-to-Swift crossings spent on the batchable draw commands, and the commands that rode in a batch.
+    struct DrawBatchCounters: Equatable {
+        /// Single-command crossings (`__CK_C_FILL_RECT`, `__CK_C_DRAW_IMG`, `__CK_C_SET_FILL`, `__CK_C_SET_ALPHA`).
+        var directCrossings = 0
+        /// Queue crossings that carried at least one of those commands.
+        var batchCrossings = 0
+        /// Commands executed from queues.
+        var batchedCommands = 0
+        /// All crossings these commands cost.
+        var crossings: Int { directCrossings + batchCrossings }
+    }
+    var drawBatchCounters = DrawBatchCounters()
+    weak var drawBatchContext: JSContext?
+
+    /// Runs queued draw commands, so native reads of canvas pixels see every draw made so far.
+    func flushQueuedDraws() {
+        guard drawBatchEnabled, let flush = drawBatchContext?.objectForKeyedSubscript("__CK_FLUSH_DRAWS"),
+              !flush.isUndefined else { return }
+        flush.call(withArguments: [])
+    }
     var drawListGeneration: UInt64 = 1
     var nextCanvasGeneration: UInt64 = 1
     var canvasGenerations: [UInt64] = [0, 0]
@@ -101,7 +152,7 @@ public final class CouchCanvasEngine {
     }
 
     public func metrics() -> CanvasMetrics {
-        let main = canvas(for: mainCanvasId)
+        let main = stateCanvas(for: mainCanvasId)
         return CanvasMetrics(
             offscreenCount: offscreenLiveCount,
             peakOffscreenCount: offscreenPeakCount,
@@ -112,7 +163,7 @@ public final class CouchCanvasEngine {
     }
 
     public func frameTiming() -> CanvasFrameTiming {
-        let main = canvas(for: mainCanvasId)
+        let main = stateCanvas(for: mainCanvasId)
         let totalRasterMs = CouchMachClock.ticksToMs(rasterTicks)
         let totalWaitMs = CouchMachClock.ticksToMs(main?.surfaceWaitTicks ?? 0)
         let denom = Double(max(1, presentedFrameCount))
@@ -127,7 +178,7 @@ public final class CouchCanvasEngine {
     }
 
     public func consumeFrameTimingWindow(frames: Int) -> CanvasFrameTiming {
-        let main = canvas(for: mainCanvasId)
+        let main = stateCanvas(for: mainCanvasId)
         let curRaster = rasterTicks
         let curWait = main?.surfaceWaitTicks ?? 0
         let deltaRaster = curRaster >= windowStartRasterTicks ? (curRaster - windowStartRasterTicks) : curRaster
@@ -150,7 +201,11 @@ public final class CouchCanvasEngine {
         presentedFrameCount = 0
         windowStartRasterTicks = 0
         windowStartSurfaceWaitTicks = 0
-        canvas(for: mainCanvasId)?.resetSurfaceTelemetry()
+        stateCanvas(for: mainCanvasId)?.resetSurfaceTelemetry()
+    }
+
+    func notePresentedFrame() {
+        presentedFrameCount += 1
     }
 
     // Runs a mutation of the canvas at `id` and folds its allocation delta into the O(1) offscreen counters.
@@ -160,9 +215,9 @@ public final class CouchCanvasEngine {
             mutate()
             return
         }
-        let before = canvas(for: id)?.allocatedBytes ?? 0
+        let before = stateCanvas(for: id)?.allocatedBytes ?? 0
         mutate()
-        let after = canvas(for: id)?.allocatedBytes ?? 0
+        let after = stateCanvas(for: id)?.allocatedBytes ?? 0
         offscreenByteTotal += after - before
         if before == 0 && after > 0 {
             offscreenLiveCount += 1
@@ -473,12 +528,18 @@ public final class CouchCanvasEngine {
 
     @inline(__always)
     func canvas(for id: Int) -> CouchBitmapCanvas? {
+        guard resident == nil || acquireCPU(id) else { return nil }
+        return stateCanvas(for: id)
+    }
+
+    @inline(__always)
+    func stateCanvas(for id: Int) -> CouchBitmapCanvas? {
         guard id >= 0 && id < canvases.count else { return nil }
         return canvases[id]
     }
 
     func setCanvas(_ cv: CouchBitmapCanvas?, for id: Int) {
-        guard id >= 0 else { return }
+        guard id >= 0, resident == nil || retireResident(replacing: id) else { return }
         if cv == nil {
             if id < canvases.count { canvases[id] = nil }
             return
@@ -542,6 +603,7 @@ public final class CouchCanvasEngine {
     }
 
     public func mainImage() -> CGImage? {
+        flushQueuedDraws()
         if devOverlayCanvasId > 0 {
             return compositeMainWithDevOverlay(onlyIfDirty: false)
         }
@@ -549,6 +611,7 @@ public final class CouchCanvasEngine {
     }
 
     public func presentMainImage() -> CGImage? {
+        flushQueuedDraws()
         presentedFrameCount += 1
         if devOverlayCanvasId > 0 {
             return compositeMainWithDevOverlay(onlyIfDirty: true)
@@ -562,6 +625,7 @@ public final class CouchCanvasEngine {
     /// when there is no main canvas yet or a dedicated developer-error overlay is active.
     @discardableResult
     public func withMainOverlayFrame(preferSurface: Bool = false, _ body: (CouchOverlayFrame) -> Bool) -> Bool? {
+        flushQueuedDraws()
         guard let cv = canvas(for: mainCanvasId), cv.width > 0, cv.height > 0 else { return nil }
         guard devOverlayCanvasId == 0 else { return nil }
         let consumed = cv.withOverlayFrame(preferSurface: preferSurface, body)
@@ -572,6 +636,7 @@ public final class CouchCanvasEngine {
     // Returns an IOSurface (zero-copy CALayer.contents) when the main canvas is IOSurface-backed, else a CGImage;
     // nil when nothing changed since the previous presentation.
     public func presentMainDrawable() -> Any? {
+        flushQueuedDraws()
         presentedFrameCount += 1
         if devOverlayCanvasId > 0 {
             return compositeMainWithDevOverlay(onlyIfDirty: true)
@@ -617,6 +682,7 @@ public final class CouchCanvasEngine {
                 guard cSw > 0, cSh > 0, cDw > 0, cDh > 0 else { return }
             }
         }
+        dst.syncCGPaintIfNeeded()
         dst.ensureBackSynced()
         let img: CGImage
         if cSx == 0 && cSy == 0 && cSw == Double(src.width) && cSh == Double(src.height) {

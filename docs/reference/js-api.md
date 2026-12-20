@@ -682,10 +682,22 @@ interface CouchPerfMetrics {
   readonly padTapsLatched?: number;
   /** Repeat taps merged within one frame, summed over seats. */
   readonly padTapsMerged?: number;
+  /** Present when resident Metal Canvas2D is configured (`1` while active, `0` otherwise). */
+  readonly metalCanvasActive?: number;
+  /** Total Canvas2D draw calls routed directly to resident Metal. */
+  readonly metalRoutedDraws?: number;
+  /** Total Canvas2D operations that fell back to CoreGraphics/CPU. */
+  readonly metalFallbacks?: number;
+  /** Synchronous GPU-to-CPU readbacks triggered by CPU fallback or pixel reads. */
+  readonly metalReadbacks?: number;
+  /** CPU waits on in-flight Metal submissions. */
+  readonly metalWaits?: number;
+  /** Current resident Metal texture memory in MiB. */
+  readonly metalTextureMB?: number;
 }
 ```
 
-The `pad*` fields summarize `padStats()` while phones are seated.
+The `pad*` fields summarize `padStats()` while phones are seated. The `metal*` fields appear only when the host has configured resident Metal Canvas2D.
 
 During a measured harness tick, raster and surface wait averages include only completed frames of the current probe. Both averages are zero until that probe completes its first frame. Nested `CouchKitHarness.budget()` calls return `false` and leave those averages unchanged.
 

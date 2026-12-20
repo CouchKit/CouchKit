@@ -908,13 +908,23 @@
     // interpreter (tvOS has no JIT). Path calls queue here as [opcode, canvasId, args...] and cross in one
     // __CK_C_PATH_BATCH call. Every other native canvas function flushes the queue first, so native calls still
     // run in program order. Opcodes and arities must match pathBatchFn in CouchCanvasBridge.swift.
+    // Opt-in draw batching (the host sets __CK_C_DRAW_BATCH): fillRect, drawImage, fillStyle and globalAlpha
+    // calls queue behind the path ops, so a run of them crosses once. Same flush rule as paths: any other native
+    // call, a recording, or a host read of canvas pixels (__CK_FLUSH_DRAWS) runs the queue first.
+    // With __CK_C_DRAW_STATE_BATCH, live save/restore, transforms, composite and smoothing also queue.
+    // Convert arguments before reserving words: getters can draw, throw or start a recording.
     const PATH_OPS = { begin: 1, moveTo: 2, lineTo: 3, close: 4, quadTo: 5, bezierTo: 6, arcTo: 7, rect: 8,
-      arc: 9, ellipse: 10, roundRect: 11, roundRect4: 12 };
-    const PATH_SIZES = [0, 2, 4, 4, 2, 6, 8, 7, 6, 8, 10, 7, 10];
+      arc: 9, ellipse: 10, roundRect: 11, roundRect4: 12, fillRect: 13, drawImage: 14, fillStyle: 15, alpha: 16,
+      save: 17, restore: 18, translate: 19, scale: 20, rotate: 21, transform: 22, setTransform: 23, composite: 24, smooth: 25 };
+    const PATH_SIZES = [0, 2, 4, 4, 2, 6, 8, 7, 6, 8, 10, 7, 10, 6, 12, 6, 3, 2, 2, 4, 4, 3, 8, 8, 3, 3];
     const PQ_CAP = 8192;
     const PQ = new Queue(PQ_CAP);
     let pqLen = 0;
     const pathBatchNative = callbacks.__CK_C_PATH_BATCH;
+    const drawBatching = !!pathBatchNative && callbacks.__CK_C_DRAW_BATCH === true;
+    const stateBatching = drawBatching && callbacks.__CK_C_DRAW_STATE_BATCH === true;
+    let shimStateSkips = 0;
+    host.__CK_SHIM_STATS = () => shimStateSkips;
     function pqFlush() {
       if (pqLen === 0) return;
       const n = pqLen;
@@ -929,6 +939,10 @@
       PQ[at] = op;
       PQ[at + 1] = id;
       return at;
+    }
+    function queueMatrix(op, id, a, b, c, d, e, f) {
+      const q = pqReserve(op, id);
+      PQ[q + 2] = a; PQ[q + 3] = b; PQ[q + 4] = c; PQ[q + 5] = d; PQ[q + 6] = e; PQ[q + 7] = f;
     }
     const bridge = Object.create(null);
     for (const name of Object.getOwnPropertyNames(callbacks)) {
@@ -952,6 +966,11 @@
     const strokeNative = callbacks.__CK_C_STROKE, fillNative = callbacks.__CK_C_FILL;
 
     const drawImageNative = callbacks.__CK_C_DRAW_IMG;
+    function queueImage(dst, id, sx, sy, sw, sh, dx, dy, dw, dh, sizing) {
+      const q = pqReserve(PATH_OPS.drawImage, dst);
+      PQ[q + 2] = id; PQ[q + 3] = sx; PQ[q + 4] = sy; PQ[q + 5] = sw; PQ[q + 6] = sh;
+      PQ[q + 7] = dx; PQ[q + 8] = dy; PQ[q + 9] = dw; PQ[q + 10] = dh; PQ[q + 11] = sizing;
+    }
     // A generation belongs to a particular backing store. Only the runtime can bind
     // a handle to it. Revocation also covers aliases and frozen public handles.
     // Recording and replay look sources up here only: a WeakMap lookup runs no user code.
@@ -1118,6 +1137,10 @@
           return this._setPaint(v, false);
         }
         const recording = this._recordingDrawList;
+        if (!recording && host.__CK_SHIM_FAST === true && v === this._fillStyle) {
+          shimStateSkips++;
+          return;
+        }
         if (recording && this._payloadLeft < 0) return;
         const c = parseColor(v, !recording);
         if (!c) return;
@@ -1128,6 +1151,14 @@
         }
         this._fillStyle = v;
         this._fillVer = -1;
+        if (drawBatching && !recording) {
+          if (pqLen + 6 > PQ_CAP) pqFlush();
+          const q = pqLen;
+          pqLen = q + 6;
+          PQ[q] = 15; PQ[q + 1] = this._id;
+          PQ[q + 2] = c[0]; PQ[q + 3] = c[1]; PQ[q + 4] = c[2]; PQ[q + 5] = c[3];
+          return;
+        }
         if (pqLen !== 0) pqFlush();
         setFill(this._id, c[0], c[1], c[2], c[3]);
       }
@@ -1172,7 +1203,18 @@
         if (!this._id) return;
         if (!(n >= 0 && n <= 1)) return;
         if (this._recordingDrawList && !this._canRecord()) return;
+        if (!this._recordingDrawList && host.__CK_SHIM_FAST === true && n === this._globalAlpha) {
+          shimStateSkips++;
+          return;
+        }
         this._globalAlpha = n;
+        if (drawBatching && !this._recordingDrawList) {
+          if (pqLen + 3 > PQ_CAP) pqFlush();
+          const q = pqLen;
+          pqLen = q + 3;
+          PQ[q] = 16; PQ[q + 1] = this._id; PQ[q + 2] = n;
+          return;
+        }
         bridge.__CK_C_SET_ALPHA(this._id, n);
       }
 
@@ -1181,18 +1223,31 @@
         if (this._recordingDrawList && typeof v !== 'string') rejectRecordedValue('globalCompositeOperation', 'a string');
         v = (typeof v === 'string' ? v : toText(v));
         if (!this._id) return;
+        if (!this._recordingDrawList && host.__CK_SHIM_FAST === true && v === this._globalCompositeOperation) {
+          shimStateSkips++;
+          return;
+        }
         const op = COMPOSITE_OPS[v];
         if (op === undefined) return;
         if (this._recordingDrawList && !this._canRecord()) return;
         this._globalCompositeOperation = this._snapshotString(v);
-        bridge.__CK_C_SET_COMP(this._id, op);
+        if (stateBatching && !this._recordingDrawList) PQ[pqReserve(PATH_OPS.composite, this._id) + 2] = op;
+        else bridge.__CK_C_SET_COMP(this._id, op);
       }
 
       get imageSmoothingEnabled() { return this._imageSmoothingEnabled; }
       set imageSmoothingEnabled(v) {
         if (this._recordingDrawList && typeof v !== 'boolean') rejectRecordedValue('imageSmoothingEnabled', 'a boolean');
         if (this._recordingDrawList && !this._canRecord()) return;
-        this._imageSmoothingEnabled = !!v; bridge.__CK_C_SET_SMOOTH(this._id, this._imageSmoothingEnabled); }
+        const b = !!v;
+        if (!this._recordingDrawList && host.__CK_SHIM_FAST === true && b === this._imageSmoothingEnabled) {
+          shimStateSkips++;
+          return;
+        }
+        this._imageSmoothingEnabled = b;
+        if (stateBatching && !this._recordingDrawList) PQ[pqReserve(PATH_OPS.smooth, this._id) + 2] = b ? 1 : 0;
+        else bridge.__CK_C_SET_SMOOTH(this._id, b);
+      }
 
       get imageSmoothingQuality() { return this._imageSmoothingQuality; }
       set imageSmoothingQuality(v) {
@@ -1528,7 +1583,10 @@
         }
         this._writeStateTo(snap);
         this._depth++;
-        if (!this._recordingDrawList) bridge.__CK_C_SAVE(this._id);
+        if (!this._recordingDrawList) {
+          if (stateBatching) pqReserve(PATH_OPS.save, this._id);
+          else bridge.__CK_C_SAVE(this._id);
+        }
       }
       restore() {
         if (this._recordingDrawList && !this._canRecord(1, 0)) return;
@@ -1541,7 +1599,8 @@
         const snap = this._stack[this._depth];
         this._readStateFrom(snap);
         snap._fillStyle = snap._strokeStyle = null;
-        bridge.__CK_C_RESTORE(this._id);
+        if (stateBatching && !this._recordingDrawList) pqReserve(PATH_OPS.restore, this._id);
+        else bridge.__CK_C_RESTORE(this._id);
       }
       // __CK_C_RESTORE restores font + letter-spacing on the native side alongside the rest of the GState.
       reset() {
@@ -1640,23 +1699,35 @@
       translate(x, y) {
         if (this._recordingDrawList) checkRecorded('translate', 'nn', x, y);
         x = (typeof x === 'number' ? x : toNumber(x)); y = (typeof y === 'number' ? y : toNumber(y));
-        if (this._id) bridge.__CK_C_TRANSLATE(this._id, x || 0, y || 0);
+        if (!this._id) return;
+        if (stateBatching && !this._recordingDrawList) {
+          const q = pqReserve(PATH_OPS.translate, this._id);
+          PQ[q + 2] = x || 0; PQ[q + 3] = y || 0;
+        } else bridge.__CK_C_TRANSLATE(this._id, x || 0, y || 0);
       }
       scale(x, y) {
         if (this._recordingDrawList) checkRecorded('scale', 'nn', x, y);
         x = (typeof x === 'number' ? x : toNumber(x)); y = (typeof y === 'number' ? y : toNumber(y));
-        if (this._id) bridge.__CK_C_SCALE(this._id, x, y);
+        if (!this._id) return;
+        if (stateBatching && !this._recordingDrawList) {
+          const q = pqReserve(PATH_OPS.scale, this._id);
+          PQ[q + 2] = x; PQ[q + 3] = y;
+        } else bridge.__CK_C_SCALE(this._id, x, y);
       }
       rotate(a) {
         if (this._recordingDrawList) checkRecorded('rotate', 'n', a);
         a = (typeof a === 'number' ? a : toNumber(a));
-        if (this._id) bridge.__CK_C_ROTATE(this._id, a || 0);
+        if (!this._id) return;
+        if (stateBatching && !this._recordingDrawList) PQ[pqReserve(PATH_OPS.rotate, this._id) + 2] = a || 0;
+        else bridge.__CK_C_ROTATE(this._id, a || 0);
       }
       transform(a, b, c, d, e, f) {
         if (this._recordingDrawList) checkRecorded('transform', 'nnnnnn', a, b, c, d, e, f);
         a = (typeof a === 'number' ? a : toNumber(a)); b = (typeof b === 'number' ? b : toNumber(b)); c = (typeof c === 'number' ? c : toNumber(c)); d = (typeof d === 'number' ? d : toNumber(d)); e = (typeof e === 'number' ? e : toNumber(e)); f = (typeof f === 'number' ? f : toNumber(f));
         if (!finite(a, b, c, d, e, f)) return;
-        if (this._id) bridge.__CK_C_TRANSFORM(this._id, a, b, c, d, e, f);
+        if (!this._id) return;
+        if (stateBatching && !this._recordingDrawList) queueMatrix(PATH_OPS.transform, this._id, a, b, c, d, e, f);
+        else bridge.__CK_C_TRANSFORM(this._id, a, b, c, d, e, f);
       }
       setTransform(a, b, c, d, e, f) {
         if (this._recordingDrawList && a != null) checkRecorded('setTransform', 'nnnnnn', a, b, c, d, e, f);
@@ -1665,9 +1736,14 @@
         else if (typeof a === 'object') m = matrixArgs(a);
         else m = [(typeof a === 'number' ? a : toNumber(a)), (typeof b === 'number' ? b : toNumber(b)), (typeof c === 'number' ? c : toNumber(c)), (typeof d === 'number' ? d : toNumber(d)), (typeof e === 'number' ? e : toNumber(e)), (typeof f === 'number' ? f : toNumber(f))];
         if (!finite(...m)) return;
-        if (this._id) bridge.__CK_C_SET_TRANSFORM(this._id, m[0], m[1], m[2], m[3], m[4], m[5]);
+        if (!this._id) return;
+        if (stateBatching && !this._recordingDrawList) queueMatrix(PATH_OPS.setTransform, this._id, m[0], m[1], m[2], m[3], m[4], m[5]);
+        else bridge.__CK_C_SET_TRANSFORM(this._id, m[0], m[1], m[2], m[3], m[4], m[5]);
       }
-      resetTransform() { bridge.__CK_C_SET_TRANSFORM(this._id, 1, 0, 0, 1, 0, 0); }
+      resetTransform() {
+        if (stateBatching && !this._recordingDrawList) queueMatrix(PATH_OPS.setTransform, this._id, 1, 0, 0, 1, 0, 0);
+        else bridge.__CK_C_SET_TRANSFORM(this._id, 1, 0, 0, 1, 0, 0);
+      }
       getTransform() { return new DOMMatrixShim(bridge.__CK_C_GET_TRANSFORM(this._id)); }
 
       createRadialGradient(x0, y0, r0, x1, y1, r1) {
@@ -1709,6 +1785,17 @@
         if (this._id) bridge.__CK_C_CLEAR_RECT(this._id, x || 0, y || 0, w || 0, h || 0);
       }
       fillRect(x, y, w, h) {
+        if (drawBatching && !this._recordingDrawList && typeof this._fillStyle === 'string' &&
+            typeof x === 'number' && typeof y === 'number' && typeof w === 'number' && typeof h === 'number') {
+          const id = this._id;
+          if (!id) return;
+          if (pqLen + 6 > PQ_CAP) pqFlush();
+          const q = pqLen;
+          pqLen = q + 6;
+          PQ[q] = 13; PQ[q + 1] = id;
+          PQ[q + 2] = x || 0; PQ[q + 3] = y || 0; PQ[q + 4] = w || 0; PQ[q + 5] = h || 0;
+          return;
+        }
         if (this._recordingDrawList) {
           checkRecorded('fillRect', 'nnnn', x, y, w, h);
           if (!this._id) return;
@@ -1720,6 +1807,11 @@
         if (this._id && typeof this._fillStyle !== 'string') this._prepFill();
         const nx = (typeof x === 'number' ? x : toNumber(x)) || 0, ny = (typeof y === 'number' ? y : toNumber(y)) || 0, nw = (typeof w === 'number' ? w : toNumber(w)) || 0, nh = (typeof h === 'number' ? h : toNumber(h)) || 0;
         if (!this._id) return;
+        if (drawBatching) {
+          const q = pqReserve(PATH_OPS.fillRect, this._id);
+          PQ[q + 2] = nx; PQ[q + 3] = ny; PQ[q + 4] = nw; PQ[q + 5] = nh;
+          return;
+        }
         if (pqLen !== 0) pqFlush();
         fillRectNative(this._id, nx, ny, nw, nh);
       }
@@ -2006,8 +2098,16 @@
             const size = r.size, w = +size.width, height = +size.height, dst = this._id, id = slotIds[r.slot];
             if (n === 3) { c = w; d = height; }
             if (id && dst) {
-              if (pqLen !== 0) pqFlush();
-              drawImageNative(dst, id, 0, 0, w, height, a, b, c, d, n);
+              if (drawBatching) {
+                if (pqLen + 12 > PQ_CAP) pqFlush();
+                const q = pqLen; pqLen = q + 12;
+                PQ[q] = 14; PQ[q + 1] = dst; PQ[q + 2] = id;
+                PQ[q + 3] = 0; PQ[q + 4] = 0; PQ[q + 5] = w; PQ[q + 6] = height;
+                PQ[q + 7] = a; PQ[q + 8] = b; PQ[q + 9] = c; PQ[q + 10] = d; PQ[q + 11] = n;
+              } else {
+                if (pqLen !== 0) pqFlush();
+                drawImageNative(dst, id, 0, 0, w, height, a, b, c, d, n);
+              }
             }
             return;
           }
@@ -2015,8 +2115,16 @@
               typeof f === 'number' && typeof g === 'number' && typeof h === 'number') {
             const dst = this._id, id = slotIds[r.slot];
             if (id && dst) {
-              if (pqLen !== 0) pqFlush();
-              drawImageNative(dst, id, a, b, c, d, e, f, g, h);
+              if (drawBatching) {
+                if (pqLen + 12 > PQ_CAP) pqFlush();
+                const q = pqLen; pqLen = q + 12;
+                PQ[q] = 14; PQ[q + 1] = dst; PQ[q + 2] = id;
+                PQ[q + 3] = a; PQ[q + 4] = b; PQ[q + 5] = c; PQ[q + 6] = d;
+                PQ[q + 7] = e; PQ[q + 8] = f; PQ[q + 9] = g; PQ[q + 10] = h; PQ[q + 11] = 9;
+              } else {
+                if (pqLen !== 0) pqFlush();
+                drawImageNative(dst, id, a, b, c, d, e, f, g, h);
+              }
             }
             return;
           }
@@ -2039,14 +2147,21 @@
         const id = token.id;
         if (n === 9) {
           if (!id || !this._id) return;
-          if (pqLen !== 0) pqFlush();
-          drawImageNative(this._id, id, a, b, c, d, e, f, g, h);
+          if (drawBatching) queueImage(this._id, id, a, b, c, d, e, f, g, h, 9);
+          else {
+            if (pqLen !== 0) pqFlush();
+            drawImageNative(this._id, id, a, b, c, d, e, f, g, h);
+          }
           return;
         }
         const size = token.canvas || src;
         const w = +size.width, height = +size.height;
         if (sources.get(src) !== token || token.id !== id || !id || !this._id) return;
         if (this._recordingDrawList) return this._recordImage(src, n, a, b, c, d, e, f, g, h);
+        if (drawBatching) {
+          queueImage(this._id, id, 0, 0, w, height, a, b, n === 3 ? w : c, n === 3 ? height : d, n);
+          return;
+        }
         if (pqLen !== 0) pqFlush();
         drawImageNative(this._id, id, 0, 0, w, height, a, b, n === 3 ? w : c, n === 3 ? height : d, n);
       }
@@ -2469,14 +2584,14 @@
 
     return { bridge, sources, Canvas2DShim, CanvasElementShim, CanvasGradientShim, CanvasPatternShim,
       Path2DShim, DOMMatrixReadOnlyShim, DOMMatrixShim, drawPadBadge, drawQR, loadFont, loadImageFromDataUrl,
-      CommandBuffer, visitPathRuns, flushPaths: pqFlush, bindBitmapSource, bindElementSource, linkElementSource,
+      CommandBuffer, visitPathRuns, flushPaths: pqFlush, drawBatching, bindBitmapSource, bindElementSource, linkElementSource,
       domError, MAX_ACTIVE_RECORDINGS, MAX_LIVE_DRAW_LISTS, MAX_DRAW_LIST_COMMANDS, MAX_DRAW_LIST_PATH_WORDS };
   }
   // END CouchKit shared Canvas2D
 
   const { bridge, sources, Canvas2DShim, CanvasElementShim, CanvasGradientShim, CanvasPatternShim,
     Path2DShim, DOMMatrixReadOnlyShim, DOMMatrixShim, drawPadBadge, drawQR, loadFont, loadImageFromDataUrl,
-    bindBitmapSource, bindElementSource, linkElementSource, domError } = createCanvasRuntime(global, global, Float64Array);
+    bindBitmapSource, bindElementSource, linkElementSource, domError, flushPaths, drawBatching } = createCanvasRuntime(global, global, Float64Array);
   // Direct canvas bridge calls outside the context must observe the same pending queue.
   Object.assign(global, bridge);
   if (typeof global.Path2D === 'undefined') global.Path2D = Path2DShim;
@@ -2740,7 +2855,11 @@
     const ev = payload && typeof payload === 'object' ? payload : { type };
     for (let i = 0; i < arr.length; i++) arr[i](ev);
   }
-  global.__CK_DISPATCH = dispatchEvent;
+  global.__CK_DISPATCH = drawBatching
+    ? function (type, payload) { try { dispatchEvent(type, payload); } finally { flushPaths(); } }
+    : dispatchEvent;
+  // Hosts call this before they read canvas pixels outside a native canvas call.
+  if (drawBatching) global.__CK_FLUSH_DRAWS = flushPaths;
 
   let rafNextId = 1;
   let rafQueue = [];
@@ -2752,7 +2871,7 @@
   global.cancelAnimationFrame = function (id) {
     rafQueue = rafQueue.filter((item) => item.id !== id);
   };
-  global.__CK_TICK = function (nowMs) {
+  const tick = function (nowMs) {
     if (typeof global.__CK_GET_CONFIG === 'function' &&
         (lastPadLayoutJSON !== null || inlineBroadcastLayoutJSON !== null || Object.keys(inlineLayoutsBySlot).length)) {
       currentTransportConfig();
@@ -2769,6 +2888,7 @@
       syncDeveloperErrorOverlay();
     }
   };
+  global.__CK_TICK = drawBatching ? function (nowMs) { try { tick(nowMs); } finally { flushPaths(); } } : tick;
 
   // ---- Storage ----
   const memStore = Object.create(null);

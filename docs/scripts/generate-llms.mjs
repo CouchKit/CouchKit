@@ -46,7 +46,7 @@ const llmsIndex = `# CouchKit
 - [JavaScript & TypeScript API](${SITE_URL}reference/js-api): Complete CouchKit.* and CouchPhone.* reference
 - [Wire Protocol](${SITE_URL}reference/wire-protocol): HTTP endpoints, WebSocket frames, seat tokens
 - [CLI & CI](${SITE_URL}reference/cli-and-ci): couchkit-preview, couchkit-harness (--check-ts, --strip-ts, --print-types, --json)
-- [Architecture](${SITE_URL}architecture): Swift, JavaScriptCore, CoreGraphics IOSurface, AVAudioEngine, Network.framework
+- [Architecture](${SITE_URL}architecture): Swift, JavaScriptCore, Metal + CoreGraphics Canvas2D, AVAudioEngine, Network.framework
 
 ## Agent Skills & Templates (in repo)
 - AGENTS.md: Repo map, verification commands, tvOS/Canvas2D invariants

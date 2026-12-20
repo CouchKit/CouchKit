@@ -759,6 +759,7 @@ extension CouchBitmapCanvas {
             .scaledBy(x: squeeze, y: -1)
             .translatedBy(x: alignOffset, y: 0)
         let paint = isStroke ? state.strokePaint : state.fillPaint
+        syncCGPaintIfNeeded()
         c.saveGState()
         c.setAllowsAntialiasing(true)
         c.setShouldAntialias(true)
@@ -830,7 +831,7 @@ extension CouchBitmapCanvas {
 extension CouchCanvasEngine {
     @discardableResult
     func beginDrawList(canvasId: Int) -> Bool {
-        guard let cv = canvas(for: canvasId), cv.recorder == nil else { return false }
+        guard let cv = stateCanvas(for: canvasId), cv.recorder == nil else { return false }
         var active = 0
         for case let other? in canvases where other.recorder != nil { active += 1 }
         guard active < CouchDrawList.maxActiveRecorders else { return false }
@@ -839,7 +840,7 @@ extension CouchCanvasEngine {
     }
 
     func endDrawList(canvasId: Int) -> CouchDrawList? {
-        guard let cv = canvas(for: canvasId), let recorder = cv.recorder else { return nil }
+        guard let cv = stateCanvas(for: canvasId), let recorder = cv.recorder else { return nil }
         cv.recorder = nil
         guard !recorder.invalidated else { return nil }
         let commands = recorder.commands
@@ -887,6 +888,8 @@ extension CouchCanvasEngine {
               dst.width > 0, dst.height > 0,
               let c = dst.ctx else { return }
 
+        discovery?.reject(.drawList)
+        discovery?.recordTerminalCPU(.drawList)
         let outerState = dst.state
         let savedPath: CGPath? = c.isPathEmpty ? nil : c.path
         let savedHasPendingRect = dst.hasPendingRect
@@ -895,6 +898,7 @@ extension CouchCanvasEngine {
         let stackFloor = dst.stateStack.count
         let pathStashFloor = dst.pathStash.count
 
+        dst.syncCGPaintIfNeeded()
         c.saveGState()
         defer {
             if dst.pathStash.count > pathStashFloor {
@@ -906,6 +910,7 @@ extension CouchCanvasEngine {
             }
             c.restoreGState()
             dst.state = outerState
+            dst.cgPaintDirty = true
             c.interpolationQuality = outerState.smooth ? .low : .none
             c.setAllowsAntialiasing(outerState.smooth)
             c.setShouldAntialias(outerState.smooth)
@@ -974,12 +979,14 @@ extension CouchCanvasEngine {
             case .stroke:
                 dst.strokeCurrentPath()
             case .save:
+                dst.syncCGPaintIfNeeded()
                 dst.stateStack.append(dst.state)
                 c.saveGState()
             case .restore:
                 if dst.stateStack.count > stackFloor, let prev = dst.stateStack.popLast() {
                     dst.state = prev
                     c.restoreGState()
+                    dst.cgPaintDirty = true
                     c.interpolationQuality = dst.state.smooth ? .low : .none
                     c.setAllowsAntialiasing(dst.state.smooth)
                     c.setShouldAntialias(dst.state.smooth)

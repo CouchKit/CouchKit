@@ -123,7 +123,7 @@ extension CouchBitmapCanvas {
 
     // Integer device-space rect a filtered draw must render: the shape's bounds (or the whole canvas) intersected
     // with the clip, both grown by the filter's spread so blur from just outside still reaches visible pixels.
-    private func filterRegion(_ main: CGContext, bounds: CGRect?, spread: CGFloat) -> CGRect? {
+    func filterRegion(_ main: CGContext, bounds: CGRect?, spread: CGFloat) -> CGRect? {
         var r = CGRect(x: 0, y: 0, width: width, height: height)
         if let b = bounds, !b.isNull, !b.isInfinite, b.minX.isFinite, b.minY.isFinite, b.maxX.isFinite, b.maxY.isFinite {
             r = r.intersection(b.insetBy(dx: -spread - 1, dy: -spread - 1))
@@ -146,6 +146,7 @@ extension CouchBitmapCanvas {
         guard let main = ctx, !state.singular,
               let region = filterRegion(main, bounds: bounds, spread: filter.spread),
               let scratch = filterScratchContext(), let scratchBytes = scratch.data else { return }
+        syncCGPaintIfNeeded()
         ensureBackSynced()
         let x0 = Int(region.minX), y0 = Int(region.minY), w = Int(region.width), h = Int(region.height)
         let rowBytes = width * 4

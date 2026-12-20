@@ -2,7 +2,13 @@
 import UIKit
 import GameController
 import JavaScriptCore
+import Metal
 import QuartzCore
+
+private final class MetalCanvasHostView: UIView {
+    override class var layerClass: AnyClass { CAMetalLayer.self }
+    var metalLayer: CAMetalLayer { layer as! CAMetalLayer }
+}
 
 @MainActor
 private final class DisplayLinkProxy: NSObject {
@@ -61,6 +67,8 @@ public struct CouchCanvasConfig: Sendable {
     public var hapticPresets: [String: [CouchInputManager.HapticStep]]
     public var remoteHapticDurationMs: [String: Int]
     public var microNavTuning: CouchMicroNavTuning
+    /// Prefer Metal for Canvas2D. Use .disabled to force CPU rendering.
+    public var metalCanvas: CouchMetalCanvasConfig
 
     public init(
         scriptResource: String = "game-tvos",
@@ -76,7 +84,8 @@ public struct CouchCanvasConfig: Sendable {
         padConfig: CouchPadConfig = .default,
         hapticPresets: [String: [CouchInputManager.HapticStep]] = [:],
         remoteHapticDurationMs: [String: Int] = [:],
-        microNavTuning: CouchMicroNavTuning = .default
+        microNavTuning: CouchMicroNavTuning = .default,
+        metalCanvas: CouchMetalCanvasConfig = .enabledDefault
     ) {
         self.scriptResource = scriptResource
         self.shimResource = shimResource
@@ -92,6 +101,7 @@ public struct CouchCanvasConfig: Sendable {
         self.hapticPresets = hapticPresets
         self.remoteHapticDurationMs = remoteHapticDurationMs
         self.microNavTuning = microNavTuning
+        self.metalCanvas = metalCanvas
     }
 
     public static let `default` = CouchCanvasConfig()
@@ -137,6 +147,8 @@ public final class CouchGameViewController: GCEventViewController {
 
     private let config: CouchCanvasConfig
     private let canvasView = UIView()
+    private var metalHostView: MetalCanvasHostView?
+    private var metalClearColor: MTLClearColor = MTLClearColorMake(0, 0, 0, 1)
     private let jsCtx = JSContext()!
     private let canvasEngine = CouchCanvasEngine()
     private let audioBridge: CouchAudioBridge?
@@ -272,6 +284,7 @@ public final class CouchGameViewController: GCEventViewController {
                 "surfaceFallbackCount": Double(timing.surfaceFallbackCount),
             ]
             out.merge(CouchPadSeatStats.perfFields(self.remoteServer.seatStats())) { _, pad in pad }
+            out.merge(self.canvasEngine.metalPerfFields()) { _, metal in metal }
             return out
         }
         jsCtx.setObject(perfFn, forKeyedSubscript: "__CK_PERF" as NSString)
@@ -368,6 +381,7 @@ public final class CouchGameViewController: GCEventViewController {
             return try? String(contentsOf: found, encoding: .utf8)
         }
 
+        configureMetalCanvas(backgroundColor: config.backgroundColor)
         canvasEngine.install(into: jsCtx)
         audioBridge?.install(into: jsCtx)
         inputManager.install(into: jsCtx)
@@ -473,6 +487,78 @@ public final class CouchGameViewController: GCEventViewController {
         displayLink = dl
     }
 
+    public override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        updateMetalDrawableSize()
+    }
+
+    private static func makeClearColor(from color: UIColor) -> MTLClearColor {
+        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 1
+        if color.getRed(&r, green: &g, blue: &b, alpha: &a) {
+            return MTLClearColorMake(Double(r), Double(g), Double(b), Double(a))
+        }
+        return MTLClearColorMake(0, 0, 0, 1)
+    }
+
+    private func configureMetalCanvas(backgroundColor bg: UIColor) {
+        guard config.metalCanvas.shouldUseMetal(compositesOverlay: surface?.compositesOverlay == true) else { return }
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            NSLog("[%@] Metal Canvas2D requested but no Metal device is available; using CPU Canvas2D", config.logTag)
+            return
+        }
+        let hostConfig = config.metalCanvas.forStandardHost()
+        do {
+            try canvasEngine.enableMetalCanvas(device: device, config: hostConfig)
+        } catch {
+            NSLog("[%@] Metal Canvas2D initialization failed (%@); using CPU Canvas2D", config.logTag, error.localizedDescription)
+            return
+        }
+        let hostView = MetalCanvasHostView(frame: view.bounds)
+        hostView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        let opaque = (surface == nil)
+        hostView.isHidden = true
+        hostView.isOpaque = opaque
+        hostView.backgroundColor = opaque ? bg : .clear
+        let layer = hostView.metalLayer
+        layer.device = device
+        layer.pixelFormat = .bgra8Unorm
+        layer.isOpaque = opaque
+        metalClearColor = opaque ? Self.makeClearColor(from: bg) : MTLClearColorMake(0, 0, 0, 0)
+        view.addSubview(hostView)
+        metalHostView = hostView
+        updateMetalDrawableSize()
+        NSLog(
+            "[%@] Metal Canvas2D configured (device=%@, budget=%dMB, adaptive=%@)",
+            config.logTag,
+            device.name,
+            config.metalCanvas.textureBudgetBytes / 1_048_576,
+            config.metalCanvas.adaptiveBudget ? "true" : "false"
+        )
+    }
+
+    private func updateMetalDrawableSize() {
+        guard let hostView = metalHostView else { return }
+        let scale = hostView.window?.screen.scale ?? UIScreen.main.scale
+        let pixelWidth = max(1, (hostView.bounds.width * scale).rounded())
+        let pixelHeight = max(1, (hostView.bounds.height * scale).rounded())
+        let targetSize = CGSize(width: pixelWidth, height: pixelHeight)
+        hostView.contentScaleFactor = scale
+        hostView.metalLayer.contentsScale = scale
+        if hostView.metalLayer.drawableSize != targetSize {
+            hostView.metalLayer.drawableSize = targetSize
+        }
+    }
+
+    private func presentCPUCanvas() {
+        metalHostView?.isHidden = true
+        if let drawable = canvasEngine.presentMainDrawable() {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            canvasView.layer.contents = drawable
+            CATransaction.commit()
+        }
+    }
+
     fileprivate func onFrame() {
         let t0 = CACurrentMediaTime()
         let nowMs = (t0 - startTime) * 1000.0
@@ -485,26 +571,56 @@ public final class CouchGameViewController: GCEventViewController {
             }
             if composited == nil { surface.present() }
             if composited == false {
-                if let drawable = canvasEngine.presentMainDrawable() {
+                presentCPUCanvas()
+            } else {
+                metalHostView?.isHidden = true
+                if canvasView.layer.contents != nil {
                     CATransaction.begin()
                     CATransaction.setDisableActions(true)
-                    canvasView.layer.contents = drawable
+                    canvasView.layer.contents = nil
                     CATransaction.commit()
                 }
-            } else if canvasView.layer.contents != nil {
-                CATransaction.begin()
-                CATransaction.setDisableActions(true)
-                canvasView.layer.contents = nil
-                CATransaction.commit()
+            }
+        } else if let hostView = metalHostView, canvasEngine.isMetalCanvasConfigured, !canvasEngine.hasDevOverlay {
+            surface?.present()
+            updateMetalDrawableSize()
+            do {
+                let encoded = try canvasEngine.presentResidentMetal(
+                    into: hostView.metalLayer,
+                    pixelated: config.pixelated,
+                    clearColor: metalClearColor
+                )
+                switch canvasEngine.hostPresentation(encoded: encoded) {
+                case .metal:
+                    CATransaction.begin()
+                    CATransaction.setDisableActions(true)
+                    hostView.isHidden = false
+                    canvasView.layer.contents = nil
+                    CATransaction.commit()
+                case .cpu:
+                    presentCPUCanvas()
+                case .keepPrevious:
+                    break
+                }
+            } catch {
+                NSLog("[%@] Metal presentation failed (%@)", config.logTag, error.localizedDescription)
+                // A failed flush leaves the CPU backing stale and cannot be retired safely.
+                if canvasEngine.resident?.failure != nil {
+                    teardown.stopOnMain()
+                    return
+                }
+                do {
+                    try canvasEngine.disableMetalCanvas()
+                    presentCPUCanvas()
+                } catch {
+                    NSLog("[%@] Canvas recovery failed (%@), stopping session", config.logTag, error.localizedDescription)
+                    teardown.stopOnMain()
+                    return
+                }
             }
         } else {
             surface?.present()
-            if let drawable = canvasEngine.presentMainDrawable() {
-                CATransaction.begin()
-                CATransaction.setDisableActions(true)
-                canvasView.layer.contents = drawable
-                CATransaction.commit()
-            }
+            presentCPUCanvas()
         }
         let t2 = CACurrentMediaTime()
         let tickMs = (t1 - t0) * 1000.0
@@ -608,6 +724,11 @@ public final class CouchGameViewController: GCEventViewController {
 
     public func stopSession() {
         teardown.stopOnMain()
+        do {
+            try canvasEngine.disableMetalCanvas()
+        } catch {
+            NSLog("[%@] Canvas retirement failed (%@)", config.logTag, error.localizedDescription)
+        }
     }
 
     deinit {

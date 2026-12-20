@@ -44,7 +44,7 @@ Every example is a single zero-build `game.ts` or `game.js` file that runs unmod
 
 ## Products & Packages
 
-tvOS has no `WKWebView`, so CouchKit provides a native CoreGraphics Canvas2D + JavaScriptCore runtime, procedural `AVAudioEngine` foley, MFi / DualSense / Xbox / Siri Remote input with CoreHaptics, and a built-in LAN HTTP + WebSocket controller server (`:7742`, 4 seats by default, up to 16).
+tvOS has no `WKWebView`, so CouchKit provides a native Canvas2D + JavaScriptCore runtime with Metal rendering and CoreGraphics fallback, procedural `AVAudioEngine` foley, MFi / DualSense / Xbox / Siri Remote input with CoreHaptics, and a built-in LAN HTTP + WebSocket controller server (`:7742`, 4 seats by default, up to 16).
 
 | Product | Platform | Role |
 |---|---|---|

@@ -363,8 +363,16 @@ final class CouchBitmapCanvas {
         var shadowB: Int = 0
         var shadowA: Int = 0
         var smooth: Bool = false
+        var coverageClips: [MetalCoveragePath]? = []
         var clipped: Bool = false
         var hasClipRect: Bool = false
+        /// Set only by an opted-in `clip()` of one convex path on an unclipped canvas. Never read when `clipped` is false.
+        var convexClip: ConvexClip?
+        var reflectionClip: (CGPath, CGAffineTransform, CGPathFillRule)?
+        /// The one rectangular `clip()` that a path clip was nested in, with the CTM it was made under.
+        var reflectionOuterClip: (CGPath, CGAffineTransform, CGPathFillRule)?
+        /// The only `clip()` on the canvas when it is a single rectangle, kept so a later path clip can nest in it.
+        var reflectionRectClip: (CGPath, CGAffineTransform, CGPathFillRule)?
         var clipX0: Int = 0
         var clipY0: Int = 0
         var clipX1: Int = 0
@@ -410,6 +418,7 @@ final class CouchBitmapCanvas {
     let id: Int
     let doubleBuffered: Bool
     let prefersIOSurface: Bool
+    var residentDamage: ((CGRect?) -> Void)?
     var generation: UInt64 = 0
     var recorder: CouchDrawListRecorder?
     var width: Int = 0
@@ -658,8 +667,28 @@ final class CouchBitmapCanvas {
         if state.ctm != .identity { new.concatenate(state.ctm) }
     }
 
+    var cgPaintDirty = false
+
+    @inline(__always)
+    func syncCGPaintIfNeeded() {
+        guard cgPaintDirty, let c = ctx else { return }
+        cgPaintDirty = false
+        c.setFillColor(
+            red: CGFloat(state.fillR) / 255.0,
+            green: CGFloat(state.fillG) / 255.0,
+            blue: CGFloat(state.fillB) / 255.0,
+            alpha: CGFloat(state.fillA) / 255.0
+        )
+        c.setAlpha(CGFloat(state.alpha))
+        c.setBlendMode(state.composite.blendMode)
+        c.interpolationQuality = state.smooth ? .low : .none
+        c.setAllowsAntialiasing(state.smooth)
+        c.setShouldAntialias(state.smooth)
+    }
+
     // Re-applies the non-CTM gstate to a slot's context after a swap.
     func applyStateToContext(_ c: CGContext) {
+        cgPaintDirty = false
         c.setFillColor(
             red: CGFloat(state.fillR) / 255.0,
             green: CGFloat(state.fillG) / 255.0,
@@ -1027,6 +1056,7 @@ final class CouchBitmapCanvas {
             drawFiltered(filter, bounds: deviceBounds(c.boundingBoxOfPath, outset: 1)) { fillCurrentPath(rule: rule) }
             return
         }
+        syncCGPaintIfNeeded()
         ensureBackSynced()
         let saved = c.path
         let touched = deviceBounds(c.boundingBoxOfPath, outset: 1)
@@ -1045,6 +1075,7 @@ final class CouchBitmapCanvas {
             drawFiltered(filter, bounds: deviceBounds(c.boundingBoxOfPath, outset: strokeOutset)) { strokeCurrentPath() }
             return
         }
+        syncCGPaintIfNeeded()
         ensureBackSynced()
         let saved = c.path
         let touched = deviceBounds(saved?.boundingBox ?? c.boundingBoxOfPath, outset: strokeOutset)
@@ -1064,6 +1095,7 @@ final class CouchBitmapCanvas {
             drawFiltered(filter, bounds: deviceBounds(rect, outset: 1)) { fillRectSlow(x: x, y: y, w: w, h: h) }
             return
         }
+        syncCGPaintIfNeeded()
         ensureBackSynced()
         let saved = c.isPathEmpty ? nil : c.path
         if state.fillPaint == nil && !state.composite.isUnbounded {
@@ -1085,6 +1117,7 @@ final class CouchBitmapCanvas {
             }
             return
         }
+        syncCGPaintIfNeeded()
         ensureBackSynced()
         let saved = c.isPathEmpty ? nil : c.path
         if w != 0 && h != 0 && state.strokePaint == nil && !state.composite.isUnbounded {
@@ -1110,6 +1143,7 @@ final class CouchBitmapCanvas {
     // clearRect ignores globalAlpha, compositing, and shadows, but honors the clip and transform.
     func clearRectSlow(x: Double, y: Double, w: Double, h: Double) {
         guard let c = ctx, !state.singular else { return }
+        syncCGPaintIfNeeded()
         ensureBackSynced()
         let saved = c.isPathEmpty ? nil : c.path
         c.saveGState()
@@ -1407,6 +1441,13 @@ final class CouchBitmapCanvas {
         return img
     }
 
+    func markPixelWrite(x: Int, y: Int, w: Int, h: Int) {
+        guard residentDamage != nil else { markDirty(); return }
+        if activeSlot < slots.count { slots[activeSlot].box.tiles.mark(x0: x, y0: y, x1: x + w, y1: y + h) }
+        noteDamage(x0: x, y0: y, x1: x + w, y1: y + h)
+        presentationChanged()
+    }
+
     // A write whose extent isn't tracked: every tile may now hold pixels.
     @inline(__always)
     func markDirty(file: StaticString = #fileID, line: UInt = #line) {
@@ -1446,24 +1487,28 @@ final class CouchBitmapCanvas {
     // last current).
     private var syncDamage = CanvasTileMask(width: 0, height: 0)
     @inline(__always) private func noteDamage(x0: Int, y0: Int, x1: Int, y1: Int, file: StaticString = #fileID, line: UInt = #line) {
+        residentDamage?(CGRect(x: x0, y: y0, width: x1 - x0, height: y1 - y0))
         let was = !CouchHUDDiagnostics.enabled || syncDamage.isFull
         overlayDamage.mark(x0: x0, y0: y0, x1: x1, y1: y1)
         syncDamage.mark(x0: x0, y0: y0, x1: x1, y1: y1)
         noteFullDamageIfNew(was, file, line, "rect")
     }
     @inline(__always) private func noteDamage(_ r: CGRect, file: StaticString = #fileID, line: UInt = #line) {
+        residentDamage?(r)
         let was = !CouchHUDDiagnostics.enabled || syncDamage.isFull
         overlayDamage.mark(r)
         syncDamage.mark(r)
         noteFullDamageIfNew(was, file, line, "rect")
     }
     @inline(__always) private func noteDamageAll(file: StaticString = #fileID, line: UInt = #line, kind: StaticString = "all") {
+        residentDamage?(nil)
         let was = !CouchHUDDiagnostics.enabled || syncDamage.isFull
         overlayDamage.markAll()
         syncDamage.markAll()
         noteFullDamageIfNew(was, file, line, kind)
     }
     @inline(__always) private func noteDamage(union m: CanvasTileMask, file: StaticString = #fileID, line: UInt = #line) {
+        residentDamage?(nil)
         let was = !CouchHUDDiagnostics.enabled || syncDamage.isFull
         overlayDamage.formUnion(m)
         syncDamage.formUnion(m)
@@ -1488,12 +1533,15 @@ final class CouchBitmapCanvas {
         let cg = max(0, min(255, g))
         let cb = max(0, min(255, b))
         let ca = max(0, min(255, a))
+        if state.fillPaint == nil && state.fillR == cr && state.fillG == cg && state.fillB == cb && state.fillA == ca {
+            return
+        }
         state.fillR = cr
         state.fillG = cg
         state.fillB = cb
         state.fillA = ca
         state.fillPaint = nil
-        ctx?.setFillColor(red: CGFloat(cr) / 255.0, green: CGFloat(cg) / 255.0, blue: CGFloat(cb) / 255.0, alpha: CGFloat(ca) / 255.0)
+        cgPaintDirty = true
     }
 
     func setStroke(r: Int, g: Int, b: Int, a: Int) {
@@ -1574,17 +1622,24 @@ final class CouchBitmapCanvas {
         return true
     }
 
-    // Fast-path integer-aligned premultiplied RGBA32 rect fill (avoids CoreGraphics per-rect overhead).
     @inline(__always)
-    func fillRectFast(x: Double, y: Double, w: Double, h: Double) -> Bool {
+    func directFillRectEdges(x: Double, y: Double, w: Double, h: Double) -> MetalBackingRect.Clip? {
         guard state.allowsDirectPixelDraw, state.fillPaint == nil, (!state.clipped || state.hasClipRect),
-              w > 0, h > 0, let dst32 = pixels32 else { return false }
+              w > 0, h > 0, pixels32 != nil else { return nil }
         let rx0 = state.tx + x * state.sx
         let ry0 = state.ty + y * state.sy
         let rx1 = state.tx + (x + w) * state.sx
         let ry1 = state.ty + (y + h) * state.sy
         guard let ix0 = Self.exactInt(min(rx0, rx1)), let iy0 = Self.exactInt(min(ry0, ry1)),
-              let ix1 = Self.exactInt(max(rx0, rx1)), let iy1 = Self.exactInt(max(ry0, ry1)) else { return false }
+              let ix1 = Self.exactInt(max(rx0, rx1)), let iy1 = Self.exactInt(max(ry0, ry1)) else { return nil }
+        return (ix0, iy0, ix1, iy1)
+    }
+
+    // Fast-path integer-aligned premultiplied RGBA32 rect fill (avoids CoreGraphics per-rect overhead).
+    @inline(__always)
+    func fillRectFast(x: Double, y: Double, w: Double, h: Double) -> Bool {
+        guard let (ix0, iy0, ix1, iy1) = directFillRectEdges(x: x, y: y, w: w, h: h),
+              let dst32 = pixels32 else { return false }
         let minX = state.hasClipRect ? max(0, state.clipX0) : 0
         let minY = state.hasClipRect ? max(0, state.clipY0) : 0
         let maxX = state.hasClipRect ? min(width, state.clipX1) : width

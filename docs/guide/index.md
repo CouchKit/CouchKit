@@ -1,6 +1,6 @@
 # What is CouchKit
 
-CouchKit is an MIT-licensed Swift package that runs single-file erasable TypeScript (`game.ts`, stripped natively with `CouchTypeScriptStripper.swift` and zero build step) or plain JavaScript (`game.js` with full `couchkit.d.ts` typing via `// @ts-check`) natively on Apple TV (`tvOS 15+`). Your script draws the shared 1280×720 screen through a CoreGraphics Canvas2D engine (or experimental opt-in WebGL via [CouchKit3D](/guide/3d)), synthesizes tactile audio and music in code, and reads every controller through `navigator.getGamepads()`. Guests in the living room join by scanning an on-screen QR code — the Apple TV serves the controller page directly to their phone browser over local Wi-Fi with zero app install.
+CouchKit is an MIT-licensed Swift package that runs single-file erasable TypeScript (`game.ts`, stripped natively with `CouchTypeScriptStripper.swift` and zero build step) or plain JavaScript (`game.js` with full `couchkit.d.ts` typing via `// @ts-check`) natively on Apple TV (`tvOS 15+`). Your script draws the shared 1280×720 screen through a Metal-accelerated Canvas2D engine with CoreGraphics fallback (or experimental opt-in WebGL via [CouchKit3D](/guide/3d)), synthesizes tactile audio and music in code, and reads every controller through `navigator.getGamepads()`. Guests in the living room join by scanning an on-screen QR code — the Apple TV serves the controller page directly to their phone browser over local Wi-Fi with zero app install.
 
 ## Is CouchKit right for your game?
 

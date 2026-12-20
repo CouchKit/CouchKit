@@ -124,6 +124,18 @@ interface CouchPerfMetrics {
   readonly padTapsLatched?: number;
   /** Repeat taps merged within one frame, summed over seats. */
   readonly padTapsMerged?: number;
+  /** Present when resident Metal Canvas2D is configured (`1` while a resident session is active, `0` otherwise). */
+  readonly metalCanvasActive?: number;
+  /** Total Canvas2D draw calls routed directly to resident Metal. */
+  readonly metalRoutedDraws?: number;
+  /** Total Canvas2D operations that fell back to CoreGraphics/CPU. */
+  readonly metalFallbacks?: number;
+  /** Synchronous GPU-to-CPU readbacks triggered by CPU fallback or pixel reads. */
+  readonly metalReadbacks?: number;
+  /** CPU waits on in-flight Metal submissions. */
+  readonly metalWaits?: number;
+  /** Current resident Metal texture memory in MiB. */
+  readonly metalTextureMB?: number;
 }
 
 /** Latency and input-delivery figures for one phone seat (`CouchKit.padStats()`). Times are in ms; a field is

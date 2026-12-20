@@ -22,9 +22,9 @@ CouchKit is a Swift package with three core products (plus the experimental opt-
   <!-- Native Engines Row -->
   <rect x="24" y="134" width="158" height="92" rx="10" fill="var(--vp-c-bg)" class="ck-arch-s-mint" stroke-width="1.5" />
   <text x="36" y="156" font-size="12" font-weight="700" class="ck-arch-mint">CouchCanvasEngine</text>
-  <text x="36" y="176" font-size="12" fill="var(--vp-c-text-2)">CoreGraphics 2D</text>
-  <text x="36" y="194" font-size="12" fill="var(--vp-c-text-2)">IOSurface swap</text>
-  <text x="36" y="212" font-size="12" fill="var(--vp-c-text-2)">→ CALayer.contents</text>
+  <text x="36" y="176" font-size="12" fill="var(--vp-c-text-2)">Metal + CG 2D</text>
+  <text x="36" y="194" font-size="12" fill="var(--vp-c-text-2)">Metal / IOSurface</text>
+  <text x="36" y="212" font-size="12" fill="var(--vp-c-text-2)">zero-copy present</text>
 
   <rect x="194" y="134" width="158" height="92" rx="10" fill="var(--vp-c-bg)" class="ck-arch-s-amber" stroke-width="1.5" />
   <text x="206" y="156" font-size="12" font-weight="700" class="ck-arch-amber">CouchAudioEngine</text>
@@ -96,8 +96,8 @@ CouchKit is a Swift package with three core products (plus the experimental opt-
 
 1. `CADisplayLink` fires at 60 Hz and `CouchGameViewController.onFrame` drives one JS tick.
 2. The shim runs every queued `requestAnimationFrame` callback.
-3. Canvas2D calls cross into `CouchCanvasEngine`, which draws into the active back buffer on CoreGraphics.
-4. `presentMainDrawable()` publishes the frame zero-copy: its `IOSurface` is handed straight to `canvasView.layer.contents` inside a `CATransaction` with actions disabled.
+3. Canvas2D calls cross into `CouchCanvasEngine`, which executes supported draws on Metal and falls back to CoreGraphics for the rest.
+4. On tvOS, `CouchGameViewController` presents the resident Metal surface directly to a `CAMetalLayer` (zero CPU readback); on the CPU fallback path, `presentMainDrawable()` publishes its `IOSurface` zero-copy to `canvasView.layer.contents` inside a `CATransaction` with actions disabled.
 5. Tick and present times feed `CouchKit.perf()`.
 
 **Input (phone → game)**

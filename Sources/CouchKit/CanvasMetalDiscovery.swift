@@ -782,11 +782,17 @@ final class CanvasMetalDiscovery {
         guard options.clippedDraws, dst.state.clipped, !dst.state.hasClipRect, let hull = dst.state.convexClip,
               !dst.state.singular else { return {} }
         let t = dst.state.ctm
-        let corners = [(x, y), (x + w, y), (x, y + h), (x + w, y + h)].map { (cx, cy) in
-            (Double(t.a) * cx + Double(t.c) * cy + Double(t.tx), Double(t.b) * cx + Double(t.d) * cy + Double(t.ty))
-        }
-        guard hull.covers(minX: corners.map(\.0).min()!, minY: corners.map(\.1).min()!,
-                          maxX: corners.map(\.0).max()!, maxY: corners.map(\.1).max()!) else { return {} }
+        let a = Double(t.a), b = Double(t.b), c = Double(t.c), d = Double(t.d)
+        let tx = Double(t.tx), ty = Double(t.ty)
+        let xw = x + w, yh = y + h
+        let x0 = a * x + c * y + tx, y0 = b * x + d * y + ty
+        let x1 = a * xw + c * y + tx, y1 = b * xw + d * y + ty
+        let x2 = a * x + c * yh + tx, y2 = b * x + d * yh + ty
+        let x3 = a * xw + c * yh + tx, y3 = b * xw + d * yh + ty
+        guard hull.covers(minX: min(min(x0, x1), min(x2, x3)),
+                          minY: min(min(y0, y1), min(y2, y3)),
+                          maxX: max(max(x0, x1), max(x2, x3)),
+                          maxY: max(max(y0, y1), max(y2, y3))) else { return {} }
         dst.state.clipped = false
         coveredClips += 1
         return { dst.state.clipped = true }

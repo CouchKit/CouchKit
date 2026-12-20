@@ -1,5 +1,6 @@
 import XCTest
 import JavaScriptCore
+import Metal
 @testable import CouchKit
 
 /// Input validation for the `__CK_C_*` Canvas2D bridge: a script can call these globals directly with any values,
@@ -861,6 +862,1542 @@ final class CouchCanvasBridgeValidationTests: XCTestCase {
         """)
         XCTAssertLessThan(Date().timeIntervalSince(started), 2, "clamped blur filter and shadow blur finish promptly")
         assertBridgeWorks("(after extreme blur)")
+    }
+
+    // MARK: Offscreen canvas and pattern caps
+
+    func testOffscreenCanvasCapDirectBridgeReleaseResurrectionAndReset() throws {
+        XCTAssertEqual(CouchCanvasEngine.defaultMaxOffscreenCanvases, 256)
+
+        let capEngine = CouchCanvasEngine(prefersIOSurface: false)
+        capEngine.maxOffscreenCanvases = 4
+        let capCtx = try XCTUnwrap(JSContext())
+        var exceptions: [String] = []
+        capCtx.exceptionHandler = { _, ex in exceptions.append(ex?.toString() ?? "?") }
+        capEngine.install(into: capCtx)
+
+        func eval(_ script: String) -> JSValue {
+            capCtx.evaluateScript(script)!
+        }
+
+        // Main canvas creation does not consume an offscreen slot.
+        let mainId = Int(eval("__CK_C_CREATE(1)").toInt32())
+        XCTAssertEqual(mainId, capEngine.mainCanvasId)
+        XCTAssertEqual(capEngine.activeOffscreenCanvasCount, 0)
+        eval("__CK_C_RESIZE(\(mainId), 8, 8)")
+
+        // Allocate up to cap.
+        var created: [Int] = []
+        for _ in 0..<4 {
+            let cid = Int(eval("__CK_C_CREATE(0)").toInt32())
+            XCTAssertGreaterThan(cid, capEngine.mainCanvasId)
+            eval("__CK_C_RESIZE(\(cid), 4, 4)")
+            created.append(cid)
+        }
+        XCTAssertEqual(capEngine.activeOffscreenCanvasCount, 4)
+        XCTAssertEqual(capEngine.metrics().offscreenCount, 4)
+
+        // Past cap fails cleanly without growing storage, while main canvas creation still succeeds.
+        XCTAssertEqual(Int(eval("__CK_C_CREATE(0)").toInt32()), 0)
+        XCTAssertEqual(capEngine.activeOffscreenCanvasCount, 4)
+        XCTAssertEqual(Int(eval("__CK_C_CREATE(1)").toInt32()), capEngine.mainCanvasId)
+
+        // Data-URL image loading shares the same offscreen canvas cap.
+        let oneByOnePNG = eval("""
+        (function () {
+          __CK_C_SET_FILL(\(created[0]), 255, 0, 0, 255);
+          __CK_C_FILL_RECT(\(created[0]), 0, 0, 4, 4);
+          return __CK_C_TO_DATA_URL(\(created[0]), 'image/png', -1);
+        })()
+        """).toString()!
+        XCTAssertTrue(oneByOnePNG.hasPrefix("data:image/png;base64,"))
+        XCTAssertEqual(capEngine.loadImageFromDataURL(oneByOnePNG), [], "image load must fail cleanly at offscreen cap")
+
+        // Release one canvas; verify slot is freed and subsequent creation reuses capacity.
+        let releasedId = created.removeLast()
+        eval("__CK_C_RESIZE(\(releasedId), 0, 0)")
+        XCTAssertEqual(capEngine.activeOffscreenCanvasCount, 3)
+        XCTAssertNil(capEngine.stateCanvas(for: releasedId))
+
+        // Loading an image now succeeds into the freed slot.
+        let loaded = capEngine.loadImageFromDataURL(oneByOnePNG)
+        XCTAssertEqual(loaded.count, 4)
+        let loadedId = loaded[0]
+        XCTAssertGreaterThan(loadedId, capEngine.mainCanvasId)
+        XCTAssertEqual(capEngine.activeOffscreenCanvasCount, 4)
+
+        // Attempting to resurrect another freed id while at cap must be refused.
+        let tempReleased = created.removeLast()
+        eval("__CK_C_RESIZE(\(tempReleased), 0, 0)")
+        XCTAssertEqual(capEngine.activeOffscreenCanvasCount, 3)
+        let refill = Int(eval("__CK_C_CREATE(0)").toInt32())
+        XCTAssertGreaterThan(refill, capEngine.mainCanvasId)
+        XCTAssertEqual(capEngine.activeOffscreenCanvasCount, 4)
+        // Even if we free one and create another with a distinct id, resurrecting a nil slot at cap fails.
+        let otherFreed = created[0]
+        eval("__CK_C_RESIZE(\(otherFreed), 0, 0)")
+        capEngine.maxOffscreenCanvases = 3
+        eval("__CK_C_RESIZE(\(otherFreed), 4, 4)")
+        XCTAssertNil(capEngine.stateCanvas(for: otherFreed), "resurrecting a released id must respect the offscreen cap")
+        XCTAssertEqual(capEngine.activeOffscreenCanvasCount, 3)
+
+        // Reset restores full capacity.
+        capEngine.maxOffscreenCanvases = 4
+        capEngine.reset()
+        XCTAssertEqual(capEngine.activeOffscreenCanvasCount, 0)
+        XCTAssertEqual(capEngine.metrics().offscreenCount, 0)
+        for _ in 0..<4 {
+            XCTAssertGreaterThan(Int(eval("__CK_C_CREATE(0)").toInt32()), capEngine.mainCanvasId)
+        }
+        XCTAssertEqual(Int(eval("__CK_C_CREATE(0)").toInt32()), 0)
+        XCTAssertEqual(exceptions, [])
+    }
+
+    func testOffscreenCanvasCapDefaultAndShimBehavior() throws {
+        // Verify default cap (256) on a fresh engine without allocating large buffers.
+        let defaultEngine = CouchCanvasEngine(prefersIOSurface: false)
+        let defaultCtx = try XCTUnwrap(JSContext())
+        defaultEngine.install(into: defaultCtx)
+        let createdCount = Int(defaultCtx.evaluateScript("""
+        (function () {
+          var n = 0;
+          for (var i = 0; i < 300; i++) {
+            if (__CK_C_CREATE(0) > 0) n++;
+          }
+          return n;
+        })()
+        """)!.toInt32())
+        XCTAssertEqual(createdCount, CouchCanvasEngine.defaultMaxOffscreenCanvases)
+        XCTAssertEqual(defaultEngine.activeOffscreenCanvasCount, CouchCanvasEngine.defaultMaxOffscreenCanvases)
+
+        // Verify JS shim behavior at cap: no crash, no dangling source handle, clean recovery on release.
+        let shimEngine = CouchCanvasEngine(prefersIOSurface: false)
+        shimEngine.maxOffscreenCanvases = 2
+        let shimCtx = try XCTUnwrap(JSContext())
+        var exceptions: [String] = []
+        shimCtx.exceptionHandler = { _, ex in exceptions.append(ex?.toString() ?? "?") }
+        shimEngine.install(into: shimCtx)
+        shimCtx.evaluateScript(try XCTUnwrap(CouchKitResources.loadBundledShim()))
+
+        let result = shimCtx.evaluateScript("""
+        (function () {
+          var c1 = document.createElement('canvas'); c1.width = 4; c1.height = 4;
+          var g1 = c1.getContext('2d'); g1.fillStyle = '#00ff00'; g1.fillRect(0, 0, 4, 4);
+          var c2 = document.createElement('canvas'); c2.width = 4; c2.height = 4;
+          var g2 = c2.getContext('2d'); g2.fillStyle = '#0000ff'; g2.fillRect(0, 0, 4, 4);
+
+          // Third offscreen canvas exceeds cap.
+          var c3 = document.createElement('canvas');
+          var idAtCap = c3._id;
+          c3.width = 4; c3.height = 4;
+          var g3 = c3.getContext('2d');
+          g3.fillStyle = '#ff0000';
+          g3.fillRect(0, 0, 4, 4);
+          g3.resetTransform();
+          var patAtCap = g1.createPattern(c3, 'repeat');
+          var urlAtCap = c3.toDataURL();
+          // Drawing the capped canvas into a live canvas must be a safe no-op.
+          g1.drawImage(c3, 0, 0);
+          var g1PixelUnchanged = Array.from(g1.getImageData(1, 1, 1, 1).data).join(',');
+
+          // createImageBitmap at cap rejects cleanly with InvalidStateError.
+          var bitmapErr = '';
+          createImageBitmap(c1).catch(function (e) { bitmapErr = e.name; });
+          var cappedSrcErr = '';
+          createImageBitmap(c3).catch(function (e) { cappedSrcErr = e.name; });
+
+          // Releasing c2 frees capacity; resizing c3 allocates a live backing store.
+          c2.width = 0; c2.height = 0;
+          c3.width = 4; c3.height = 4;
+          var idAfterRelease = c3._id;
+          g3.fillStyle = '#ff0000';
+          g3.fillRect(0, 0, 4, 4);
+          g1.drawImage(c3, 0, 0);
+          var g1PixelAfter = Array.from(g1.getImageData(1, 1, 1, 1).data).join(',');
+
+          return {
+            idAtCap: idAtCap,
+            patNull: patAtCap === null,
+            urlAtCap: urlAtCap,
+            g1PixelUnchanged: g1PixelUnchanged,
+            idAfterRelease: idAfterRelease,
+            g1PixelAfter: g1PixelAfter,
+            getBitmapErr: function () { return bitmapErr + '|' + cappedSrcErr; }
+          };
+        })()
+        """)!
+        XCTAssertEqual(exceptions, [])
+        XCTAssertEqual(result.objectForKeyedSubscript("idAtCap").toInt32(), 0)
+        XCTAssertTrue(result.objectForKeyedSubscript("patNull").toBool())
+        XCTAssertEqual(result.objectForKeyedSubscript("urlAtCap").toString(), "data:,")
+        XCTAssertEqual(result.objectForKeyedSubscript("g1PixelUnchanged").toString(), "0,255,0,255")
+        XCTAssertGreaterThan(result.objectForKeyedSubscript("idAfterRelease").toInt32(), 1)
+        XCTAssertEqual(result.objectForKeyedSubscript("g1PixelAfter").toString(), "255,0,0,255")
+        let errs = result.objectForKeyedSubscript("getBitmapErr").call(withArguments: [])!.toString()!
+        XCTAssertEqual(errs, "InvalidStateError|InvalidStateError")
+    }
+
+    func testPatternCapReleaseResetAndShimBehavior() throws {
+        XCTAssertEqual(CouchCanvasEngine.defaultMaxPatterns, 256)
+
+        // Default cap check on fresh engine.
+        let defaultEngine = CouchCanvasEngine(prefersIOSurface: false)
+        let defaultCtx = try XCTUnwrap(JSContext())
+        defaultEngine.install(into: defaultCtx)
+        let defaultCreated = Int(defaultCtx.evaluateScript("""
+        (function () {
+          var src = __CK_C_CREATE(0);
+          __CK_C_RESIZE(src, 2, 2);
+          var n = 0;
+          for (var i = 0; i < 300; i++) {
+            if (__CK_C_CREATE_PATTERN(src, 0) > 0) n++;
+          }
+          return n;
+        })()
+        """)!.toInt32())
+        XCTAssertEqual(defaultCreated, CouchCanvasEngine.defaultMaxPatterns)
+        XCTAssertEqual(defaultEngine.patterns.count, CouchCanvasEngine.defaultMaxPatterns)
+        defaultEngine.reset()
+        XCTAssertEqual(defaultEngine.patterns.count, 0)
+        let recreatedAfterReset = Int(defaultCtx.evaluateScript("""
+        (function () {
+          var src = __CK_C_CREATE(0);
+          __CK_C_RESIZE(src, 2, 2);
+          return __CK_C_CREATE_PATTERN(src, 0);
+        })()
+        """)!.toInt32())
+        XCTAssertGreaterThan(recreatedAfterReset, 0, "reset() must restore pattern capacity")
+
+        // Shim behavior at pattern cap + release restoring capacity.
+        let shimEngine = CouchCanvasEngine(prefersIOSurface: false)
+        shimEngine.maxPatterns = 3
+        let shimCtx = try XCTUnwrap(JSContext())
+        var exceptions: [String] = []
+        shimCtx.exceptionHandler = { _, ex in exceptions.append(ex?.toString() ?? "?") }
+        shimEngine.install(into: shimCtx)
+        shimCtx.evaluateScript(try XCTUnwrap(CouchKitResources.loadBundledShim()))
+
+        let report = shimCtx.evaluateScript("""
+        (function () {
+          var src = document.createElement('canvas'); src.width = 2; src.height = 2;
+          var sg = src.getContext('2d'); sg.fillStyle = '#00ff00'; sg.fillRect(0, 0, 2, 2);
+          var dst = document.createElement('canvas'); dst.width = 4; dst.height = 4;
+          var dg = dst.getContext('2d');
+
+          var p1 = dg.createPattern(src, 'repeat');
+          var p2 = dg.createPattern(src, 'repeat');
+          var p3 = dg.createPattern(src, 'repeat');
+          var p4 = dg.createPattern(src, 'repeat');
+
+          dg.fillStyle = '#ff0000';
+          dg.fillStyle = p4; // null must be ignored
+          dg.fillRect(0, 0, 4, 4);
+          var pxWithNull = Array.from(dg.getImageData(1, 1, 1, 1).data).join(',');
+
+          // Release one pattern and create again.
+          __CK_C_RELEASE_PATTERN(p1._pid);
+          var p5 = dg.createPattern(src, 'repeat');
+          dg.fillStyle = p5;
+          dg.fillRect(0, 0, 4, 4);
+          var pxWithPat = Array.from(dg.getImageData(1, 1, 1, 1).data).join(',');
+
+          return [!!p1, !!p2, !!p3, p4 === null, !!p5, pxWithNull, pxWithPat].join('|');
+        })()
+        """)!.toString()
+        XCTAssertEqual(exceptions, [])
+        XCTAssertEqual(report, "true|true|true|true|true|255,0,0,255|0,255,0,255")
+        XCTAssertEqual(shimEngine.patterns.count, 3)
+    }
+
+    // MARK: Extreme finite font, lineWidth, miterLimit, blur, and shadow clamps
+
+    func testExtremeFiniteFontAndLineWidthClampsOnCPU() throws {
+        let shimCtx = try XCTUnwrap(JSContext())
+        var exceptions: [String] = []
+        shimCtx.exceptionHandler = { _, ex in exceptions.append(ex?.toString() ?? "?") }
+        let shimEngine = CouchCanvasEngine(prefersIOSurface: false)
+        shimEngine.install(into: shimCtx)
+        shimCtx.evaluateScript(try XCTUnwrap(CouchKitResources.loadBundledShim()))
+
+        let started = Date()
+        let out = shimCtx.evaluateScript("""
+        (function () {
+          var c = document.createElement('canvas'); c.width = 32; c.height = 32;
+          var g = c.getContext('2d');
+
+          // Spec compliance for invalid / non-finite / <= 0 font strings: assignment is ignored.
+          g.font = '20px sans-serif';
+          var invalidFonts = ['NaNpx sans-serif', 'Infinitypx sans-serif', '-Infinitypx sans-serif',
+                              '1e400px sans-serif', '-10px sans-serif', '0px sans-serif', '', 'not-a-font'];
+          for (var i = 0; i < invalidFonts.length; i++) g.font = invalidFonts[i];
+          var preservedFont = g.font;
+
+          // System keyword font still accepted.
+          g.font = 'caption';
+          var captionFont = g.font;
+
+          // Extreme finite font sizes clamp to maxFontSize (1024px) while preserving JS getter.
+          g.font = '1024px sans-serif';
+          var wMax = g.measureText('A').width;
+
+          g.font = '1e9px sans-serif';
+          var font1e9 = g.font;
+          var tm1e9 = g.measureText('A');
+          var w1e9 = tm1e9.width;
+          var metrics1e9Finite = Number.isFinite(tm1e9.actualBoundingBoxAscent) && Number.isFinite(tm1e9.fontBoundingBoxAscent);
+          g.fillStyle = '#ffffff';
+          g.fillText('A', 0, 28);
+          g.strokeStyle = '#ff0000';
+          g.strokeText('A', 0, 28);
+
+          g.font = '1e300px monospace';
+          var w1e300 = g.measureText('M').width;
+          g.font = '1024px monospace';
+          var wMaxMono = g.measureText('M').width;
+          g.font = '999999px monospace';
+          var w999k = g.measureText('M').width;
+          g.fillText('M', 0, 28);
+
+          // Extreme letterSpacing stays finite and bounded.
+          g.font = '16px sans-serif';
+          g.letterSpacing = '1e300px';
+          var wKern = g.measureText('AB').width;
+          g.letterSpacing = '0px';
+
+          // Spec compliance for lineWidth and miterLimit: <= 0, NaN, Infinity ignored; extreme finite preserved on getter & clamped on draw.
+          g.lineWidth = 3;
+          g.lineWidth = 0; g.lineWidth = -5; g.lineWidth = NaN; g.lineWidth = Infinity; g.lineWidth = -Infinity;
+          var lwAfterInvalid = g.lineWidth;
+
+          g.miterLimit = 12;
+          g.miterLimit = 0; g.miterLimit = -2; g.miterLimit = NaN; g.miterLimit = Infinity; g.miterLimit = -Infinity;
+          var mlAfterInvalid = g.miterLimit;
+
+          g.clearRect(0, 0, 32, 32);
+          g.strokeStyle = '#00ff00';
+          g.lineWidth = 1e9;
+          var lw1e9 = g.lineWidth;
+          g.miterLimit = 1e9;
+          var ml1e9 = g.miterLimit;
+          g.beginPath(); g.moveTo(4, 16); g.lineTo(16, 4); g.lineTo(28, 16); g.stroke();
+          var strokedPx = Array.from(g.getImageData(16, 16, 1, 1).data).join(',');
+
+          g.clearRect(0, 0, 32, 32);
+          g.lineWidth = 1e300;
+          g.miterLimit = 1e300;
+          g.strokeRect(8, 8, 16, 16);
+          var strokeRectPx = Array.from(g.getImageData(16, 16, 1, 1).data).join(',');
+
+          // Filtered extreme stroke must keep strokeOutset finite and fast.
+          g.filter = 'blur(1e9px)';
+          g.shadowBlur = 1e9;
+          g.shadowColor = '#0000ff';
+          g.shadowOffsetX = 2;
+          g.strokeRect(8, 8, 16, 16);
+          var filterGetter = g.filter;
+          var shadowGetter = g.shadowBlur;
+
+          return {
+            preservedFont: preservedFont,
+            captionFont: captionFont,
+            font1e9: font1e9,
+            wMatches1e9: Math.abs(w1e9 - wMax) < 1e-6,
+            wMatches1e300: Math.abs(w1e300 - wMaxMono) < 1e-6,
+            wMatches999k: Math.abs(w999k - wMaxMono) < 1e-6,
+            metrics1e9Finite: metrics1e9Finite,
+            wKernFinite: Number.isFinite(wKern) && wKern > 0,
+            lwAfterInvalid: lwAfterInvalid,
+            mlAfterInvalid: mlAfterInvalid,
+            lw1e9: lw1e9,
+            ml1e9: ml1e9,
+            strokedPx: strokedPx,
+            strokeRectPx: strokeRectPx,
+            filterGetter: filterGetter,
+            shadowGetter: shadowGetter
+          };
+        })()
+        """)!
+        XCTAssertLessThan(Date().timeIntervalSince(started), 3, "extreme font/lineWidth/blur/shadow draws must finish promptly")
+        XCTAssertEqual(exceptions, [])
+        XCTAssertEqual(out.objectForKeyedSubscript("preservedFont").toString(), "20px sans-serif")
+        XCTAssertEqual(out.objectForKeyedSubscript("captionFont").toString(), "caption")
+        XCTAssertEqual(out.objectForKeyedSubscript("font1e9").toString(), "1e9px sans-serif")
+        XCTAssertTrue(out.objectForKeyedSubscript("wMatches1e9").toBool())
+        XCTAssertTrue(out.objectForKeyedSubscript("wMatches1e300").toBool())
+        XCTAssertTrue(out.objectForKeyedSubscript("wMatches999k").toBool())
+        XCTAssertTrue(out.objectForKeyedSubscript("metrics1e9Finite").toBool())
+        XCTAssertTrue(out.objectForKeyedSubscript("wKernFinite").toBool())
+        XCTAssertEqual(out.objectForKeyedSubscript("lwAfterInvalid").toDouble(), 3)
+        XCTAssertEqual(out.objectForKeyedSubscript("mlAfterInvalid").toDouble(), 12)
+        XCTAssertEqual(out.objectForKeyedSubscript("lw1e9").toDouble(), 1e9)
+        XCTAssertEqual(out.objectForKeyedSubscript("ml1e9").toDouble(), 1e9)
+        XCTAssertEqual(out.objectForKeyedSubscript("strokedPx").toString(), "0,255,0,255")
+        XCTAssertEqual(out.objectForKeyedSubscript("strokeRectPx").toString(), "0,255,0,255")
+        XCTAssertEqual(out.objectForKeyedSubscript("filterGetter").toString(), "blur(1e9px)")
+        XCTAssertEqual(out.objectForKeyedSubscript("shadowGetter").toDouble(), 1e9)
+
+        // Direct CouchBitmapCanvas strokeOutset and shadow offset clamping stay finite under extreme state values.
+        let cv = CouchBitmapCanvas(id: 99)
+        cv.resize(w: 16, h: 16)
+        cv.setLineWidth(1e300)
+        cv.setMiterLimit(1e300)
+        XCTAssertTrue(cv.strokeOutset.isFinite)
+        XCTAssertEqual(cv.strokeOutset, CGFloat(CouchBitmapCanvas.maxLineWidth * 0.5 * CouchBitmapCanvas.maxMiterLimit) + 1)
+        XCTAssertEqual(CouchBitmapCanvas.clampedShadowOffset(1e300), CouchBitmapCanvas.maxShadowOffset)
+        XCTAssertEqual(CouchBitmapCanvas.clampedShadowOffset(-1e300), -CouchBitmapCanvas.maxShadowOffset)
+        XCTAssertEqual(CouchBitmapCanvas.clampedShadowOffset(.nan), 0)
+        XCTAssertEqual(CouchBitmapCanvas.clampedShadowOffset(.infinity), 0)
+
+        // Extreme finite shadowOffsetX/Y keep JS getters intact while clamping before Quartz setShadow.
+        let shadowOut = shimCtx.evaluateScript("""
+        (function () {
+          var c = document.createElement('canvas'); c.width = 16; c.height = 16;
+          var g = c.getContext('2d');
+          g.shadowColor = '#000000';
+          g.shadowBlur = 4;
+          g.shadowOffsetX = 1e300;
+          g.shadowOffsetY = -1e300;
+          g.fillStyle = '#00ff00';
+          g.fillRect(2, 2, 8, 8);
+          return {
+            ox: g.shadowOffsetX,
+            oy: g.shadowOffsetY,
+            px: Array.from(g.getImageData(4, 4, 1, 1).data).join(',')
+          };
+        })()
+        """)!
+        XCTAssertEqual(exceptions, [])
+        XCTAssertEqual(shadowOut.objectForKeyedSubscript("ox").toDouble(), 1e300)
+        XCTAssertEqual(shadowOut.objectForKeyedSubscript("oy").toDouble(), -1e300)
+        XCTAssertEqual(shadowOut.objectForKeyedSubscript("px").toString(), "0,255,0,255")
+    }
+
+    func testResetKeepsCanvasAndPatternIdsMonotonicPreventingStaleHandleAliasing() throws {
+        let eng = CouchCanvasEngine(prefersIOSurface: false)
+        // Negative public cap assignments clamp safely to 0.
+        eng.maxOffscreenCanvases = -5
+        eng.maxPatterns = -3
+        XCTAssertEqual(eng.maxOffscreenCanvases, 0)
+        XCTAssertEqual(eng.maxPatterns, 0)
+        eng.maxOffscreenCanvases = 4
+        eng.maxPatterns = 4
+
+        let jsCtx = try XCTUnwrap(JSContext())
+        var exceptions: [String] = []
+        jsCtx.exceptionHandler = { _, ex in exceptions.append(ex?.toString() ?? "?") }
+        eng.install(into: jsCtx)
+
+        func eval(_ script: String) -> JSValue {
+            jsCtx.evaluateScript(script)!
+        }
+
+        // Pre-reset offscreen canvas and pattern.
+        let oldCanvasId = Int(eval("""
+        (function () {
+          var c = __CK_C_CREATE(0);
+          __CK_C_RESIZE(c, 4, 4);
+          __CK_C_SET_FILL(c, 255, 0, 0, 255);
+          __CK_C_FILL_RECT(c, 0, 0, 4, 4);
+          return c;
+        })()
+        """).toInt32())
+        let oldPatternId = Int(eval("__CK_C_CREATE_PATTERN(\(oldCanvasId), 0)").toInt32())
+        XCTAssertGreaterThan(oldCanvasId, eng.mainCanvasId)
+        XCTAssertGreaterThan(oldPatternId, 0)
+
+        eng.reset()
+        XCTAssertEqual(eng.activeOffscreenCanvasCount, 0)
+        XCTAssertEqual(eng.livePatternCount, 0)
+
+        // Post-reset handles must be strictly greater than pre-reset handles.
+        let newCanvasId = Int(eval("""
+        (function () {
+          var c = __CK_C_CREATE(0);
+          __CK_C_RESIZE(c, 4, 4);
+          __CK_C_SET_FILL(c, 0, 255, 0, 255);
+          __CK_C_FILL_RECT(c, 0, 0, 4, 4);
+          return c;
+        })()
+        """).toInt32())
+        let dstId = Int(eval("""
+        (function () {
+          var c = __CK_C_CREATE(0);
+          __CK_C_RESIZE(c, 4, 4);
+          return c;
+        })()
+        """).toInt32())
+        let newPatternId = Int(eval("__CK_C_CREATE_PATTERN(\(newCanvasId), 0)").toInt32())
+        XCTAssertGreaterThan(newCanvasId, oldCanvasId, "offscreen canvas IDs must stay monotonic across reset()")
+        XCTAssertGreaterThan(newPatternId, oldPatternId, "pattern IDs must stay monotonic across reset()")
+
+        // Stale pre-reset canvas/pattern operations must all be safe no-ops and must not alias or resurrect.
+        eval("""
+        __CK_C_RESIZE(\(oldCanvasId), 4, 4);
+        __CK_C_SET_FILL(\(oldCanvasId), 255, 0, 0, 255);
+        __CK_C_FILL_RECT(\(oldCanvasId), 0, 0, 4, 4);
+        __CK_C_DRAW_IMG(\(newCanvasId), \(oldCanvasId), 0, 0, 4, 4, 0, 0, 4, 4);
+        __CK_C_RESIZE(\(oldCanvasId), 0, 0);
+        __CK_C_SET_PAINT_PATTERN(\(dstId), false, \(oldPatternId), [1, 0, 0, 1, 0, 0]);
+        __CK_C_FILL_RECT(\(dstId), 0, 0, 4, 4);
+        __CK_C_RELEASE_PATTERN(\(oldPatternId));
+        """)
+
+        XCTAssertNil(eng.stateCanvas(for: oldCanvasId), "pre-reset canvas handle must not resurrect on resize")
+        XCTAssertEqual(eng.activeOffscreenCanvasCount, 2)
+        XCTAssertNotNil(eng.patterns[newPatternId], "releasing pre-reset pattern handle must not release new pattern")
+
+        // Verify newCanvasId is untouched green and newPatternId renders green onto dstId.
+        let pxNew = eval("""
+        (function () {
+          var a = new Uint8ClampedArray(4);
+          __CK_C_GET_IMG(\(newCanvasId), a, 1, 1, 1, 1, false);
+          return Array.from(a).join(',');
+        })()
+        """).toString()
+        XCTAssertEqual(pxNew, "0,255,0,255")
+
+        let pxPat = eval("""
+        (function () {
+          __CK_C_SET_PAINT_PATTERN(\(dstId), false, \(newPatternId), [1, 0, 0, 1, 0, 0]);
+          __CK_C_FILL_RECT(\(dstId), 0, 0, 4, 4);
+          var a = new Uint8ClampedArray(4);
+          __CK_C_GET_IMG(\(dstId), a, 1, 1, 1, 1, false);
+          return Array.from(a).join(',');
+        })()
+        """).toString()
+        XCTAssertEqual(pxPat, "0,255,0,255")
+        XCTAssertEqual(exceptions, [])
+    }
+
+    func testPatternCapCountsRetainedSavedStackSnapshotsAndRecoversOnRestoreAndReset() throws {
+        let eng = CouchCanvasEngine(prefersIOSurface: false)
+        eng.maxPatterns = 3
+        let jsCtx = try XCTUnwrap(JSContext())
+        var exceptions: [String] = []
+        jsCtx.exceptionHandler = { _, ex in exceptions.append(ex?.toString() ?? "?") }
+        eng.install(into: jsCtx)
+
+        func eval(_ script: String) -> JSValue {
+            jsCtx.evaluateScript(script)!
+        }
+
+        let srcId = Int(eval("""
+        (function () {
+          var c = __CK_C_CREATE(0);
+          __CK_C_RESIZE(c, 2, 2);
+          __CK_C_SET_FILL(c, 0, 200, 100, 255);
+          __CK_C_FILL_RECT(c, 0, 0, 2, 2);
+          return c;
+        })()
+        """).toInt32())
+        let dstId = Int(eval("""
+        (function () {
+          var c = __CK_C_CREATE(0);
+          __CK_C_RESIZE(c, 4, 4);
+          return c;
+        })()
+        """).toInt32())
+
+        // Retain 3 distinct CanvasPattern snapshots exclusively on dst's save stack by releasing dict handles.
+        for _ in 0..<3 {
+            let pid = Int(eval("""
+            (function () {
+              var pid = __CK_C_CREATE_PATTERN(\(srcId), 0);
+              if (pid > 0) {
+                __CK_C_SET_PAINT_PATTERN(\(dstId), false, pid, [1, 0, 0, 1, 0, 0]);
+                __CK_C_SAVE(\(dstId));
+                __CK_C_RELEASE_PATTERN(pid);
+              }
+              return pid;
+            })()
+            """).toInt32())
+            XCTAssertGreaterThan(pid, 0)
+        }
+        // Overwrite top fillStyle so patterns live strictly on the save stack.
+        eval("__CK_C_SET_FILL(\(dstId), 255, 0, 0, 255)")
+
+        XCTAssertEqual(eng.patterns.count, 0, "all dict entries were released")
+        XCTAssertEqual(eng.livePatternCount, 3, "saved stack states still retain all 3 CanvasPattern snapshots")
+        XCTAssertEqual(Int(eval("__CK_C_CREATE_PATTERN(\(srcId), 0)").toInt32()), 0,
+                       "pattern cap must hold while saved graphics states retain snapshots")
+
+        // Pop saved states one by one and verify capacity recovers as references drop.
+        eval("__CK_C_RESTORE(\(dstId)); __CK_C_SET_FILL(\(dstId), 255, 0, 0, 255)")
+        XCTAssertEqual(eng.livePatternCount, 2)
+        let recoveredPid = Int(eval("__CK_C_CREATE_PATTERN(\(srcId), 0)").toInt32())
+        XCTAssertGreaterThan(recoveredPid, 0, "dropping a saved pattern snapshot restores capacity")
+        XCTAssertEqual(eng.livePatternCount, 3)
+        eval("__CK_C_RELEASE_PATTERN(\(recoveredPid))")
+        eval("""
+        __CK_C_RESTORE(\(dstId)); __CK_C_SET_FILL(\(dstId), 255, 0, 0, 255);
+        __CK_C_RESTORE(\(dstId)); __CK_C_SET_FILL(\(dstId), 255, 0, 0, 255);
+        """)
+        XCTAssertEqual(eng.livePatternCount, 0)
+
+        // Fill save stack to cap again and verify reset() drops all retained snapshots cleanly.
+        for _ in 0..<3 {
+            let pid = Int(eval("""
+            (function () {
+              var pid = __CK_C_CREATE_PATTERN(\(srcId), 0);
+              __CK_C_SET_PAINT_PATTERN(\(dstId), false, pid, [1, 0, 0, 1, 0, 0]);
+              __CK_C_SAVE(\(dstId));
+              __CK_C_RELEASE_PATTERN(pid);
+              return pid;
+            })()
+            """).toInt32())
+            XCTAssertGreaterThan(pid, 0)
+        }
+        XCTAssertEqual(eng.livePatternCount, 3)
+        XCTAssertEqual(Int(eval("__CK_C_CREATE_PATTERN(\(srcId), 0)").toInt32()), 0)
+
+        eng.reset()
+        XCTAssertEqual(eng.livePatternCount, 0)
+        let afterResetPid = Int(eval("""
+        (function () {
+          var s = __CK_C_CREATE(0);
+          __CK_C_RESIZE(s, 2, 2);
+          return __CK_C_CREATE_PATTERN(s, 0);
+        })()
+        """).toInt32())
+        XCTAssertGreaterThan(afterResetPid, 0)
+        XCTAssertEqual(exceptions, [])
+    }
+
+    func testShimParseFontValidationAndFamilyIsolation() throws {
+        let shimCtx = try XCTUnwrap(JSContext())
+        var exceptions: [String] = []
+        shimCtx.exceptionHandler = { _, ex in exceptions.append(ex?.toString() ?? "?") }
+        let shimEngine = CouchCanvasEngine(prefersIOSurface: false)
+        shimEngine.install(into: shimCtx)
+        shimCtx.evaluateScript(try XCTUnwrap(CouchKitResources.loadBundledShim()))
+
+        let cid = Int(shimCtx.evaluateScript("""
+        (function () {
+          globalThis._fontCanvas = document.createElement('canvas');
+          _fontCanvas.width = 16; _fontCanvas.height = 16;
+          globalThis._fontCtx = _fontCanvas.getContext('2d');
+          _fontCtx.font = '20px Arial';
+          return _fontCanvas._id;
+        })()
+        """)!.toInt32())
+        let state = { try XCTUnwrap(shimEngine.stateCanvas(for: cid)?.state) }
+
+        // Invalid shorthands must all be rejected, leaving ctx.font and native state unchanged.
+        let invalidFonts = [
+            "garbage 20px Arial",
+            "20 px Arial",
+            "bold 20 px Arial",
+            "20px",
+            "bold 20px",
+            "20px/1.5",
+            "20px/bad Arial",
+            "20px/-1 Arial",
+            "20px / Arial",
+            "20px/",
+            "bold bold 20px Arial",
+            "italic oblique 20px Arial",
+            "normal normal normal normal normal 20px Arial",
+            "0 20px Arial",
+            "1001 20px Arial",
+            "NaNpx Arial",
+            "Infinitypx Arial",
+            "-Infinitypx Arial",
+            "1e400px Arial",
+            "1e308em Arial",
+            "0px Arial",
+            "-10px Arial",
+            "0em Arial",
+            "0% Arial",
+            "20px \"\"",
+            "20px ''",
+            "20px \"unclosed",
+            "20px , Arial",
+            "20px Arial,",
+            "20px Arial, , serif",
+            "20px 30px Arial",
+            "20px Arial /",
+            "20px Arial/1.2",
+            "20.px Arial",
+            "20.e2px Arial",
+            "20e+px Arial",
+            "20e2.5px Arial",
+            "700. 20px Arial",
+            "oblique 14.deg 20px Arial",
+            "20px/1. Arial",
+            "20px \"Arial\" \"Helvetica\"",
+            "20px \"Arial\" sans-serif",
+            "20px sans-serif \"Arial\"",
+            "20px initial",
+            "20px inherit",
+            "20px unset",
+            "20px revert",
+            "20px default",
+            "20px Arial, inherit",
+            "20px \\69nherit",
+            "20px \\69 nherit",
+            "20px in\\68 erit",
+            "20px in\\herit",
+            "20px \\000069nherit",
+            "20px \\49NHERIT",
+            "20px revert-\\6c ayer",
+            "20px Arial, \\69 nherit",
+            "20px -2px Arial",
+            "20px - Arial",
+            "",
+            "   ",
+            "not-a-font",
+        ]
+        for bad in invalidFonts {
+            let encoded = try String(data: JSONEncoder().encode(bad), encoding: .utf8)!
+            shimCtx.evaluateScript("_fontCtx.font = \(encoded);")
+            XCTAssertEqual(shimCtx.evaluateScript("_fontCtx.font")!.toString(), "20px Arial",
+                           "invalid font \(bad) must leave previous ctx.font unchanged")
+            let s = try state()
+            XCTAssertEqual(s.fontFamily, "Arial", "invalid font \(bad) must not mutate native family")
+            XCTAssertEqual(s.fontSize, 20.0, accuracy: 1e-9, "invalid font \(bad) must not mutate native size")
+        }
+
+        // Long malformed numeric strings must be rejected in O(n) time without quadratic backtracking.
+        let longMalformedStarted = Date()
+        let longDigits = String(repeating: "1", count: 5000)
+        let longMalformedFonts = [
+            longDigits + "x Arial",
+            longDigits + ".x Arial",
+            "oblique " + longDigits + "x 20px Arial",
+            "20px/" + longDigits + "x Arial",
+        ]
+        for bad in longMalformedFonts {
+            let encoded = try String(data: JSONEncoder().encode(bad), encoding: .utf8)!
+            shimCtx.evaluateScript("_fontCtx.font = \(encoded);")
+            XCTAssertEqual(shimCtx.evaluateScript("_fontCtx.font")!.toString(), "20px Arial")
+        }
+        XCTAssertLessThan(Date().timeIntervalSince(longMalformedStarted), 1.0,
+                          "long malformed numeric font strings must be rejected swiftly without backtracking")
+
+        // Never match bold/italic/tabular-nums inside the family name.
+        shimCtx.evaluateScript("_fontCtx.font = '20px \"Bold Italic\"';")
+        let familyIso = try state()
+        XCTAssertEqual(familyIso.fontFamily, "\"Bold Italic\"")
+        XCTAssertEqual(familyIso.fontSize, 20.0, accuracy: 1e-9)
+        XCTAssertEqual(familyIso.fontWeight, 400, "bold inside family name must not set bold weight")
+        XCTAssertFalse(familyIso.fontItalic, "italic inside family name must not set italic style")
+        XCTAssertFalse(familyIso.tabularNums)
+
+        // CSS units, scientific notation, optional line-height, and valid prefix tokens.
+        let validCases: [(font: String, family: String, size: Double, weight: Int, italic: Bool, tabular: Bool)] = [
+            ("12pt Georgia", "Georgia", 16.0, 400, false, false),
+            ("2em monospace", "monospace", 32.0, 400, false, false),
+            ("1.5rem sans-serif", "sans-serif", 24.0, 400, false, false),
+            ("150% sans-serif", "sans-serif", 24.0, 400, false, false),
+            ("1e9px sans-serif", "sans-serif", 1e9, 400, false, false),
+            ("1e-2px sans-serif", "sans-serif", 0.01, 400, false, false),
+            ("20px \"Helvetica Neue\", Times New Roman, sans-serif",
+             "\"Helvetica Neue\", Times New Roman, sans-serif", 20.0, 400, false, false),
+            ("bold 16px/1.5 -apple-system, BlinkMacSystemFont, sans-serif",
+             "-apple-system, BlinkMacSystemFont, sans-serif", 16.0, 700, false, false),
+            ("20px 'Courier New', monospace", "'Courier New', monospace", 20.0, 400, false, false),
+            ("20px \"inherit\"", "\"inherit\"", 20.0, 400, false, false),
+            ("20px \\31 23Font", "\\31 23Font", 20.0, 400, false, false),
+            ("italic small-caps 700 condensed 14px/1.4 \"Helvetica Neue\", Arial, sans-serif",
+             "\"Helvetica Neue\", Arial, sans-serif", 14.0, 700, true, false),
+            ("oblique 14deg 20px / 1.5 Arial", "Arial", 20.0, 400, true, false),
+            ("tabular-nums bold 18px/normal monospace", "monospace", 18.0, 700, false, true),
+        ]
+        for tc in validCases {
+            let encoded = try String(data: JSONEncoder().encode(tc.font), encoding: .utf8)!
+            shimCtx.evaluateScript("_fontCtx.font = \(encoded);")
+            XCTAssertEqual(shimCtx.evaluateScript("_fontCtx.font")!.toString(), tc.font)
+            let s = try state()
+            XCTAssertEqual(s.fontFamily, tc.family, "family for \(tc.font)")
+            XCTAssertEqual(s.fontSize, tc.size, accuracy: 1e-9, "size for \(tc.font)")
+            XCTAssertEqual(s.fontWeight, tc.weight, "weight for \(tc.font)")
+            XCTAssertEqual(s.fontItalic, tc.italic, "italic for \(tc.font)")
+            XCTAssertEqual(s.tabularNums, tc.tabular, "tabular for \(tc.font)")
+        }
+
+        // All 6 system font keywords remain accepted.
+        for kw in ["caption", "icon", "menu", "message-box", "small-caption", "status-bar"] {
+            shimCtx.evaluateScript("_fontCtx.font = '\(kw)';")
+            XCTAssertEqual(shimCtx.evaluateScript("_fontCtx.font")!.toString(), kw)
+            let s = try state()
+            XCTAssertEqual(s.fontFamily, "sans-serif")
+            XCTAssertEqual(s.fontSize, 16.0, accuracy: 1e-9)
+        }
+        XCTAssertEqual(exceptions, [])
+    }
+
+    func testResidentMetalResetAndPatternCapZeroReadbacks() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal device available")
+        }
+
+        let eng = CouchCanvasEngine(prefersIOSurface: false)
+        eng.maxPatterns = 2
+        try eng.enableMetalCanvas(device: device, config: .enabledDefault)
+
+        let jsCtx = try XCTUnwrap(JSContext())
+        var exceptions: [String] = []
+        jsCtx.exceptionHandler = { _, ex in exceptions.append(ex?.toString() ?? "?") }
+        eng.install(into: jsCtx)
+        jsCtx.evaluateScript(try XCTUnwrap(CouchKitResources.loadBundledShim()))
+
+        // Activate resident Metal session on main canvas.
+        jsCtx.evaluateScript("""
+        (function () {
+          CouchKit.canvas.width = 64;
+          CouchKit.canvas.height = 64;
+          var g = CouchKit.canvas.getContext('2d');
+          g.fillStyle = '#204060';
+          g.fillRect(0, 0, 64, 64);
+          var off = document.createElement('canvas');
+          off.width = 4; off.height = 4;
+          var og = off.getContext('2d');
+          og.fillStyle = '#00ff00';
+          og.fillRect(0, 0, 4, 4);
+          globalThis._pat1 = g.createPattern(off, 'repeat');
+          globalThis._pat2 = g.createPattern(off, 'repeat');
+        })()
+        """)
+        XCTAssertTrue(eng.isMetalCanvasActive, "resident Metal must be active before pattern-cap probe")
+        XCTAssertGreaterThan(eng.metalCanvasTelemetry().routedTotal, 0)
+        XCTAssertEqual(eng.livePatternCount, 2)
+
+        // Pattern creation rejected at cap on the active resident main canvas must cause 0 residentReadbacks.
+        let readsBefore = eng.metalCanvasTelemetry().residentReadbacks
+        let rejectedPid = Int(jsCtx.evaluateScript("__CK_C_CREATE_PATTERN(\(eng.mainCanvasId), 0)")!.toInt32())
+        XCTAssertEqual(rejectedPid, 0)
+        XCTAssertEqual(eng.metalCanvasTelemetry().residentReadbacks, readsBefore,
+                       "rejecting pattern at cap must not trigger a resident Metal readback")
+        XCTAssertTrue(eng.isMetalCanvasActive)
+
+        // engine.reset() on an active resident Metal engine must cleanly retire Metal and clear canvases/patterns.
+        let preResetMainId = eng.mainCanvasId
+        eng.reset()
+        XCTAssertGreaterThan(eng.mainCanvasId, preResetMainId, "mainCanvasId must advance monotonically across reset()")
+        XCTAssertFalse(eng.isMetalCanvasActive)
+        XCTAssertFalse(eng.metalDegraded)
+        XCTAssertEqual(eng.activeOffscreenCanvasCount, 0)
+        XCTAssertEqual(eng.patterns.count, 0)
+        XCTAssertEqual(eng.livePatternCount, 0)
+
+        // Subsequent Metal draws after reset() must re-activate cleanly and render accurately.
+        let routedBefore = eng.metalCanvasTelemetry().routedTotal
+        let postResetMainId = Int(jsCtx.evaluateScript("""
+        (function () {
+          var m = __CK_C_CREATE(1);
+          __CK_C_RESIZE(m, 32, 32);
+          __CK_C_SET_FILL(m, 10, 120, 220, 255);
+          __CK_C_FILL_RECT(m, 0, 0, 32, 32);
+          __CK_C_SET_STROKE(m, 255, 200, 0, 255);
+          __CK_C_SET_LW(m, 4);
+          __CK_C_BEGIN_PATH(m);
+          __CK_C_MOVE_TO(m, 4, 16);
+          __CK_C_LINE_TO(m, 28, 16);
+          __CK_C_STROKE(m);
+          return m;
+        })()
+        """)!.toInt32())
+        XCTAssertEqual(postResetMainId, eng.mainCanvasId)
+        XCTAssertTrue(eng.isMetalCanvasActive, "Metal must re-activate cleanly after engine.reset()")
+        XCTAssertFalse(eng.metalDegraded)
+        XCTAssertGreaterThan(eng.metalCanvasTelemetry().routedTotal, routedBefore)
+
+        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: 32, height: 32, mipmapped: false)
+        desc.usage = [.renderTarget, .shaderRead]
+        let target = try XCTUnwrap(device.makeTexture(descriptor: desc))
+        XCTAssertTrue(try eng.encodeResidentMetal(into: target))
+
+        let bgPx = jsCtx.evaluateScript("""
+        (function () {
+          var a = new Uint8ClampedArray(4);
+          __CK_C_GET_IMG(\(postResetMainId), a, 2, 2, 1, 1, false);
+          return Array.from(a).join(',');
+        })()
+        """)!.toString()
+        let strokePx = jsCtx.evaluateScript("""
+        (function () {
+          var a = new Uint8ClampedArray(4);
+          __CK_C_GET_IMG(\(postResetMainId), a, 16, 16, 1, 1, false);
+          return Array.from(a).join(',');
+        })()
+        """)!.toString()
+        XCTAssertEqual(bgPx, "10,120,220,255")
+        XCTAssertEqual(strokePx, "255,200,0,255")
+        XCTAssertEqual(exceptions, [])
+    }
+
+    func testDirectMetalMaskBoundsCacheAndStrokeRoutingWithExtremeValues() throws {
+        // 1. Direct MetalTextMask and MetalTextReuse.Key clamping under extreme finite fontSize and letterSpacing.
+        let textCanvas = CouchBitmapCanvas(id: 50)
+        textCanvas.resize(w: 64, h: 64)
+        textCanvas.setFill(r: 255, g: 255, b: 255, a: 255)
+        textCanvas.state.fontFamily = "sans-serif"
+        textCanvas.state.fontSize = 1e9
+        textCanvas.state.letterSpacing = 1e9
+        let key1e9 = try XCTUnwrap(MetalTextReuse.Key("H", x: 0, y: 60, maxWidth: -1, canvas: textCanvas, partialOverlap: false))
+        _ = textCanvas.buildTextMask("H", x: 0, y: 60, maxWidth: -1)
+
+        textCanvas.state.fontSize = 1e300
+        textCanvas.state.letterSpacing = 1e300
+        let key1e300 = try XCTUnwrap(MetalTextReuse.Key("H", x: 0, y: 60, maxWidth: -1, canvas: textCanvas, partialOverlap: false))
+        _ = textCanvas.buildTextMask("H", x: 0, y: 60, maxWidth: -1)
+        XCTAssertEqual(key1e9, key1e300, "MetalTextReuse.Key must normalize extreme clamped fontSize and letterSpacing")
+
+        // 2. Direct MetalMaskSource (MetalRasterSource) and PathMaskCache clamping for extreme stroke/shadow states.
+        let pathCanvas = CouchBitmapCanvas(id: 51)
+        pathCanvas.resize(w: 64, h: 64)
+        pathCanvas.setStroke(r: 32, g: 192, b: 64, a: 255)
+        pathCanvas.ctx?.beginPath()
+        pathCanvas.ctx?.move(to: CGPoint(x: 8, y: 32))
+        pathCanvas.ctx?.addLine(to: CGPoint(x: 32, y: 8))
+        pathCanvas.ctx?.addLine(to: CGPoint(x: 56, y: 32))
+
+        pathCanvas.setLineWidth(CouchBitmapCanvas.maxLineWidth)
+        pathCanvas.setMiterLimit(CouchBitmapCanvas.maxMiterLimit)
+        guard case let .source(clampedMask)? = MetalMaskSource.mask(.stroke, on: pathCanvas) else {
+            return XCTFail("expected non-empty MetalMaskSource for max clamped stroke")
+        }
+
+        pathCanvas.setLineWidth(1e300)
+        pathCanvas.setMiterLimit(1e300)
+        guard case let .source(extremeMask)? = MetalMaskSource.mask(.stroke, on: pathCanvas) else {
+            return XCTFail("expected non-empty MetalMaskSource for extreme stroke")
+        }
+        XCTAssertEqual(extremeMask.width, clampedMask.width)
+        XCTAssertEqual(extremeMask.height, clampedMask.height)
+        XCTAssertEqual(extremeMask.coverage, clampedMask.coverage)
+
+        let cache = PathMaskCache()
+        pathCanvas.setLineWidth(1e9)
+        pathCanvas.setMiterLimit(1e9)
+        let first = cache.mask(.stroke, on: pathCanvas)
+        XCTAssertEqual(first.disposition, .miss)
+
+        pathCanvas.setLineWidth(1e300)
+        pathCanvas.setMiterLimit(1e300)
+        let second = cache.mask(.stroke, on: pathCanvas)
+        XCTAssertEqual(second.disposition, .hit, "PathMaskCache must reuse coverage across clamped extreme lineWidth/miterLimit")
+
+        // Shadow blur and shadow offset clamping in PathMaskCache keys.
+        pathCanvas.state.shadowActive = true
+        pathCanvas.state.shadowA = 255
+        pathCanvas.state.shadowBlur = 1e9
+        pathCanvas.state.shadowOffsetX = 1e9
+        pathCanvas.state.shadowOffsetY = -1e9
+        let shadowFirst = cache.mask(.stroke, on: pathCanvas)
+        XCTAssertEqual(shadowFirst.disposition, .miss)
+
+        pathCanvas.state.shadowBlur = 1e300
+        pathCanvas.state.shadowOffsetX = 1e300
+        pathCanvas.state.shadowOffsetY = -1e300
+        let shadowSecond = cache.mask(.stroke, on: pathCanvas)
+        XCTAssertEqual(shadowSecond.disposition, .hit, "PathMaskCache must reuse coverage across clamped extreme shadow blur/offsets")
+
+        // 3. Resident Metal stroke routing assertion with extreme finite lineWidth and miterLimit.
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal device available")
+        }
+        let eng = CouchCanvasEngine(prefersIOSurface: false)
+        try eng.enableMetalCanvas(device: device, config: .enabledDefault)
+        let jsCtx = try XCTUnwrap(JSContext())
+        var jsErrors: [String] = []
+        jsCtx.exceptionHandler = { _, ex in jsErrors.append(ex?.toString() ?? "?") }
+        eng.install(into: jsCtx)
+        jsCtx.evaluateScript(try XCTUnwrap(CouchKitResources.loadBundledShim()))
+
+        jsCtx.evaluateScript("""
+        (function () {
+          CouchKit.canvas.width = 64;
+          CouchKit.canvas.height = 64;
+          var g = CouchKit.canvas.getContext('2d');
+          g.fillStyle = '#102030';
+          g.fillRect(0, 0, 64, 64);
+          g.strokeStyle = '#20c040';
+          g.lineWidth = 1e9;
+          g.miterLimit = 1e9;
+          g.beginPath();
+          g.moveTo(8, 32);
+          g.lineTo(32, 8);
+          g.lineTo(56, 32);
+          g.stroke();
+        })()
+        """)
+        XCTAssertEqual(jsErrors, [])
+        let tel = eng.metalCanvasTelemetry()
+        XCTAssertTrue(eng.isMetalCanvasActive)
+        XCTAssertEqual(eng.metalPerfFields()["metalCanvasActive"], 1.0)
+        XCTAssertGreaterThanOrEqual(tel.routedTotal, 2, "fillRect + extreme stroke must route through Metal")
+        XCTAssertEqual(tel.terminalCPUTotal, 0, "extreme clamped solid stroke must not execute on CPU")
+        XCTAssertEqual(tel.residentReadbacks, 0)
+    }
+
+    func testResetRetiresMainContextAndInvalidatesShimImageCacheAcrossReusedJSContext() throws {
+        let redPngDataUrl = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
+        let eng = CouchCanvasEngine(prefersIOSurface: false)
+        let jsCtx = try XCTUnwrap(JSContext())
+        var exceptions: [String] = []
+        jsCtx.exceptionHandler = { _, ex in exceptions.append(ex?.toString() ?? "?") }
+        eng.install(into: jsCtx)
+        jsCtx.evaluateScript(try XCTUnwrap(CouchKitResources.loadBundledShim()))
+
+        let pre = jsCtx.evaluateScript("""
+        (function () {
+          var dataUrl = '\(redPngDataUrl)';
+          CouchKit.canvas.width = 16;
+          CouchKit.canvas.height = 16;
+          globalThis._oldMainCanvas = CouchKit.canvas;
+          globalThis._oldMainCtx = CouchKit.canvas.getContext('2d');
+          globalThis._oldMainCtx.fillStyle = '#ff0000';
+          globalThis._oldMainCtx.fillRect(0, 0, 16, 16);
+
+          globalThis._oldImg = CouchKit.loadImage(dataUrl);
+          globalThis._oldEl = new Image();
+          globalThis._oldEl.src = dataUrl;
+          return {
+            mainId: globalThis._oldMainCtx._id,
+            imgId: globalThis._oldImg ? globalThis._oldImg._id : 0,
+            elImgId: globalThis._oldEl.__imgId
+          };
+        })()
+        """)!
+        let oldMainId = Int(pre.objectForKeyedSubscript("mainId").toInt32())
+        let oldImgId = Int(pre.objectForKeyedSubscript("imgId").toInt32())
+        XCTAssertEqual(oldMainId, eng.mainCanvasId)
+        XCTAssertGreaterThan(oldImgId, oldMainId)
+        XCTAssertEqual(Int(pre.objectForKeyedSubscript("elImgId").toInt32()), oldImgId)
+
+        // Reset the engine while reusing the same JSContext.
+        eng.reset()
+        XCTAssertGreaterThan(eng.mainCanvasId, oldMainId, "mainCanvasId must advance monotonically on reset()")
+        XCTAssertNil(eng.stateCanvas(for: oldMainId))
+        XCTAssertNil(eng.stateCanvas(for: oldImgId))
+
+        let post = jsCtx.evaluateScript("""
+        (function () {
+          var dataUrl = '\(redPngDataUrl)';
+          var newMain = CouchKit.canvas;
+          var byQuery = document.querySelector('canvas');
+          var byId = document.getElementById('game');
+          newMain.width = 16;
+          newMain.height = 16;
+          var newCtx = newMain.getContext('2d');
+          newCtx.fillStyle = '#0000ff';
+          newCtx.fillRect(0, 0, 16, 16);
+
+          // Saved pre-reset main canvas / context must be a safe no-op and never mutate the new main canvas.
+          globalThis._oldMainCanvas.width = 16;
+          globalThis._oldMainCanvas.height = 16;
+          globalThis._oldMainCtx.fillStyle = '#00ff00';
+          globalThis._oldMainCtx.fillRect(0, 0, 16, 16);
+
+          var mainPx = newCtx.getImageData(4, 4, 1, 1).data;
+
+          // Post-reset loadImage and HTMLImageElement must invalidate stale imageCache and reload natively.
+          var newImg = CouchKit.loadImage(dataUrl);
+          var newEl = new Image();
+          newEl.src = dataUrl;
+
+          var dst = document.createElement('canvas');
+          dst.width = 8; dst.height = 8;
+          var dg = dst.getContext('2d');
+          dg.drawImage(newImg, 0, 0, 4, 4);
+          dg.drawImage(newEl, 4, 0, 4, 4);
+
+          return {
+            freshInstance: newMain !== globalThis._oldMainCanvas,
+            queryMatches: byQuery === newMain,
+            idMatches: byId === newMain,
+            newMainId: newMain._id,
+            newCtxId: newCtx._id,
+            oldMainIdAfter: globalThis._oldMainCanvas._id,
+            mainPx: Array.from(mainPx).join(','),
+            newImgId: newImg ? newImg._id : 0,
+            newElImgId: newEl.__imgId,
+            oldImgIdAfter: globalThis._oldImg ? globalThis._oldImg._id : -1,
+            oldElImgIdAfter: globalThis._oldEl.__imgId,
+            drawnImgPx: Array.from(dg.getImageData(1, 1, 1, 1).data).join(','),
+            drawnElPx: Array.from(dg.getImageData(5, 1, 1, 1).data).join(',')
+          };
+        })()
+        """)!
+        XCTAssertEqual(exceptions, [])
+        let newMainId = Int(post.objectForKeyedSubscript("newMainId").toInt32())
+        let newImgId = Int(post.objectForKeyedSubscript("newImgId").toInt32())
+        XCTAssertTrue(post.objectForKeyedSubscript("freshInstance").toBool(),
+                      "post-reset CouchKit.canvas must allocate a fresh CanvasElementShim instance")
+        XCTAssertTrue(post.objectForKeyedSubscript("queryMatches").toBool(),
+                      "post-reset document.querySelector('canvas') must return the fresh main canvas")
+        XCTAssertTrue(post.objectForKeyedSubscript("idMatches").toBool(),
+                      "post-reset document.getElementById('game') must return the fresh main canvas")
+        XCTAssertEqual(newMainId, eng.mainCanvasId)
+        XCTAssertEqual(Int(post.objectForKeyedSubscript("newCtxId").toInt32()), eng.mainCanvasId)
+        XCTAssertEqual(Int(post.objectForKeyedSubscript("oldMainIdAfter").toInt32()), oldMainId,
+                       "saved pre-reset main canvas must remain bound to its retired pre-reset ID")
+        XCTAssertGreaterThan(newMainId, oldMainId)
+        XCTAssertEqual(post.objectForKeyedSubscript("mainPx").toString(), "0,0,255,255",
+                       "saved pre-reset main context must not mutate the replacement main canvas")
+        XCTAssertNil(eng.stateCanvas(for: oldMainId), "saved pre-reset main canvas must not resurrect on resize")
+
+        XCTAssertGreaterThan(newImgId, oldImgId, "post-reset loadImage must allocate a fresh live native backing")
+        XCTAssertEqual(Int(post.objectForKeyedSubscript("newElImgId").toInt32()), newImgId)
+        XCTAssertEqual(Int(post.objectForKeyedSubscript("oldImgIdAfter").toInt32()), 0,
+                       "stale pre-reset image handle must be revoked when imageCache invalidates")
+        XCTAssertEqual(Int(post.objectForKeyedSubscript("oldElImgIdAfter").toInt32()), 0,
+                       "stale pre-reset HTMLImageElement must be revoked when imageCache invalidates")
+        XCTAssertNotNil(eng.stateCanvas(for: newImgId))
+        XCTAssertEqual(post.objectForKeyedSubscript("drawnImgPx").toString(), "255,0,0,255")
+        XCTAssertEqual(post.objectForKeyedSubscript("drawnElPx").toString(), "255,0,0,255")
+    }
+
+    func testResetRecreatesActiveDeveloperErrorOverlayAcrossReusedJSContextWithUnchangedDimensions() throws {
+        let eng = CouchCanvasEngine(prefersIOSurface: false)
+        let jsCtx = try XCTUnwrap(JSContext())
+        var exceptions: [String] = []
+        jsCtx.exceptionHandler = { _, ex in exceptions.append(ex?.toString() ?? "?") }
+        eng.install(into: jsCtx)
+        jsCtx.evaluateScript(try XCTUnwrap(CouchKitResources.loadBundledShim()))
+
+        // Trigger a developer layout error on default 1280x720 main canvas dimensions.
+        jsCtx.evaluateScript("CouchKit.setPadLayout({ widgets: [{ id: 'steer', type: 'tilt' }] });")
+        XCTAssertEqual(exceptions, [])
+        let oldOverlayId = eng.devOverlayCanvasId
+        XCTAssertGreaterThan(oldOverlayId, 0, "layout error must register a live developer error overlay")
+        XCTAssertTrue(eng.hasDevOverlay)
+        XCTAssertNotNil(eng.stateCanvas(for: oldOverlayId))
+
+        // Path 1: reset() -> getMainCanvas() (unchanged 1280x720) -> __CK_TICK().
+        eng.reset()
+        XCTAssertEqual(eng.devOverlayCanvasId, 0)
+        XCTAssertNil(eng.stateCanvas(for: oldOverlayId))
+
+        jsCtx.evaluateScript("""
+        (function () {
+          var mc = CouchKit.canvas;
+          if (mc.width !== 1280 || mc.height !== 720) throw new Error('unexpected dimensions');
+          __CK_TICK(16);
+        })()
+        """)
+        XCTAssertEqual(exceptions, [])
+        let overlayIdAfterGetMainAndTick = eng.devOverlayCanvasId
+        XCTAssertGreaterThan(overlayIdAfterGetMainAndTick, oldOverlayId,
+                             "overlay canvas must be recreated on the new epoch even when dimensions are unchanged")
+        XCTAssertTrue(eng.hasDevOverlay)
+        let overlayCanvas1 = try XCTUnwrap(eng.stateCanvas(for: overlayIdAfterGetMainAndTick))
+        XCTAssertEqual(overlayCanvas1.width, 1280)
+        XCTAssertEqual(overlayCanvas1.height, 720)
+        let px1 = jsCtx.evaluateScript("""
+        (function () {
+          var a = new Uint8ClampedArray(4);
+          __CK_C_GET_IMG(\(overlayIdAfterGetMainAndTick), a, 4, 4, 1, 1, false);
+          return a[3];
+        })()
+        """)?.toInt32() ?? 0
+        XCTAssertGreaterThan(px1, 0, "recreated overlay must be redrawn onto the new epoch canvas")
+
+        // Path 2: reset() -> direct __CK_TICK() without touching CouchKit.canvas first (unchanged 1280x720).
+        eng.reset()
+        XCTAssertEqual(eng.devOverlayCanvasId, 0)
+        XCTAssertNil(eng.stateCanvas(for: overlayIdAfterGetMainAndTick))
+
+        jsCtx.evaluateScript("__CK_TICK(32);")
+        XCTAssertEqual(exceptions, [])
+        let overlayIdAfterDirectTick = eng.devOverlayCanvasId
+        XCTAssertGreaterThan(overlayIdAfterDirectTick, overlayIdAfterGetMainAndTick)
+        XCTAssertTrue(eng.hasDevOverlay)
+        XCTAssertNotNil(eng.stateCanvas(for: overlayIdAfterDirectTick))
+
+        // Path 3: reset() -> direct syncDeveloperErrorOverlay() via setPadLayout() without __CK_TICK().
+        eng.reset()
+        XCTAssertEqual(eng.devOverlayCanvasId, 0)
+        XCTAssertNil(eng.stateCanvas(for: overlayIdAfterDirectTick))
+
+        jsCtx.evaluateScript("CouchKit.setPadLayout({ widgets: [{ id: 'steer', type: 'tilt' }] });")
+        XCTAssertEqual(exceptions, [])
+        let overlayIdAfterDirectSync = eng.devOverlayCanvasId
+        XCTAssertGreaterThan(overlayIdAfterDirectSync, overlayIdAfterDirectTick)
+        XCTAssertTrue(eng.hasDevOverlay)
+        XCTAssertNotNil(eng.stateCanvas(for: overlayIdAfterDirectSync))
+    }
+
+    func testDrawListReplayUnderExtremeFiniteValues() throws {
+        let shimCtx = try XCTUnwrap(JSContext())
+        var exceptions: [String] = []
+        shimCtx.exceptionHandler = { _, ex in exceptions.append(ex?.toString() ?? "?") }
+        let shimEngine = CouchCanvasEngine(prefersIOSurface: false)
+        shimEngine.install(into: shimCtx)
+        shimCtx.evaluateScript(try XCTUnwrap(CouchKitResources.loadBundledShim()))
+
+        let drawOpsScript = """
+          function drawOps(g) {
+            g.fillStyle = '#102030';
+            g.fillRect(0, 0, 48, 48);
+            g.strokeStyle = '#20c040';
+            g.lineWidth = 1e9;
+            g.miterLimit = 1e9;
+            g.beginPath();
+            g.moveTo(6, 24);
+            g.lineTo(24, 6);
+            g.lineTo(42, 24);
+            g.stroke();
+            g.lineWidth = 1e300;
+            g.strokeStyle = '#c04020';
+            g.strokeRect(12, 12, 24, 24);
+            g.fillStyle = '#ffffff';
+            g.font = '1e9px sans-serif';
+            g.letterSpacing = '1e300px';
+            g.fillText('H', 0, 44);
+            g.font = '1e300px monospace';
+            g.letterSpacing = '0px';
+            g.lineWidth = 1e9;
+            g.strokeStyle = '#0000ff';
+            g.strokeText('I', 0, 44);
+          }
+        """
+
+        let started = Date()
+        let result = shimCtx.evaluateScript("""
+        (function () {
+          \(drawOpsScript)
+
+          var live = document.createElement('canvas'); live.width = 48; live.height = 48;
+          var lg = live.getContext('2d');
+          drawOps(lg);
+
+          var rec = document.createElement('canvas'); rec.width = 48; rec.height = 48;
+          var rg = rec.getContext('2d');
+          rg.beginDrawList();
+          drawOps(rg);
+          var list = rg.endDrawList();
+
+          var dst = document.createElement('canvas'); dst.width = 48; dst.height = 48;
+          var dg = dst.getContext('2d');
+          // Outer extreme blur and shadow state must be isolated during replay and restored safely afterward.
+          dg.filter = 'blur(1e9px)';
+          dg.shadowBlur = 1e9;
+          dg.shadowColor = 'rgba(0, 0, 0, 0.5)';
+          dg.shadowOffsetX = 1e9;
+          dg.shadowOffsetY = -1e9;
+          dg.drawList(list);
+
+          var a = lg.getImageData(0, 0, 48, 48).data;
+          var b = dg.getImageData(0, 0, 48, 48).data;
+          var same = a.length === b.length;
+          for (var i = 0; same && i < a.length; i++) {
+            if (a[i] !== b[i]) same = false;
+          }
+
+          // Subsequent draw with restored outer extreme filter/shadow must finish promptly without corrupting state.
+          dg.fillStyle = '#40a0ff';
+          dg.fillRect(10, 10, 16, 16);
+          var outerPreserved = dg.filter === 'blur(1e9px)' && dg.shadowBlur === 1e9 &&
+                               dg.shadowOffsetX === 1e9 && dg.shadowOffsetY === -1e9;
+
+          // Reference pixels for Metal main-canvas replay + post-replay fillRect parity.
+          var ref = document.createElement('canvas'); ref.width = 48; ref.height = 48;
+          var refG = ref.getContext('2d');
+          refG.fillStyle = '#081018';
+          refG.fillRect(0, 0, 48, 48);
+          refG.drawList(list);
+          refG.fillStyle = '#20e080';
+          refG.fillRect(0, 0, 8, 8);
+          var refPixels = Array.from(refG.getImageData(0, 0, 48, 48).data);
+
+          list.dispose();
+          return { count: list ? list.commandCount : 0, same: same, outerPreserved: outerPreserved, refPixels: refPixels };
+        })()
+        """)!
+        XCTAssertLessThan(Date().timeIntervalSince(started), 4, "drawList replay under extreme values must finish promptly")
+        XCTAssertEqual(exceptions, [])
+        XCTAssertGreaterThan(result.objectForKeyedSubscript("count").toInt32(), 0)
+        XCTAssertTrue(result.objectForKeyedSubscript("same").toBool(),
+                      "drawList replay under extreme finite values must match live CPU rendering pixel-for-pixel")
+        XCTAssertTrue(result.objectForKeyedSubscript("outerPreserved").toBool(),
+                      "drawList replay must preserve outer extreme filter/shadow getters")
+        let refPixels = ((result.objectForKeyedSubscript("refPixels").toArray() as? [NSNumber]) ?? []).map { UInt8($0.intValue) }
+        XCTAssertEqual(refPixels.count, 48 * 48 * 4)
+
+        // Active resident Metal session: replay extreme drawList between Metal-routed draws and verify
+        // intentional drawList CPU fallback alongside surrounding GPU routing and exact pixel parity.
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal device available")
+        }
+        let metalEngine = CouchCanvasEngine(prefersIOSurface: false)
+        try metalEngine.enableMetalCanvas(device: device, config: .enabledDefault)
+        let metalCtx = try XCTUnwrap(JSContext())
+        var metalErrors: [String] = []
+        metalCtx.exceptionHandler = { _, ex in metalErrors.append(ex?.toString() ?? "?") }
+        metalEngine.install(into: metalCtx)
+        metalCtx.evaluateScript(try XCTUnwrap(CouchKitResources.loadBundledShim()))
+
+        metalCtx.evaluateScript("""
+        (function () {
+          \(drawOpsScript)
+          CouchKit.canvas.width = 48;
+          CouchKit.canvas.height = 48;
+          globalThis._mg = CouchKit.canvas.getContext('2d');
+          globalThis._mg.fillStyle = '#081018';
+          globalThis._mg.fillRect(0, 0, 48, 48);
+
+          var rec = document.createElement('canvas'); rec.width = 48; rec.height = 48;
+          var rg = rec.getContext('2d');
+          rg.beginDrawList();
+          drawOps(rg);
+          globalThis._extremeList = rg.endDrawList();
+        })()
+        """)
+        XCTAssertEqual(metalErrors, [])
+        XCTAssertTrue(metalEngine.isMetalCanvasActive, "resident Metal must be active before drawList replay")
+        let beforeReplay = metalEngine.metalCanvasTelemetry()
+        XCTAssertEqual(beforeReplay.routedTotal, 1)
+        XCTAssertEqual(beforeReplay.fallbackTotal, 0)
+        XCTAssertEqual(beforeReplay.terminalCPUTotal, 0)
+
+        let outerAfterReplay = metalCtx.evaluateScript("""
+        (function () {
+          var g = globalThis._mg;
+          g.filter = 'blur(1e9px)';
+          g.shadowBlur = 1e9;
+          g.shadowColor = 'rgba(0, 0, 0, 0.5)';
+          g.shadowOffsetX = 1e9;
+          g.shadowOffsetY = -1e9;
+          g.drawList(globalThis._extremeList);
+          return g.filter === 'blur(1e9px)' && g.shadowBlur === 1e9 &&
+                 g.shadowOffsetX === 1e9 && g.shadowOffsetY === -1e9;
+        })()
+        """)!.toBool()
+        XCTAssertEqual(metalErrors, [])
+        XCTAssertTrue(outerAfterReplay, "drawList replay on active Metal canvas must preserve outer filter/shadow getters")
+
+        let afterReplay = metalEngine.metalCanvasTelemetry()
+        XCTAssertEqual(afterReplay.fallbackTotal, beforeReplay.fallbackTotal + 1,
+                       "drawList replay on active Metal canvas must record intentional CPU fallback")
+        XCTAssertEqual(afterReplay.terminalCPUTotal, beforeReplay.terminalCPUTotal + 1,
+                       "drawList replay on active Metal canvas must execute on CPU")
+        XCTAssertEqual(metalEngine.discovery?.fallback[.drawList], 1)
+        XCTAssertEqual(metalEngine.discovery?.terminalCPU[.drawList], 1)
+
+        metalCtx.evaluateScript("""
+        (function () {
+          var g = globalThis._mg;
+          g.filter = 'none';
+          g.shadowBlur = 0;
+          g.shadowColor = 'rgba(0, 0, 0, 0)';
+          g.shadowOffsetX = 0;
+          g.shadowOffsetY = 0;
+          g.fillStyle = '#20e080';
+          g.fillRect(0, 0, 8, 8);
+          globalThis._extremeList.dispose();
+        })()
+        """)
+        XCTAssertEqual(metalErrors, [])
+        XCTAssertTrue(metalEngine.isMetalCanvasActive, "resident Metal must remain active for surrounding post-replay draws")
+        XCTAssertFalse(metalEngine.metalDegraded)
+        let afterPostDraw = metalEngine.metalCanvasTelemetry()
+        XCTAssertEqual(afterPostDraw.routedTotal, afterReplay.routedTotal + 1,
+                       "surrounding fillRect after drawList replay must route on Metal")
+        XCTAssertEqual(afterPostDraw.routedFillRects, afterReplay.routedFillRects + 1)
+
+        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: 48, height: 48, mipmapped: false)
+        desc.usage = [.renderTarget, .shaderRead]
+        let target = try XCTUnwrap(device.makeTexture(descriptor: desc))
+        XCTAssertTrue(try metalEngine.encodeResidentMetal(into: target))
+
+        let metalRaw = metalCtx.evaluateScript("Array.from(globalThis._mg.getImageData(0, 0, 48, 48).data)")!
+        let metalPixels = ((metalRaw.toArray() as? [NSNumber]) ?? []).map { UInt8($0.intValue) }
+        XCTAssertEqual(metalPixels, refPixels,
+                       "Metal active session with extreme drawList replay + surrounding GPU fillRect must match CPU pixel-for-pixel")
+    }
+
+    func testExtremeFiniteFontLineWidthBlurAndShadowOnMetalMatchesCPU() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal device available")
+        }
+
+        struct RoutingSnapshot {
+            let telemetry: CouchMetalCanvasTelemetry
+            let routed: [CanvasMetalDiscovery.Draw: Int]
+            let fallback: [CanvasMetalDiscovery.Draw: Int]
+            let terminalCPU: [CanvasMetalDiscovery.Draw: Int]
+        }
+
+        struct ScenarioResult {
+            let pixels: [UInt8]
+            let degraded: Bool
+            let activeBeforeExtreme: Bool
+            let activeAfterExtreme: Bool
+            let beforeExtreme: RoutingSnapshot
+            let afterExtreme: RoutingSnapshot
+        }
+
+        func snapshot(_ eng: CouchCanvasEngine) -> RoutingSnapshot {
+            RoutingSnapshot(
+                telemetry: eng.metalCanvasTelemetry(),
+                routed: eng.discovery?.routed ?? [:],
+                fallback: eng.discovery?.fallback ?? [:],
+                terminalCPU: eng.discovery?.terminalCPU ?? [:]
+            )
+        }
+
+        func renderScenario(metal: Bool) throws -> ScenarioResult {
+            let eng = CouchCanvasEngine(prefersIOSurface: false)
+            if metal {
+                try eng.enableMetalCanvas(device: device, config: .enabledDefault)
+            }
+            let jsCtx = try XCTUnwrap(JSContext())
+            var jsErrors: [String] = []
+            jsCtx.exceptionHandler = { _, ex in jsErrors.append(ex?.toString() ?? "?") }
+            eng.install(into: jsCtx)
+            jsCtx.evaluateScript(try XCTUnwrap(CouchKitResources.loadBundledShim()))
+
+            // Baseline setup + background fill BEFORE extreme-value operations.
+            jsCtx.evaluateScript("""
+            (function () {
+              CouchKit.canvas.width = 64;
+              CouchKit.canvas.height = 64;
+              globalThis._eg = CouchKit.canvas.getContext('2d');
+              globalThis._eg.fillStyle = '#102030';
+              globalThis._eg.fillRect(0, 0, 64, 64);
+            })()
+            """)
+            XCTAssertEqual(jsErrors, [])
+            let beforeExtreme = snapshot(eng)
+            let activeBeforeExtreme = eng.isMetalCanvasActive
+
+            // Extreme-value operations: Metal-routed stroke & post-extreme fillRect alongside
+            // intentional CPU fallbacks for strokeRect, text, extreme blur, and shadowed path draws.
+            jsCtx.evaluateScript("""
+            (function () {
+              var g = globalThis._eg;
+
+              // Extreme lineWidth + miterLimit on Metal residualSolidDraw / PathMaskCache path.
+              g.strokeStyle = '#20c040';
+              g.lineWidth = 1e9;
+              g.miterLimit = 1e9;
+              g.beginPath();
+              g.moveTo(8, 32);
+              g.lineTo(32, 8);
+              g.lineTo(56, 32);
+              g.stroke();
+
+              // Extreme lineWidth 1e300 on strokeRect (intentional CPU fallback).
+              g.lineWidth = 1e300;
+              g.strokeStyle = '#c04020';
+              g.strokeRect(20, 20, 24, 24);
+
+              // Extreme font size (1e9px and 1e300px) on fillText and strokeText (intentional CPU fallback).
+              g.fillStyle = '#ffffff';
+              g.font = '1e9px sans-serif';
+              g.fillText('H', 0, 60);
+              g.font = '1e300px monospace';
+              g.lineWidth = 1e9;
+              g.strokeStyle = '#0000ff';
+              g.strokeText('I', 0, 60);
+
+              // Extreme blur filter on both fillRect and offscreen sprite drawImage (intentional CPU fallback).
+              var sprite = document.createElement('canvas');
+              sprite.width = 16; sprite.height = 16;
+              var sg = sprite.getContext('2d');
+              sg.fillStyle = '#ffcc00';
+              sg.fillRect(2, 2, 12, 12);
+              g.filter = 'blur(1e9px)';
+              g.drawImage(sprite, 24, 24);
+              g.fillStyle = '#ff00ff';
+              g.fillRect(4, 4, 16, 16);
+              g.filter = 'none';
+
+              // Extreme shadowBlur and shadowOffset on shadowed path stroke & fill (intentional CPU fallback).
+              g.shadowBlur = 1e9;
+              g.shadowColor = 'rgba(0, 0, 0, 0.5)';
+              g.shadowOffsetX = 1e9;
+              g.shadowOffsetY = -1e9;
+              g.lineWidth = 4;
+              g.fillStyle = '#40a0ff';
+              g.beginPath();
+              g.rect(10, 10, 20, 20);
+              g.fill();
+              g.stroke();
+
+              // Clean post-extreme fillRect to verify Metal routing resumes cleanly after fallbacks.
+              g.shadowBlur = 0;
+              g.shadowColor = 'rgba(0, 0, 0, 0)';
+              g.shadowOffsetX = 0;
+              g.shadowOffsetY = 0;
+              g.fillStyle = '#20c080';
+              g.fillRect(48, 48, 12, 12);
+            })()
+            """)
+            XCTAssertEqual(jsErrors, [])
+            let afterExtreme = snapshot(eng)
+            let activeAfterExtreme = eng.isMetalCanvasActive
+            if metal {
+                let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: 64, height: 64, mipmapped: false)
+                desc.usage = [.renderTarget, .shaderRead]
+                let target = try XCTUnwrap(device.makeTexture(descriptor: desc))
+                _ = try eng.encodeResidentMetal(into: target)
+            }
+            let raw = jsCtx.evaluateScript("""
+            (function () {
+              var g = CouchKit.canvas.getContext('2d');
+              return Array.from(g.getImageData(0, 0, 64, 64).data);
+            })()
+            """)!
+            let bytes = ((raw.toArray() as? [NSNumber]) ?? []).map { UInt8($0.intValue) }
+            return ScenarioResult(
+                pixels: bytes,
+                degraded: eng.metalDegraded,
+                activeBeforeExtreme: activeBeforeExtreme,
+                activeAfterExtreme: activeAfterExtreme,
+                beforeExtreme: beforeExtreme,
+                afterExtreme: afterExtreme
+            )
+        }
+
+        let started = Date()
+        let cpu = try renderScenario(metal: false)
+        let metal = try renderScenario(metal: true)
+        XCTAssertLessThan(Date().timeIntervalSince(started), 5, "CPU and Metal extreme clamp scenarios must finish promptly")
+        XCTAssertFalse(metal.degraded, "Metal canvas must not degrade under clamped extreme values")
+        XCTAssertTrue(metal.activeBeforeExtreme, "Metal canvas must be active after initial background fill")
+        XCTAssertTrue(metal.activeAfterExtreme, "Metal canvas must stay active across clamped extreme scenario")
+
+        // Baseline background fill snapshot (must NOT be relied on to prove extreme-op routing).
+        XCTAssertEqual(metal.beforeExtreme.telemetry.routedTotal, 1)
+        XCTAssertEqual(metal.beforeExtreme.routed[.fillRect, default: 0], 1)
+        XCTAssertEqual(metal.beforeExtreme.telemetry.fallbackTotal, 0)
+        XCTAssertEqual(metal.beforeExtreme.telemetry.terminalCPUTotal, 0)
+
+        // Exact per-operation routing deltas across the extreme-value operations.
+        let routedDelta: (CanvasMetalDiscovery.Draw) -> Int = { op in
+            metal.afterExtreme.routed[op, default: 0] - metal.beforeExtreme.routed[op, default: 0]
+        }
+        let fallbackDelta: (CanvasMetalDiscovery.Draw) -> Int = { op in
+            metal.afterExtreme.fallback[op, default: 0] - metal.beforeExtreme.fallback[op, default: 0]
+        }
+        let terminalDelta: (CanvasMetalDiscovery.Draw) -> Int = { op in
+            metal.afterExtreme.terminalCPU[op, default: 0] - metal.beforeExtreme.terminalCPU[op, default: 0]
+        }
+
+        XCTAssertEqual(metal.afterExtreme.telemetry.routedTotal - metal.beforeExtreme.telemetry.routedTotal, 3,
+                       "extreme clamped stroke + offscreen sprite fillRect + post-extreme fillRect must route on Metal beyond initial background fill")
+        XCTAssertEqual(routedDelta(.stroke), 1, "extreme lineWidth/miterLimit stroke must route on Metal")
+        XCTAssertEqual(routedDelta(.fillRect), 2, "offscreen sprite fillRect + post-extreme main fillRect must route on Metal")
+
+        XCTAssertEqual(fallbackDelta(.strokeRect), 1, "extreme strokeRect must record intentional CPU fallback")
+        XCTAssertEqual(terminalDelta(.strokeRect), 1)
+        XCTAssertEqual(fallbackDelta(.fillText), 1, "extreme fillText must record intentional CPU fallback")
+        XCTAssertEqual(terminalDelta(.fillText), 1)
+        XCTAssertEqual(fallbackDelta(.strokeText), 1, "extreme strokeText must record intentional CPU fallback")
+        XCTAssertEqual(terminalDelta(.strokeText), 1)
+        XCTAssertGreaterThanOrEqual(fallbackDelta(.drawImage), 1, "extreme blur drawImage must record intentional CPU fallback")
+        XCTAssertEqual(terminalDelta(.drawImage), 1)
+        XCTAssertGreaterThanOrEqual(fallbackDelta(.fillRect), 1, "extreme blur fillRect must record intentional CPU fallback")
+        XCTAssertEqual(terminalDelta(.fillRect), 1, "extreme blur main fillRect executes on CPU")
+        XCTAssertEqual(fallbackDelta(.fill), 1, "extreme shadowed fill must record intentional CPU fallback")
+        XCTAssertEqual(terminalDelta(.fill), 1)
+        XCTAssertEqual(terminalDelta(.stroke), 1, "only the extreme shadowed stroke executes on CPU (unshadowed extreme stroke routed on Metal)")
+
+        XCTAssertEqual(cpu.pixels.count, 64 * 64 * 4)
+        XCTAssertEqual(metal.pixels, cpu.pixels, "Metal and CPU output must match pixel-for-pixel under extreme clamps")
     }
 }
 

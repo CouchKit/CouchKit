@@ -623,7 +623,8 @@ struct MetalMaskSource {
             if zeroRow != nil && !s.shadowActive && s.ctm.a > 0 && s.ctm.d > 0 && s.ctm.b == 0 && s.ctm.c == 0 {
                 var box = path.boundingBox
                 if case .stroke = shape {
-                    let reach = max(2, s.miterLimit) * abs(s.lineWidth) + 2
+                    let reach = max(2, CouchBitmapCanvas.clampedMiterLimit(s.miterLimit))
+                        * abs(CouchBitmapCanvas.clampedLineWidth(s.lineWidth)) + 2
                     box = box.insetBy(dx: -reach, dy: -reach)
                 }
                 // Avoid cancellation in CGRect.maxX/maxY or the transform at large magnitudes.

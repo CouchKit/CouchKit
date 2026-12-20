@@ -100,7 +100,7 @@ extension CouchBitmapCanvas {
         let inked = CTLineGetBoundsWithOptions(line, .useGlyphPathBounds)
         guard !inked.isNull, inked.minX.isFinite, inked.minY.isFinite, inked.maxX.isFinite, inked.maxY.isFinite else { return nil }
         let box = CGRect(x: 0, y: -descent, width: width, height: ascent + descent).union(inked)
-        let pad = CGFloat(st.fontSize) * 0.5 + 2
+        let pad = CGFloat(Self.clampedFontSize(st.fontSize)) * 0.5 + 2
         let device = box.applying(placement).insetBy(dx: -pad, dy: -pad).applying(st.ctm)
         guard device.minX.isFinite, device.minY.isFinite, device.maxX.isFinite, device.maxY.isFinite else { return nil }
         return TextLayout(line: line, placement: placement, squeeze: squeeze, device: device)
@@ -401,7 +401,8 @@ struct MetalTextReuse {
             family = Data(s.fontFamily.utf8)
             let t = s.ctm
             placement = [x, relocatesVertically ? 0 : y, maxWidth, Double(t.a), Double(t.b), Double(t.c), Double(t.d),
-                         Double(t.tx), Double(t.ty), s.fontSize, s.letterSpacing, s.alpha].map(\.bitPattern)
+                         Double(t.tx), Double(t.ty), CouchBitmapCanvas.clampedFontSize(s.fontSize),
+                         CouchBitmapCanvas.clampedLetterSpacing(s.letterSpacing), s.alpha].map(\.bitPattern)
             style = [canvas.width, canvas.height, s.fillR, s.fillG, s.fillB, s.fillA,
                      s.fontWeight, s.textAlign, s.textBaseline]
             clip = s.hasClipRect ? [s.clipX0, s.clipY0, s.clipX1, s.clipY1] : nil

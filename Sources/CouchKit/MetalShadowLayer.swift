@@ -47,7 +47,8 @@ struct MetalShadowLayer {
         // Quartz rounds each shadow offset to a whole pixel. Widening the offset by a whole number of pixels can
         // cross zero and move an exact half pixel to the other side of the tie, so unless the tie is resolved here
         // those offsets stay on the CPU.
-        var offsetX = s.shadowOffsetX, offsetY = s.shadowOffsetY
+        var offsetX = CouchBitmapCanvas.clampedShadowOffset(s.shadowOffsetX)
+        var offsetY = CouchBitmapCanvas.clampedShadowOffset(s.shadowOffsetY)
         if roundingTies {
             guard let rounded = roundedOffsets(offsetX, offsetY) else { return nil }
             (offsetX, offsetY) = rounded
@@ -64,7 +65,7 @@ struct MetalShadowLayer {
         let bounds = user.insetBy(dx: -2, dy: -2).applying(s.ctm).integral
         guard bounds.minX >= 0, bounds.minY >= 0, bounds.maxX <= CGFloat(w), bounds.maxY <= CGFloat(h) else { return nil }
 
-        let reach = CGFloat((min(s.shadowBlur, CouchBitmapCanvas.maxShadowBlur) * 2).rounded(.up) + 2)
+        let reach = CGFloat((CouchBitmapCanvas.clampedShadowBlur(s.shadowBlur) * 2).rounded(.up) + 2)
         let canvasRect = CGRect(x: 0, y: 0, width: w, height: h)
         let target = bounds.offsetBy(dx: CGFloat(offsetX), dy: CGFloat(offsetY))
             .insetBy(dx: -reach, dy: -reach).integral.intersection(canvasRect)

@@ -271,7 +271,7 @@ chip.width = 0;
 chip.height = 0;   // buffer freed now
 ```
 
-Creating canvases per frame without releasing them grows `offscreenCount` and `totalCanvasMB` without bound. Watch these values in `CouchKit.perf()`.
+Creating canvases per frame without releasing them grows `offscreenCount` and `totalCanvasMB` up to `CouchCanvasEngine.defaultMaxOffscreenCanvases` (`256` by default), after which new offscreen allocations fail cleanly until existing canvases are released. Watch these values in `CouchKit.perf()`.
 
 ### Record static HUDs with draw lists
 

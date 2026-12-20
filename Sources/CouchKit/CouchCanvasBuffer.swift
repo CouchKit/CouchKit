@@ -513,6 +513,52 @@ final class CouchBitmapCanvas {
     // Largest canvas side, and largest single pixel buffer (8192 x 8192 RGBA), a canvas may allocate.
     static let maxDimension = 16_384
     static let maxBufferBytes = 256 << 20
+    /// Upper bound on rendered font size (px) so extreme finite font sizes cannot stall CoreText or OOM glyph caches.
+    static let maxFontSize = 1_024.0
+    /// Upper bound on rendered stroke line width (px) so extreme finite values cannot stall CoreGraphics or overflow bounds.
+    static let maxLineWidth = 4_096.0
+    /// Upper bound on rendered miter limit so extreme finite values cannot overflow stroke bounds or stall CoreGraphics.
+    static let maxMiterLimit = 100.0
+    /// Upper bound on rendered letter spacing magnitude (px) passed to CoreText kerning.
+    static let maxLetterSpacing = Double(maxDimension)
+    /// Upper bound on rendered shadow offset magnitude (px) passed to CoreGraphics so extreme finite offsets cannot stall Quartz.
+    static let maxShadowOffset = Double(maxDimension)
+
+    @inline(__always)
+    static func clampedFontSize(_ size: Double) -> Double {
+        guard size.isFinite, size > 0 else { return 16.0 }
+        return min(size, maxFontSize)
+    }
+
+    @inline(__always)
+    static func clampedLineWidth(_ lw: Double) -> Double {
+        guard lw.isFinite, lw > 0 else { return 1.0 }
+        return min(lw, maxLineWidth)
+    }
+
+    @inline(__always)
+    static func clampedMiterLimit(_ limit: Double) -> Double {
+        guard limit.isFinite, limit > 0 else { return 10.0 }
+        return min(limit, maxMiterLimit)
+    }
+
+    @inline(__always)
+    static func clampedShadowBlur(_ blur: Double) -> Double {
+        guard blur.isFinite, blur > 0 else { return 0.0 }
+        return min(blur, maxShadowBlur)
+    }
+
+    @inline(__always)
+    static func clampedShadowOffset(_ offset: Double) -> Double {
+        guard offset.isFinite else { return 0.0 }
+        return max(-maxShadowOffset, min(maxShadowOffset, offset))
+    }
+
+    @inline(__always)
+    static func clampedLetterSpacing(_ px: Double) -> Double {
+        guard px.isFinite else { return 0.0 }
+        return max(-maxLetterSpacing, min(maxLetterSpacing, px))
+    }
 
     /// Byte size of a `width` x `height` RGBA buffer, or nil when either side is out of range or the size would
     /// overflow or exceed `maxBufferBytes`.
@@ -701,10 +747,10 @@ final class CouchBitmapCanvas {
             blue: CGFloat(state.strokeB) / 255.0,
             alpha: CGFloat(state.strokeA) / 255.0
         )
-        c.setLineWidth(CGFloat(state.lineWidth))
+        c.setLineWidth(CGFloat(Self.clampedLineWidth(state.lineWidth)))
         c.setLineCap(state.lineCap)
         c.setLineJoin(state.lineJoin)
-        c.setMiterLimit(CGFloat(state.miterLimit))
+        c.setMiterLimit(CGFloat(Self.clampedMiterLimit(state.miterLimit)))
         applyLineDash(c)
         c.setAlpha(CGFloat(state.alpha))
         c.setBlendMode(state.composite.blendMode)
@@ -869,8 +915,10 @@ final class CouchBitmapCanvas {
                 CGFloat(state.shadowR) / 255.0, CGFloat(state.shadowG) / 255.0,
                 CGFloat(state.shadowB) / 255.0, CGFloat(state.shadowA) / 255.0,
             ])
-            c.setShadow(offset: CGSize(width: state.shadowOffsetX, height: -state.shadowOffsetY),
-                        blur: CGFloat(min(state.shadowBlur, Self.maxShadowBlur)), color: color)
+            let ox = Self.clampedShadowOffset(state.shadowOffsetX)
+            let oy = Self.clampedShadowOffset(state.shadowOffsetY)
+            c.setShadow(offset: CGSize(width: ox, height: -oy),
+                        blur: CGFloat(Self.clampedShadowBlur(state.shadowBlur)), color: color)
         } else {
             c.setShadow(offset: .zero, blur: 0, color: nil)
         }
@@ -1047,8 +1095,8 @@ final class CouchBitmapCanvas {
 
     // How far a stroke can reach past its path: half the line width, scaled up for miter joins and square caps.
     var strokeOutset: CGFloat {
-        let reach = state.lineJoin == .miter ? max(1.5, state.miterLimit) : 1.5
-        return CGFloat(state.lineWidth * 0.5 * reach) + 1
+        let reach = state.lineJoin == .miter ? max(1.5, Self.clampedMiterLimit(state.miterLimit)) : 1.5
+        return CGFloat(Self.clampedLineWidth(state.lineWidth) * 0.5 * reach) + 1
     }
 
     // MARK: Drawing
@@ -1464,8 +1512,10 @@ final class CouchBitmapCanvas {
         if activeSlot < slots.count {
             var r = device.insetBy(dx: -2, dy: -2)
             if state.shadowActive {
-                let reach = CGFloat(min(state.shadowBlur, Self.maxShadowBlur) * 2 + 2)
-                r = r.union(r.offsetBy(dx: CGFloat(state.shadowOffsetX), dy: CGFloat(state.shadowOffsetY))
+                let reach = CGFloat(Self.clampedShadowBlur(state.shadowBlur) * 2 + 2)
+                let ox = CGFloat(Self.clampedShadowOffset(state.shadowOffsetX))
+                let oy = CGFloat(Self.clampedShadowOffset(state.shadowOffsetY))
+                r = r.union(r.offsetBy(dx: ox, dy: oy)
                     .insetBy(dx: -reach, dy: -reach))
             }
             slots[activeSlot].box.tiles.mark(r)
@@ -1561,8 +1611,15 @@ final class CouchBitmapCanvas {
     }
 
     func setLineWidth(_ lw: Double) {
+        guard lw.isFinite, lw > 0 else { return }
         state.lineWidth = lw
-        ctx?.setLineWidth(CGFloat(lw))
+        ctx?.setLineWidth(CGFloat(Self.clampedLineWidth(lw)))
+    }
+
+    func setMiterLimit(_ limit: Double) {
+        guard limit.isFinite, limit > 0 else { return }
+        state.miterLimit = limit
+        ctx?.setMiterLimit(CGFloat(Self.clampedMiterLimit(limit)))
     }
 
     @inline(__always)

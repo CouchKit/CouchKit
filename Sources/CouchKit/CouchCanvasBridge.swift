@@ -100,9 +100,7 @@ private enum QueuedCanvasState: Int, CaseIterable {
 // The helpers are grouped so that each one owns a single Canvas2D surface area (lifecycle, GState, paths, etc.).
 extension CouchCanvasEngine {
     public func install(into jsCtx: JSContext) {
-        if !drawLists.isEmpty {
-            invalidateDrawLists()
-        }
+        reset()
         installLifecycleBindings(into: jsCtx)
         installStateBindings(into: jsCtx)
         installPathBindings(into: jsCtx)
@@ -121,22 +119,22 @@ extension CouchCanvasEngine {
     private func installLifecycleBindings(into jsCtx: JSContext) {
         let createFn: @convention(block) (Int) -> Int = { [weak self] isMain in
             guard let self = self else { return 0 }
-            let id: Int
             if isMain == 1 {
-                id = self.mainCanvasId
-            } else if let reused = self.freeIds.popLast() {
-                id = reused
-            } else {
-                id = self.nextId
-                self.nextId += 1
+                let id = self.mainCanvasId
+                let gen = self.allocateCanvasGeneration(for: id)
+                self.trackingOffscreen(id) {
+                    self.setCanvas(self.makeCanvas(id: id, generation: gen), for: id)
+                }
+                return id
             }
-            let gen = self.allocateCanvasGeneration(for: id)
-            self.trackingOffscreen(id) {
-                self.setCanvas(self.makeCanvas(id: id, generation: gen), for: id)
-            }
-            return id
+            return self.createOffscreenCanvas()
         }
         jsCtx.setObject(createFn, forKeyedSubscript: "__CK_C_CREATE" as NSString)
+
+        let genFn: @convention(block) () -> Int = { [weak self] in
+            self?.resetEpoch ?? 0
+        }
+        jsCtx.setObject(genFn, forKeyedSubscript: "__CK_C_GEN" as NSString)
 
         CouchFastFunction.define(jsCtx, "__CK_C_RESIZE") { [weak self] args in
             guard let id = args.int(0), let w = args.int(1), let h = args.int(2) else { return }
@@ -152,7 +150,9 @@ extension CouchCanvasEngine {
                     }
                     return
                 }
-                if self.stateCanvas(for: id) == nil && w > 0 && h > 0 && id > 0 && id < self.nextId {
+                let canResurrect = id == self.mainCanvasId || (id >= self.minOffscreenId && id < self.nextId)
+                if self.stateCanvas(for: id) == nil && w > 0 && h > 0 && canResurrect {
+                    guard id == self.mainCanvasId || self.canAllocateOffscreenCanvas() else { return }
                     if let fIdx = self.freeIds.firstIndex(of: id) {
                         self.freeIds.remove(at: fIdx)
                     }
@@ -457,8 +457,7 @@ extension CouchCanvasEngine {
             guard let id = args.int(0), let limit = args.double(1) else { return }
             guard let cv = self?.stateCanvas(for: id), limit > 0, limit.isFinite else { return }
             if let rec = cv.recorder { rec.recordMiterLimit(limit); return }
-            cv.state.miterLimit = limit
-            cv.ctx?.setMiterLimit(CGFloat(limit))
+            cv.setMiterLimit(limit)
         }
 
         let setDashFn: @convention(block) (Int, JSValue, JSValue) -> Void = { [weak self] id, segmentsVal, offsetVal in
@@ -1068,11 +1067,18 @@ extension CouchCanvasEngine {
 
         // Snapshots the source canvas (createPattern copies the image at call time). Returns 0 on failure.
         let createPatternFn: @convention(block) (Int, Int) -> Int = { [weak self] srcId, rep in
-            guard let self = self, let src = self.canvas(for: srcId),
+            guard let self = self,
+                  self.livePatternCount < max(0, self.maxPatterns),
+                  self.nextPatternId < CouchDrawList.maxListId,
+                  let src = self.canvas(for: srcId),
                   let image = src.copyCurrentImage() else { return 0 }
             let pid = self.nextPatternId
             self.nextPatternId += 1
-            self.patterns[pid] = CanvasPattern(image: image, repetition: CanvasPatternRepetition(rawValue: rep) ?? .repeatBoth)
+            self.patterns[pid] = CanvasPattern(
+                image: image,
+                repetition: CanvasPatternRepetition(rawValue: rep) ?? .repeatBoth,
+                counter: self.patternCounter
+            )
             return pid
         }
         jsCtx.setObject(createPatternFn, forKeyedSubscript: "__CK_C_CREATE_PATTERN" as NSString)

@@ -1244,12 +1244,15 @@ final class ImmediateMetalSession {
         let paint = stroke ? [s.strokeR, s.strokeG, s.strokeB, s.strokeA] : [s.fillR, s.fillG, s.fillB, s.fillA]
         let styles = [Int(s.lineCap.rawValue), Int(s.lineJoin.rawValue), stroke ? 1 : 0,
                       s.hasClipRect ? 1 : 0, s.clipX0, s.clipY0, s.clipX1, s.clipY1]
-        let scalars = [s.alpha, s.lineWidth, s.miterLimit, s.lineDashOffset]
+        let scalars = [s.alpha, CouchBitmapCanvas.clampedLineWidth(s.lineWidth),
+                       CouchBitmapCanvas.clampedMiterLimit(s.miterLimit), s.lineDashOffset]
             + s.lineDash.map { Double($0) } + Self.matrix(context.ctm)
         let layer = MetalCoverageKey(canvas, paths: [geometry],
                                      integers: styles + paint + [s.shadowR, s.shadowG, s.shadowB, s.shadowA,
                                                                  roundingTies ? 1 : 0],
-                                     scalars: scalars + [s.shadowBlur, s.shadowOffsetX, s.shadowOffsetY])
+                                     scalars: scalars + [CouchBitmapCanvas.clampedShadowBlur(s.shadowBlur),
+                                                         CouchBitmapCanvas.clampedShadowOffset(s.shadowOffsetX),
+                                                         CouchBitmapCanvas.clampedShadowOffset(s.shadowOffsetY)])
         return (layer, layer)
     }
 

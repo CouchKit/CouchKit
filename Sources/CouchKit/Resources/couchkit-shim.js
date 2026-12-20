@@ -189,29 +189,268 @@
       return 'rgba(' + c[0] + ', ' + c[1] + ', ' + c[2] + ', ' + a + ')';
     }
 
+    const SYSTEM_FONTS = { caption: 1, icon: 1, menu: 1, 'message-box': 1, 'small-caption': 1, 'status-bar': 1 };
+    const FONT_STRETCH = {
+      'ultra-condensed': 1, 'extra-condensed': 1, condensed: 1, 'semi-condensed': 1,
+      'semi-expanded': 1, expanded: 1, 'extra-expanded': 1, 'ultra-expanded': 1,
+    };
+    const FONT_SIZE_UNIT_PX = { px: 1, pt: 4 / 3, em: 16, rem: 16, '%': 0.16 };
+    const FONT_SIZE_RE = /^([+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?)(px|pt|em|rem|%)$/i;
+    const FONT_WEIGHT_NUM_RE = /^(?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?$/i;
+    const FONT_ANGLE_RE = /^[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?(?:deg|rad|grad|turn)$/i;
+    const FONT_LINE_HEIGHT_RE = /^([+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?)(px|pt|em|rem|%)?$/i;
+    const CSS_WIDE_FONT_KEYWORDS = {
+      initial: 1, inherit: 1, unset: 1, revert: 1, 'revert-layer': 1, default: 1,
+    };
+    const isCssWs = (c) => c === 32 || c === 9 || c === 10 || c === 13 || c === 12;
+    const isCssHex = (c) =>
+      (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102);
+    const isCssIdentStart = (c) =>
+      (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c >= 128;
+    const isCssIdentChar = (c) =>
+      isCssIdentStart(c) || (c >= 48 && c <= 57) || c === 45;
+
+    function readCssEscape(str, start, len) {
+      if (start + 1 >= len) return null;
+      const esc = str.charCodeAt(start + 1);
+      if (esc === 10 || esc === 13 || esc === 12) return null;
+      if (isCssHex(esc)) {
+        let j = start + 1;
+        const hexEnd = Math.min(len, j + 6);
+        let cp = 0;
+        while (j < hexEnd && isCssHex(str.charCodeAt(j))) {
+          const h = str.charCodeAt(j);
+          cp = (cp << 4) | (h <= 57 ? h - 48 : (h <= 70 ? h - 55 : h - 87));
+          j++;
+        }
+        if (j < len && isCssWs(str.charCodeAt(j))) {
+          if (str.charCodeAt(j) === 13 && j + 1 < len && str.charCodeAt(j + 1) === 10) j += 2;
+          else j += 1;
+        }
+        const ch = (cp === 0 || (cp >= 0xD800 && cp <= 0xDFFF) || cp > 0x10FFFF)
+          ? '\uFFFD'
+          : String.fromCodePoint(cp);
+        return { next: j, ch };
+      }
+      const cp = str.codePointAt(start + 1);
+      return { next: start + 1 + (cp > 0xFFFF ? 2 : 1), ch: String.fromCodePoint(cp) };
+    }
+
+    function readCssIdent(str, start, len) {
+      let i = start;
+      if (i >= len) return null;
+      let out = '';
+      const c0 = str.charCodeAt(i);
+      if (c0 === 45) { // '-'
+        out += '-';
+        i++;
+        if (i >= len) return null;
+        const c1 = str.charCodeAt(i);
+        if (c1 === 45) {
+          out += '-';
+          i++;
+        } else if (c1 === 92) { // '\'
+          const esc = readCssEscape(str, i, len);
+          if (!esc) return null;
+          out += esc.ch;
+          i = esc.next;
+        } else if (isCssIdentStart(c1)) {
+          out += str[i];
+          i++;
+        } else {
+          return null;
+        }
+      } else if (c0 === 92) { // '\'
+        const esc = readCssEscape(str, i, len);
+        if (!esc) return null;
+        out += esc.ch;
+        i = esc.next;
+      } else if (isCssIdentStart(c0)) {
+        out += str[i];
+        i++;
+      } else {
+        return null;
+      }
+      while (i < len) {
+        const c = str.charCodeAt(i);
+        if (isCssIdentChar(c)) {
+          out += str[i];
+          i++;
+        } else if (c === 92) {
+          const esc = readCssEscape(str, i, len);
+          if (!esc) return null;
+          out += esc.ch;
+          i = esc.next;
+        } else {
+          break;
+        }
+      }
+      return { end: i, value: out };
+    }
+
+    function isValidLineHeight(tok) {
+      if (!tok) return false;
+      if (tok.toLowerCase() === 'normal') return true;
+      const m = FONT_LINE_HEIGHT_RE.exec(tok);
+      if (!m) return false;
+      const n = parseFloat(m[1]);
+      return Number.isFinite(n) && n >= 0;
+    }
+
+    function isValidFontFamily(family) {
+      if (!family) return false;
+      let i = 0;
+      const len = family.length;
+      while (i < len) {
+        while (i < len && isCssWs(family.charCodeAt(i))) i++;
+        if (i >= len || family[i] === ',') return false;
+        const ch = family[i];
+        if (ch === '"' || ch === "'") {
+          const quote = ch;
+          i++;
+          const start = i;
+          while (i < len && family[i] !== quote) {
+            const code = family.charCodeAt(i);
+            if (code === 10 || code === 13 || code === 12) return false;
+            if (code === 92) {
+              if (i + 1 >= len) return false;
+              i += 2;
+              continue;
+            }
+            i++;
+          }
+          if (i >= len || i === start) return false;
+          i++;
+          while (i < len && isCssWs(family.charCodeAt(i))) i++;
+          if (i < len && family[i] !== ',') return false;
+        } else {
+          let wordCount = 0;
+          while (i < len && family[i] !== ',') {
+            const ident = readCssIdent(family, i, len);
+            if (!ident) return false;
+            const word = ident.value.toLowerCase();
+            if (Object.prototype.hasOwnProperty.call(CSS_WIDE_FONT_KEYWORDS, word)) return false;
+            wordCount++;
+            i = ident.end;
+            const wsStart = i;
+            while (i < len && isCssWs(family.charCodeAt(i))) i++;
+            if (i < len && family[i] !== ',' && i === wsStart) return false;
+          }
+          if (wordCount === 0) return false;
+        }
+        if (i < len && family[i] === ',') {
+          i++;
+          if (i >= len) return false;
+        }
+      }
+      return true;
+    }
+
     function parseFont(fontStr) {
-      const s = String(fontStr || '16px sans-serif');
+      const s = String(fontStr || '').trim();
+      if (!s) return null;
+      const lower = s.toLowerCase();
+      if (Object.prototype.hasOwnProperty.call(SYSTEM_FONTS, lower)) {
+        return { family: 'sans-serif', size: 16, weight: 400, italic: false, tabular: false };
+      }
       let weight = 400;
-      const numW = s.match(/(?:^|\s)([1-9]00)(?=\s)/);
-      if (numW) {
-        weight = parseInt(numW[1], 10);
-      } else if (/\b(bold|bolder)\b/i.test(s)) {
-        weight = 700;
-      } else if (/\blighter\b/i.test(s)) {
-        weight = 300;
+      let italic = false;
+      let tabular = false;
+      let seenStyle = false;
+      let seenVariant = false;
+      let seenWeight = false;
+      let seenStretch = false;
+      let normalCount = 0;
+
+      const len = s.length;
+      let i = 0;
+      const skipWs = () => { while (i < len && isCssWs(s.charCodeAt(i))) i++; };
+      const readToken = () => {
+        skipWs();
+        const start = i;
+        while (i < len && !isCssWs(s.charCodeAt(i))) i++;
+        return s.slice(start, i);
+      };
+
+      let size = NaN;
+      while (i < len) {
+        const tok = readToken();
+        if (!tok) return null;
+
+        const slashIdx = tok.indexOf('/');
+        const sizeCandidate = slashIdx === -1 ? tok : tok.slice(0, slashIdx);
+        const sizeMatch = FONT_SIZE_RE.exec(sizeCandidate);
+        if (sizeMatch) {
+          const raw = parseFloat(sizeMatch[1]);
+          const mult = FONT_SIZE_UNIT_PX[sizeMatch[2].toLowerCase()];
+          const px = raw * mult;
+          if (!Number.isFinite(raw) || !(raw > 0) || !Number.isFinite(px) || !(px > 0)) return null;
+          size = px;
+          if (slashIdx !== -1) {
+            const lhPart = tok.slice(slashIdx + 1);
+            const lh = lhPart || readToken();
+            if (!isValidLineHeight(lh)) return null;
+          } else {
+            skipWs();
+            if (i < len && s[i] === '/') {
+              i++;
+              const lh = readToken();
+              if (!isValidLineHeight(lh)) return null;
+            }
+          }
+          break;
+        }
+        if (slashIdx !== -1) return null;
+
+        const tokLow = tok.toLowerCase();
+        if (tokLow === 'normal') {
+          normalCount++;
+        } else if (tokLow === 'italic' || tokLow === 'oblique') {
+          if (seenStyle) return null;
+          seenStyle = true;
+          italic = true;
+          if (tokLow === 'oblique') {
+            const saved = i;
+            const maybeAngle = readToken();
+            if (!(FONT_ANGLE_RE.test(maybeAngle) && Number.isFinite(parseFloat(maybeAngle)))) {
+              i = saved;
+            }
+          }
+        } else if (tokLow === 'small-caps') {
+          if (seenVariant) return null;
+          seenVariant = true;
+        } else if (tokLow === 'tabular-nums') {
+          if (tabular) return null;
+          tabular = true;
+        } else if (tokLow === 'bold' || tokLow === 'bolder') {
+          if (seenWeight) return null;
+          seenWeight = true;
+          weight = 700;
+        } else if (tokLow === 'lighter') {
+          if (seenWeight) return null;
+          seenWeight = true;
+          weight = 300;
+        } else if (FONT_WEIGHT_NUM_RE.test(tok)) {
+          if (seenWeight) return null;
+          const w = parseFloat(tok);
+          if (!Number.isFinite(w) || w < 1 || w > 1000) return null;
+          seenWeight = true;
+          weight = Math.round(w);
+        } else if (Object.prototype.hasOwnProperty.call(FONT_STRETCH, tokLow)) {
+          if (seenStretch) return null;
+          seenStretch = true;
+        } else {
+          return null;
+        }
+
+        const usedSlots = (seenStyle ? 1 : 0) + (seenVariant ? 1 : 0) + (seenWeight ? 1 : 0) + (seenStretch ? 1 : 0);
+        if (usedSlots + normalCount > 4) return null;
       }
-      const italic = /\b(italic|oblique)\b/i.test(s);
-      const tabular = /\btabular-nums\b/i.test(s);
-      const sizeMatch = s.match(/([0-9.]+)\s*px/i);
-      const size = sizeMatch ? parseFloat(sizeMatch[1]) : 16;
-      let family = 'sans-serif';
-      if (sizeMatch) {
-        const rest = s.slice(sizeMatch.index + sizeMatch[0].length)
-          .replace(/^\s*\/\s*\S+/, '')
-          .replace(/\btabular-nums\b/ig, '')
-          .trim();
-        if (rest) family = rest;
-      }
+
+      if (!(size > 0) || !Number.isFinite(size)) return null;
+      skipWs();
+      const family = s.slice(i).trim();
+      if (!isValidFontFamily(family)) return null;
       return { family, size, weight, italic, tabular };
     }
 
@@ -950,7 +1189,8 @@
       const native = callbacks[name];
       if (typeof native !== 'function') continue;
       if (!pathBatchNative || name === '__CK_C_PATH_BATCH' ||
-          name === '__CK_C_DRAW_LIST_RELEASE' || name === '__CK_C_RELEASE_PATTERN') {
+          name === '__CK_C_DRAW_LIST_RELEASE' || name === '__CK_C_RELEASE_PATTERN' ||
+          name === '__CK_C_GEN') {
         bridge[name] = native;
         continue;
       }
@@ -1260,6 +1500,7 @@
         let font = (typeof v === 'string' ? v : toText(v));
         if (!this._id) return;
         const f = parseFont(font);
+        if (!f) return;
         if (this._recordingDrawList) {
           if (!this._canRecord()) return;
           if (!this._reservePayload(f.family.length * 2)) return;
@@ -1287,7 +1528,7 @@
         this._fontVariantNumeric = this._snapshotString(s);
         if (bridge.__CK_C_SET_TABULAR_NUMS) {
           const f = parseFont(this._font);
-          bridge.__CK_C_SET_TABULAR_NUMS(this._id, f.tabular || s === 'tabular-nums');
+          bridge.__CK_C_SET_TABULAR_NUMS(this._id, !!(f && f.tabular) || s === 'tabular-nums');
         }
       }
 
@@ -1741,6 +1982,7 @@
         else bridge.__CK_C_SET_TRANSFORM(this._id, m[0], m[1], m[2], m[3], m[4], m[5]);
       }
       resetTransform() {
+        if (!this._id) return;
         if (stateBatching && !this._recordingDrawList) queueMatrix(PATH_OPS.setTransform, this._id, 1, 0, 0, 1, 0, 0);
         else bridge.__CK_C_SET_TRANSFORM(this._id, 1, 0, 0, 1, 0, 0);
       }
@@ -2334,7 +2576,7 @@
             canvasIds.set(this, bridge.__CK_C_CREATE(0));
             if (this._ctx) this._ctx._id = this._id;
           }
-          bridge.__CK_C_RESIZE(this._id, this._width, this._height);
+          if (this._id) bridge.__CK_C_RESIZE(this._id, this._width, this._height);
         } else if (this._width <= 0 && this._height <= 0) {
           if (this._id) bridge.__CK_C_RESIZE(this._id, 0, 0);
           if (!this._isMain) {
@@ -2538,11 +2780,30 @@
     const imageCache = Object.create(null);
     const imageCacheOrder = [];
     const MAX_CACHED_IMAGES = 64;
+    let imageCacheGen = 0;
+
+    function clearImageCache() {
+      while (imageCacheOrder.length > 0) {
+        const oldKey = imageCacheOrder.shift();
+        const old = imageCache[oldKey];
+        delete imageCache[oldKey];
+        if (!old) continue;
+        old.id = 0;
+        slotIds[old.slot] = 0;
+        old.elements.forEach((ref, slot) => { if (ref.deref()) slotIds[slot] = 0; });
+        old.elements.clear();
+      }
+    }
 
     // `raw` decodes without colorspace conversion (WebGL's UNPACK_COLORSPACE_CONVERSION_WEBGL = NONE); `needsRaw` on
     // the result says whether that differs from the converted pixels.
     function loadImageFromDataUrl(dataUrl, raw) {
       if (!dataUrl || typeof dataUrl !== 'string') return null;
+      const gen = typeof bridge.__CK_C_GEN === 'function' ? bridge.__CK_C_GEN() : 0;
+      if (gen !== imageCacheGen) {
+        clearImageCache();
+        imageCacheGen = gen;
+      }
       const key = raw ? '\u0000raw:' + dataUrl : dataUrl;
       if (imageCache[key]) {
         const idx = imageCacheOrder.indexOf(key);
@@ -2710,9 +2971,32 @@
   if (typeof global.HTMLImageElement === 'undefined') global.HTMLImageElement = HTMLImageElementShim;
   if (typeof global.Image === 'undefined') global.Image = HTMLImageElementShim;
 
-  const mainCanvas = new CanvasElementShim(true);
-  mainCanvas.width = 1280;
-  mainCanvas.height = 720;
+  function currentCanvasGen() {
+    return typeof bridge.__CK_C_GEN === 'function' ? bridge.__CK_C_GEN() : 0;
+  }
+
+  function createMainCanvas() {
+    const c = new CanvasElementShim(true);
+    c.width = 1280;
+    c.height = 720;
+    return c;
+  }
+
+  let mainCanvasGen = currentCanvasGen();
+  let mainCanvas = createMainCanvas();
+  let devErrorCanvas = null;
+  let devErrorCanvasGen = mainCanvasGen;
+
+  function getMainCanvas() {
+    const gen = currentCanvasGen();
+    if (gen !== mainCanvasGen) {
+      mainCanvasGen = gen;
+      mainCanvas = createMainCanvas();
+      devErrorCanvas = null;
+      devErrorCanvasGen = gen;
+    }
+    return mainCanvas;
+  }
 
   // ---- ImageBitmap / createImageBitmap ----
   // An ImageBitmap owns an offscreen canvas (`_id`, so drawImage and createPattern take it directly). Its
@@ -2762,12 +3046,13 @@
       if (image.data.byteLength < image.width * image.height * 4) throw new TypeError('createImageBitmap: ImageData data is too short');
       if (image.width === 0 || image.height === 0) return { id: 0, width: 0, height: 0 };
       const c = new CanvasElementShim(false);
+      if (!c._id) throw domError('InvalidStateError', 'createImageBitmap: offscreen canvas limit reached');
       try {
         c.width = image.width;
         c.height = image.height;
         c.getContext('2d').putImageData(image, 0, 0);
       } catch (e) {
-        global.__CK_C_RESIZE(c._id, 0, 0);
+        if (c._id) global.__CK_C_RESIZE(c._id, 0, 0);
         throw e;
       }
       return { id: c._id, width: c.width, height: c.height, temporary: true };
@@ -2807,7 +3092,7 @@
       const rw = enforce(opts.resizeWidth), rh = enforce(opts.resizeHeight);
       if (rw === 0 || rh === 0) throw domError('InvalidStateError', 'createImageBitmap: resizeWidth and resizeHeight must be positive');
       src = bitmapSource(image, opts.colorSpaceConversion === 'none');
-      if (!(src.width > 0 && src.height > 0)) throw domError('InvalidStateError', 'createImageBitmap: the source has no pixels');
+      if (!src.id || !(src.width > 0 && src.height > 0)) throw domError('InvalidStateError', 'createImageBitmap: the source has no pixels');
       if (!cropped) { w = src.width; h = src.height; }
       const outW = rw !== undefined ? rw : rh !== undefined ? Math.max(1, Math.ceil(w * rh / h)) : w;
       const outH = rh !== undefined ? rh : rw !== undefined ? Math.max(1, Math.ceil(h * rw / w)) : h;
@@ -2815,8 +3100,10 @@
         throw domError('InvalidStateError', 'createImageBitmap: the bitmap would be larger than ' + MAX_BITMAP_SIDE + ' pixels on a side');
       }
       const out = new CanvasElementShim(false);
+      if (!out._id) throw domError('InvalidStateError', 'createImageBitmap: offscreen canvas limit reached');
       out.width = outW;
       out.height = outH;
+      if (!out._id) throw domError('InvalidStateError', 'createImageBitmap: offscreen canvas limit reached');
       // Only the part of the crop rectangle inside the source is drawn; the rest stays transparent black.
       const ix0 = Math.max(x, 0), iy0 = Math.max(y, 0);
       const ix1 = Math.min(x + w, src.width), iy1 = Math.min(y + h, src.height);
@@ -2884,8 +3171,13 @@
     for (let i = 0; i < current.length; i++) {
       current[i].cb(nowMs);
     }
-    if (activeDevErrors.length > 0 && devErrorCanvas && (devErrorCanvas.width !== (mainCanvas.width || 1280) || devErrorCanvas.height !== (mainCanvas.height || 720))) {
-      syncDeveloperErrorOverlay();
+    if (activeDevErrors.length > 0) {
+      const mc = getMainCanvas();
+      const gen = currentCanvasGen();
+      if (!devErrorCanvas || devErrorCanvasGen !== gen ||
+          devErrorCanvas.width !== (mc.width || 1280) || devErrorCanvas.height !== (mc.height || 720)) {
+        syncDeveloperErrorOverlay();
+      }
     }
   };
   global.__CK_TICK = drawBatching ? function (nowMs) { try { tick(nowMs); } finally { flushPaths(); } } : tick;
@@ -3084,11 +3376,11 @@
   global.removeEventListener = removeEventListener;
   global.document = {
     getElementById(id) {
-      if (id === 'game' || id === 'canvas' || id === 'screen') return mainCanvas;
+      if (id === 'game' || id === 'canvas' || id === 'screen') return getMainCanvas();
       return null;
     },
     querySelector(sel) {
-      if (sel === 'canvas' || sel === '#game' || sel === '#canvas') return mainCanvas;
+      if (sel === 'canvas' || sel === '#game' || sel === '#canvas') return getMainCanvas();
       return null;
     },
     createElement(tag) {
@@ -3283,7 +3575,6 @@
   let inlineLayoutsBySlot = Object.create(null); // slot -> jsonString
   let layoutIssuesBySource = Object.create(null); // source -> issue[]
   let activeDevErrors = [];
-  let devErrorCanvas = null;
 
   function updateKnownLayoutPhases(jsonStr) {
     knownLayoutPhases = Object.create(null);
@@ -3426,6 +3717,11 @@
   }
 
   function syncDeveloperErrorOverlay() {
+    const gen = currentCanvasGen();
+    if (devErrorCanvas && devErrorCanvasGen !== gen) {
+      devErrorCanvas = null;
+      devErrorCanvasGen = gen;
+    }
     if (activeDevErrors.length === 0) {
       if (typeof global.__CK_C_SET_DEV_OVERLAY === 'function') {
         global.__CK_C_SET_DEV_OVERLAY(0);
@@ -3436,10 +3732,13 @@
       }
       return;
     }
-    const W = mainCanvas.width || 1280;
-    const H = mainCanvas.height || 720;
-    if (!devErrorCanvas) {
+    const mc = getMainCanvas();
+    const W = mc.width || 1280;
+    const H = mc.height || 720;
+    const overlayGen = currentCanvasGen();
+    if (!devErrorCanvas || devErrorCanvasGen !== overlayGen) {
       devErrorCanvas = new CanvasElementShim(false);
+      devErrorCanvasGen = overlayGen;
     }
     if (devErrorCanvas.width !== W || devErrorCanvas.height !== H) {
       devErrorCanvas.width = W;
@@ -3558,8 +3857,9 @@
 
   function drawDeveloperErrorOverlay(ctx, issues, width, height) {
     if (!ctx || !issues || !issues.length) return;
-    const W = width || mainCanvas.width || 1280;
-    const H = height || mainCanvas.height || 720;
+    const mc = getMainCanvas();
+    const W = width || mc.width || 1280;
+    const H = height || mc.height || 720;
     const scale = Math.min(W / 1280, H / 720);
     const first = issues[0];
     const transportName = (first && first.transport) || currentTransportConfig().transport || 'lan';
@@ -3726,7 +4026,7 @@
 
   // ---- High-level CouchKit Helper Namespace ----
   global.CouchKit = {
-    canvas: mainCanvas,
+    get canvas() { return getMainCanvas(); },
     configure(cfg) {
       if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) {
         throw new TypeError('Invalid CouchKit transport config: Configuration must be an object.');

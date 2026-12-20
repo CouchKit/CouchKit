@@ -16,12 +16,36 @@ enum CanvasPatternRepetition: Int {
     case noRepeat = 3
 }
 
+final class PatternLifetimeCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count: Int = 0
+
+    var liveCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return count
+    }
+
+    func increment() {
+        lock.lock()
+        count += 1
+        lock.unlock()
+    }
+
+    func decrement() {
+        lock.lock()
+        count = max(0, count - 1)
+        lock.unlock()
+    }
+}
+
 final class CanvasPattern {
     let image: CGImage
     let repetition: CanvasPatternRepetition
     // Pattern-local transform (DOMMatrix 2D) applied on top of the pattern's own user-space flip. Identity by
     // default; `setTransform(matrix)` on the JS side updates it without touching the context CTM.
     var transform: CGAffineTransform
+    private weak var counter: PatternLifetimeCounter?
 
     lazy var isOpaqueBitmap: Bool = {
         guard (1...256).contains(image.width), (1...256).contains(image.height),
@@ -39,10 +63,21 @@ final class CanvasPattern {
         return true
     }()
 
-    init(image: CGImage, repetition: CanvasPatternRepetition, transform: CGAffineTransform = .identity) {
+    init(
+        image: CGImage,
+        repetition: CanvasPatternRepetition,
+        transform: CGAffineTransform = .identity,
+        counter: PatternLifetimeCounter? = nil
+    ) {
         self.image = image
         self.repetition = repetition
         self.transform = transform
+        self.counter = counter
+        counter?.increment()
+    }
+
+    deinit {
+        counter?.decrement()
     }
 }
 
@@ -80,7 +115,11 @@ public final class CouchCanvasEngine {
     var canvases: [CouchBitmapCanvas?] = [nil, nil]
     var freeIds: [Int] = []
     var nextId: Int = 2
-    public let mainCanvasId: Int = 1
+    /// Minimum offscreen canvas ID valid for the current engine epoch; advances monotonically on `reset()`.
+    var minOffscreenId: Int = 2
+    public private(set) var mainCanvasId: Int = 1
+    /// Monotonic reset epoch exposed to the JS shim (`__CK_C_GEN`) so JS-side image caches invalidate across `reset()`.
+    var resetEpoch: Int = 1
     let prefersIOSurface: Bool
     public var frameTimingEnabled: Bool = false
     var rasterTicks: UInt64 = 0
@@ -88,11 +127,32 @@ public final class CouchCanvasEngine {
     private var presentedFrameCount: Int = 0
     private var windowStartRasterTicks: UInt64 = 0
     private var windowStartSurfaceWaitTicks: UInt64 = 0
+    /// Default maximum number of active offscreen canvases allowed concurrently per engine.
+    public static let defaultMaxOffscreenCanvases = 256
+    /// Default maximum number of active `CanvasPattern` snapshots allowed concurrently per engine.
+    public static let defaultMaxPatterns = 256
+    /// Maximum active offscreen canvases permitted concurrently on this engine.
+    public var maxOffscreenCanvases: Int = defaultMaxOffscreenCanvases {
+        didSet {
+            if maxOffscreenCanvases < 0 { maxOffscreenCanvases = 0 }
+        }
+    }
+    /// Maximum active `CanvasPattern` snapshots permitted concurrently on this engine.
+    public var maxPatterns: Int = defaultMaxPatterns {
+        didSet {
+            if maxPatterns < 0 { maxPatterns = 0 }
+        }
+    }
+    /// Number of currently allocated offscreen canvas slots (excluding `mainCanvasId`).
+    private(set) var activeOffscreenCanvasCount: Int = 0
     var offscreenLiveCount: Int = 0
     var offscreenPeakCount: Int = 0
     var offscreenByteTotal: Int = 0
     // createPattern snapshots, released by the shim's FinalizationRegistry when the CanvasPattern is collected.
     var patterns: [Int: CanvasPattern] = [:]
+    let patternCounter = PatternLifetimeCounter()
+    /// Total live `CanvasPattern` snapshots retained by `patterns` or any current/saved `CanvasPaint` state.
+    var livePatternCount: Int { max(patterns.count, patternCounter.liveCount) }
     var nextPatternId: Int = 1
     // Dedicated unclipped developer-error overlay canvas composited at present time without touching mainCanvas.
     var devOverlayCanvasId: Int = 0
@@ -242,6 +302,76 @@ public final class CouchCanvasEngine {
             return canvasGenerations[id]
         }
         return allocateCanvasGeneration(for: id)
+    }
+
+    func canAllocateOffscreenCanvas() -> Bool {
+        activeOffscreenCanvasCount < max(0, maxOffscreenCanvases)
+    }
+
+    func allocateOffscreenCanvasId() -> Int? {
+        guard canAllocateOffscreenCanvas() else { return nil }
+        if let reused = freeIds.popLast() {
+            return reused
+        }
+        guard nextId < CouchDrawList.maxListId else { return nil }
+        let id = nextId
+        nextId += 1
+        return id
+    }
+
+    func createOffscreenCanvas() -> Int {
+        guard let id = allocateOffscreenCanvasId() else { return 0 }
+        let gen = allocateCanvasGeneration(for: id)
+        trackingOffscreen(id) {
+            setCanvas(makeCanvas(id: id, generation: gen), for: id)
+        }
+        guard stateCanvas(for: id) != nil else {
+            freeIds.append(id)
+            return 0
+        }
+        return id
+    }
+
+    /// Releases all canvases, cached pattern snapshots, and recorded draw lists, restoring full creation
+    /// capacity while preserving engine configuration and Metal setup.
+    public func reset() {
+        flushQueuedDraws()
+        if let route = resident {
+            do {
+                try route.retire(replacing: -1)
+            } catch {
+                metalDegraded = true
+            }
+            discovery?.retired(route.gpu.metrics)
+            resident = nil
+        }
+        invalidateDrawLists()
+        for id in canvases.indices {
+            guard let cv = canvases[id] else { continue }
+            cv.freeBuffer()
+            _ = allocateCanvasGeneration(for: id)
+            canvases[id] = nil
+        }
+        canvases.removeAll(keepingCapacity: false)
+        canvasGenerations.removeAll(keepingCapacity: false)
+        freeIds.removeAll(keepingCapacity: false)
+        // Keep `mainCanvasId`, `minOffscreenId`, `nextId`, and `nextPatternId` strictly monotonic across
+        // `reset()` so stale JS handles (including a pre-reset main `CanvasRenderingContext2D`) can never
+        // collide with or mutate newly allocated canvases or patterns.
+        if nextId < CouchDrawList.maxListId {
+            mainCanvasId = nextId
+            nextId += 1
+        }
+        minOffscreenId = nextId
+        resetEpoch &+= 1
+        activeOffscreenCanvasCount = 0
+        offscreenLiveCount = 0
+        offscreenPeakCount = 0
+        offscreenByteTotal = 0
+        patterns.removeAll(keepingCapacity: false)
+        devOverlayCanvasId = 0
+        devOverlayDirty = false
+        devOverlayComposite = nil
     }
 
     func makeCanvas(id: Int, generation: UInt64? = nil) -> CouchBitmapCanvas {
@@ -427,12 +557,13 @@ public final class CouchCanvasEngine {
 
     private static func makeFont(family: String, size: Double, weight: Int, italic: Bool, tabularNums: Bool) -> CTFont {
         let clampedWeight = max(100, min(900, weight))
-        let key = FontKey(family: family, size: size, weight: clampedWeight, italic: italic, tabularNums: tabularNums)
+        let clampedSize = CouchBitmapCanvas.clampedFontSize(size)
+        let key = FontKey(family: family, size: clampedSize, weight: clampedWeight, italic: italic, tabularNums: tabularNums)
         if let cached = fontCache.get(key) {
             return cached
         }
 
-        let sz = CGFloat(size.isFinite ? max(1.0, size) : 16.0)
+        let sz = CGFloat(max(1.0, clampedSize))
         var font = resolveBaseFont(familyList: family, size: sz, weight: clampedWeight)
         if italic {
             var traits = CTFontGetSymbolicTraits(font)
@@ -471,12 +602,14 @@ public final class CouchCanvasEngine {
     static func makeTextLine(_ text: String, state: CouchBitmapCanvas.GState, isStroke: Bool) -> CTLine {
         let ri = isStroke ? state.strokeR : state.fillR, gi = isStroke ? state.strokeG : state.fillG
         let bi = isStroke ? state.strokeB : state.fillB, ai = isStroke ? state.strokeA : state.fillA
+        let clampedSize = CouchBitmapCanvas.clampedFontSize(state.fontSize)
+        let clampedSpacing = CouchBitmapCanvas.clampedLetterSpacing(state.letterSpacing)
         let key = TextLineKey(
             text: text,
-            font: FontKey(family: state.fontFamily, size: state.fontSize, weight: state.fontWeight,
+            font: FontKey(family: state.fontFamily, size: clampedSize, weight: state.fontWeight,
                           italic: state.fontItalic, tabularNums: state.tabularNums),
             rgba: UInt32(ri & 0xFF) | UInt32(gi & 0xFF) << 8 | UInt32(bi & 0xFF) << 16 | UInt32(ai & 0xFF) << 24,
-            letterSpacing: state.letterSpacing)
+            letterSpacing: clampedSpacing)
         if let cached = textLineCache.get(key) { return cached }
         let line = shapeTextLine(text, state: state, isStroke: isStroke)
         textLineCache.set(line, forKey: key)
@@ -497,8 +630,9 @@ public final class CouchCanvasEngine {
         // kCTKernAttributeName is tracking-like: the glue between each pair of glyphs. It's the only knob CoreText
         // offers for extra inter-glyph space and it's what measureText and CTLineDraw both honor, so rendered
         // width and `TextMetrics.width` stay in lockstep across every text path.
-        if state.letterSpacing != 0 {
-            attrs[kCTKernAttributeName] = state.letterSpacing
+        let spacing = CouchBitmapCanvas.clampedLetterSpacing(state.letterSpacing)
+        if spacing != 0 {
+            attrs[kCTKernAttributeName] = spacing
         }
         let attrStr = CFAttributedStringCreate(kCFAllocatorDefault, text as CFString, attrs as CFDictionary)!
         return CTLineCreateWithAttributedString(attrStr)
@@ -540,14 +674,17 @@ public final class CouchCanvasEngine {
 
     func setCanvas(_ cv: CouchBitmapCanvas?, for id: Int) {
         guard id >= 0, resident == nil || retireResident(replacing: id) else { return }
+        let wasActive = id != mainCanvasId && id < canvases.count && canvases[id] != nil
         if cv == nil {
             if id < canvases.count { canvases[id] = nil }
+            if wasActive { activeOffscreenCanvasCount -= 1 }
             return
         }
         if id >= canvases.count {
             canvases.append(contentsOf: repeatElement(nil, count: id - canvases.count + 1))
         }
         canvases[id] = cv
+        if id != mainCanvasId && !wasActive { activeOffscreenCanvasCount += 1 }
     }
 
     func setDevOverlayCanvas(_ id: Int) {
@@ -724,7 +861,7 @@ public final class CouchCanvasEngine {
     /// instead (no conversion), for WebGL's `UNPACK_COLORSPACE_CONVERSION_WEBGL = NONE`. `needsRaw` is 1 when the
     /// two differ (an RGB image tagged with a non-sRGB profile), so callers decode the raw variant only then.
     func loadImageFromDataURL(_ dataUrl: String, raw: Bool = false) -> [Int] {
-        guard !dataUrl.isEmpty else { return [] }
+        guard !dataUrl.isEmpty, canAllocateOffscreenCanvas() else { return [] }
         let rawB64: String
         if let range = dataUrl.range(of: ";base64,") {
             rawB64 = String(dataUrl[range.upperBound...])
@@ -745,17 +882,14 @@ public final class CouchCanvasEngine {
         let dstW = max(1, Int((Double(srcW) * scale).rounded()))
         let dstH = max(1, Int((Double(srcH) * scale).rounded()))
 
-        let id: Int
-        if let reused = freeIds.popLast() {
-            id = reused
-        } else {
-            id = nextId
-            nextId += 1
-        }
+        guard let id = allocateOffscreenCanvasId() else { return [] }
         let cv = CouchBitmapCanvas(id: id, doubleBuffered: false)
         cv.generation = allocateCanvasGeneration(for: id)
         cv.resize(w: dstW, h: dstH)
-        guard let c = cv.ctx else { return [] }
+        guard let c = cv.ctx else {
+            freeIds.append(id)
+            return []
+        }
         let needsRaw = Self.colorSpaceNeedsConversion(cgImg.colorSpace)
         if raw, needsRaw, let space = cgImg.colorSpace, space.supportsOutput, let bytes = cv.bytes,
            let rawCtx = CGContext(data: bytes, width: dstW, height: dstH, bitsPerComponent: 8, bytesPerRow: dstW * 4,
@@ -774,6 +908,11 @@ public final class CouchCanvasEngine {
         cv.markDirty()
         trackingOffscreen(id) {
             setCanvas(cv, for: id)
+        }
+        guard stateCanvas(for: id) != nil else {
+            cv.freeBuffer()
+            freeIds.append(id)
+            return []
         }
         return [id, dstW, dstH, needsRaw ? 1 : 0]
     }

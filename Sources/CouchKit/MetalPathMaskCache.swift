@@ -166,7 +166,9 @@ final class PathMaskCache {
         add(s.ctm)
         add(s.hasClipRect ? 1 : 0)
         if s.hasClipRect { add(s.clipX0); add(s.clipY0); add(s.clipX1); add(s.clipY1) }
-        add(s.lineWidth); add(Int(s.lineCap.rawValue)); add(Int(s.lineJoin.rawValue)); add(s.miterLimit)
+        add(CouchBitmapCanvas.clampedLineWidth(s.lineWidth))
+        add(Int(s.lineCap.rawValue)); add(Int(s.lineJoin.rawValue))
+        add(CouchBitmapCanvas.clampedMiterLimit(s.miterLimit))
         add(s.lineDashOffset)
         add(s.lineDash.count)
         for d in s.lineDash { add(Double(d)) }
@@ -174,7 +176,9 @@ final class PathMaskCache {
         add(s.composite.rawValue)
         add(s.shadowActive ? 1 : 0)
         if s.shadowActive {
-            add(s.shadowBlur); add(s.shadowOffsetX); add(s.shadowOffsetY)
+            add(CouchBitmapCanvas.clampedShadowBlur(s.shadowBlur))
+            add(CouchBitmapCanvas.clampedShadowOffset(s.shadowOffsetX))
+            add(CouchBitmapCanvas.clampedShadowOffset(s.shadowOffsetY))
             add(s.shadowR); add(s.shadowG); add(s.shadowB); add(s.shadowA)
         }
         let styleCount = w.count

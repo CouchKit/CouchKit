@@ -370,7 +370,7 @@ final class CouchDrawListRecorder {
 
     func recordFont(family: String, size: Double, weight: Int, italic: Bool) {
         guard reservePayload(family.utf16.count * 2) else { return }
-        let sz = size > 0 ? size : 16.0
+        let sz = size.isFinite && size > 0 ? size : 16.0
         let w = max(100, min(900, weight))
         guard append(.font(family: family, size: sz, weight: w, italic: italic, tabularNums: state.tabularNums), isFont: true) else { return }
         state.fontFamily = family
@@ -866,7 +866,8 @@ extension CouchBitmapCanvas {
             return
         }
         let glyphBox = CGRect(x: 0, y: -descent, width: lineWidthPx, height: ascent + descent).union(inked)
-        let pad = CGFloat(state.fontSize) * 0.5 + (isStroke ? CGFloat(state.lineWidth) : 0) + 2
+        let pad = CGFloat(Self.clampedFontSize(state.fontSize)) * 0.5
+            + (isStroke ? CGFloat(Self.clampedLineWidth(state.lineWidth)) : 0) + 2
         markDirty(device: deviceBounds(glyphBox.applying(placement), outset: pad))
     }
 
@@ -1094,8 +1095,7 @@ extension CouchCanvasEngine {
                 dst.state.lineJoin = join
                 c.setLineJoin(join)
             case let .miterLimit(limit):
-                dst.state.miterLimit = limit
-                c.setMiterLimit(CGFloat(limit))
+                dst.setMiterLimit(limit)
             case let .lineDash(segments):
                 dst.state.lineDash = segments
                 dst.applyLineDash(c)

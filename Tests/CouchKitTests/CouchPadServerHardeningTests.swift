@@ -141,7 +141,7 @@ final class CouchPadServerHardeningTests: XCTestCase {
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
             if predicate() { return true }
-            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.002))
         }
         return predicate()
     }

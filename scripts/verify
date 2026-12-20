@@ -1,0 +1,136 @@
+#!/usr/bin/env bash
+# Single verification entrypoint for CouchKit.
+#
+# Usage:
+#   scripts/verify [--full] [--skip-js]
+#
+# Modes:
+#   default    Fast inner loop: core Swift tests (CouchKitTests) + standalone JS
+#              syntax and TypeScript/ESLint checks when node_modules is installed.
+#   --full     Local pre-push suite: standalone JS/TS/bench checks, device-test
+#              unit tests, COUCHKIT_FULL_TESTS=1 across all Swift test targets
+#              (CouchKitTests, CouchKitHarnessTests, CouchKitPreviewTests,
+#              CouchKit3D), tvOS Release build, and git diff --check.
+#              (CI additionally builds release CLIs, runs --check-ts, scaffold
+#              smoke tests, headless harness budget gates, and VitePress docs.)
+#
+# Options:
+#   --skip-js  Skip standalone JS syntax, benchmark, and TypeScript/ESLint checks
+#              (Swift browser-fallback tests in CouchKitTests still invoke node).
+#
+# Optional environment variables:
+#   COUCHKIT_SCRATCH_PATH  Custom SwiftPM --scratch-path (CouchKit3D uses <path>-3d).
+#   COUCHKIT_DERIVED_DATA  Custom xcodebuild -derivedDataPath for --full tvOS build.
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+cd "$REPO_ROOT"
+
+FULL=0
+SKIP_JS=0
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --full)
+      FULL=1
+      shift
+      ;;
+    --skip-js)
+      SKIP_JS=1
+      shift
+      ;;
+    -h|--help)
+      sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'
+      exit 0
+      ;;
+    *)
+      echo "Unknown option: $1" >&2
+      echo "Run 'scripts/verify --help' for usage." >&2
+      exit 2
+      ;;
+  esac
+done
+
+START_EPOCH="$(python3 -c 'import time; print(time.monotonic())')"
+
+SCRATCH_ARGS=()
+SCRATCH_3D_ARGS=()
+if [[ -n "${COUCHKIT_SCRATCH_PATH:-}" ]]; then
+  SCRATCH_ARGS=(--scratch-path "$COUCHKIT_SCRATCH_PATH")
+  SCRATCH_3D_ARGS=(--scratch-path "${COUCHKIT_SCRATCH_PATH}-3d")
+fi
+
+DERIVED_DATA_ARGS=()
+if [[ -n "${COUCHKIT_DERIVED_DATA:-}" ]]; then
+  DERIVED_DATA_ARGS=(-derivedDataPath "$COUCHKIT_DERIVED_DATA")
+fi
+
+step() {
+  printf '\n==> %s\n' "$1"
+}
+
+run_ts_and_lint() {
+  local required="$1"
+  if [[ -x "$REPO_ROOT/node_modules/.bin/tsc" && -x "$REPO_ROOT/node_modules/.bin/eslint" ]]; then
+    npm run check
+  elif [[ "$required" == "1" ]]; then
+    echo "Error: node_modules not installed in $REPO_ROOT. Run 'npm ci' or pass --skip-js." >&2
+    exit 1
+  else
+    echo "Skipping TypeScript/ESLint check (node_modules not installed; run 'npm ci' or pass --skip-js)."
+  fi
+}
+
+if [[ "$FULL" == "0" ]]; then
+  step "Core Swift tests (CouchKitTests)"
+  swift test ${SCRATCH_ARGS[@]+"${SCRATCH_ARGS[@]}"} --parallel --filter CouchKitTests --quiet
+
+  if [[ "$SKIP_JS" == "0" ]]; then
+    step "Runtime JS syntax & TypeScript/ESLint checks"
+    node --check Sources/CouchKit/Resources/couchkit-shim.js
+    node --check Sources/CouchKit/Resources/couchkit-phone.js
+    run_ts_and_lint 0
+  fi
+
+  ELAPSED="$(python3 -c "import time; print(f'{time.monotonic() - float($START_EPOCH):.2f}')")"
+  printf '\nverify (fast): PASS (%ss)\n' "$ELAPSED"
+  exit 0
+fi
+
+export COUCHKIT_FULL_TESTS=1
+
+if [[ "$SKIP_JS" == "0" ]]; then
+  step "TypeScript & ESLint checks"
+  run_ts_and_lint 1
+
+  step "Runtime JS shims, examples & benchmark checks"
+  node --check Sources/CouchKit/Resources/couchkit-shim.js
+  node --check Sources/CouchKit/Resources/couchkit-phone.js
+  node --check Examples/Tsumiki/game.js
+  node --jitless Tests/Bench/canvas-hotpath.mjs --check
+  node Tests/Bench/game-sample.test.mjs
+fi
+
+step "Device test kit unit tests"
+python3 -m unittest discover -s scripts/device-test -p 'test_*.py'
+
+step "Full Swift test suites (COUCHKIT_FULL_TESTS=1)"
+swift test ${SCRATCH_ARGS[@]+"${SCRATCH_ARGS[@]}"} --quiet
+
+step "CouchKit3D Swift tests"
+swift test --package-path Packages/CouchKit3D ${SCRATCH_3D_ARGS[@]+"${SCRATCH_3D_ARGS[@]}"} -q
+
+step "tvOS Release build"
+xcodebuild \
+  -scheme CouchKit \
+  -configuration Release \
+  -destination 'generic/platform=tvOS' \
+  ${DERIVED_DATA_ARGS[@]+"${DERIVED_DATA_ARGS[@]}"} \
+  build -quiet
+
+step "Git whitespace & conflict-marker check"
+git diff --check
+
+ELAPSED="$(python3 -c "import time; print(f'{time.monotonic() - float($START_EPOCH):.2f}')")"
+printf '\nverify (--full): PASS (%ss)\n' "$ELAPSED"

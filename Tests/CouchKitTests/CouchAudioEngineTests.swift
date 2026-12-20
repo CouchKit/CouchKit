@@ -8,7 +8,7 @@ final class CouchAudioEngineTests: XCTestCase {
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
             if condition() { return true }
-            Thread.sleep(forTimeInterval: 0.01)
+            Thread.sleep(forTimeInterval: 0.002)
         }
         return condition()
     }
@@ -49,6 +49,7 @@ final class CouchAudioEngineTests: XCTestCase {
 
     func testFanfareDucksMusic() throws {
         let audio = CouchAudioEngine()
+        try audio.enableOfflineRenderingForTesting()
         audio.playFoley("fanfare")
         let duck = try XCTUnwrap(audio.activeDuckParameters)
         XCTAssertEqual(duck.factor, 0.4, accuracy: 1e-6)
@@ -142,8 +143,9 @@ final class CouchAudioEngineTests: XCTestCase {
 
     // MARK: - Recovery
 
-    func testRecoveryKeepsMusicTrackAndGain() {
+    func testRecoveryKeepsMusicTrackAndGain() throws {
         let audio = CouchAudioEngine()
+        try audio.enableOfflineRenderingForTesting()
         audio.playMusic(name: "__no_such_bundle_track__", volume: 0.5)
         XCTAssertEqual(audio.activeMusicTrack, "__no_such_bundle_track__")
 
@@ -157,8 +159,10 @@ final class CouchAudioEngineTests: XCTestCase {
         XCTAssertNil(audio.activeMusicTrack)
     }
 
-    func testRecoveryWhileBackgroundedDoesNotCrash() {
+    func testRecoveryWhileBackgroundedDoesNotCrash() throws {
         let audio = CouchAudioEngine()
+        try audio.enableOfflineRenderingForTesting()
+        audio.seedSampleCacheForTesting("lounge")
         audio.playMusic(name: "lounge", volume: 0.3)
         audio.pauseForBackground()
         audio.simulateRecovery()
@@ -166,8 +170,10 @@ final class CouchAudioEngineTests: XCTestCase {
         XCTAssertEqual(audio.activeMusicTrack, "lounge")
     }
 
-    func testConfigurationChangeNotificationIsObserved() {
+    func testConfigurationChangeNotificationIsObserved() throws {
         let audio = CouchAudioEngine()
+        try audio.enableOfflineRenderingForTesting()
+        audio.seedSampleCacheForTesting("lounge")
         audio.playMusic(name: "lounge", volume: 0.3)
         NotificationCenter.default.post(name: .AVAudioEngineConfigurationChange, object: audio.engine)
         XCTAssertEqual(audio.activeMusicTrack, "lounge")
@@ -175,8 +181,9 @@ final class CouchAudioEngineTests: XCTestCase {
 
     // MARK: - Sample and music eviction
 
-    func testMusicTrackChangeEvictsPreviousTrackOnly() {
+    func testMusicTrackChangeEvictsPreviousTrackOnly() throws {
         let audio = CouchAudioEngine()
+        try audio.enableOfflineRenderingForTesting()
         ["trackA", "trackB", "shot"].forEach { audio.seedSampleCacheForTesting($0) }
         audio.playMusic(name: "trackA", volume: 0.3)
         XCTAssertEqual(audio.activeMusicTrack, "trackA")
@@ -187,8 +194,9 @@ final class CouchAudioEngineTests: XCTestCase {
         XCTAssertEqual(audio.residentSoundNames, ["shot", "trackB"], "previous track evicted, sfx untouched")
     }
 
-    func testReplayingActiveTrackKeepsItResident() {
+    func testReplayingActiveTrackKeepsItResident() throws {
         let audio = CouchAudioEngine()
+        try audio.enableOfflineRenderingForTesting()
         audio.seedSampleCacheForTesting("trackA")
         audio.playMusic(name: "trackA")
         audio.playMusic(name: "trackA", volume: 0.2)
@@ -196,8 +204,9 @@ final class CouchAudioEngineTests: XCTestCase {
         XCTAssertEqual(audio.activeMusicTrack, "trackA")
     }
 
-    func testBuiltInJazzFallbackIsEvictedWhenTrackChanges() {
+    func testBuiltInJazzFallbackIsEvictedWhenTrackChanges() throws {
         let audio = CouchAudioEngine()
+        try audio.enableOfflineRenderingForTesting()
         audio.playMusic(name: "__no_such_bundle_track__")
         XCTAssertEqual(audio.activeMusicTrack, "__no_such_bundle_track__")
         XCTAssertEqual(audio.residentSoundNames, ["__builtin_jazz__"])
@@ -207,8 +216,9 @@ final class CouchAudioEngineTests: XCTestCase {
         XCTAssertEqual(audio.residentSoundNames, ["trackB"])
     }
 
-    func testStopMusicEvictsActiveTrack() {
+    func testStopMusicEvictsActiveTrack() throws {
         let audio = CouchAudioEngine()
+        try audio.enableOfflineRenderingForTesting()
         ["trackA", "shot"].forEach { audio.seedSampleCacheForTesting($0) }
         audio.playMusic(name: "trackA")
         audio.stopMusic()
@@ -216,8 +226,9 @@ final class CouchAudioEngineTests: XCTestCase {
         XCTAssertEqual(audio.residentSoundNames, ["shot"])
     }
 
-    func testUnloadSoundsDropsNamedSamplesAndKeepsActiveMusic() {
+    func testUnloadSoundsDropsNamedSamplesAndKeepsActiveMusic() throws {
         let audio = CouchAudioEngine()
+        try audio.enableOfflineRenderingForTesting()
         ["trackA", "shot", "door", "step"].forEach { audio.seedSampleCacheForTesting($0) }
         audio.playMusic(name: "trackA")
 
@@ -229,8 +240,9 @@ final class CouchAudioEngineTests: XCTestCase {
         XCTAssertEqual(audio.activeMusicTrack, "trackA")
     }
 
-    func testUnloadAllSoundsKeepsOnlyActiveMusic() {
+    func testUnloadAllSoundsKeepsOnlyActiveMusic() throws {
         let audio = CouchAudioEngine()
+        try audio.enableOfflineRenderingForTesting()
         ["trackA", "shot", "door"].forEach { audio.seedSampleCacheForTesting($0) }
         XCTAssertEqual(audio.unloadAllSounds(), 3, "no music playing: everything goes")
         XCTAssertEqual(audio.residentSoundNames, [])
@@ -804,6 +816,7 @@ final class CouchAudioEngineTests: XCTestCase {
 
     func testInstallRegistersVoiceClockAndEpochBridgesAndToleratesExtremeNumbers() throws {
         let audio = CouchAudioEngine()
+        try audio.enableOfflineRenderingForTesting()
         let ctx = try XCTUnwrap(JSContext())
         var exceptions: [String] = []
         ctx.exceptionHandler = { _, exc in exceptions.append(exc?.toString() ?? "?") }
@@ -841,6 +854,7 @@ final class CouchAudioEngineTests: XCTestCase {
 
     func testInstallRegistersFoleyAndDuckBridges() throws {
         let audio = CouchAudioEngine()
+        try audio.enableOfflineRenderingForTesting()
         let ctx = try XCTUnwrap(JSContext())
         var exceptions: [String] = []
         ctx.exceptionHandler = { _, exc in exceptions.append(exc?.toString() ?? "?") }

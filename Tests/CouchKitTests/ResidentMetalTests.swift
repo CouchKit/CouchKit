@@ -30,18 +30,22 @@ final class ResidentMetalTests: XCTestCase {
     let gpu = try make(width, height)
 
     func pixels(_ width: Int, _ height: Int, seed: Int) -> [UInt8] {
-      var bytes = [UInt8]()
-      bytes.reserveCapacity(width * height * 4)
-      for pixel in 0..<(width * height) {
-        bytes.append(UInt8(truncatingIfNeeded: pixel + seed))
-        bytes.append(UInt8(truncatingIfNeeded: pixel / width + seed))
-        bytes.append(UInt8(truncatingIfNeeded: pixel / 17 + seed))
-        bytes.append(UInt8(pixel % 3))
+      let pixelCount = width * height
+      return Array<UInt8>(unsafeUninitializedCapacity: pixelCount * 4) { buf, initializedCount in
+        let base = buf.baseAddress!
+        for pixel in 0..<pixelCount {
+          let offset = pixel &* 4
+          base[offset] = UInt8(truncatingIfNeeded: pixel &+ seed)
+          base[offset &+ 1] = UInt8(truncatingIfNeeded: pixel / width &+ seed)
+          base[offset &+ 2] = UInt8(truncatingIfNeeded: pixel / 17 &+ seed)
+          base[offset &+ 3] = UInt8(pixel % 3)
+        }
+        initializedCount = pixelCount * 4
       }
-      return bytes
     }
     func assertPixels(_ expected: [UInt8], line: UInt = #line) throws {
       let actual = try gpu.readback()
+      if actual == expected { return }
       guard actual.count == expected.count else {
         XCTFail("Readback byte count differs", line: line)
         return
@@ -198,6 +202,10 @@ final class ResidentMetalTests: XCTestCase {
   }
 
   func testThroughput() throws {
+    try XCTSkipUnless(
+      ProcessInfo.processInfo.environment["COUCHKIT_FULL_TESTS"] == "1",
+      "Set COUCHKIT_FULL_TESTS=1 to run the 61-frame ResidentMetal throughput loop"
+    )
     let gpu = try make(1280, 720)
     func workload(_ i: Int) -> [Canvas.Op] {
       var ops: [Canvas.Op] = [.fill(.destination, 0, 0, 1280, 720, [10, 20, 30, 255])]

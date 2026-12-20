@@ -580,10 +580,42 @@ final class CouchCanvasTelemetryTests: XCTestCase {
 
     private func firstDifference(_ a: [Int]?, _ b: [Int]?, width: Int = 256) -> String? {
         guard let a, let b else { return "missing pixels" }
+        if a == b { return nil }
         if a.count != b.count { return "sizes \(a.count) vs \(b.count)" }
         guard let i = zip(a, b).enumerated().first(where: { $0.element.0 != $0.element.1 })?.offset else { return nil }
         let p = i / 4
         return "pixel (\(p % width), \(p / width)) channel \(i % 4): \(a[i]) vs \(b[i])"
+    }
+
+    private func firstDifference(_ a: [UInt8], _ b: [UInt8], width: Int = 256, expectedCount: Int? = nil) -> String? {
+        if let expectedCount, a.count != expectedCount || b.count != expectedCount {
+            return "sizes \(a.count) vs \(b.count) (expected \(expectedCount))"
+        }
+        if a.isEmpty || b.isEmpty { return "empty pixels" }
+        if a == b { return nil }
+        if a.count != b.count { return "sizes \(a.count) vs \(b.count)" }
+        guard let i = a.indices.first(where: { a[$0] != b[$0] }) else { return nil }
+        let p = i / 4
+        return "pixel (\(p % width), \(p / width)) channel \(i % 4): \(a[i]) vs \(b[i])"
+    }
+
+    private func jsImageDataBytes(_ ctx: JSContext, width: Int = 256, height: Int = 128) throws -> [UInt8] {
+        let val = try XCTUnwrap(ctx.evaluateScript("g.getImageData(0, 0, \(width), \(height)).data"),
+                                "getImageData returned nil")
+        let ctxRef = ctx.jsGlobalContextRef
+        var exc: JSValueRef?
+        let kind = JSValueGetTypedArrayType(ctxRef, val.jsValueRef, &exc)
+        XCTAssertNil(exc, "JSValueGetTypedArrayType threw")
+        XCTAssertEqual(kind, kJSTypedArrayTypeUint8ClampedArray, "expected Uint8ClampedArray from getImageData().data")
+        let obj = try XCTUnwrap(JSValueToObject(ctxRef, val.jsValueRef, &exc), "getImageData().data is not an object")
+        XCTAssertNil(exc, "JSValueToObject threw")
+        let expected = width * height * 4
+        let byteLength = JSObjectGetTypedArrayByteLength(ctxRef, obj, &exc)
+        XCTAssertNil(exc, "JSObjectGetTypedArrayByteLength threw")
+        XCTAssertEqual(byteLength, expected, "unexpected getImageData byte length")
+        let ptr = try XCTUnwrap(JSObjectGetTypedArrayBytesPtr(ctxRef, obj, &exc), "getImageData bytes pointer is nil")
+        XCTAssertNil(exc, "JSObjectGetTypedArrayBytesPtr threw")
+        return Array(UnsafeRawBufferPointer(start: ptr, count: byteLength))
     }
 
     private static let trickySteps: [String] = [
@@ -626,14 +658,19 @@ final class CouchCanvasTelemetryTests: XCTestCase {
         try withExtendedLifetime(engine) {
             ctx.evaluateScript("const c = CouchKit.canvas; c.width = 256; c.height = 128; const g = c.getContext('2d');")
             ctx.evaluateScript(Self.sourceSetup)
+            let expectedBytes = 256 * 128 * 4
+            let zero = [UInt8](repeating: 0, count: expectedBytes)
             for (label, step) in Self.slowDrawImageSteps {
                 ctx.evaluateScript("g.clearRect(0, 0, 256, 128);")
                 _ = engine.presentMainDrawable()
                 ctx.evaluateScript("g.clearRect(0, 0, 256, 128);")
                 ctx.evaluateScript(step)
                 ctx.evaluateScript("g.clearRect(0, 0, 256, 128);")
-                let left = ctx.evaluateScript("Array.from(g.getImageData(0, 0, 256, 128).data).findIndex(v => v !== 0)")?.toInt32() ?? -2
-                XCTAssertEqual(left, -1, "\(label): a pixel survived the clear at byte \(left)")
+                let bytes = try jsImageDataBytes(ctx, width: 256, height: 128)
+                XCTAssertEqual(bytes.count, expectedBytes, "\(label): unexpected getImageData byte count")
+                if bytes != zero, let left = bytes.firstIndex(where: { $0 != 0 }) {
+                    XCTFail("\(label): a pixel survived the clear at byte \(left)")
+                }
             }
         }
     }
@@ -647,7 +684,7 @@ final class CouchCanvasTelemetryTests: XCTestCase {
                 c.evaluateScript(Self.sourceSetup)
                 c.evaluateScript("g.fillStyle = '#204060'; g.fillRect(0, 0, 256, 128);")
             }
-            let read = "Array.from(g.getImageData(0, 0, 256, 128).data);"
+            let expectedBytes = 256 * 128 * 4
             for (label, step) in Self.slowDrawImageSteps {
                 ctx.evaluateScript(step)
                 refCtx.evaluateScript(step)
@@ -655,7 +692,8 @@ final class CouchCanvasTelemetryTests: XCTestCase {
                     _ = engine.presentMainDrawable()
                     ctx.evaluateScript("g.fillStyle = '#123456'; g.fillRect(250, 120, 2, 2);")
                     refCtx.evaluateScript("g.fillStyle = '#123456'; g.fillRect(250, 120, 2, 2);")
-                    XCTAssertNil(firstDifference(ints(ctx, read), ints(refCtx, read)), "\(label), swap \(k)")
+                    XCTAssertNil(firstDifference(try jsImageDataBytes(ctx), try jsImageDataBytes(refCtx),
+                                                 expectedCount: expectedBytes), "\(label), swap \(k)")
                 }
             }
         }
@@ -674,8 +712,8 @@ final class CouchCanvasTelemetryTests: XCTestCase {
                 ctx3.evaluateScript(step)
                 for k in 0..<CouchBitmapCanvas.overlayRingSize + 1 {
                     let (_, bytes, _) = try surfaceFrame(engine3)
-                    let canvasNow = rgbaBytes(of: try XCTUnwrap(engine3.mainImage())).map(Int.init)
-                    XCTAssertNil(firstDifference(bytes.map(Int.init), canvasNow), "surface \(label), frame \(k)")
+                    let canvasNow = rgbaBytes(of: try XCTUnwrap(engine3.mainImage()))
+                    XCTAssertNil(firstDifference(bytes, canvasNow, expectedCount: 256 * 128 * 4), "surface \(label), frame \(k)")
                     ctx3.evaluateScript("g.fillStyle = '#123456'; g.fillRect(250, 120, 2, 2);")
                 }
             }
@@ -687,15 +725,17 @@ final class CouchCanvasTelemetryTests: XCTestCase {
         let (refCtx, refEngine) = try makeContext()
         try withExtendedLifetime((engine, refEngine)) {
             for c in [ctx, refCtx] { c.evaluateScript("const c = CouchKit.canvas; c.width = 256; c.height = 128; const g = c.getContext('2d');") }
-            let read = "Array.from(g.getImageData(0, 0, 256, 128).data);"
+            let expectedBytes = 256 * 128 * 4
             for (i, step) in Self.trickySteps.enumerated() {
                 ctx.evaluateScript(step)
                 refCtx.evaluateScript(step)
                 _ = engine.presentMainDrawable()
-                XCTAssertNil(firstDifference(ints(ctx, read), ints(refCtx, read)), "after step \(i)")
+                XCTAssertNil(firstDifference(try jsImageDataBytes(ctx), try jsImageDataBytes(refCtx),
+                                             expectedCount: expectedBytes), "after step \(i)")
                 ctx.evaluateScript("g.fillStyle = '#123456'; g.fillRect(250, 120, 2, 2);")  // forces the back buffer to sync
                 refCtx.evaluateScript("g.fillStyle = '#123456'; g.fillRect(250, 120, 2, 2);")
-                XCTAssertNil(firstDifference(ints(ctx, read), ints(refCtx, read)), "after step \(i) and a partial draw")
+                XCTAssertNil(firstDifference(try jsImageDataBytes(ctx), try jsImageDataBytes(refCtx),
+                                             expectedCount: expectedBytes), "after step \(i) and a partial draw")
             }
         }
     }
@@ -718,8 +758,8 @@ final class CouchCanvasTelemetryTests: XCTestCase {
             for (i, step) in Self.trickySteps.enumerated() {
                 ctx.evaluateScript(step)
                 let (s, bytes, f) = try surfaceFrame(engine)
-                let canvasNow = rgbaBytes(of: try XCTUnwrap(engine.mainImage())).map(Int.init)  // premultiplied, like the surface
-                XCTAssertNil(firstDifference(bytes.map(Int.init), canvasNow), "surface vs canvas after step \(i)")
+                let canvasNow = rgbaBytes(of: try XCTUnwrap(engine.mainImage()))  // premultiplied, like the surface
+                XCTAssertNil(firstDifference(bytes, canvasNow, expectedCount: 256 * 128 * 4), "surface vs canvas after step \(i)")
                 XCTAssertTrue(f.changed.isEmpty)
                 if let previous { XCTAssertFalse(s === previous, "damage publishes a new front") }
                 for (h, _) in held { XCTAssertFalse(s === h, "a surface the GPU holds is never drawn into again") }
@@ -728,7 +768,7 @@ final class CouchCanvasTelemetryTests: XCTestCase {
                 IOSurfaceIncrementUseCount(s)  // as the GL consumer does until its fence signals
                 held.append((s, bytes))
                 if held.count > 2 { let (old, _) = held.removeFirst(); IOSurfaceDecrementUseCount(old) }
-                for (h, b) in held { XCTAssertNil(firstDifference(rgbaBytes(of: h).map(Int.init), b.map(Int.init)), "a held surface keeps its pixels") }
+                for (h, b) in held { XCTAssertNil(firstDifference(rgbaBytes(of: h), b, expectedCount: 256 * 128 * 4), "a held surface keeps its pixels") }
                 previous = s
             }
             for (h, _) in held { IOSurfaceDecrementUseCount(h) }

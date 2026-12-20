@@ -250,7 +250,7 @@ final class CouchPadLatencyTests: XCTestCase {
     private func waitUntil(timeout: TimeInterval = 5, _ condition: () -> Bool) {
         let deadline = Date().addingTimeInterval(timeout)
         while !condition() && Date() < deadline {
-            RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+            RunLoop.current.run(until: Date().addingTimeInterval(0.002))
         }
     }
 }

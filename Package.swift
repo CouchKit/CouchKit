@@ -46,8 +46,18 @@ let package = Package(
         ),
         .testTarget(
             name: "CouchKitTests",
-            dependencies: ["CouchKit", "CouchKitHarness", "CouchKitPreview"],
+            dependencies: ["CouchKit"],
             path: "Tests/CouchKitTests"
+        ),
+        .testTarget(
+            name: "CouchKitHarnessTests",
+            dependencies: ["CouchKit", "CouchKitHarness"],
+            path: "Tests/CouchKitHarnessTests"
+        ),
+        .testTarget(
+            name: "CouchKitPreviewTests",
+            dependencies: ["CouchKit", "CouchKitPreview"],
+            path: "Tests/CouchKitPreviewTests"
         ),
     ]
 )

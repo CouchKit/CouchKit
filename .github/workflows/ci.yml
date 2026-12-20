@@ -16,6 +16,7 @@ jobs:
   test:
     name: Swift, tvOS, 3D & Harness
     runs-on: macos-15
+    timeout-minutes: 25
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -44,7 +45,9 @@ jobs:
       - name: Device test kit and issue-form checks
         run: python3 -m unittest discover -s scripts/device-test -p 'test_*.py'
 
-      - name: Run core Swift tests
+      - name: Run Swift tests (full)
+        env:
+          COUCHKIT_FULL_TESTS: "1"
         run: swift test --quiet
 
       - name: Build CouchKit for tvOS
@@ -84,6 +87,7 @@ jobs:
   docs:
     name: Docs Build (VitePress)
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     defaults:
       run:
         working-directory: docs

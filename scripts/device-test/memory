@@ -48,46 +48,233 @@ LEAK_ROWS=()
 for pkg in "$DT_ROOT" "$DT_ROOT/Packages/CouchKit3D"; do
   name=$(basename "$(cd "$pkg" && swift package describe --type json 2>/dev/null | /usr/bin/python3 -c 'import json,sys; print(json.load(sys.stdin)["name"])' 2>/dev/null || basename "$pkg")")
   echo "== $name macOS tests under leaks --atExit"
-  (cd "$pkg" && dt_build_exec swift build ${SWIFT_JOBS[@]+"${SWIFT_JOBS[@]}"} --build-tests -q) >"$OUT/build-$name.log" 2>&1 || { LEAK_ROWS+=("$name:build-failed:0:0"); continue; }
-  bundle=$(ls -d "$(cd "$pkg" && swift build --show-bin-path)"/*.xctest | head -1)
-  # leaks must watch xctest itself: `leaks -- xcrun xctest` would check xcrun.
-  MallocStackLogging=1 leaks --atExit -- "$(xcrun -f xctest)" "$bundle" >"$OUT/leaks-$name.txt" 2>&1
-  read -r count bytes < <(/usr/bin/python3 - "$OUT/leaks-$name.txt" <<'PY'
-import re, sys
+  (cd "$pkg" && dt_build_exec swift build ${SWIFT_JOBS[@]+"${SWIFT_JOBS[@]}"} --build-tests -q) >"$OUT/build-$name.log" 2>&1 || { LEAK_ROWS+=("$name:build-failed:0:0:0:0:0"); continue; }
+  bin_path=$(cd "$pkg" && swift build --show-bin-path)
+  bundles=()
+  while IFS= read -r b; do
+    [[ -n "$b" ]] && bundles+=("$b")
+  done < <(ls -d "$bin_path"/*.xctest 2>/dev/null | sort)
+  if [[ ${#bundles[@]} -eq 0 ]]; then
+    LEAK_ROWS+=("$name:no-bundles:0:0:0:0:0")
+    continue
+  fi
+  total_count=0 total_bytes=0 total_ours=0 total_tests=0 total_failures=0 all_ok=1 err_reason=""
+  : >"$OUT/leaks-$name.txt"
+  for bundle in "${bundles[@]}"; do
+    bname=$(basename "$bundle" .xctest)
+    blog="$OUT/leaks-$name-$bname.txt"
+    # leaks must watch xctest itself: `leaks -- xcrun xctest` would check xcrun.
+    # leaks(1) exits 0 (no leaks), 1 (leaks found — gated by CouchKit stack lines below), or >1 (error).
+    # leaks --atExit masks the child exit status, so we also require the final XCTest suite summary to pass.
+    leaks_rc=0
+    COUCHKIT_FULL_TESTS=1 MallocStackLogging=1 leaks --atExit -- "$(xcrun -f xctest)" "$bundle" >"$blog" 2>&1 || leaks_rc=$?
+    cat "$blog" >>"$OUT/leaks-$name.txt"
+    read -r count bytes tests failures suite_ok < <(/usr/bin/python3 - "$blog" "$bname" <<'PY'
+import collections, re, sys
 t = open(sys.argv[1], errors="replace").read()
+bname = sys.argv[2]
 m = re.search(r"Process \d+: (\d+) leaks? for (\d+) total leaked bytes", t)
-print(m.group(1), m.group(2)) if m else print(-1, -1)
+count, size = (int(m.group(1)), int(m.group(2))) if m else (-1, -1)
+
+TERM = r"All tests|Selected tests|[^'\n]+\.xctest"
+start_re = re.compile(rf"Test Suite '({TERM})' started\b")
+end_re = re.compile(rf"Test Suite '({TERM})' (passed|failed)\b")
+end_at_re = re.compile(rf"Test Suite '({TERM})' (passed|failed) at ")
+exec_re = re.compile(r"^[ \t]*Executed (\d+) tests?, with (?:\d+ tests? skipped and )?(\d+) failures? \(\d+ unexpected\) in [0-9.]+ \([0-9.]+\) seconds[ \t]*$")
+
+open_suites = collections.Counter()
+summaries = []
+failed_summaries = []
+state_ok = True
+any_started = False
+
+lines = t.splitlines()
+i = 0
+while i < len(lines):
+    line = lines[i]
+    ms = start_re.search(line)
+    if ms:
+        open_suites[ms.group(1)] += 1
+        any_started = True
+        i += 1
+        continue
+    me = end_re.search(line)
+    if me:
+        name, status = me.group(1), me.group(2)
+        next_exec = exec_re.match(lines[i + 1]) if (end_at_re.search(line) and i + 1 < len(lines)) else None
+        if status == "failed":
+            state_ok = False
+            if open_suites[name] > 0:
+                open_suites[name] -= 1
+            if next_exec:
+                n, f = int(next_exec.group(1)), int(next_exec.group(2))
+                summaries.append((name, status, n, f))
+                failed_summaries.append((n, f))
+                i += 2
+                continue
+        else:
+            if not next_exec or open_suites[name] <= 0:
+                state_ok = False
+                if open_suites[name] > 0:
+                    open_suites[name] -= 1
+            else:
+                open_suites[name] -= 1
+                n, f = int(next_exec.group(1)), int(next_exec.group(2))
+                summaries.append((name, status, n, f))
+                if n <= 0 or f != 0:
+                    state_ok = False
+                    if f != 0:
+                        failed_summaries.append((n, f))
+                i += 2
+                continue
+    i += 1
+
+chosen = None
+if failed_summaries:
+    chosen = ("failed", failed_summaries[-1][0], failed_summaries[-1][1])
+else:
+    for target in ("All tests", "Selected tests", f"{bname}.xctest"):
+        for name, status, n, f in reversed(summaries):
+            if name == target:
+                chosen = (status, n, f)
+                break
+        if chosen is not None:
+            break
+
+if chosen is None:
+    suite_ok, tests, failures = 0, 0, -1
+else:
+    status, tests, failures = chosen
+    all_closed = any_started and all(c == 0 for c in open_suites.values())
+    suite_ok = 1 if (state_ok and all_closed and status == "passed" and tests > 0 and failures == 0) else 0
+print(count, size, tests, failures, suite_ok)
 PY
 )
-  ours=$(sed -n '/leaks Report/,$p' "$OUT/leaks-$name.txt" | grep -cE '(^| )(Couch[A-Z][A-Za-z0-9]*|couch_gl_[a-z0-9_]+)[ .(]' || true)
-  echo "  $count leaks, $bytes bytes; stack lines naming CouchKit code: $ours"
-  LEAK_ROWS+=("$name:$count:$bytes:$ours")
+    ours=$(sed -n '/leaks Report/,$p' "$blog" | grep -cE '(^| )(Couch[A-Z][A-Za-z0-9]*|couch_gl_[a-z0-9_]+)[ .(]' || true)
+    echo "  [$bname] $count leaks, $bytes bytes; stack lines naming CouchKit code: $ours ($tests tests, $failures failures, leaks rc=$leaks_rc, suite_ok=$suite_ok)"
+    if (( leaks_rc > 1 )); then
+      all_ok=0
+      err_reason=${err_reason:-"$bname leaks tool error (rc=$leaks_rc)"}
+    elif (( count < 0 )); then
+      all_ok=0
+      err_reason=${err_reason:-"$bname missing leaks report"}
+    elif (( suite_ok != 1 || tests <= 0 || failures != 0 )); then
+      all_ok=0
+      err_reason=${err_reason:-"$bname test suite failed or did not finish cleanly"}
+    elif (( ours != 0 )); then
+      all_ok=0
+    fi
+    if (( count >= 0 )); then
+      total_count=$((total_count + count))
+      total_bytes=$((total_bytes + bytes))
+    fi
+    total_ours=$((total_ours + ours))
+    total_tests=$((total_tests + tests))
+    if (( failures > 0 )); then
+      total_failures=$((total_failures + failures))
+    fi
+  done
+  LEAK_ROWS+=("$name|$total_count|$total_bytes|$total_ours|$total_tests|$total_failures|$all_ok|$err_reason")
 done
 
 /usr/bin/python3 - "$OUT/memory.json" "$SAN_RC" "$OUT/sanitizers.log" "${LEAK_ROWS[@]}" <<'PY'
-import json, os, re, sys
+import collections, json, re, sys
 out, rc, log = sys.argv[1], int(sys.argv[2]), open(sys.argv[3], errors="replace").read()
 
 
-def executed(text):
-    """(tests, failures) of the largest XCTest summary line (the all-tests one), or (0, None)."""
-    rows = [(int(t), int(f)) for t, f in re.findall(r"Executed (\d+) tests?, with (?:\d+ tests? skipped and )?(\d+) failures?", text)]
-    return max(rows) if rows else (0, None)
+def final_suite_summary(text):
+    """(passed, tests, failures) from XCTest terminal suite summaries, or (False, 0, None)."""
+    term = r"All tests|Selected tests|[^'\n]+\.xctest"
+    start_re = re.compile(rf"Test Suite '({term})' started\b")
+    end_re = re.compile(rf"Test Suite '({term})' (passed|failed)\b")
+    end_at_re = re.compile(rf"Test Suite '({term})' (passed|failed) at ")
+    exec_re = re.compile(r"^[ \t]*Executed (\d+) tests?, with (?:\d+ tests? skipped and )?(\d+) failures? \(\d+ unexpected\) in [0-9.]+ \([0-9.]+\) seconds[ \t]*$")
+
+    open_suites = collections.Counter()
+    summaries = []
+    failed_summaries = []
+    state_ok = True
+    any_started = False
+
+    lines = text.splitlines()
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        ms = start_re.search(line)
+        if ms:
+            open_suites[ms.group(1)] += 1
+            any_started = True
+            i += 1
+            continue
+        me = end_re.search(line)
+        if me:
+            name, status = me.group(1), me.group(2)
+            next_exec = exec_re.match(lines[i + 1]) if (end_at_re.search(line) and i + 1 < len(lines)) else None
+            if status == "failed":
+                state_ok = False
+                if open_suites[name] > 0:
+                    open_suites[name] -= 1
+                if next_exec:
+                    n, f = int(next_exec.group(1)), int(next_exec.group(2))
+                    summaries.append((name, status, n, f))
+                    failed_summaries.append((n, f))
+                    i += 2
+                    continue
+            else:
+                if not next_exec or open_suites[name] <= 0:
+                    state_ok = False
+                    if open_suites[name] > 0:
+                        open_suites[name] -= 1
+                else:
+                    open_suites[name] -= 1
+                    n, f = int(next_exec.group(1)), int(next_exec.group(2))
+                    summaries.append((name, status, n, f))
+                    if n <= 0 or f != 0:
+                        state_ok = False
+                        if f != 0:
+                            failed_summaries.append((n, f))
+                    i += 2
+                    continue
+        i += 1
+
+    if failed_summaries:
+        n, f = failed_summaries[-1]
+        return False, n, f
+    if not summaries:
+        return False, 0, None
+    chosen = None
+    for target in ("All tests", "Selected tests"):
+        for name, status, n, f in reversed(summaries):
+            if name == target:
+                chosen = (status, n, f)
+                break
+        if chosen is not None:
+            break
+    if chosen is None:
+        _, status, n, f = summaries[-1]
+        chosen = (status, n, f)
+    status, tests, failures = chosen
+    all_closed = any_started and all(c == 0 for c in open_suites.values())
+    return (state_ok and all_closed and status == "passed" and tests > 0 and failures == 0), tests, failures
 
 
-tests, failures = executed(log)
-san = {"ok": rc == 0 and tests > 0 and failures == 0 and "ERROR: AddressSanitizer" not in log and "runtime error:" not in log,
+suite_passed, tests, failures = final_suite_summary(log)
+san = {"ok": rc == 0 and suite_passed and tests > 0 and failures == 0 and "ERROR: AddressSanitizer" not in log and "runtime error:" not in log,
        "tests": tests, "failures": failures,
        "asanErrors": log.count("ERROR: AddressSanitizer"), "ubsanErrors": log.count("runtime error:")}
 leaks = []
 for row in sys.argv[4:]:
-    parts = row.split(":")
-    if parts[1] == "build-failed":
-        leaks.append({"package": parts[0], "ok": False, "error": "build failed"}); continue
-    name, count, size, ours = parts[0], int(parts[1]), int(parts[2]), int(parts[3])
-    tests, failed = executed(open(os.path.join(os.path.dirname(out), f"leaks-{name}.txt"), errors="replace").read())
-    leaks.append({"package": name, "leaks": count, "bytes": size, "couchKitStackLines": ours, "tests": tests, "failures": failed,
-                  "ok": count >= 0 and ours == 0 and tests > 0 and failed == 0})
+    parts = row.split("|") if "|" in row else row.split(":")
+    if parts[1] in ("build-failed", "no-bundles"):
+        leaks.append({"package": parts[0], "ok": False, "error": parts[1].replace("-", " ")}); continue
+    name, count, size, ours, ltests, lfailed, lok = (
+        parts[0], int(parts[1]), int(parts[2]), int(parts[3]), int(parts[4]), int(parts[5]), parts[6] == "1"
+    )
+    entry = {"package": name, "leaks": count, "bytes": size, "couchKitStackLines": ours,
+             "tests": ltests, "failures": lfailed, "ok": lok}
+    if len(parts) > 7 and parts[7]:
+        entry["error"] = parts[7]
+    leaks.append(entry)
 json.dump({"sanitizers": san, "leaks": leaks, "ok": san["ok"] and all(l["ok"] for l in leaks)}, open(out, "w"), indent=2)
 print("memory:", "PASS" if san["ok"] and all(l["ok"] for l in leaks) else "FAIL")
 sys.exit(0 if san["ok"] and all(l["ok"] for l in leaks) else 1)

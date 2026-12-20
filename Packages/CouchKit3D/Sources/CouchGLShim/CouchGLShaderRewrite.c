@@ -49,6 +49,9 @@ static void sb_append_cstr(StrBuf *b, const char *s) {
 }
 
 static inline bool is_hspace(char c) { return c == ' ' || c == '\t' || c == '\r'; }
+static inline bool is_glsl_ws(char c) {
+    return is_hspace(c) || c == '\n' || c == '\v' || c == '\f';
+}
 static inline bool is_ident_start(char c) {
     unsigned char u = (unsigned char)c;
     return isalpha(u) || u == '_';
@@ -112,6 +115,82 @@ static size_t skip_pp_line(const char *s, size_t limit, size_t i, size_t *newlin
 static bool kw_eq(const char *s, size_t len, const char *kw) {
     size_t klen = strlen(kw);
     return len == klen && memcmp(s, kw, klen) == 0;
+}
+
+static bool is_non_cond_pp_directive(const char *s, size_t limit, size_t hashPos) {
+    size_t k = hashPos + 1;
+    while (k < limit) {
+        if (is_glsl_ws(s[k]) && s[k] != '\n') {
+            k++;
+            continue;
+        }
+        if (s[k] == '\\') {
+            if (k + 1 < limit && s[k + 1] == '\n') { k += 2; continue; }
+            if (k + 2 < limit && s[k + 1] == '\r' && s[k + 2] == '\n') { k += 3; continue; }
+        }
+        if (s[k] == '/' && k + 1 < limit && s[k + 1] == '*') {
+            size_t nl = 0;
+            size_t after = skip_block_comment(s, limit, k, &nl);
+            if (nl != 0 || after < k + 4 || s[after - 2] != '*' || s[after - 1] != '/') return false;
+            k = after;
+            continue;
+        }
+        break;
+    }
+    size_t st = k;
+    while (k < limit && is_ident_char(s[k])) k++;
+    size_t len = k - st;
+    return kw_eq(s + st, len, "line") || kw_eq(s + st, len, "pragma") ||
+           kw_eq(s + st, len, "extension") || kw_eq(s + st, len, "define") ||
+           kw_eq(s + st, len, "undef") || kw_eq(s + st, len, "version") ||
+           kw_eq(s + st, len, "error");
+}
+
+// Advance past whitespace and comments (strictly bounded by `limit`).
+static size_t skip_ws_and_comments(const char *s, size_t limit, size_t i) {
+    while (i < limit) {
+        char c = s[i];
+        if (is_glsl_ws(c)) { i++; continue; }
+        if (c == '/' && i + 1 < limit && s[i + 1] == '/') { i = skip_line_comment(s, limit, i); continue; }
+        if (c == '/' && i + 1 < limit && s[i + 1] == '*') { i = skip_block_comment(s, limit, i, NULL); continue; }
+        break;
+    }
+    return i;
+}
+
+// Advance past whitespace, comments, and standalone non-conditional preprocessor directive lines (`#...` at line start).
+static size_t skip_ws_comments_and_pp(const char *s, size_t limit, size_t i, bool lineStart) {
+    while (i < limit) {
+        char c = s[i];
+        if (is_glsl_ws(c)) {
+            if (c == '\n') lineStart = true;
+            i++;
+            continue;
+        }
+        if (c == '/' && i + 1 < limit && s[i + 1] == '/') { i = skip_line_comment(s, limit, i); continue; }
+        if (c == '/' && i + 1 < limit && s[i + 1] == '*') {
+            size_t nl = 0;
+            i = skip_block_comment(s, limit, i, &nl);
+            if (nl) lineStart = true;
+            continue;
+        }
+        if (lineStart && c == '#') {
+            if (!is_non_cond_pp_directive(s, limit, i)) break;
+            i = skip_pp_line(s, limit, i, NULL);
+            lineStart = true;
+            continue;
+        }
+        break;
+    }
+    return i;
+}
+
+static bool next_token_is_kw(const char *s, size_t limit, size_t pos, const char *kw) {
+    size_t p = skip_ws_comments_and_pp(s, limit, pos, false);
+    if (p >= limit || !is_ident_start(s[p])) return false;
+    size_t st = p;
+    while (p < limit && is_ident_char(s[p])) p++;
+    return kw_eq(s + st, p - st, kw);
 }
 
 static bool is_int_ctor_kw(const char *s, size_t len) {
@@ -612,13 +691,7 @@ static int classify_rhs_macros(const char *s, size_t start, size_t end, MacroTab
                     status = 1;
                 } else if (m->isFunc && m->unwrappedFunc) {
                     // Skip whitespace and comments between macro name and `(` (e.g. `ID/**/(s & 1u)`).
-                    size_t p = i;
-                    while (p < end) {
-                        if (is_hspace(s[p]) || s[p] == '\n') { p++; continue; }
-                        if (s[p] == '/' && p + 1 < end && s[p + 1] == '/') { p = skip_line_comment(s, end, p); continue; }
-                        if (s[p] == '/' && p + 1 < end && s[p + 1] == '*') { p = skip_block_comment(s, end, p, NULL); continue; }
-                        break;
-                    }
+                    size_t p = skip_ws_and_comments(s, end, i);
                     if (p < end && s[p] == '(') {
                         size_t argStart = p + 1;
                         int d = 1;
@@ -872,6 +945,37 @@ static void trim_rhs(const char *s, size_t start, size_t end,
 }
 
 #define MAX_REWRITE_DEPTH 64
+#define MAX_STMT_STACK 64
+
+typedef enum {
+    STMT_FOR,
+    STMT_IF,
+    STMT_ELSE,
+    STMT_WHILE,
+    STMT_DO,
+    STMT_SWITCH
+} StmtKind;
+
+typedef enum {
+    STMT_WAIT_PAREN,
+    STMT_IN_HEADER,
+    STMT_WAIT_BODY,
+    STMT_BODY_BRACED,
+    STMT_BODY_SIMPLE,
+    STMT_BODY_CHILD,
+    STMT_IF_WAIT_ELSE,
+    STMT_DO_WAIT_WHILE,
+    STMT_DO_WAIT_SEMI
+} StmtState;
+
+typedef struct {
+    StmtKind kind;
+    StmtState state;
+    int braceDepth;
+    int parenDepth;
+    int scopeDepthBefore;
+    bool hasScope;
+} StmtFrame;
 
 typedef struct {
     const char *helper;
@@ -880,7 +984,71 @@ typedef struct {
     int ppIfDepth;
     StrBuf *out;
     size_t rewrites;
+    bool bailout;
 } EmitCtx;
+
+static bool push_stmt_frame(StmtFrame *stack, int *depth, StmtKind kind, StmtState state,
+                            int braceDepth, int parenDepth, int scopeDepth) {
+    if (*depth >= MAX_STMT_STACK) return false;
+    if (*depth > 0 && stack[*depth - 1].state == STMT_WAIT_BODY) {
+        stack[*depth - 1].state = STMT_BODY_CHILD;
+    }
+    stack[(*depth)++] = (StmtFrame){
+        .kind = kind,
+        .state = state,
+        .braceDepth = braceDepth,
+        .parenDepth = parenDepth,
+        .scopeDepthBefore = scopeDepth,
+        .hasScope = false,
+    };
+    return true;
+}
+
+static void enter_simple_body(StmtFrame *f, int braceDepth, int parenDepth, int *scopeDepth) {
+    f->state = STMT_BODY_SIMPLE;
+    f->braceDepth = braceDepth;
+    f->parenDepth = parenDepth;
+    if (!f->hasScope) {
+        f->scopeDepthBefore = *scopeDepth;
+        f->hasScope = true;
+        (*scopeDepth)++;
+    }
+}
+
+static void finish_top_stmts(const char *s, size_t end, size_t nextPos,
+                             StmtFrame *stack, int *depth, int *scopeDepth,
+                             EmitCtx *ec, int recDepth) {
+    while (*depth > 0) {
+        StmtFrame *f = &stack[*depth - 1];
+        if (f->kind == STMT_IF && f->state != STMT_IF_WAIT_ELSE &&
+            next_token_is_kw(s, end, nextPos, "else")) {
+            if (f->hasScope) {
+                *scopeDepth = f->scopeDepthBefore;
+                f->hasScope = false;
+                if (recDepth == 0) var_scope_pop_above(ec->vars, *scopeDepth);
+            }
+            f->state = STMT_IF_WAIT_ELSE;
+            return;
+        }
+        if (f->kind == STMT_DO && f->state != STMT_DO_WAIT_SEMI) {
+            if (f->hasScope) {
+                *scopeDepth = f->scopeDepthBefore;
+                f->hasScope = false;
+                if (recDepth == 0) var_scope_pop_above(ec->vars, *scopeDepth);
+            }
+            f->state = STMT_DO_WAIT_WHILE;
+            return;
+        }
+        (*depth)--;
+        if (f->hasScope) {
+            *scopeDepth = f->scopeDepthBefore;
+            if (recDepth == 0) var_scope_pop_above(ec->vars, *scopeDepth);
+        }
+        if (*depth == 0 || stack[*depth - 1].state != STMT_BODY_CHILD) {
+            return;
+        }
+    }
+}
 
 static void emit_range(const char *s, size_t start, size_t end, EmitCtx *ec,
                        bool lineStart, int braceDepth, int recDepth) {
@@ -892,6 +1060,9 @@ static void emit_range(const char *s, size_t start, size_t end, EmitCtx *ec,
     bool sawLayout = false;
     bool inLayout = false;
     int layoutDepth = 0;
+    bool sawStruct = false;
+    int structBodyDepth = 0;
+    bool justClosedStruct = false;
     bool prevWasTypeOrIdent = false;
     bool prevWasBuiltinType = false;
     bool inDecl = false;
@@ -902,18 +1073,16 @@ static void emit_range(const char *s, size_t start, size_t end, EmitCtx *ec,
     bool inArrayDim = false;
     int arrayDimDepth = 0;
     bool justClosedDeclDim = false;
+    int scopeDepth = braceDepth;
+    StmtFrame stmtStack[MAX_STMT_STACK];
+    int stmtDepth = 0;
 
     size_t i = start;
-    while (i < end && !ec->out->oom) {
+    while (i < end && !ec->out->oom && !ec->bailout) {
         char c = s[i];
-        if (is_hspace(c)) {
+        if (is_glsl_ws(c)) {
             sb_append(ec->out, s + i, 1);
-            i++;
-            continue;
-        }
-        if (c == '\n') {
-            sb_append(ec->out, "\n", 1);
-            lineStart = true;
+            if (c == '\n') lineStart = true;
             i++;
             continue;
         }
@@ -941,38 +1110,136 @@ static void emit_range(const char *s, size_t start, size_t end, EmitCtx *ec,
         }
         lineStart = false;
 
+        // Inside `struct { ... }`: members cannot introduce local variables or runtime shifts,
+        // and the body must not disturb an enclosing `const` qualifier before trailing declarators.
+        if (structBodyDepth > 0) {
+            if (c == '{') {
+                structBodyDepth++;
+            } else if (c == '}') {
+                structBodyDepth--;
+                if (structBodyDepth == 0) {
+                    prevWasTypeOrIdent = true;
+                    prevWasBuiltinType = false;
+                    justClosedStruct = true;
+                }
+            }
+            sb_append(ec->out, s + i, 1);
+            i++;
+            continue;
+        }
+
+        if (stmtDepth > 0 && stmtStack[stmtDepth - 1].state == STMT_WAIT_PAREN && c != '(') {
+            stmtDepth--;
+        }
+
         if (is_ident_start(c)) {
             size_t st = i;
             while (i < end && is_ident_char(s[i])) i++;
             size_t wlen = i - st;
+            bool wasDeclDim = justClosedDeclDim;
+            bool wasStruct = justClosedStruct;
             justClosedDeclDim = false;
+            justClosedStruct = false;
             if (!inConstInit && !inCaseExpr && !inLayout && !inArrayDim) {
+                if (stmtDepth > 0 && stmtStack[stmtDepth - 1].state == STMT_IF_WAIT_ELSE &&
+                    kw_eq(s + st, wlen, "else")) {
+                    stmtStack[stmtDepth - 1].kind = STMT_ELSE;
+                    stmtStack[stmtDepth - 1].state = STMT_WAIT_BODY;
+                    sawLayout = false; sawStruct = false;
+                    prevWasTypeOrIdent = false; prevWasBuiltinType = false; inDecl = false; declIsConst = false;
+                    sb_append(ec->out, s + st, wlen);
+                    continue;
+                }
+                if (stmtDepth > 0 && stmtStack[stmtDepth - 1].state == STMT_DO_WAIT_WHILE &&
+                    kw_eq(s + st, wlen, "while")) {
+                    stmtStack[stmtDepth - 1].state = STMT_WAIT_PAREN;
+                    sawLayout = false; sawStruct = false;
+                    prevWasTypeOrIdent = false; prevWasBuiltinType = false; inDecl = false; declIsConst = false;
+                    sb_append(ec->out, s + st, wlen);
+                    continue;
+                }
+                if (braceDepth > 0) {
+                    StmtKind ctrlKind = STMT_FOR;
+                    StmtState ctrlState = STMT_WAIT_PAREN;
+                    bool isCtrl = false;
+                    if (kw_eq(s + st, wlen, "for")) {
+                        ctrlKind = STMT_FOR; ctrlState = STMT_WAIT_PAREN; isCtrl = true;
+                    } else if (kw_eq(s + st, wlen, "if")) {
+                        ctrlKind = STMT_IF; ctrlState = STMT_WAIT_PAREN; isCtrl = true;
+                    } else if (kw_eq(s + st, wlen, "while")) {
+                        ctrlKind = STMT_WHILE; ctrlState = STMT_WAIT_PAREN; isCtrl = true;
+                    } else if (kw_eq(s + st, wlen, "do")) {
+                        ctrlKind = STMT_DO; ctrlState = STMT_WAIT_BODY; isCtrl = true;
+                    } else if (kw_eq(s + st, wlen, "switch")) {
+                        ctrlKind = STMT_SWITCH; ctrlState = STMT_WAIT_PAREN; isCtrl = true;
+                    }
+                    if (isCtrl) {
+                        // Reuse a tail `else` frame for `else if` chains so flat chains stay O(1) depth.
+                        if (ctrlKind == STMT_IF && stmtDepth > 0 &&
+                            stmtStack[stmtDepth - 1].kind == STMT_ELSE &&
+                            stmtStack[stmtDepth - 1].state == STMT_WAIT_BODY &&
+                            !stmtStack[stmtDepth - 1].hasScope) {
+                            stmtStack[stmtDepth - 1] = (StmtFrame){
+                                .kind = STMT_IF,
+                                .state = STMT_WAIT_PAREN,
+                                .braceDepth = braceDepth,
+                                .parenDepth = parenDepth,
+                                .scopeDepthBefore = scopeDepth,
+                                .hasScope = false,
+                            };
+                        } else if (!push_stmt_frame(stmtStack, &stmtDepth, ctrlKind, ctrlState,
+                                                    braceDepth, parenDepth, scopeDepth)) {
+                            ec->bailout = true;
+                            return;
+                        }
+                        sawLayout = false; sawStruct = false;
+                        prevWasTypeOrIdent = false; prevWasBuiltinType = false; inDecl = false; declIsConst = false;
+                        sb_append(ec->out, s + st, wlen);
+                        continue;
+                    }
+                }
+                if (stmtDepth > 0 && stmtStack[stmtDepth - 1].state == STMT_WAIT_BODY) {
+                    enter_simple_body(&stmtStack[stmtDepth - 1], braceDepth, parenDepth, &scopeDepth);
+                }
+
                 if (kw_eq(s + st, wlen, "const")) {
                     sawConst = true;
+                    sawStruct = false;
+                    prevWasTypeOrIdent = true;
+                    prevWasBuiltinType = false;
+                } else if (kw_eq(s + st, wlen, "struct")) {
+                    sawStruct = true;
+                    sawLayout = false;
                     prevWasTypeOrIdent = true;
                     prevWasBuiltinType = false;
                 } else if (kw_eq(s + st, wlen, "case")) {
                     inCaseExpr = true; caseDepth = 0; caseQDepth = 0;
+                    sawStruct = false;
                     prevWasTypeOrIdent = false; prevWasBuiltinType = false; inDecl = false; declIsConst = false;
                 } else if (kw_eq(s + st, wlen, "layout")) {
-                    sawLayout = true;
+                    sawLayout = true; sawStruct = false;
                     prevWasTypeOrIdent = false; prevWasBuiltinType = false;
                 } else if (is_ctrl_kw(s + st, wlen)) {
-                    sawLayout = false;
+                    sawLayout = false; sawStruct = false;
                     prevWasTypeOrIdent = false; prevWasBuiltinType = false; inDecl = false; declIsConst = false;
                 } else if (is_decl_qualifier_kw(s + st, wlen)) {
-                    sawLayout = false;
+                    sawLayout = false; sawStruct = false;
                     prevWasTypeOrIdent = true; prevWasBuiltinType = false;
                 } else if (is_builtin_type_kw(s + st, wlen)) {
-                    sawLayout = false;
+                    sawLayout = false; sawStruct = false;
                     prevWasTypeOrIdent = true; prevWasBuiltinType = true;
+                } else if (sawStruct) {
+                    sawLayout = false;
+                    size_t la = skip_ws_and_comments(s, end, i);
+                    sawStruct = (la < end && s[la] == '{');
+                    prevWasTypeOrIdent = true;
+                    prevWasBuiltinType = false;
                 } else {
                     sawLayout = false;
-                    // Look ahead past spaces to see if `(` follows (function declarator, not a variable).
-                    size_t la = i;
-                    while (la < end && is_hspace(s[la])) la++;
+                    // Look ahead past whitespace and comments to see if `(` follows (function declarator).
+                    size_t la = skip_ws_and_comments(s, end, i);
                     bool followedByParen = (la < end && s[la] == '(');
-                    if (prevWasTypeOrIdent && !inDecl) {
+                    if ((prevWasTypeOrIdent || wasDeclDim || wasStruct) && !inDecl) {
                         if (!followedByParen) {
                             inDecl = true; inDeclInit = false; declDepth = 0;
                             // Parameters inside `(...)` at braceDepth==0 belong to the function body (depth 1)
@@ -980,14 +1247,14 @@ static void emit_range(const char *s, size_t start, size_t end, EmitCtx *ec,
                             bool isFuncParam = (braceDepth == 0 && parenDepth > 0);
                             declIsConst = sawConst && !isFuncParam;
                             if (recDepth == 0) {
-                                var_scope_push(ec->vars, s + st, wlen, isFuncParam ? 1 : braceDepth, declIsConst);
+                                var_scope_push(ec->vars, s + st, wlen, isFuncParam ? 1 : scopeDepth, declIsConst);
                             }
                         }
                         prevWasTypeOrIdent = false; prevWasBuiltinType = false;
                     } else if (inDecl && !inDeclInit && declDepth == 0 && !followedByParen) {
                         // Comma-separated declarator (`const int A = 1, B = 2;` or `int a, b;`).
                         if (recDepth == 0) {
-                            var_scope_push(ec->vars, s + st, wlen, braceDepth, declIsConst);
+                            var_scope_push(ec->vars, s + st, wlen, scopeDepth, declIsConst);
                         }
                         prevWasTypeOrIdent = false; prevWasBuiltinType = false;
                     } else if (!inDecl) {
@@ -1001,20 +1268,38 @@ static void emit_range(const char *s, size_t start, size_t end, EmitCtx *ec,
             continue;
         }
 
+        if (c == '{' && sawStruct) {
+            sawStruct = false;
+            sawLayout = false;
+            prevWasTypeOrIdent = false; prevWasBuiltinType = false;
+            justClosedDeclDim = false; justClosedStruct = false;
+            structBodyDepth = 1;
+            sb_append(ec->out, "{", 1);
+            i++;
+            continue;
+        }
+        sawStruct = false;
+
         if (sawLayout && c == '(') {
             sawLayout = false;
             inLayout = true;
             layoutDepth = 1;
             parenDepth++;
-            prevWasTypeOrIdent = false; prevWasBuiltinType = false; justClosedDeclDim = false;
+            prevWasTypeOrIdent = false; prevWasBuiltinType = false;
+            justClosedDeclDim = false; justClosedStruct = false;
             sb_append(ec->out, "(", 1);
             i++;
             continue;
         }
         sawLayout = false;
 
+        if (stmtDepth > 0 && stmtStack[stmtDepth - 1].state == STMT_WAIT_BODY && c != '{' && c != ';') {
+            enter_simple_body(&stmtStack[stmtDepth - 1], braceDepth, parenDepth, &scopeDepth);
+        }
+
         if (c == '[') {
-            if (!inArrayDim && (prevWasBuiltinType || (inDecl && !inDeclInit && declDepth == 0) || justClosedDeclDim)) {
+            if (!inArrayDim && (prevWasBuiltinType || justClosedStruct ||
+                                (inDecl && !inDeclInit && declDepth == 0) || justClosedDeclDim)) {
                 inArrayDim = true;
                 arrayDimDepth = 1;
             } else if (inArrayDim) {
@@ -1023,7 +1308,8 @@ static void emit_range(const char *s, size_t start, size_t end, EmitCtx *ec,
             if (inConstInit) constDepth++;
             if (inCaseExpr) caseDepth++;
             if (inDecl) declDepth++;
-            prevWasTypeOrIdent = false; prevWasBuiltinType = false; justClosedDeclDim = false;
+            prevWasTypeOrIdent = false; prevWasBuiltinType = false;
+            justClosedDeclDim = false; justClosedStruct = false;
             sb_append(ec->out, "[", 1);
             i++;
             continue;
@@ -1035,6 +1321,7 @@ static void emit_range(const char *s, size_t start, size_t end, EmitCtx *ec,
             } else {
                 justClosedDeclDim = false;
             }
+            justClosedStruct = false;
             if (inConstInit && constDepth > 0) constDepth--;
             if (inCaseExpr && caseDepth > 0) caseDepth--;
             if (inDecl && declDepth > 0) declDepth--;
@@ -1045,21 +1332,53 @@ static void emit_range(const char *s, size_t start, size_t end, EmitCtx *ec,
         }
 
         justClosedDeclDim = false;
+        justClosedStruct = false;
         prevWasTypeOrIdent = false;
         prevWasBuiltinType = false;
 
         if (c == '{') {
+            if (stmtDepth > 0 && stmtStack[stmtDepth - 1].state == STMT_WAIT_BODY) {
+                stmtStack[stmtDepth - 1].state = STMT_BODY_BRACED;
+                stmtStack[stmtDepth - 1].braceDepth = braceDepth;
+            }
             braceDepth++;
+            scopeDepth++;
             sawConst = false; inDecl = false; declIsConst = false; inDeclInit = false;
             if (inConstInit) constDepth++;
             if (inCaseExpr) inCaseExpr = false;
         } else if (c == '}') {
+            while (stmtDepth > 0 && stmtStack[stmtDepth - 1].braceDepth >= braceDepth) {
+                stmtDepth--;
+                if (stmtStack[stmtDepth].hasScope) {
+                    scopeDepth = stmtStack[stmtDepth].scopeDepthBefore;
+                }
+            }
             if (braceDepth > 0) braceDepth--;
-            if (recDepth == 0) var_scope_pop_above(ec->vars, braceDepth);
+            if (scopeDepth > 0) scopeDepth--;
+            if (braceDepth == 0) scopeDepth = 0;
+            if (recDepth == 0) var_scope_pop_above(ec->vars, scopeDepth);
+            if (stmtDepth > 0 &&
+                stmtStack[stmtDepth - 1].state == STMT_BODY_BRACED &&
+                stmtStack[stmtDepth - 1].braceDepth == braceDepth) {
+                finish_top_stmts(s, end, i + 1, stmtStack, &stmtDepth, &scopeDepth, ec, recDepth);
+            }
             sawConst = false; inDecl = false; declIsConst = false; inDeclInit = false;
-            if (inConstInit && constDepth > 0) constDepth--;
+            if (inConstInit) {
+                if (constDepth > 0) constDepth--;
+                else inConstInit = false;
+            }
             if (inCaseExpr) inCaseExpr = false;
         } else if (c == '(') {
+            if (stmtDepth > 0 && stmtStack[stmtDepth - 1].state == STMT_WAIT_PAREN) {
+                StmtFrame *f = &stmtStack[stmtDepth - 1];
+                f->state = STMT_IN_HEADER;
+                f->parenDepth = parenDepth;
+                if (f->kind == STMT_FOR || f->kind == STMT_WHILE) {
+                    f->scopeDepthBefore = scopeDepth;
+                    f->hasScope = true;
+                    scopeDepth++;
+                }
+            }
             parenDepth++;
             if (inConstInit) constDepth++;
             if (inCaseExpr) caseDepth++;
@@ -1067,17 +1386,37 @@ static void emit_range(const char *s, size_t start, size_t end, EmitCtx *ec,
             if (inLayout) layoutDepth++;
         } else if (c == ')') {
             if (parenDepth > 0) parenDepth--;
-            sawConst = false;
+            if (!inArrayDim && !inLayout && !inConstInit && !inCaseExpr) {
+                sawConst = false;
+            }
             if (inConstInit && constDepth > 0) constDepth--;
             if (inCaseExpr && caseDepth > 0) caseDepth--;
             if (inDecl && declDepth > 0) declDepth--;
             if (inLayout && --layoutDepth == 0) inLayout = false;
+            if (stmtDepth > 0 &&
+                stmtStack[stmtDepth - 1].state == STMT_IN_HEADER &&
+                parenDepth == stmtStack[stmtDepth - 1].parenDepth) {
+                StmtFrame *f = &stmtStack[stmtDepth - 1];
+                f->state = (f->kind == STMT_DO) ? STMT_DO_WAIT_SEMI : STMT_WAIT_BODY;
+                sawConst = false; inDecl = false; declIsConst = false; inDeclInit = false;
+            }
         } else if (c == ';') {
             if (recDepth == 0 && braceDepth == 0) var_scope_pop_above(ec->vars, 0);  // drop prototype params
             sawConst = false; inDecl = false; declIsConst = false; inDeclInit = false;
             if (inConstInit && constDepth == 0) inConstInit = false;
             if (inCaseExpr) inCaseExpr = false;
+            if (stmtDepth > 0) {
+                StmtFrame *f = &stmtStack[stmtDepth - 1];
+                if (f->state == STMT_WAIT_BODY ||
+                    f->state == STMT_DO_WAIT_SEMI ||
+                    (f->state == STMT_BODY_SIMPLE &&
+                     f->braceDepth == braceDepth && f->parenDepth == parenDepth)) {
+                    finish_top_stmts(s, end, i + 1, stmtStack, &stmtDepth, &scopeDepth, ec, recDepth);
+                }
+            }
         } else if (c == ',') {
+            // A depth-0 comma ends the current initializer so the next declarator name is scanned.
+            if (inConstInit && constDepth == 0) inConstInit = false;
             if (inDecl && declDepth == 0) {
                 inDeclInit = false;
                 if (braceDepth == 0 && parenDepth > 0) {
@@ -1091,13 +1430,17 @@ static void emit_range(const char *s, size_t start, size_t end, EmitCtx *ec,
                 if (caseQDepth > 0) caseQDepth--;
                 else inCaseExpr = false;
             }
-        } else if (c == '=' && !(i + 1 < end && s[i + 1] == '=')) {
-            if (sawConst) {
-                sawConst = false;
-                inConstInit = true;
-                constDepth = 0;
+        } else if (c == '=' &&
+                   !(i + 1 < end && s[i + 1] == '=') &&
+                   !(i > start && (s[i - 1] == '=' || s[i - 1] == '!' || s[i - 1] == '<' || s[i - 1] == '>'))) {
+            if (!inArrayDim && !inCaseExpr && !inLayout && declDepth == 0) {
+                if (sawConst || (inDecl && declIsConst)) {
+                    sawConst = false;
+                    inConstInit = true;
+                    constDepth = 0;
+                }
+                if (inDecl) inDeclInit = true;
             }
-            if (inDecl && declDepth == 0) inDeclInit = true;
         }
 
         bool inConstCtx = (braceDepth == 0) || inConstInit || inCaseExpr || inLayout || inArrayDim;
@@ -1219,7 +1562,7 @@ char *couch_gl_rewrite_a8_shifts(const char *src) {
     emit_range(src, insertPos, len, &ec, true, 0, 0);
     bool macroOom = macros.oom;
     macro_table_free(&macros);
-    if (body.oom || macroOom || ec.rewrites == 0) {
+    if (body.oom || macroOom || ec.bailout || ec.rewrites == 0) {
         free(body.data);
         return NULL;
     }

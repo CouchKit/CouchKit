@@ -55,14 +55,19 @@ public struct CouchMetalCanvasConfig: Sendable, Equatable {
         self.rendererOptions = rendererOptions
     }
 
-    func shouldUseMetal(compositesOverlay: Bool) -> Bool {
-        enabled && !compositesOverlay && !MetalEnvironment.canvasDisabled
+    func shouldUseMetal(
+        compositesOverlay: Bool,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Bool {
+        enabled && !compositesOverlay && !MetalEnvironment.canvasDisabled(in: environment)
     }
 
     /// Returns a copy configured for a standard frame-loop host (`CouchGameViewController`).
-    func forStandardHost() -> CouchMetalCanvasConfig {
+    func forStandardHost(
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> CouchMetalCanvasConfig {
         var resolved = self
-        resolved.rendererOptions = rendererOptions.forStandardHost()
+        resolved.rendererOptions = rendererOptions.forStandardHost(environment: environment)
         return resolved
     }
 
@@ -159,6 +164,19 @@ public struct CouchMetalCanvasTelemetry: Equatable, Sendable {
         self.attachments = attachments
         self.returnsToCPU = returnsToCPU
     }
+
+    /// `CouchKit.perf()` fields published when Metal Canvas2D is configured. Empty when not configured.
+    public var perfFields: [String: Double] {
+        guard configured else { return [:] }
+        return [
+            "metalCanvasActive": active ? 1.0 : 0.0,
+            "metalRoutedDraws": Double(routedTotal),
+            "metalFallbacks": Double(fallbackTotal),
+            "metalReadbacks": Double(residentReadbacks),
+            "metalWaits": Double(residentWaits),
+            "metalTextureMB": Double(residentTextureBytes) / 1_048_576.0,
+        ]
+    }
 }
 
 /// Internal router. Each entry counts one immediate bridge operation, excluding recording.
@@ -171,14 +189,6 @@ final class CanvasMetalDiscovery {
         case alias, paint, filter, blend, cropOrScale, fractional, fractionalSource, boundsOrCapacity
         case textSqueeze, textGlyphs, textInk, textWork, textVerify, textCalibration
         case textOverlapMany, textOverlapAmbiguous, textOverlapUnresolved, textOverlapEdge
-    }
-    enum ImageBoundsCause: String {
-        case clippedPlacement, unclippedPlacement, pendingDrawCapacity, destinationUnavailable
-        case sampleCrop, blendAlpha, mappedGeometry, mappedIndexCapacity, mappedFlush, fullSourceComposite
-        case fractionalRasterCapacity, fractionalRasterRefused, filteredRaster, appendTarget
-        case windowSource, windowCrop, windowQueuedVersion, windowPoolBudget, windowTextureBudget
-        case windowPoolBusy, windowPoolAllocatedBytes, windowUnavailable, windowEntryLimit
-        case windowAvailableBytes, windowAllocatedBytes, windowAllocation
     }
 
     let device: MTLDevice
@@ -253,14 +263,10 @@ final class CanvasMetalDiscovery {
         reject(.fillRect, why)
     }
 
-    func reject(_ draw: Draw, _ why: Rejection = .cpuOperation, imageBoundsCause: ImageBoundsCause? = nil) {
+    func reject(_ draw: Draw, _ why: Rejection = .cpuOperation) {
         if draw == .fillRect { deferredFillRejection = nil }
         if onGPU { returnsToCPU += 1 }
         onGPU = false
-        if draw == .drawImage {
-            imageRejection = why
-            imageBoundsRejection = imageBoundsCause
-        }
         fallback[draw, default: 0] += 1
         reasons[why, default: 0] += 1
     }
@@ -284,8 +290,8 @@ final class CanvasMetalDiscovery {
         _ x: Double, _ y: Double, _ w: Double, _ h: Double, sample: (Double, Double, Double, Double)? = nil
     ) -> ImmediateMetalSession? {
         let draw: Draw = src == nil ? .fillRect : .drawImage
-        func fail(_ why: Rejection, boundsCause: ImageBoundsCause? = nil) -> ImmediateMetalSession? {
-            reject(draw, why, imageBoundsCause: boundsCause)
+        func fail(_ why: Rejection) -> ImmediateMetalSession? {
+            reject(draw, why)
             return nil
         }
         let state = dst.state
@@ -334,7 +340,7 @@ final class CanvasMetalDiscovery {
                 let device = [Double(t.tx) + x * Double(t.a), Double(t.ty) + y * Double(t.d),
                               Double(t.tx) + (x + w) * Double(t.a), Double(t.ty) + (y + h) * Double(t.d)]
                 if device.contains(where: { CouchBitmapCanvas.exactInt($0) == nil }) { return fail(.fractional) }
-                return fail(.boundsOrCapacity, boundsCause: .clippedPlacement)
+                return fail(.boundsOrCapacity)
             }
             extent = (place.right - place.left, place.bottom - place.top)
         } else {
@@ -346,7 +352,7 @@ final class CanvasMetalDiscovery {
                     }
                     return fail(.fractional)
                 }
-                return fail(.boundsOrCapacity, boundsCause: .unclippedPlacement)
+                return fail(.boundsOrCapacity)
             }
             extent = (rect.width, rect.height)
         }
@@ -427,10 +433,6 @@ final class CanvasMetalDiscovery {
         guard route.discover(src, sampling: true, limit: limit) else { return fail(.cacheLimit) }
         peakBytes = max(peakBytes, route.gpu.liveTextureBytes)
         let verdict = route.filteredImage(dst, src, sx, sy, sw, sh, dx, dy, dw, dh)
-        if verdict.why == .boundsOrCapacity {
-            reject(.drawImage, .boundsOrCapacity, imageBoundsCause: .filteredRaster)
-            return false
-        }
         if let why = verdict.why { return fail(why) }
         record(.drawImage, accepted: verdict.accepted)
         return verdict.accepted
@@ -618,8 +620,6 @@ final class CanvasMetalDiscovery {
         return true
     }
 
-    private var imageRejection: Rejection?
-    private var imageBoundsRejection: ImageBoundsCause?
     private(set) var clippedImagesSkipped = 0
     private(set) var offscreenImagesSkipped = 0
 
@@ -683,14 +683,6 @@ final class CanvasMetalDiscovery {
         return .visible
     }
 
-    enum ImageReadRole: String { case source, destination }
-
-    func imageReadDetail(_ role: ImageReadRole, _ dst: CouchBitmapCanvas, _ src: CouchBitmapCanvas,
-                         _ sx: Double, _ sy: Double, _ sw: Double, _ sh: Double,
-                         _ dx: Double, _ dy: Double, _ dw: Double, _ dh: Double) -> String {
-        ""
-    }
-
     func clippedTransform(_ engine: CouchCanvasEngine, _ dst: CouchBitmapCanvas, _ src: CouchBitmapCanvas,
                           _ sx: Double, _ sy: Double, _ sw: Double, _ sh: Double,
                           _ dx: Double, _ dy: Double, _ dw: Double, _ dh: Double) -> Bool {
@@ -713,17 +705,12 @@ final class CanvasMetalDiscovery {
     var reflectionCoverage: Bool { options.reflections }
     private(set) var reflectionAssists = 0
     private(set) var reflectionBytes = 0
-    private var reflectionReadDetail = ""
     private(set) var reflectionNativeDraws = 0
     private(set) var reflectionNativeFills = 0
 
     func reflection(_ engine: CouchCanvasEngine, _ dst: CouchBitmapCanvas, _ src: CouchBitmapCanvas,
                     _ sample: CGRect, _ rect: CGRect) -> Bool {
         let state = dst.state, t = state.ctm
-        if options.reflections, state.reflectionClip != nil {
-            reflectionReadDetail = t.d >= 0 ? ".reflection=orientation" :
-                t.d.rounded() == t.d ? ".reflection=integerScale" : ".reflection=state"
-        }
         guard options.reflections, state.clipped, !state.hasClipRect, state.reflectionClip != nil,
               dst !== src, t.b == 0, t.c == 0, t.d < 0, t.d.rounded() != t.d,
               state.composite == .sourceOver, state.filter == nil, !state.shadowActive,
@@ -761,7 +748,6 @@ final class CanvasMetalDiscovery {
         let outcome = route.reflectionFailure ?? "assist"
         route.readSites["reflection.\(outcome).\(plan)", default: 0] += 1
         route.readSites["reflection.restoredCTM", default: 0] += route.reflectionScratch.restoredDraws - restored
-        reflectionReadDetail = ".reflection=\(outcome).plan=\(plan)"
         guard let count else { return false }
         reflectionAssists += 1
         reflectionBytes += count
@@ -883,10 +869,10 @@ final class CanvasMetalDiscovery {
         return false
     }
 
-    func record(_ draw: Draw, accepted: Bool, imageBoundsCause: ImageBoundsCause? = nil) {
+    func record(_ draw: Draw, accepted: Bool) {
         if draw == .fillRect { deferredFillRejection = nil }
         guard accepted else {
-            reject(draw, .boundsOrCapacity, imageBoundsCause: imageBoundsCause)
+            reject(draw, .boundsOrCapacity)
             return
         }
         if !onGPU { runs += 1 }
@@ -1000,16 +986,7 @@ extension CouchCanvasEngine {
 
     /// Additional `CouchKit.perf()` fields published when Metal Canvas2D is configured. Empty when disabled.
     public func metalPerfFields() -> [String: Double] {
-        guard isMetalCanvasConfigured else { return [:] }
-        let t = metalCanvasTelemetry()
-        return [
-            "metalCanvasActive": t.active ? 1.0 : 0.0,
-            "metalRoutedDraws": Double(t.routedTotal),
-            "metalFallbacks": Double(t.fallbackTotal),
-            "metalReadbacks": Double(t.residentReadbacks),
-            "metalWaits": Double(t.residentWaits),
-            "metalTextureMB": Double(t.residentTextureBytes) / 1_048_576.0,
-        ]
+        metalCanvasTelemetry().perfFields
     }
 
     enum HostPresentation {

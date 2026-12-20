@@ -34,10 +34,12 @@ jobs:
       - name: Typecheck & lint TypeScript examples
         run: npm run check
 
-      - name: Check runtime JS shims & JS examples
+      - name: Check runtime JS shims, web-play sync & JS examples
         run: |
           node --check Sources/CouchKit/Resources/couchkit-shim.js
           node --check Sources/CouchKit/Resources/couchkit-phone.js
+          node --check scripts/sync-web-play.mjs
+          node scripts/sync-web-play.mjs --check
           node --check Examples/Tsumiki/game.js
           node --jitless Tests/Bench/canvas-hotpath.mjs --check
           node Tests/Bench/game-sample.test.mjs

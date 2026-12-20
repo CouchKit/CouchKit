@@ -63,9 +63,10 @@ final class MetalHostIntegrationTests: XCTestCase {
         let standard = CouchMetalCanvasConfig()
         XCTAssertEqual(standard, .enabledDefault)
         XCTAssertTrue(standard.adaptiveBudget)
-        XCTAssertTrue(standard.shouldUseMetal(compositesOverlay: false))
-        XCTAssertFalse(standard.shouldUseMetal(compositesOverlay: true))
-        XCTAssertFalse(CouchMetalCanvasConfig.disabled.shouldUseMetal(compositesOverlay: false))
+        XCTAssertTrue(standard.shouldUseMetal(compositesOverlay: false, environment: [:]))
+        XCTAssertFalse(standard.shouldUseMetal(compositesOverlay: true, environment: [:]))
+        XCTAssertFalse(standard.shouldUseMetal(compositesOverlay: false, environment: ["COUCHKIT_METAL_CANVAS": "0"]))
+        XCTAssertFalse(CouchMetalCanvasConfig.disabled.shouldUseMetal(compositesOverlay: false, environment: [:]))
         #if os(tvOS)
         XCTAssertEqual(CouchCanvasConfig.default.metalCanvas, .enabledDefault)
         #endif

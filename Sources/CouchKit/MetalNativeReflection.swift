@@ -10,7 +10,7 @@ import Foundation
 /// A map is used only when it can be exact: every inked pixel of the footprint is fully covered, each device column
 /// picks one source column and each device row one source row, and the footprint is a few rectangles. Anything else,
 /// and any global alpha whose scaling Quartz does not do like the shader, is refused and stays on the assist route.
-/// Fills take the same footprint and reuse the covered-fill `fill` op. Default off.
+/// Fills take the same footprint and reuse the covered-fill `fill` op. Enabled in standard presets.
 final class NativeReflections {
     static let maxBands = 32
     static let maxEntries = 512

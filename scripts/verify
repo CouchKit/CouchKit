@@ -87,9 +87,11 @@ if [[ "$FULL" == "0" ]]; then
   swift test ${SCRATCH_ARGS[@]+"${SCRATCH_ARGS[@]}"} --parallel --filter CouchKitTests --quiet
 
   if [[ "$SKIP_JS" == "0" ]]; then
-    step "Runtime JS syntax & TypeScript/ESLint checks"
+    step "Runtime JS syntax, web-play sync & TypeScript/ESLint checks"
     node --check Sources/CouchKit/Resources/couchkit-shim.js
     node --check Sources/CouchKit/Resources/couchkit-phone.js
+    node --check scripts/sync-web-play.mjs
+    node scripts/sync-web-play.mjs --check
     run_ts_and_lint 0
   fi
 
@@ -104,9 +106,11 @@ if [[ "$SKIP_JS" == "0" ]]; then
   step "TypeScript & ESLint checks"
   run_ts_and_lint 1
 
-  step "Runtime JS shims, examples & benchmark checks"
+  step "Runtime JS shims, web-play sync, examples & benchmark checks"
   node --check Sources/CouchKit/Resources/couchkit-shim.js
   node --check Sources/CouchKit/Resources/couchkit-phone.js
+  node --check scripts/sync-web-play.mjs
+  node scripts/sync-web-play.mjs --check
   node --check Examples/Tsumiki/game.js
   node --jitless Tests/Bench/canvas-hotpath.mjs --check
   node Tests/Bench/game-sample.test.mjs

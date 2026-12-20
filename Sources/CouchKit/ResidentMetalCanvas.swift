@@ -780,10 +780,10 @@ final class ResidentMetalCanvas {
   }
 
   enum AssistCategory: String, CaseIterable {
-    case raster, pattern, mask, maskHit, gradientStroke, shadowLayer, shadowCoverage, textMask
-    case fractionalImage, lighterImage, filteredClip, clippedFill, reflectionFill, reflectionImage
+    case raster, mask, maskHit, gradientStroke, shadowLayer, shadowCoverage, textMask
+    case lighterImage, filteredClip, clippedFill, reflectionFill, reflectionImage
     case unalignedClippedFill, residualFillRect
-    case nonAxisImage, solidReconstruction, straightenReadback, additiveGeometry
+    case solidReconstruction, straightenReadback, additiveGeometry
   }
 
   struct AssistCost {

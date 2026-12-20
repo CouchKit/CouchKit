@@ -4,18 +4,18 @@ import Foundation
 /// All toggles use the `COUCHKIT_METAL_*` prefix and default to enabled when unset.
 enum MetalEnvironment {
     /// Set `COUCHKIT_METAL_CANVAS=0` to force CPU Canvas2D on hosts that otherwise prefer Metal.
-    static var canvasDisabled: Bool {
-        ProcessInfo.processInfo.environment["COUCHKIT_METAL_CANVAS"] == "0"
+    static func canvasDisabled(in environment: [String: String] = ProcessInfo.processInfo.environment) -> Bool {
+        environment["COUCHKIT_METAL_CANVAS"] == "0"
     }
 
     /// Set `COUCHKIT_METAL_DRAW_BATCH=0` to disable host draw/state command batching in the shim queue.
-    static var drawBatchDisabled: Bool {
-        ProcessInfo.processInfo.environment["COUCHKIT_METAL_DRAW_BATCH"] == "0"
+    static func drawBatchDisabled(in environment: [String: String] = ProcessInfo.processInfo.environment) -> Bool {
+        environment["COUCHKIT_METAL_DRAW_BATCH"] == "0"
     }
 
     /// Set `COUCHKIT_METAL_SHIM_FAST=0` to disable redundant JS-to-native state skipping in the shim.
-    static var shimFastDisabled: Bool {
-        ProcessInfo.processInfo.environment["COUCHKIT_METAL_SHIM_FAST"] == "0"
+    static func shimFastDisabled(in environment: [String: String] = ProcessInfo.processInfo.environment) -> Bool {
+        environment["COUCHKIT_METAL_SHIM_FAST"] == "0"
     }
 }
 
@@ -133,13 +133,13 @@ struct MetalRendererOptions: Sendable, Equatable {
     )
 
     /// Returns a copy configured for a standard frame-loop host, applying centralized `COUCHKIT_METAL_*` overrides.
-    func forStandardHost() -> MetalRendererOptions {
+    func forStandardHost(environment: [String: String] = ProcessInfo.processInfo.environment) -> MetalRendererOptions {
         var resolved = self
         if resolved.fastFills {
-            let batching = !MetalEnvironment.drawBatchDisabled
+            let batching = !MetalEnvironment.drawBatchDisabled(in: environment)
             resolved.drawBatching = batching
             resolved.drawStateBatching = batching
-            resolved.fastShimStateSkips = !MetalEnvironment.shimFastDisabled
+            resolved.fastShimStateSkips = !MetalEnvironment.shimFastDisabled(in: environment)
         }
         return resolved
     }

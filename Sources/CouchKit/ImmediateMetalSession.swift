@@ -713,11 +713,6 @@ final class ImmediateMetalSession {
         }
         return freedBytes >= needBytes && (!needSlot || freedSlots >= 1)
     }
-    private(set) var imageBoundsCause: CanvasMetalDiscovery.ImageBoundsCause?
-
-    private func imageMiss(_ cause: CanvasMetalDiscovery.ImageBoundsCause) -> Bool {
-        false
-    }
 
     private func use(_ window: Window) {
         window.used = windowClock
@@ -764,15 +759,15 @@ final class ImmediateMetalSession {
 
     /// The texture for one sampled rectangle of a deferred source, uploaded now or on a later flush.
     private func window(_ source: Backing, _ crop: GPU.Crop, allowReclaim: Bool, largeReclaimOnly: Bool = false) -> (window: Window, crop: GPU.Crop)? {
-        func refuse(_ cause: CanvasMetalDiscovery.ImageBoundsCause) -> (window: Window, crop: GPU.Crop)? {
+        func refuse() -> (window: Window, crop: GPU.Crop)? {
             windowStats.refusals += 1
             return nil
         }
         let canvas = source.canvas
-        guard failure == nil, source.deferred, canvas.bytes != nil else { return refuse(.windowSource) }
+        guard failure == nil, source.deferred, canvas.bytes != nil else { return refuse() }
         guard crop.fits(canvas.width, canvas.height),
               (1...4096).contains(crop.width), (1...4096).contains(crop.height)
-        else { return refuse(.windowCrop) }
+        else { return refuse() }
         let need = crop.width * crop.height * 4
         windowClock += 1
         let key = Window.Key(source: canvas.id, generation: canvas.generation,
@@ -782,7 +777,7 @@ final class ImmediateMetalSession {
                 windowStats.hits += 1
             } else {
                 // Earlier queued draws still read the old pixels. The CPU path seals them before it writes.
-                guard !hit.queued else { return refuse(.windowQueuedVersion) }
+                guard !hit.queued else { return refuse() }
                 hit.version = source.counters.cpuVersion
                 upload(hit, from: canvas, crop)
                 windowStats.refreshes += 1
@@ -806,13 +801,13 @@ final class ImmediateMetalSession {
         let active = textureBudget?.admissionLimit() ?? limit
         let limit = active - max(0, (textureBudget?.writableBytes ?? 0) - writableUsage.bytes)
         let windowBudget = active / 4
-        guard need <= windowBudget else { return refuse(.windowPoolBudget) }
+        guard need <= windowBudget else { return refuse() }
         let deficit = need - (limit - (gpu.liveTextureBytes - gpu.windowBytes))
         if deficit > 0 && !(allowReclaim && (reclaimIdleSource(minimum: deficit, largeOnly: largeReclaimOnly)
             || (options.fastCacheAdmission && (evictColdIdleSources(needBytes: deficit + (256 << 10), needSlot: false, minColdFrames: 12)
                 || evictColdIdleSources(needBytes: deficit + (256 << 10), needSlot: false, minColdFrames: 2)
                 || evictColdIdleSources(needBytes: deficit + (256 << 10), needSlot: false, minColdFrames: 1))))) {
-            return refuse(.windowTextureBudget)
+            return refuse()
         }
 
         // For static deferred sources (including lazily-baked static background layers whose cpuVersion has
@@ -861,7 +856,7 @@ final class ImmediateMetalSession {
                     allocCrop = crop
                     continue
                 }
-                return refuse(.windowPoolBusy)
+                return refuse()
             }
             let pool = gpu.windowBytes
             do { try gpu.cacheWindow(id, width: allocCrop.width, height: allocCrop.height, limit: limit) }
@@ -872,22 +867,20 @@ final class ImmediateMetalSession {
                     continue
                 }
                 switch error as? GPU.WindowAdmissionFailure {
-                case .unavailable: return refuse(.windowUnavailable)
-                case .dimensions: return refuse(.windowCrop)
-                case .entryLimit: return refuse(.windowEntryLimit)
+                case .unavailable, .dimensions, .entryLimit, nil:
+                    return refuse()
                 case .availableBytes:
                     if allowReclaim && (reclaimIdleSource(minimum: need, largeOnly: largeReclaimOnly)
                         || (options.fastCacheAdmission && (evictColdIdleSources(needBytes: need + (256 << 10), needSlot: false, minColdFrames: 12)
                             || evictColdIdleSources(needBytes: need + (256 << 10), needSlot: false, minColdFrames: 2)
                             || evictColdIdleSources(needBytes: need + (256 << 10), needSlot: false, minColdFrames: 1)))) { continue }
-                    return refuse(.windowAvailableBytes)
+                    return refuse()
                 case .allocatedBytes:
                     if allowReclaim && (options.fastCacheAdmission && reclaimIdleSource(minimum: need, largeOnly: largeReclaimOnly)
                         || (options.fastCacheAdmission && (evictColdIdleSources(needBytes: need + (256 << 10), needSlot: false, minColdFrames: 12)
                             || evictColdIdleSources(needBytes: need + (256 << 10), needSlot: false, minColdFrames: 2)
                             || evictColdIdleSources(needBytes: need + (256 << 10), needSlot: false, minColdFrames: 1)))) { continue }
-                    return refuse(.windowAllocatedBytes)
-                case nil: return refuse(.windowAllocation)
+                    return refuse()
                 }
             }
             if gpu.windowBytes <= windowBudget {
@@ -901,7 +894,7 @@ final class ImmediateMetalSession {
                 allocCrop = crop
                 continue
             }
-            return refuse(.windowPoolAllocatedBytes)
+            return refuse()
         }
         nextWindowID -= 1
         let allocKey = Window.Key(source: canvas.id, generation: canvas.generation,
@@ -1466,31 +1459,6 @@ final class ImmediateMetalSession {
         }
     }
 
-    /// Nil when the draw is not a fractional sprite draw. Otherwise whether the GPU took it.
-    func fractionalImage(_ dst: CouchBitmapCanvas, _ src: CouchBitmapCanvas,
-                         _ sx: Double, _ sy: Double, _ sw: Double, _ sh: Double,
-                         _ dx: Double, _ dy: Double, _ dw: Double, _ dh: Double) -> Bool? {
-        let outcome = MetalFractionalSprite.classify(dst, src, dx, dy, dw, dh, sample: (sx, sy, sw, sh))
-        if case .ineligible = outcome { return nil }
-        imageBoundsCause = nil
-        let s = dst.state
-        guard let backing = writableBacking(dst.id), backing.canvas === dst, dst.recorder == nil,
-              !s.singular, !s.clipped || s.hasClipRect, !s.shadowActive, s.filter == nil,
-              hasCurrentCPUPixels(src.id),
-              dst.width * dst.height * 4 <= 8 * 1024 * 1024 - rasterBytes else { return imageMiss(.fractionalRasterCapacity) }
-        guard case .draw(let plan) = outcome else { return true }
-        gpu.noteRaster()
-        switch gpu.measureAssist(.fractionalImage, {
-            fractionalScratch.raster(plan, dst, src, sx, sy, sw, sh, dx, dy, dw, dh)
-        }) {
-        case .refused: return imageMiss(.fractionalRasterRefused)
-        case .empty: return true
-        case .source(let r):
-            rasterBytes += r.pixels.count
-            return appendImage(.raster(backing.target, r), to: dst)
-        }
-    }
-
     /// Nil when the draw is not a filtered sprite draw this route handles. Otherwise the rejection that stopped it,
     /// or `.none` when it was queued. The sprite is blurred and composed on the GPU from its resident texture.
     func filteredImage(_ dst: CouchBitmapCanvas, _ src: CouchBitmapCanvas,
@@ -1650,7 +1618,8 @@ final class ImmediateMetalSession {
     }
 
     /// Batches consecutive `fillRect`, `fillStyle`, and `globalAlpha` commands on a resident writable main
-    /// or cached offscreen canvas, syncing lazy `CGContext` paint state once at the end of the run.
+    /// or cached offscreen canvas, updating logical canvas paint state and marking `cgPaintDirty` once at
+    /// the end of the run so any subsequent CPU fallback syncs `CGContext` lazily.
     ///
     /// Explicit invariants (enforced before entering the loop; any violation stops cleanly at the start):
     /// - `options.fastFills` is enabled (callers only dispatch here under fast-fill batching).
@@ -1861,7 +1830,6 @@ final class ImmediateMetalSession {
                         _ sx: Double, _ sy: Double, _ sw: Double, _ sh: Double,
                         _ dx: Double, _ dy: Double, _ dw: Double, _ dh: Double,
                         alpha: UInt8, prepare: () -> Void) -> Bool? {
-        imageBoundsCause = nil
         guard let texture = backings[src.id], texture.canvas === src, texture.generation == src.generation,
               texture.slot == .cached(src.id), !texture.deferred,
               let output = writableBacking(dst.id), output.canvas === dst, dst.recorder == nil else { return nil }
@@ -1883,7 +1851,7 @@ final class ImmediateMetalSession {
                 return appendClipped(place, clip: clip, crop: full, from: src.id, to: dst, target: output.target,
                                      alpha: alpha, blend: .over, windowed: false)
             }
-            return appendImage(.cached(output.target, src.id, place.left, place.top, alpha, crop: full, blend: .over), to: dst)
+            return append(.cached(output.target, src.id, place.left, place.top, alpha, crop: full, blend: .over), to: dst)
         }
         let allowQTAlpha = options.exactBlending && gpu.canBlendExactly
         guard let map = MetalSpriteGeometry(t, dx, dy, dw, dh, (sx, sy, sw, sh), dst, src, clip: clip,
@@ -1931,10 +1899,10 @@ final class ImmediateMetalSession {
                     let limit = gpu.mappedLimits.queuedBytes
                     if need <= limit {
                         if pendingMapped + need > limit {
-                            do { try flush() } catch { return imageMiss(.mappedFlush) }
+                            do { try flush() } catch { return false }
                         }
                         for piece in pieces {
-                            guard appendImage(.mapped(target, src, alpha, piece, blend: blend), to: canvas) else { return false }
+                            guard append(.mapped(target, src, alpha, piece, blend: blend), to: canvas) else { return false }
                         }
                         hollowSpriteSplits += 1
                         return true
@@ -1943,10 +1911,10 @@ final class ImmediateMetalSession {
             }
         }
         let limit = gpu.mappedLimits.queuedBytes
-        guard map.indexBytes <= limit else { return imageMiss(.mappedIndexCapacity) }
+        guard map.indexBytes <= limit else { return false }
         // Queued index memory is bounded by submitting the earlier draws first. Order is kept.
         if pendingMapped + map.indexBytes > limit {
-            do { try flush() } catch { return imageMiss(.mappedFlush) }
+            do { try flush() } catch { return false }
         }
         let map = windowed && options.sampledWindows && blend == .over ? map.croppingToSampledTexels() : map
         guard let texture = sampled(src, map.crop, windowed: windowed, allowReclaim: canvas === main && blend == .over) else { return false }
@@ -1957,7 +1925,7 @@ final class ImmediateMetalSession {
             if opq { sb.onOpaqueInvalidated = { [weak gpu] in gpu?.markOpaque(src, false) } }
         }
         let placed = windowed ? map.rebased(x: map.crop.x - texture.crop.x, y: map.crop.y - texture.crop.y) : map
-        return appendImage(.mapped(target, texture.id, alpha, placed, blend: blend), to: canvas)
+        return append(.mapped(target, texture.id, alpha, placed, blend: blend), to: canvas)
     }
 
     private func appendClipped(_ place: MetalBackingRect.Placement, clip: MetalBackingRect.Clip,
@@ -1978,34 +1946,29 @@ final class ImmediateMetalSession {
             }
             if windowed && options.sampledWindows && blend == .over {
                 guard let texture = sampled(src, part, windowed: true, allowReclaim: allowReclaim, largeReclaimOnly: largeOnly) else { return false }
-                return appendImage(.cached(target, texture.id, r.x, r.y, alpha, crop: texture.crop, blend: blend), to: canvas)
+                return append(.cached(target, texture.id, r.x, r.y, alpha, crop: texture.crop, blend: blend), to: canvas)
             }
             guard let texture = sampled(src, full, windowed: windowed, allowReclaim: allowReclaim, largeReclaimOnly: largeOnly) else { return false }
             let crop = GPU.Crop(x: texture.crop.x + x, y: texture.crop.y + y, width: r.width, height: r.height)
-            return appendImage(.cached(target, texture.id, r.x, r.y, alpha, crop: crop, blend: blend), to: canvas)
+            return append(.cached(target, texture.id, r.x, r.y, alpha, crop: crop, blend: blend), to: canvas)
         }
-    }
-
-    private func appendImage(_ op: GPU.Op, to canvas: CouchBitmapCanvas) -> Bool {
-        append(op, to: canvas) || imageMiss(.appendTarget)
     }
 
     func image(_ id: Int, _ src: Int, _ sx: Double, _ sy: Double, _ sw: Double, _ sh: Double,
                _ dx: Double, _ dy: Double, _ dw: Double, _ dh: Double) -> Bool {
-        imageBoundsCause = nil
-        guard pending.count < 4096 else { return imageMiss(.pendingDrawCapacity) }
+        guard pending.count < 4096 else { return false }
         guard id != src, let canvas = destination(id, clipRect: options.clippedDraws, allowingClip: options.lighterRoutes)
-        else { return imageMiss(.destinationUnavailable) }
+        else { return false }
         let s = canvas.state
         guard s.clipped == s.hasClipRect,
               !s.clipped || options.clippedDraws || (options.lighterRoutes && s.composite == .lighter)
-        else { return imageMiss(.destinationUnavailable) }
+        else { return false }
         let clip = s.deviceClip
         if clip == nil, hasTexture(src), let sprite = backings[src]?.canvas,
            let light = MetalLighter2x(canvas, sprite, dx, dy, dw, dh, sample: (sx, sy, sw, sh),
                                       outwardCrop: options.lighterRoutes) {
-            return appendImage(.cached(backings[id]!.target, src, light.x, light.y,
-                                       light.alpha, crop: light.crop, blend: .lighter), to: canvas)
+            return append(.cached(backings[id]!.target, src, light.x, light.y,
+                                  light.alpha, crop: light.crop, blend: .lighter), to: canvas)
         }
         let place = MetalBackingRect.Placement(s.ctm, dx, dy, dw, dh)
         let rect = clip == nil
@@ -2019,16 +1982,16 @@ final class ImmediateMetalSession {
                let u = Int(exactly: sx), let v = Int(exactly: sy) {
                 // The whole sample is checked and sampled, the visible part is a sub-crop of it.
                 let full = GPU.Crop(x: u, y: v, width: place.right - place.left, height: place.bottom - place.top)
-                guard full.fits(sprite.width, sprite.height) else { return imageMiss(.sampleCrop) }
-                guard blend == .over || s.alpha == 0.5 || stableByte(255 * s.alpha) else { return imageMiss(.blendAlpha) }
+                guard full.fits(sprite.width, sprite.height) else { return false }
+                guard blend == .over || s.alpha == 0.5 || stableByte(255 * s.alpha) else { return false }
                 return appendClipped(place, clip: clip, crop: full, from: src, to: canvas, target: target,
                                      alpha: alpha, blend: blend, windowed: windowed)
             }
             if let r = rect, sw == Double(r.width), sh == Double(r.height),
                let u = Int(exactly: sx), let v = Int(exactly: sy) {
                 let crop = GPU.Crop(x: u, y: v, width: r.width, height: r.height)
-                guard crop.fits(sprite.width, sprite.height) else { return imageMiss(.sampleCrop) }
-                guard blend == .over || s.alpha == 0.5 || stableByte(255 * s.alpha) else { return imageMiss(.blendAlpha) }
+                guard crop.fits(sprite.width, sprite.height) else { return false }
+                guard blend == .over || s.alpha == 0.5 || stableByte(255 * s.alpha) else { return false }
                 let allowReclaim = options.fastCacheAdmission && canvas === main && blend == .over
                 let largeOnly = options.fastCacheAdmission
                 if !windowed && options.fastPipelines && blend == .over && alpha == 255,
@@ -2038,7 +2001,7 @@ final class ImmediateMetalSession {
                     if opq { sb.onOpaqueInvalidated = { [weak gpu] in gpu?.markOpaque(src, false) } }
                 }
                 guard let texture = sampled(src, crop, windowed: windowed, allowReclaim: allowReclaim, largeReclaimOnly: largeOnly) else { return false }
-                return appendImage(.cached(target, texture.id, r.x, r.y, alpha, crop: texture.crop, blend: blend), to: canvas)
+                return append(.cached(target, texture.id, r.x, r.y, alpha, crop: texture.crop, blend: blend), to: canvas)
             }
             let sample = (sx, sy, sw, sh)
             let allowQTAlpha = options.exactBlending && gpu.canBlendExactly
@@ -2050,14 +2013,14 @@ final class ImmediateMetalSession {
             case .lighter where options.lighterRoutes:
                 geometry = MetalSpriteGeometry.exactLighter(canvas, sprite, dx, dy, dw, dh, sample: sample)
             default:
-                return imageMiss(.mappedGeometry)
+                return false
             }
             guard let map = geometry else {
                 // A clip that leaves no pixel changes nothing, as on the CPU, but only for a draw the GPU would take.
                 guard blend == .over, clip != nil,
                       MetalSpriteGeometry(s.ctm, dx, dy, dw, dh, sample, canvas, sprite,
                                           allowQuarterTurnAlpha: allowQTAlpha) != nil
-                else { return imageMiss(.mappedGeometry) }
+                else { return false }
                 return true
             }
             if allowQTAlpha && map.swapped && s.alpha < 1 && blend == .over {
@@ -2066,18 +2029,18 @@ final class ImmediateMetalSession {
             return appendMapped(map, from: src, to: canvas, target: target, alpha: alpha, blend: blend, windowed: windowed)
         }
         guard clip == nil, let r = rect, sw == Double(r.width), sh == Double(r.height)
-        else { return imageMiss(.fullSourceComposite) }
+        else { return false }
         guard let source, source.width == main.width, source.height == main.height,
               s.alpha == 1, canvas === main, src == source.id, sx == 0, sy == 0, r.x == 0, r.y == 0,
               sw == Double(source.width), sh == Double(source.height),
-              s.composite == .sourceOver || s.composite == .lighter else { return imageMiss(.fullSourceComposite) }
+              s.composite == .sourceOver || s.composite == .lighter else { return false }
         var sigma = 0.0
         if let filter = s.filter {
             guard s.ctm.isIdentity, filter.stages.count == 1, case .blur(let radius) = filter.stages[0],
-                  (0...32).contains(radius) else { return imageMiss(.fullSourceComposite) }
+                  (0...32).contains(radius) else { return false }
             sigma = radius
         }
-        return appendImage(.composite(sigma: sigma, blend: s.composite), to: main)
+        return append(.composite(sigma: sigma, blend: s.composite), to: main)
     }
 
     private func sampled(_ src: Int, _ crop: GPU.Crop, windowed: Bool, allowReclaim: Bool = false, largeReclaimOnly: Bool = false) -> (id: Int, crop: GPU.Crop)? {
@@ -2419,35 +2382,8 @@ final class ImmediateMetalSession {
         return MetalSpriteGeometry.measuredPixels(scratch, region, crop)
     }
 
-    private let nonAxisScratch = MetalRasterSource.NonAxisScratch()
-    var nonAxisScratchIsClean: Bool { nonAxisScratch.pool.isClean }
-    var nonAxisScratchStats: (builds: Int, reuses: Int, boxed: Int, widened: Int, whole: Int) {
-        (nonAxisScratch.pool.builds, nonAxisScratch.pool.reuses, nonAxisScratch.boxed, nonAxisScratch.widened, nonAxisScratch.whole)
-    }
     var fractionalScratchStats: (builds: Int, reuses: Int, evictions: Int) {
         (fractionalScratch.pool.builds, fractionalScratch.pool.reuses, fractionalScratch.pool.evictions)
-    }
-
-    func nonAxisImage(_ dst: CouchBitmapCanvas, _ src: CouchBitmapCanvas,
-                      _ x: Double, _ y: Double, _ w: Double, _ h: Double) -> Bool {
-        let s = dst.state
-        let t = s.ctm
-        guard dst === main, destination(dst.id) === dst, s.smooth,
-              s.filter == nil, s.composite == .sourceOver, !s.simpleCtm,
-              t.b != 0 || t.c != 0, w > 0, h > 0,
-              max(abs(x), abs(y), w, h, abs(t.tx), abs(t.ty)) <= 4096,
-              max(abs(t.a), abs(t.b), abs(t.c), abs(t.d)) <= 4,
-              (1...256).contains(src.width), (1...256).contains(src.height),
-              dst.width * dst.height * 4 <= 8 * 1024 * 1024 - rasterBytes else { return false }
-        if let backing = backings[src.id] {
-            guard !backing.written, backing.counters.cpuVersion >= backing.counters.gpuVersion else { return false }
-        }
-        gpu.noteRaster()
-        guard let r = gpu.measureAssist(.nonAxisImage, {
-            nonAxisScratch.raster(dst, src, x, y, w, h)
-        }) else { return false }
-        rasterBytes += r.pixels.count
-        return append(.raster(.destination, r), to: dst)
     }
 
     // The CPU patch is the next submission’s leading blit. Only the patch is current

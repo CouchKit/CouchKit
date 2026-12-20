@@ -251,7 +251,7 @@ extension CouchCanvasEngine {
         var lighterMiss: ImmediateMetalSession.LighterImageResult?
         if let discovery, discovery.options.fastCacheAdmission,
            let accepted = discovery.residentSprite(self, dst, src, sx, sy, sw, sh, dx, dy, dw, dh) {
-            discovery.record(.drawImage, accepted: accepted, imageBoundsCause: resident?.imageBoundsCause)
+            discovery.record(.drawImage, accepted: accepted)
             if accepted { return }
         } else if let discovery = self.discovery {
             let options = discovery.options
@@ -283,15 +283,12 @@ extension CouchCanvasEngine {
                 if filtered { return }
             } else if let route = discovery.prepare(self, dst, src, dx, dy, dw, dh, sample: (sx, sy, sw, sh)) {
                 let accepted = route.image(dstId, srcId, sx, sy, sw, sh, dx, dy, dw, dh)
-                discovery.record(.drawImage, accepted: accepted, imageBoundsCause: route.imageBoundsCause)
+                discovery.record(.drawImage, accepted: accepted)
                 if accepted { return }
             }
         }
-        func detail(_ role: CanvasMetalDiscovery.ImageReadRole) -> String {
-            discovery?.imageReadDetail(role, dst, src, sx, sy, sw, sh, dx, dy, dw, dh) ?? ""
-        }
-        guard resident == nil || (acquireCPU(dstId, readDetail: detail(.destination), lighterMiss: lighterMiss) &&
-                                  acquireCPU(srcId, readDetail: detail(.source))) else { return }
+        guard resident == nil || (acquireCPU(dstId, lighterMiss: lighterMiss) &&
+                                  acquireCPU(srcId)) else { return }
         self.discovery?.recordTerminalCPU(.drawImage)
         self.measureRaster {
             dst.drawImage(from: src, sx: sx, sy: sy, sw: sw, sh: sh, dx: dx, dy: dy, dw: dw, dh: dh)

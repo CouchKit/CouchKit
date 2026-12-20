@@ -74,9 +74,19 @@ final class ResidentMetalRendererTests: XCTestCase {
         XCTAssertFalse(defaults.rendererOptions.fastShimStateSkips)
         XCTAssertEqual(CouchMetalCanvasConfig(), defaults)
 
-        let hostDefaults = defaults.forStandardHost()
+        let hostDefaults = defaults.forStandardHost(environment: [:])
         XCTAssertEqual(hostDefaults.rendererOptions, .standardHost)
         XCTAssertFalse(hostDefaults.rendererOptions.fastAxisUV)
+
+        let hostNoBatch = defaults.forStandardHost(environment: ["COUCHKIT_METAL_DRAW_BATCH": "0"])
+        XCTAssertFalse(hostNoBatch.rendererOptions.drawBatching)
+        XCTAssertFalse(hostNoBatch.rendererOptions.drawStateBatching)
+        XCTAssertTrue(hostNoBatch.rendererOptions.fastShimStateSkips)
+
+        let hostNoShimFast = defaults.forStandardHost(environment: ["COUCHKIT_METAL_SHIM_FAST": "0"])
+        XCTAssertTrue(hostNoShimFast.rendererOptions.drawBatching)
+        XCTAssertTrue(hostNoShimFast.rendererOptions.drawStateBatching)
+        XCTAssertFalse(hostNoShimFast.rendererOptions.fastShimStateSkips)
 
         let (engine, js) = try makeHost(metal: defaults)
         js.evaluateScript("""

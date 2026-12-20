@@ -50,6 +50,7 @@ jobs:
       - name: Run Swift tests (full)
         env:
           COUCHKIT_FULL_TESTS: "1"
+          NSUnbufferedIO: "YES"
         run: swift test --quiet
 
       - name: Build CouchKit for tvOS

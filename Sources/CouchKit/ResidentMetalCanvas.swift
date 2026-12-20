@@ -323,11 +323,13 @@ final class ResidentMetalCanvas {
     var resident: Int { max(queuedBytes, residentBytes) }
   }
   var mappedLimits = MappedLimits()
+  enum LazyPipeline: Hashable { case paintedMasked, frosted, shadowed, text }
   // Optional deterministic fault and backpressure injection for Release tests.
   struct Hooks {
     var beforeAdmission: (() -> Void)?
     var beforeWait: (() -> Void)?
     var completion: ((@escaping (Bool) -> Void) -> Void)?
+    var beforeLazyPipelineCompile: ((LazyPipeline) throws -> Void)?
   }
   var hooks = Hooks()
   private final class Ledger {
@@ -463,12 +465,109 @@ final class ResidentMetalCanvas {
   private let queue: MTLCommandQueue
   private let snapshotPipeline: MTLComputePipelineState
   private let context: CIContext
+  private let spriteLibrary: MTLLibrary
+  private let maskLibrary: MTLLibrary
+  private let pipelineLock = NSLock()
+  private var shadowLibrary: MTLLibrary?
+  private var paintedMaskedState: MTLRenderPipelineState?
+  private var frostedState: MTLRenderPipelineState?
+  private var shadowedState: MTLRenderPipelineState?
+  private var textState: MTLRenderPipelineState?
   private let exactOver, solidExactOver: MTLRenderPipelineState?
   var canBlendExactly: Bool { exactOver != nil }
-  private let over, lighter, destinationOut, masked, paintedMasked, frosted, shadowed, text, upload: MTLRenderPipelineState
+  private let over, lighter, destinationOut, masked, upload: MTLRenderPipelineState
   private let solidOver, solidLighter, solidDestOut: MTLRenderPipelineState
   private let unmappedOver, unmappedLighter, unmappedDestOut: MTLRenderPipelineState
   private let opaqueSolid, opaqueUnmapped, opaqueSprite: MTLRenderPipelineState
+
+  private func withPipelineLock<T>(_ body: () -> T) -> T {
+    pipelineLock.lock()
+    defer { pipelineLock.unlock() }
+    return body()
+  }
+
+  var hasCompiledShadowLibrary: Bool {
+    withPipelineLock { shadowLibrary != nil }
+  }
+
+  var compiledLazyPipelines: Set<LazyPipeline> {
+    withPipelineLock {
+      var set = Set<LazyPipeline>()
+      if paintedMaskedState != nil { set.insert(.paintedMasked) }
+      if frostedState != nil { set.insert(.frosted) }
+      if shadowedState != nil { set.insert(.shadowed) }
+      if textState != nil { set.insert(.text) }
+      return set
+    }
+  }
+
+  private func makeRenderPipeline(
+    library: MTLLibrary, vertex: String, fragment: String
+  ) throws -> MTLRenderPipelineState {
+    guard let vertexFunction = library.makeFunction(name: vertex),
+          let fragmentFunction = library.makeFunction(name: fragment)
+    else { throw Failure.unavailable }
+    let descriptor = MTLRenderPipelineDescriptor()
+    descriptor.vertexFunction = vertexFunction
+    descriptor.fragmentFunction = fragmentFunction
+    descriptor.colorAttachments[0].pixelFormat = .rgba8Unorm
+    return try queue.device.makeRenderPipelineState(descriptor: descriptor)
+  }
+
+  private func paintedMaskedPipeline() throws -> MTLRenderPipelineState {
+    if let existing = withPipelineLock({ paintedMaskedState }) { return existing }
+    try hooks.beforeLazyPipelineCompile?(.paintedMasked)
+    let compiled = try makeRenderPipeline(library: maskLibrary, vertex: "maskVertex", fragment: "paintedMaskFragment")
+    return withPipelineLock {
+      if let existing = paintedMaskedState { return existing }
+      paintedMaskedState = compiled
+      return compiled
+    }
+  }
+
+  private func frostedPipeline() throws -> MTLRenderPipelineState {
+    if let existing = withPipelineLock({ frostedState }) { return existing }
+    try hooks.beforeLazyPipelineCompile?(.frosted)
+    let compiled = try makeRenderPipeline(library: maskLibrary, vertex: "maskVertex", fragment: "frostFragment")
+    return withPipelineLock {
+      if let existing = frostedState { return existing }
+      frostedState = compiled
+      return compiled
+    }
+  }
+
+  private func shadowedPipeline() throws -> MTLRenderPipelineState {
+    if let existing = withPipelineLock({ shadowedState }) { return existing }
+    try hooks.beforeLazyPipelineCompile?(.shadowed)
+    let library: MTLLibrary
+    if let existingLibrary = withPipelineLock({ shadowLibrary }) {
+      library = existingLibrary
+    } else {
+      let compiledLibrary = try queue.device.makeLibrary(source: shadowShader, options: nil)
+      library = withPipelineLock {
+        if let existingLibrary = shadowLibrary { return existingLibrary }
+        shadowLibrary = compiledLibrary
+        return compiledLibrary
+      }
+    }
+    let compiled = try makeRenderPipeline(library: library, vertex: "shadowVertex", fragment: "shadowFragment")
+    return withPipelineLock {
+      if let existing = shadowedState { return existing }
+      shadowedState = compiled
+      return compiled
+    }
+  }
+
+  private func textPipeline() throws -> MTLRenderPipelineState {
+    if let existing = withPipelineLock({ textState }) { return existing }
+    try hooks.beforeLazyPipelineCompile?(.text)
+    let compiled = try makeRenderPipeline(library: spriteLibrary, vertex: "spriteVertex", fragment: "textFragment")
+    return withPipelineLock {
+      if let existing = textState { return existing }
+      textState = compiled
+      return compiled
+    }
+  }
   private var surfaces: Surfaces?
   private var asset: MTLTexture?
   static let maxCachedSources = 64
@@ -635,6 +734,7 @@ final class ResidentMetalCanvas {
         .workingColorSpace: NSNull(), .outputColorSpace: NSNull(), .cacheIntermediates: false,
       ])
     let library = try device.makeLibrary(source: spriteShader, options: nil)
+    spriteLibrary = library
     guard let snapshot = library.makeFunction(name: "snapshotRGBA") else { throw Failure.unavailable }
     snapshotPipeline = try device.makeComputePipelineState(function: snapshot)
     func pipeline(_ dst: MTLBlendFactor, source: MTLBlendFactor = .one, fragment: String = "spriteFragment") throws -> MTLRenderPipelineState {
@@ -651,27 +751,12 @@ final class ResidentMetalCanvas {
       return try device.makeRenderPipelineState(descriptor: p)
     }
     let maskLibrary = try device.makeLibrary(source: maskShader, options: nil)
+    self.maskLibrary = maskLibrary
     let m = MTLRenderPipelineDescriptor()
     m.vertexFunction = maskLibrary.makeFunction(name: "maskVertex")
     m.fragmentFunction = maskLibrary.makeFunction(name: "maskFragment")
     m.colorAttachments[0]!.pixelFormat = .rgba8Unorm
     masked = try device.makeRenderPipelineState(descriptor: m)
-    let pm = MTLRenderPipelineDescriptor()
-    pm.vertexFunction = maskLibrary.makeFunction(name: "maskVertex")
-    pm.fragmentFunction = maskLibrary.makeFunction(name: "paintedMaskFragment")
-    pm.colorAttachments[0]!.pixelFormat = .rgba8Unorm
-    paintedMasked = try device.makeRenderPipelineState(descriptor: pm)
-    let f = MTLRenderPipelineDescriptor()
-    f.vertexFunction = maskLibrary.makeFunction(name: "maskVertex")
-    f.fragmentFunction = maskLibrary.makeFunction(name: "frostFragment")
-    f.colorAttachments[0]!.pixelFormat = .rgba8Unorm
-    frosted = try device.makeRenderPipelineState(descriptor: f)
-    let shadowLibrary = try device.makeLibrary(source: shadowShader, options: nil)
-    let sh = MTLRenderPipelineDescriptor()
-    sh.vertexFunction = shadowLibrary.makeFunction(name: "shadowVertex")
-    sh.fragmentFunction = shadowLibrary.makeFunction(name: "shadowFragment")
-    sh.colorAttachments[0]!.pixelFormat = .rgba8Unorm
-    shadowed = try device.makeRenderPipelineState(descriptor: sh)
     if options.exactBlending && device.supportsFamily(.apple2) {
       let p = MTLRenderPipelineDescriptor()
       p.vertexFunction = library.makeFunction(name: "spriteVertex")
@@ -709,11 +794,6 @@ final class ResidentMetalCanvas {
     unmappedOver = try pipeline(.oneMinusSourceAlpha, fragment: "unmappedFragment")
     unmappedLighter = try pipeline(.one, fragment: "unmappedFragment")
     unmappedDestOut = try pipeline(.oneMinusSourceAlpha, source: .zero, fragment: "unmappedFragment")
-    let textDescriptor = MTLRenderPipelineDescriptor()
-    textDescriptor.vertexFunction = library.makeFunction(name: "spriteVertex")
-    textDescriptor.fragmentFunction = library.makeFunction(name: "textFragment")
-    textDescriptor.colorAttachments[0].pixelFormat = .rgba8Unorm
-    text = try device.makeRenderPipelineState(descriptor: textDescriptor)
 
     let uploadDescriptor = MTLRenderPipelineDescriptor()
     uploadDescriptor.vertexFunction = library.makeFunction(name: "uploadVertex")
@@ -925,17 +1005,31 @@ final class ResidentMetalCanvas {
     }
     var mappedBytes = 0
     var mappedCount = 0
+    var needPaintedMask = false
+    var needShadow = false
+    var needText = false
+    var needFrosted = false
     for op in ops {
-      if case .mapped(_, let id, _, let map, _) = op {
+      switch op {
+      case .mapped(_, let id, _, let map, _):
         if options.fastPipelines, !map.perPixel, !map.swapped, let tex = cached[id],
            axisFastUV(map.x, texSize: tex.width), axisFastUV(map.y, texSize: tex.height) {
           continue
         }
         mappedBytes += map.indexBytes
         mappedCount += 1
+      case .paintedMask: needPaintedMask = true
+      case .shadow: needShadow = true
+      case .text: needText = true
+      case .frosted: needFrosted = true
+      default: break
       }
     }
     guard mappedBytes <= mappedLimits.queuedBytes else { throw Failure.unsupported }
+    let lazyPaintedMasked = needPaintedMask ? try paintedMaskedPipeline() : nil
+    let lazyShadowed = needShadow ? try shadowedPipeline() : nil
+    let lazyText = needText ? try textPipeline() : nil
+    let lazyFrosted = needFrosted ? try frostedPipeline() : nil
     // Backpressure throws busy before any encoding. The caller drains and resubmits the same ops.
     let arena = mappedBytes > 0 ? try ledger.acquireArena(mappedBytes, mappedLimits, queue.device) : nil
     var admitted = false
@@ -998,6 +1092,7 @@ final class ResidentMetalCanvas {
     guard let buffer = queue.makeCommandBuffer() else { throw Failure.unavailable }
     var active: Target?
     var encoder: MTLRenderCommandEncoder?
+    defer { encoder?.endEncoding() }
     let reuseBindings = options.fastPipelines
     // This command buffer retains the objects referenced by its draws.
     var boundPipeline: ObjectIdentifier?
@@ -1019,13 +1114,15 @@ final class ResidentMetalCanvas {
       var count: Int { items.count / 3 }
     }
     var batch: Batch?
-    func end() {
-      flushBatch()
-      encoder?.endEncoding()
-      encoder = nil
-      active = nil
-      boundPipeline = nil
-      boundTexture0 = nil
+    func end() throws {
+      defer {
+        encoder?.endEncoding()
+        encoder = nil
+        active = nil
+        boundPipeline = nil
+        boundTexture0 = nil
+      }
+      try flushBatch()
     }
     func pipeline(for blend: Blend, solid: Bool = false, unmapped: Bool = false, opaque: Bool = false) throws -> MTLRenderPipelineState {
       if options.fastPipelines && opaque && blend == .over {
@@ -1060,15 +1157,14 @@ final class ResidentMetalCanvas {
       case .destinationOut: return destinationOut
       }
     }
-    func flushBatch() {
+    func flushBatch() throws {
       guard let flushed = batch, let e = encoder else { return }
       batch = nil
       let isSolid = flushed.texture == nil
       let isUnmapped = !isSolid && !flushed.usesArena
       let useOpaque = options.fastPipelines && flushed.opaque && flushed.blend == .over
       if useOpaque { opaquePipelineDraws += 1 }
-      // A blend without a pipeline never reaches the batch: draw() resolved it first.
-      bindPipeline(try! pipeline(for: flushed.blend, solid: isSolid, unmapped: isUnmapped, opaque: useOpaque), on: e)
+      bindPipeline(try pipeline(for: flushed.blend, solid: isSolid, unmapped: isUnmapped, opaque: useOpaque), on: e)
       flushed.items.withUnsafeBytes { e.setVertexBytes($0.baseAddress!, length: $0.count, index: 0) }
       if !options.fastPipelines || flushed.usesArena || (flushed.blend == .exactOver && !isSolid) {
         if options.fastPipelines, let arena {
@@ -1116,7 +1212,7 @@ final class ResidentMetalCanvas {
     }
     func begin(_ target: Target, clear: MTLClearColor? = nil) throws {
       if active == target { return }
-      end()
+      try end()
       let pass = MTLRenderPassDescriptor()
       let c = pass.colorAttachments[0]!
       guard let output = renderTexture(target, s) else { throw Failure.unsupported }
@@ -1182,7 +1278,7 @@ final class ResidentMetalCanvas {
           canMerge = false
         }
         if !canMerge {
-          flushBatch()
+          try flushBatch()
           batch = Batch(blend: blend, texture: options.fastPipelines ? texture : resolvedTex,
                         usesArena: map != nil, hasFill: isSolid, hasSprite: !isSolid,
                         opaque: wantOpaque, items: [])
@@ -1198,7 +1294,7 @@ final class ResidentMetalCanvas {
         batch!.items.append(color)
         return
       }
-      flushBatch()
+      try flushBatch()
       let vertices = [quad, uv, color]
       let e = encoder!
       if wantOpaque { opaquePipelineDraws += 1 }
@@ -1224,9 +1320,10 @@ final class ResidentMetalCanvas {
       try begin(.destination, clear: MTLClearColorMake(0, 0, 0, 0))
     }
     if !uploads.isEmpty {
-      end()
+      try end()
       guard uploads.count <= 3 + cached.count else { throw Failure.unavailable }
       var blitEncoder: MTLBlitCommandEncoder?
+      defer { blitEncoder?.endEncoding() }
       for u in uploads {
         let dst: MTLTexture
         var idleCached = false
@@ -1294,6 +1391,7 @@ final class ResidentMetalCanvas {
         }
       }
       blitEncoder?.endEncoding()
+      blitEncoder = nil
     }
     let sample = SIMD4<Float>(-1, 0, 0, 1)
     var lastRaster: (MetalRasterSource, MTLTexture)?
@@ -1361,7 +1459,7 @@ final class ResidentMetalCanvas {
     for op in scheduledOps {
       switch op {
       case .raster, .fill, .exactFill, .sprite, .mapped, .cached, .uvQuad, .composite: break
-      case .mask, .paintedMask, .shadow, .text, .frosted: flushBatch()
+      case .mask, .paintedMask, .shadow, .text, .frosted: try flushBatch()
       }
       switch op {
       case .raster(let target, let r, let blend):
@@ -1470,7 +1568,7 @@ final class ResidentMetalCanvas {
         try begin(target)
         var uniforms = (SIMD4<UInt32>(UInt32(m.x), UInt32(m.y), UInt32(m.width), UInt32(m.height)), SIMD4<UInt32>(0, 0, 0, 0))
         let e = encoder!
-        bindPipeline(paintedMasked, on: e)
+        bindPipeline(try lazyPaintedMasked ?? paintedMaskedPipeline(), on: e)
         withUnsafeBytes(of: &uniforms) {
           e.setVertexBytes($0.baseAddress!, length: $0.count, index: 0)
           e.setFragmentBytes($0.baseAddress!, length: $0.count, index: 0)
@@ -1497,7 +1595,7 @@ final class ResidentMetalCanvas {
         try begin(target)
         var uniforms = SIMD4<UInt32>(UInt32(l.x), UInt32(l.y), UInt32(l.width), UInt32(l.height))
         let e = encoder!
-        bindPipeline(shadowed, on: e)
+        bindPipeline(try lazyShadowed ?? shadowedPipeline(), on: e)
         e.setVertexBytes(&uniforms, length: MemoryLayout.size(ofValue: uniforms), index: 0)
         e.setFragmentBytes(&uniforms, length: MemoryLayout.size(ofValue: uniforms), index: 0)
         bindTexture0(texture, on: e)
@@ -1533,7 +1631,7 @@ final class ResidentMetalCanvas {
         var quad = [SIMD4(Float(m.x), Float(m.y), Float(m.x + m.width), Float(m.y + m.height)), SIMD4<Float>(0, 0, 0, 0), SIMD4<Float>(-1, 0, 0, 1)]
         var paint = m.paint
         let e = encoder!
-        bindPipeline(text, on: e)
+        bindPipeline(try lazyText ?? textPipeline(), on: e)
         quad.withUnsafeMutableBytes { e.setVertexBytes($0.baseAddress!, length: $0.count, index: 0) }
         bindTexture0(texture, on: e)
         e.setFragmentBytes(&paint, length: MemoryLayout<MetalTextMask.Paint>.stride, index: 0)
@@ -1565,7 +1663,7 @@ final class ResidentMetalCanvas {
         if opaqueSrc && rawBlend == .exactOver { opaqueExactBypasses += 1 }
         let blend: Blend = (opaqueSrc && rawBlend == .exactOver) ? .over : rawBlend
         let exact = blend == .exactOver
-        if exact { end() }
+        if exact { try end() }
         if options.fastPipelines && !map.perPixel && !map.swapped
             && axisFastUV(map.x, texSize: texture.width) && axisFastUV(map.y, texSize: texture.height) {
           let uvEps = options.fastAxisUV ? 1e-4 : 0.0
@@ -1580,7 +1678,7 @@ final class ResidentMetalCanvas {
           let paint = SIMD4<Float>(map.perPixel ? -4 : map.swapped ? -3 : -2, Float(x.lowerBound), Float(y.lowerBound), map.paintAlpha ?? Float(alpha) / 255)
           try draw(target, x.lowerBound, y.lowerBound, x.count, y.count, texture, paint, blend, map: map, opaque: opaqueSrc)
         }
-        if exact { end() }
+        if exact { try end() }
       case .cached(let target, let id, let x, let y, let alpha, let r, let rawBlend):
         guard let texture = cached[id] else { throw Failure.unsupported }
         let bounds = SIMD4(Float(r.x), Float(r.y), Float(r.x + r.width), Float(r.y + r.height))
@@ -1589,15 +1687,15 @@ final class ResidentMetalCanvas {
         if opaqueSrc && rawBlend == .exactOver { opaqueExactBypasses += 1 }
         let blend: Blend = (opaqueSrc && rawBlend == .exactOver) ? .over : rawBlend
         let exact = blend == .exactOver
-        if exact { end() }
+        if exact { try end() }
         try draw(target, x, y, r.width * r.scale, r.height * r.scale, texture, SIMD4(-1, 0, 0, Float(alpha) / 255), blend, uv: bounds / size, opaque: opaqueSrc)
-        if exact { end() }
+        if exact { try end() }
       case .uvQuad(let target, let id, let x, let y, let a, let b, let alpha, let uv, let blend):
         guard let texture = cached[id] else { throw Failure.unsupported }
         try draw(target, x, y, a, b, texture, SIMD4(-1, 0, 0, alpha), blend, uv: uv)
       case .composite(let sigma, let mode):
         if sigma > 0 {
-          end()
+          try end()
           guard let input = CIImage(mtlTexture: s.source, options: [.colorSpace: NSNull()]),
             let filter = CanvasFilter(encoded: [0, sigma])
           else { throw Failure.unavailable }
@@ -1616,7 +1714,7 @@ final class ResidentMetalCanvas {
               let filter = CanvasFilter(encoded: [0, f.sigma]),
               let input = CIImage(mtlTexture: texture, options: [.colorSpace: NSNull()])
         else { throw Failure.unsupported }
-        end()
+        try end()
         // The CPU filter sees the canvas as a bitmap whose row zero is the top, in Core Image's bottom-left space.
         // Put the sprite where it sits on that canvas, crop to the CPU's region, blur, then flip the region into
         // top-left texture rows at the origin of the blur texture.
@@ -1656,7 +1754,7 @@ final class ResidentMetalCanvas {
         var uniforms = (SIMD4<UInt32>(UInt32(f.region.x), UInt32(f.region.y), UInt32(rw), UInt32(rh)),
                         SIMD4<UInt32>(f.coverage == nil ? 0 : 1, 0, 0, 0))
         let e = encoder!
-        bindPipeline(frosted, on: e)
+        bindPipeline(try lazyFrosted ?? frostedPipeline(), on: e)
         withUnsafeBytes(of: &uniforms) {
           e.setVertexBytes($0.baseAddress!, length: $0.count, index: 0)
           e.setFragmentBytes($0.baseAddress!, length: $0.count, index: 0)
@@ -1667,7 +1765,7 @@ final class ResidentMetalCanvas {
         drawCalls += 1
       }
     }
-    end()
+    try end()
     ledger.update { $0.maskAtlasPages += maskPageCount }
     // Keep synchronous fallback flushes eager so a CPU draw does not need another submission.
     let deferred = onDemandSnapshot || (options.fastPipelines && present != nil)

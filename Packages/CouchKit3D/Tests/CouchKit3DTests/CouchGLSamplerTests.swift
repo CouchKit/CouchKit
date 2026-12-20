@@ -31,7 +31,7 @@ final class CouchGLSamplerSurfaceTests: XCTestCase {
 import JavaScriptCore
 import UIKit
 
-/// Spec-conformance tests for WebGL 2 sampler objects (COUCHK-79 PR2).
+/// Spec-conformance tests for WebGL 2 sampler objects.
 @MainActor
 final class CouchGLSamplerTests: XCTestCase {
     private var surface: Couch3DSurface!

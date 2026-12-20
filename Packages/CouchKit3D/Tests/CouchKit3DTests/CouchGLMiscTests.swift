@@ -92,7 +92,7 @@ final class CouchGLMiscSurfaceTests: XCTestCase {
 import JavaScriptCore
 import UIKit
 
-/// Spec-conformance tests for the remaining WebGL 1/2 methods (COUCHK-79 PR5).
+/// Spec-conformance tests for the remaining WebGL 1/2 methods.
 @MainActor
 final class CouchGLMiscTests: XCTestCase {
     private var surface: Couch3DSurface!

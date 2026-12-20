@@ -386,7 +386,7 @@ final class Canvas2DPolishTests: XCTestCase {
         makeCanvas("g", 120, 120)
         js("""
         g.clearRect(0, 0, 120, 120);
-        globalThis.__qrOk = CouchKit.drawQR(g, 'http://192.168.1.23:7742/pad', 10, 10, 100, '#112233', '#f7f1e3');
+        globalThis.__qrOk = CouchKit.drawQR(g, 'http://192.0.2.23:7742/pad', 10, 10, 100, '#112233', '#f7f1e3');
         var d = g.getImageData(10, 10, 100, 100).data;
         var hasDark = false;
         for (var i = 0; i < d.length; i += 4) {

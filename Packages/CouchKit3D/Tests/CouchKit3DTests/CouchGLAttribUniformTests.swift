@@ -7,7 +7,7 @@ import UIKit
 #endif
 
 /// Constant vertex attributes (`vertexAttrib{1,2,3,4}fv`), `getShaderSource` and unsigned integer uniforms
-/// (`uniform{2,3,4}ui`, `uniform{1,2,3,4}uiv`) that Three.js reaches from a ShaderMaterial (COUCHK-73).
+/// (`uniform{2,3,4}ui`, `uniform{1,2,3,4}uiv`) that Three.js reaches from a ShaderMaterial.
 final class CouchGLAttribUniformTests: XCTestCase {
     func testMethodsAreOnTheRightVersions() {
         let both = ["vertexAttrib1fv", "vertexAttrib2fv", "vertexAttrib3fv", "vertexAttrib4fv", "getShaderSource"]

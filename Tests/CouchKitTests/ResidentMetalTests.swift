@@ -252,4 +252,159 @@ final class ResidentMetalTests: XCTestCase {
     XCTAssertLessThanOrEqual(m.peak, 3)
     XCTAssertEqual(m.inFlight, 0)
   }
+
+  func testLazyPipelinesSkippedAtInitAndCompiledOnFirstUse() throws {
+    let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+    let gpu = try Canvas(device: device, width: 32, height: 32, options: .standard)
+
+    XCTAssertFalse(gpu.hasCompiledShadowLibrary)
+    XCTAssertTrue(gpu.compiledLazyPipelines.isEmpty)
+
+    // Standard production ops must not trigger compilation of shadowShader or any lazy pipeline.
+    let mask = MetalMaskSource(
+      x: 0, y: 0, width: 2, height: 2,
+      coverage: [255, 255, 255, 255],
+      paint: SIMD4<UInt8>(40, 50, 60, 255)
+    )
+    try gpu.submit([
+      .fill(.destination, 0, 0, 32, 32, [10, 20, 30, 255]),
+      .mask(.destination, mask),
+    ])
+    XCTAssertFalse(gpu.hasCompiledShadowLibrary)
+    XCTAssertTrue(gpu.compiledLazyPipelines.isEmpty)
+
+    var compileCounts: [Canvas.LazyPipeline: Int] = [:]
+    var failPipeline: Canvas.LazyPipeline? = .shadowed
+    gpu.hooks.beforeLazyPipelineCompile = { kind in
+      if failPipeline == kind { throw Canvas.Failure.unavailable }
+      compileCounts[kind, default: 0] += 1
+    }
+
+    let shadowPixels: [UInt8] = Array(repeating: [0, 0, 240, 255] as [UInt8], count: 16).flatMap { $0 }
+    let shadowOp = Canvas.Op.shadow(
+      .destination,
+      MetalShadowLayer(x: 8, y: 2, width: 4, height: 4, pixels: shadowPixels)
+    )
+    XCTAssertThrowsError(try gpu.submit([shadowOp])) { error in
+      guard case Canvas.Failure.unavailable = error else {
+        XCTFail("Expected Failure.unavailable, got \(error)")
+        return
+      }
+    }
+    XCTAssertFalse(gpu.hasCompiledShadowLibrary)
+    XCTAssertTrue(gpu.compiledLazyPipelines.isEmpty)
+    XCTAssertEqual(gpu.metrics.submitted, 1)
+    XCTAssertEqual(gpu.metrics.shadowUploads, 0)
+
+    failPipeline = nil
+
+    func pixelAt(_ bytes: [UInt8], x: Int, y: Int) -> [UInt8] {
+      let i = (y * 32 + x) * 4
+      return Array(bytes[i..<(i + 4)])
+    }
+
+    // 1. paintedMasked
+    let paintedPixels: [UInt8] = Array(repeating: [0, 200, 0, 255] as [UInt8], count: 16).flatMap { $0 }
+    let paintedOp = Canvas.Op.paintedMask(
+      .destination,
+      MetalPaintedMaskSource(x: 2, y: 2, width: 4, height: 4, paints: paintedPixels)
+    )
+    try gpu.submit([paintedOp])
+    try gpu.submit([paintedOp])
+    XCTAssertEqual(gpu.compiledLazyPipelines, [.paintedMasked])
+    XCTAssertFalse(gpu.hasCompiledShadowLibrary)
+    XCTAssertEqual(compileCounts[.paintedMasked], 1)
+    XCTAssertEqual(pixelAt(try gpu.readback(), x: 2, y: 2), [0, 200, 0, 255])
+
+    // 2. shadowed (also compiles shadowShader lazily)
+    try gpu.submit([shadowOp])
+    try gpu.submit([shadowOp])
+    XCTAssertTrue(gpu.hasCompiledShadowLibrary)
+    XCTAssertEqual(gpu.compiledLazyPipelines, [.paintedMasked, .shadowed])
+    XCTAssertEqual(compileCounts[.shadowed], 1)
+    XCTAssertEqual(pixelAt(try gpu.readback(), x: 8, y: 2), [0, 0, 240, 255])
+
+    // 3. text
+    let textTexels: [UInt8] = Array(repeating: [255, 0, 0, 0] as [UInt8], count: 16).flatMap { $0 }
+    let textPaint = MetalTextMask.Paint(
+      pp: SIMD4<UInt32>(255, 0, 0, 255),
+      p8: SIMD4<UInt32>(255, 0, 0, 255),
+      pa8: 255,
+      opaque: 1,
+      origin: SIMD2<UInt32>(14, 2)
+    )
+    let textOp = Canvas.Op.text(
+      .destination,
+      MetalTextMask(x: 14, y: 2, width: 4, height: 4, texels: textTexels, paint: textPaint, draws: 1, overlapPixels: 0)
+    )
+    try gpu.submit([textOp])
+    try gpu.submit([textOp])
+    XCTAssertEqual(gpu.compiledLazyPipelines, [.paintedMasked, .shadowed, .text])
+    XCTAssertEqual(compileCounts[.text], 1)
+    XCTAssertEqual(pixelAt(try gpu.readback(), x: 14, y: 2), [255, 0, 0, 255])
+
+    // 4. frosted
+    try gpu.cache(7, width: 4, height: 4, limit: 8 << 20)
+    let yellowPixels: [UInt8] = Array(repeating: [250, 220, 0, 255] as [UInt8], count: 16).flatMap { $0 }
+    let frostedOp = Canvas.Op.frosted(
+      MetalFrostedSprite(
+        source: 7, x: 20, y: 2,
+        region: Canvas.Crop(x: 20, y: 2, width: 4, height: 4),
+        sigma: 1,
+        coverage: nil
+      )
+    )
+    try gpu.submit(
+      [frostedOp],
+      uploads: [.init(slot: .cached(7), x: 0, y: 0, width: 4, height: 4, pixels: yellowPixels)]
+    )
+    try gpu.submit([frostedOp])
+    XCTAssertEqual(gpu.compiledLazyPipelines, [.paintedMasked, .shadowed, .text, .frosted])
+    XCTAssertEqual(compileCounts[.frosted], 1)
+    let frostedPixel = pixelAt(try gpu.readback(), x: 22, y: 4)
+    XCTAssertGreaterThan(frostedPixel[0], 100)
+    XCTAssertGreaterThan(frostedPixel[1], 100)
+    XCTAssertGreaterThan(frostedPixel[3], 100)
+  }
+
+  func testLazyPipelineFailurePropagatesThroughImmediateSession() throws {
+    let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+    let canvas = CouchBitmapCanvas(id: 1)
+    canvas.resize(w: 32, h: 32)
+    let session = try ImmediateMetalSession(device: device, main: canvas, limit: 8 << 20, options: .standard)
+
+    XCTAssertFalse(session.gpu.hasCompiledShadowLibrary)
+    XCTAssertTrue(session.gpu.compiledLazyPipelines.isEmpty)
+
+    session.gpu.hooks.beforeLazyPipelineCompile = { kind in
+      if kind == .shadowed { throw Canvas.Failure.unavailable }
+    }
+
+    canvas.state.fillR = 255
+    canvas.state.fillG = 0
+    canvas.state.fillB = 0
+    canvas.state.fillA = 200
+    canvas.state.shadowR = 0
+    canvas.state.shadowG = 0
+    canvas.state.shadowB = 0
+    canvas.state.shadowA = 200
+    canvas.state.shadowBlur = 1
+    canvas.state.shadowOffsetX = 2
+    canvas.state.shadowOffsetY = 2
+    canvas.state.shadowActive = true
+    let ctx = try XCTUnwrap(canvas.ctx)
+    ctx.beginPath()
+    ctx.addRect(CGRect(x: 4, y: 4, width: 8, height: 8))
+
+    XCTAssertTrue(session.shadowedMask(.fill(.winding), on: canvas))
+    XCTAssertThrowsError(try session.flush()) { error in
+      guard case Canvas.Failure.unavailable = error else {
+        XCTFail("Expected Failure.unavailable, got \(error)")
+        return
+      }
+    }
+    XCTAssertNotNil(session.failure)
+    XCTAssertFalse(session.gpu.hasCompiledShadowLibrary)
+    XCTAssertTrue(session.gpu.compiledLazyPipelines.isEmpty)
+  }
 }

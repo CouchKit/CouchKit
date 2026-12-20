@@ -34,7 +34,7 @@ final class CouchGLTransformFeedbackSurfaceTests: XCTestCase {
 import JavaScriptCore
 import UIKit
 
-/// Spec-conformance tests for WebGL 2 transform feedback (COUCHK-79 PR4).
+/// Spec-conformance tests for WebGL 2 transform feedback.
 @MainActor
 final class CouchGLTransformFeedbackTests: XCTestCase {
     private var surface: Couch3DSurface!

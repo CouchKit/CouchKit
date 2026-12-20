@@ -61,7 +61,7 @@ final class CouchGLGettersSurfaceTests: XCTestCase {
 import JavaScriptCore
 import UIKit
 
-/// Spec-conformance tests for WebGL 1/2 inspection getters, `is*` predicates, and `validateProgram` (COUCHK-79).
+/// Spec-conformance tests for WebGL 1/2 inspection getters, `is*` predicates, and `validateProgram`.
 @MainActor
 final class CouchGLGettersTests: XCTestCase {
     private var surface: Couch3DSurface!

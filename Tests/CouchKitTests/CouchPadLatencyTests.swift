@@ -1,7 +1,7 @@
 import XCTest
 @testable import CouchKit
 
-/// Short-tap latch, ping/pong round trips and per-seat latency figures (COUCHK-87).
+/// Short-tap latch, ping/pong round trips, and per-seat latency figures.
 final class CouchPadLatencyTests: XCTestCase {
     private var server: CouchPadServer!
     private var session: URLSession!

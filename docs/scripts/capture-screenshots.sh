@@ -4,7 +4,7 @@ set -euo pipefail
 # Regenerates canonical 16:9 documentation screenshots (.webp) using couchkit-harness.
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 OUT="$ROOT/docs/public/images"
-PAD_URL="${PAD_URL:-http://192.168.1.23:7742/pad}"
+PAD_URL="${PAD_URL:-http://192.0.2.23:7742/pad}"
 mkdir -p "$OUT"
 
 if ! command -v cwebp >/dev/null 2>&1; then

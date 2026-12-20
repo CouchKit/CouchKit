@@ -88,7 +88,14 @@ final class ImmediateMetalSession {
 
     private final class Backing {
         let canvas: CouchBitmapCanvas
-        let slot: GPU.Upload.Slot
+        let target: GPU.Target
+        var slot: GPU.Upload.Slot {
+            switch target {
+            case .destination: return .destination
+            case .source: return .source
+            case .cached(let id): return .cached(id)
+            }
+        }
         let generation: UInt64
         var counters = Transfers()
         var referenced = false, written = false, synchronizing = false
@@ -140,15 +147,21 @@ final class ImmediateMetalSession {
                 invalidateSolidFills()
             }
             var state = CouchBitmapCanvas.GState()
+            canvas.state = state
+            guard solidFills.allSatisfy({
+                canvas.directFillRectEdges(x: Double($0.x), y: Double($0.y),
+                                           w: Double($0.width), h: Double($0.height)) != nil
+            }) else { return false }
             for fill in solidFills {
                 state.fillR = Int(fill.color.x)
                 state.fillG = Int(fill.color.y)
                 state.fillB = Int(fill.color.z)
                 state.fillA = Int(fill.color.w)
                 canvas.state = state
-                let accepted = canvas.fillRectFast(x: Double(fill.x), y: Double(fill.y),
-                                                   w: Double(fill.width), h: Double(fill.height))
-                precondition(accepted)
+                guard canvas.fillRectFast(x: Double(fill.x), y: Double(fill.y),
+                                          w: Double(fill.width), h: Double(fill.height)) else {
+                    return false
+                }
             }
             counters.cpuVersion = counters.gpuVersion
             return true
@@ -227,21 +240,12 @@ final class ImmediateMetalSession {
             return full
         }
 
-        init(_ canvas: CouchBitmapCanvas, _ slot: GPU.Upload.Slot, deferred: Bool = false) {
+        init(_ canvas: CouchBitmapCanvas, _ target: GPU.Target, deferred: Bool = false) {
             self.canvas = canvas
             generation = canvas.generation
-            self.slot = slot
+            self.target = target
             self.deferred = deferred
             canvas.residentDamage = { [weak self] bounds in self?.changed(bounds) }
-        }
-
-        var target: GPU.Target {
-            switch slot {
-            case .destination: return .destination
-            case .source: return .source
-            case .cached(let id): return .cached(id)
-            case .sprite: preconditionFailure("Asset is not a canvas")
-            }
         }
 
         func seed() {
@@ -419,8 +423,8 @@ final class ImmediateMetalSession {
         attach(main, .destination)
     }
 
-    private func attach(_ canvas: CouchBitmapCanvas, _ slot: GPU.Upload.Slot) {
-        let backing = Backing(canvas, slot)
+    private func attach(_ canvas: CouchBitmapCanvas, _ target: GPU.Target) {
+        let backing = Backing(canvas, target)
         backings[canvas.id] = backing
         let nonempty = canvas.withReadPixels32 {
             UnsafeBufferPointer(start: $0, count: canvas.width * canvas.height).contains { $0 != 0 }

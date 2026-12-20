@@ -32,7 +32,7 @@ final class CouchGLQuerySurfaceTests: XCTestCase {
 import JavaScriptCore
 import UIKit
 
-/// Spec-conformance tests for WebGL 2 query objects (COUCHK-79 PR3).
+/// Spec-conformance tests for WebGL 2 query objects.
 @MainActor
 final class CouchGLQueryTests: XCTestCase {
     private var surface: Couch3DSurface!

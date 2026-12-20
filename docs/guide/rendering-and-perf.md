@@ -100,19 +100,19 @@ let cpu = CouchGameViewController(config: CouchCanvasConfig(metalCanvas: .disabl
 
 Create only the controller you need. To change the setting, recreate the host with the same game configuration and the new `metalCanvas` value. Use `.enabledDefault` to restore Metal preference. There is no in-game JavaScript switch.
 
-The default Metal backend uses an adaptive texture budget starting at `32 MiB` and scaling up to `80 MiB` while keeping a `256 MiB` memory reserve (configurable via `CouchMetalCanvasConfig`).
+The default Metal backend uses an adaptive texture budget starting at `32 MiB` and scaling up to `80 MiB` while keeping a `256 MiB` memory reserve (configurable via [`CouchMetalCanvasConfig`](/reference/configuration#couchmetalcanvasconfig)).
 
 Custom hosts start with CPU rendering. Call `try engine.enableMetalCanvas()` before drawing and present with `presentResidentMetal(into:)`. Call `try engine.disableMetalCanvas()` between frames to synchronize pixels and return to CPU rendering.
 
 **GPU operations**
 - **Common `fillRect` operations**: solid unclipped, offscreen-clamped, integer-rect-clipped, and fractional clipped fills (`source-over`, `lighter`, `destination-out`) on the main canvas and admitted offscreen canvases.
 - **Solid path and residual stroke coverage**: unantialiased solid path fills (`fill`), cached path/coverage masks, residual and translucent solid strokes (`stroke`), additive solid geometry, and covered/reflection path clips under the default Metal configuration.
-- **Common sprite `drawImage` operations**: 1:1 unclipped and rect-clipped blits, scaled/mirrored/quarter-turn mapped `source-over` sprites, exact 2× and direct fractional `lighter` blits, full-source compositing (including single `blur()`), and optional bounded sampled windows for budget-refused sources.
+- **Common sprite `drawImage` operations**: 1:1 unclipped and rect-clipped blits, scaled/mirrored/quarter-turn mapped `source-over` sprites, exact 2× and direct fractional `lighter` blits, full-source compositing, and optional bounded sampled windows for budget-refused sources.
 - **Resident presentation without CPU readback**: `CouchGameViewController` presents the resident Metal destination directly into a BGRA8 `CAMetalLayer` via `ResidentMetalPresenter` (honoring `pixelated` nearest/linear filtering and `backgroundColor`), with `0` CPU readbacks on pure GPU frames.
 - **Deferred `putImageData` uploads**: pixel uploads track dirty rectangles and upload on demand rather than forcing readbacks.
 
 **CPU fallback and read boundaries:**
-- Other operations (`strokeRect`, `fillText`, `strokeText`, antialiased or gradient/pattern-painted paths and strokes, gradients, patterns, shadows, unsupported arbitrary path clips, `drawList` replay) and explicit CPU reads (`getImageData`, `toDataURL`, `createPattern`, and developer error overlays) synchronize GPU-owned pixels back to the CPU backing automatically, then re-upload only the dirty region on the next GPU draw.
+- Other operations (`strokeRect`, `fillText`, `strokeText`, `ctx.filter` including `blur()`, antialiased or gradient/pattern-painted paths and strokes, gradients, patterns, shadows, unsupported arbitrary path clips, `drawList` replay) and explicit CPU reads (`getImageData`, `toDataURL`, `createPattern`, and developer error overlays) synchronize GPU-owned pixels back to the CPU backing automatically, then re-upload only the dirty region on the next GPU draw.
 - `clearRect` full-canvas clears and `ctx.reset()` skip GPU readback while preserving clip reset and ordering.
 - The host uses CPU presentation if no device or resident session is available. A missed drawable keeps the previous frame. After a Metal error, the host resumes CPU drawing only if retirement synchronizes the canvas successfully. If `try engine.disableMetalCanvas()` throws, discard the engine. The standard host stops the session in that case.
 
@@ -121,7 +121,7 @@ Custom hosts start with CPU rendering. Call `try engine.enableMetalCanvas()` bef
 - JS: `CouchKit.perf()` exposes `metalCanvasActive`, `metalRoutedDraws`, `metalFallbacks`, `metalReadbacks`, `metalWaits`, and `metalTextureMB` when configured.
 
 **Remaining gaps:**
-- GPU-accelerated text coverage masks (`fillText` / `strokeText`), shadows, gradients/patterns, filtered offscreen sprites, and unsupported arbitrary path clips remain on the CPU fallback path; solid unantialiased path fills and residual/translucent solid strokes already route through GPU coverage masks.
+- GPU-accelerated text coverage masks (`fillText` / `strokeText`), `ctx.filter` (including `blur()`), shadows, gradients/patterns, `drawList` replay, and unsupported arbitrary path clips remain on the CPU/CoreGraphics fallback path under default Metal presets; solid unantialiased path fills and residual/translucent solid strokes already route through GPU coverage masks.
 - `couchkit-preview` and `couchkit-harness` remain on the CPU reference path by default.
 
 | Area | Supported |
@@ -300,6 +300,10 @@ if (hudChrome) ctx.drawList(hudChrome, 0, 0);
 ```
 
 Recording is capture-only (no pixels are drawn until `ctx.drawList(…)` runs) and leaves outer context state untouched. Keep gradients, shadows, and `ctx.filter` blurs in small offscreen sprites and reference them with `ctx.drawImage(sprite, x, y)` inside the draw list. Call `list.dispose()` when replacing a list so you stay well within the 64-live-list cap. See [JavaScript API → Draw lists](/reference/js-api#draw-lists) for v1 limits and supported commands.
+
+::: warning Metal backend caveat
+On tvOS's default Metal Canvas2D backend, `drawList()` currently falls back to CPU/CoreGraphics replay (native Metal replay is planned). Calling `drawList()` after GPU draws in the same frame triggers a GPU-to-CPU readback, and subsequent GPU draws must re-upload the dirty region. Until native Metal replay lands, use draw lists on CPU-rendered scenes or group them at the start or end of a frame rather than interleaving them between Metal sprite batches, and watch `metalReadbacks` in `CouchKit.perf()`.
+:::
 
 ### Decode images once
 

@@ -47,6 +47,8 @@ const PAGE_DESCRIPTIONS: Record<string, string> = {
     'Interactive four-page CouchKit tour and real-hardware stress lab: Canvas2D & filter gallery, live phone pad switcher, foley soundboard, and Sprite BunnyMark.',
   'reference/js-api.md':
     'Complete API reference for the CouchKit Apple TV JavaScript runtime, CouchKit.* namespace, JSON pad layouts, and CouchPhone SDK.',
+  'reference/configuration.md':
+    'Swift configuration reference for CouchCanvasConfig, CouchMetalCanvasConfig, CouchPadConfig, CouchPadTransport, CouchMicroNavTuning, Couch3DSurfaceConfig, and diagnostic environment variables.',
   'reference/wire-protocol.md':
     'HTTP endpoints, WebSocket framing, seat token lifecycle, and JSON message schemas for CouchPadServer on port 7742.',
   'reference/cli-and-ci.md':
@@ -60,6 +62,7 @@ const referenceSidebar = [
     text: 'Reference',
     items: [
       { text: 'JavaScript & TypeScript API', link: '/reference/js-api' },
+      { text: 'Configuration', link: '/reference/configuration' },
       { text: 'Wire Protocol', link: '/reference/wire-protocol' },
       { text: 'CLI & CI', link: '/reference/cli-and-ci' },
       { text: 'Architecture', link: '/architecture' },

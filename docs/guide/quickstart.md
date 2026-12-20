@@ -230,7 +230,7 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
 }
 ```
 
-`CouchGameViewController` evaluates your `shimResource` from the main bundle, or the bundled `couchkit-shim.js` if there is none. It then evaluates your script (stripping erasable `.ts` if needed), starts the pad server, and drives `__CK_TICK` from a `CADisplayLink`.
+`CouchGameViewController` evaluates your `shimResource` from the main bundle, or the bundled `couchkit-shim.js` if there is none. It then evaluates your script (stripping erasable `.ts` if needed), starts the pad server, and drives `__CK_TICK` from a `CADisplayLink`. See [Swift Configuration](/reference/configuration) for all `CouchCanvasConfig` and `CouchPadConfig` fields and defaults.
 
 **Info.plist.** Phones connect over the local network:
 
@@ -267,7 +267,7 @@ xcrun devicectl device install app --device "$DEVICE_ID" \
 ```
 
 ::: danger Never test performance on Debug
-`CouchCanvasEngine` rasterizes on the CPU. Debug (`-Onone`) builds fall far below 60 fps on Apple TV hardware, and `CouchGameViewController` logs a warning at launch in `DEBUG`. Always deploy with `-configuration Release`. `Templates/DownstreamGame/deploy-tvos.sh` runs the harness gate first and then builds Release. See [CLI & CI](/reference/cli-and-ci#downstream-game-template).
+Even with Metal Canvas2D enabled by default on tvOS, Debug (`-Onone`) builds slow down Swift command encoding, JavaScriptCore bridge calls, and CoreGraphics fallbacks (text, filters, draw lists) far below 60 fps on Apple TV hardware. `CouchGameViewController` logs a warning at launch in `DEBUG`. Always deploy with `-configuration Release`. `Templates/DownstreamGame/deploy-tvos.sh` runs the harness gate first and then builds Release. See [CLI & CI](/reference/cli-and-ci#downstream-game-template).
 :::
 
 ## Next steps
@@ -275,4 +275,5 @@ xcrun devicectl device install app --device "$DEVICE_ID" \
 - [Live Reload & Dev Loop](/guide/live-reload): iterate fast with phones connected.
 - [Gamepads & Phone Controllers](/guide/controllers): Bluetooth gamepads, phone layouts, phases, live patches, the lobby, and profiles.
 - [Rendering & Performance](/guide/rendering-and-perf): sprite caching, telemetry, and the Canvas2D subset.
+- [Swift Configuration](/reference/configuration): every `CouchCanvasConfig`, `CouchPadConfig`, and `CouchMetalCanvasConfig` option.
 - [JavaScript API](/reference/js-api): every `CouchKit.*` and `CouchPhone.*` member.

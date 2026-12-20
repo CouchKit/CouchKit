@@ -19,7 +19,7 @@ STRIPPED_OUT="${STRIPPED_OUT:-}"
 PROBES_FILE="${PROBES_FILE:-}"
 PROJECT="${PROJECT:?Set PROJECT to your .xcodeproj path}"
 SCHEME="${SCHEME:?Set SCHEME to your tvOS Xcode scheme}"
-DEVICE_ID="${DEVICE_ID:?Set DEVICE_ID to your Apple TV UDID (xcrun devicectl list devices)}"
+DEVICE_ID="${DEVICE_ID:?Set DEVICE_ID to your Apple TV hardware UDID (xcrun xctrace list devices)}"
 
 if [ -n "${DEVICE_LOCK:-}" ] && ! "$DEVICE_LOCK" held --device "$DEVICE_ID" 2>/dev/null; then
   SELF="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"

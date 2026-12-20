@@ -9,26 +9,31 @@ Thanks for your interest in contributing to CouchKit.
 
 ## Local Development Workflow
 
+Use `scripts/verify` as the single verification entrypoint:
+
 ```bash
-# 1. Core Swift unit tests
-swift test -q
+# 1. Fast inner loop (<10s warm): parallel CouchKitTests + JS syntax + web-play.html sync
+#    (also runs npm run check when node_modules is installed)
+./scripts/verify
 
-# 2. Experimental CouchKit3D unit tests
-swift test --package-path Packages/CouchKit3D -q
-
-# 3. TypeScript (strict + erasableSyntaxOnly) & ESLint across Examples/
+# 2. Full pre-push suite: TypeScript/ESLint, JS/bench checks, scripts/device-test Python
+#    unit tests, all split Swift targets (CouchKitTests, CouchKitHarnessTests,
+#    CouchKitPreviewTests) with COUCHKIT_FULL_TESTS=1, CouchKit3D tests, tvOS Release build,
+#    and git diff --check
 npm ci
-npm run check
+./scripts/verify --full
 
-# 4. Headless syntax, snapshot & frame-budget gate
+# 3. Headless syntax, snapshot & frame-budget gate
 swift run -c release couchkit-harness \
   --bundle Examples/CouchPoker/game.ts \
   --out-dir /tmp/ck-snaps \
   --budget-avg 12 --budget-max 45 --json
 
-# 5. Docs site (verify both subpath and root base builds)
+# 4. Docs site (verify both subpath and root base builds)
 cd docs && npm ci && DOCS_BASE=/CouchKit/ npm run build && npm run build
 ```
+
+Pass `--skip-js` to skip standalone JS/TS/bench checks (Swift browser-fallback tests still invoke `node`). You can also override build directories via `COUCHKIT_SCRATCH_PATH` (SwiftPM `--scratch-path`; `CouchKit3D` uses `<path>-3d`) and `COUCHKIT_DERIVED_DATA` (`xcodebuild -derivedDataPath` during `--full`).
 
 To playtest an example live on macOS with phone controllers over Wi-Fi:
 
@@ -56,7 +61,7 @@ To report a problem you see on an Apple TV, run `scripts/device-test/report-issu
 3. **Guard every private phone send with `{ occupant }`.** Always pass `{ occupant }` to `CouchKit.sendToPad(slot, payload, { occupant })` for private hands, racks, or secret roles.
 4. **Keep `.d.ts`, docs, and tests in sync.** Any new or changed `CouchKit.*` or `CouchPhone.*` API must update `Sources/CouchKit/Resources/couchkit.d.ts` or `couchkit-phone.d.ts`, `docs/reference/js-api.md`, and unit tests.
 5. **Inspect visual output.** After rendering or UI changes, generate `1280x720` PNG keyframes via `couchkit-harness --out-dir /tmp/...` and visually inspect them.
-6. **Release builds for Apple TV hardware.** Always deploy to tvOS with `-configuration Release`; Debug (`-Onone`) builds cannot hold 60 fps on the CPU Canvas2D rasterizer.
+6. **Release builds for Apple TV hardware.** Always deploy to tvOS with `-configuration Release`. Even with Metal Canvas2D enabled by default on tvOS, Debug (`-Onone`) builds drop far below 60 fps in Swift command encoding, JavaScriptCore calls, and CoreGraphics fallbacks.
 
 ## Submitting Pull Requests
 

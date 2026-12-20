@@ -114,7 +114,7 @@ CouchKit is a Swift package with three core products (plus the experimental opt-
 
 ## Swift API surface
 
-See [`CouchCanvasConfig`](/guide/quickstart) for the full configuration surface and [`Gamepads & Phone Controllers`](/guide/controllers) for pad config and MicroNav tuning.
+See [Swift Configuration](/reference/configuration) for every public Swift configuration type, field, default, and diagnostic environment variable, and [Gamepads & Phone Controllers](/guide/controllers) for phone layout recipes.
 
 | Type | Platform | Role |
 |---|---|---|
@@ -122,10 +122,11 @@ See [`CouchCanvasConfig`](/guide/quickstart) for the full configuration surface 
 | `CouchRenderSurface` | tvOS | Protocol for a layer composited beneath the transparent Canvas2D view: `mount(in:)`, `install(into:)`, `present()`. |
 | `CouchCanvasConfig` | tvOS | All tvOS host options (resources, storage, pads, haptics, MicroNav). |
 | `CouchAudioBridge` | tvOS | JS install + background/foreground hooks; `CouchAudioEngine` conforms. |
-| `CouchCanvasEngine(prefersIOSurface:)` | tvOS, macOS | Canvas2D rasterizer with zero-copy presentation and `metrics()`. |
+| `CouchCanvasEngine(prefersIOSurface:)` | tvOS, macOS | Canvas2D renderer (Metal + CoreGraphics fallback) with zero-copy presentation, `metrics()`, and `metalCanvasTelemetry()`. |
+| `CouchMetalCanvasConfig` / `CouchMetalCanvasTelemetry` | tvOS, macOS | Metal Canvas2D budget settings (adaptive 32–80 MiB default) and GPU routing/readback telemetry. |
 | `CouchAudioEngine(sampleRate:)` | tvOS, macOS | Audio graph: music bus, SFX bus, foley, ducking, route recovery. |
-| `CouchPadServer(config:)` | tvOS, macOS | HTTP + WebSocket pad server, phone SDK delivery. |
-| `CouchPadConfig` | all | Seat count, HTTP port, default-pad buttons. |
+| `CouchPadServer(config:)` | tvOS, macOS | HTTP + WebSocket pad server, phone SDK delivery, and `seatStats()`. |
+| `CouchPadConfig` / `CouchPadSeatStats` | all | Seat count, HTTP port, default-pad buttons, and per-seat latency/jitter telemetry. |
 | `CouchInputManager` | tvOS | Controller discovery, seat priority, Siri Remote nav, CoreHaptics. |
 | `CouchMicroNavState` / `CouchMicroNavTuning` | all | Pure, testable Siri Remote swipe and ring-press state machine. |
 | `CouchTypeScriptStripper` | all | Zero-dependency erasable TypeScript stripper with 1:1 line/column preservation and static validation. |
@@ -137,26 +138,30 @@ See [`CouchCanvasConfig`](/guide/quickstart) for the full configuration surface 
 Package.swift        Products: CouchKit (library), couchkit-preview, couchkit-harness
 Sources/             CouchKit (tvOS/macOS runtime + JS resources), CouchKitPreview, CouchKitHarness
 Packages/CouchKit3D/ Opt-in WebGL surface package (separate Package.swift, experimental)
-Tests/               Canvas2D parity, telemetry, audio, phone SDK, server, preview watch, MicroNav, lobby
-Examples/            Sample games — one no-build game.ts each
-AppleTVPlaytest/     Xcode project: playtest schemes for the examples
+Tests/               Split targets: CouchKitTests, CouchKitHarnessTests, CouchKitPreviewTests, plus Bench/
+Examples/            Sample games and prototypes (2D no-build game.ts / game.js plus ThreeFog3D)
+AppleTVPlaytest/     Xcode project: playtest schemes for CardNight, Tsumiki, CouchWords, CouchShowcase
 Templates/           DownstreamGame scaffold (AGENTS, tsconfig, pre-push hook, Release deploy)
+scripts/             verify (fast + --full test runner), new-game.sh, device-test/, bundle-game-script.sh
 docs/                This site (VitePress)
 ```
 
-Run the tests with `swift test`.
+Run `./scripts/verify` for the fast inner loop (`<10s` warm) or `./scripts/verify --full` for the full pre-push suite (see [CLI & CI](/reference/cli-and-ci#repo-verification-scripts-verify)).
 
 ## `Examples/` catalog
 
-Each example is one no-build `game.ts` that runs unmodified in `couchkit-preview`, `couchkit-harness`, and `CouchGameViewController`.
+Each 2D example is a single no-build `game.ts` or `game.js` file that runs unmodified in `couchkit-preview`, `couchkit-harness`, and `CouchGameViewController`. `ThreeFog3D` is a multi-file 3D reference using `CouchKit3D`.
 
 | Example | What it demonstrates |
 |---|---|
 | `CouchPoker` | Card Night: Hold'em, Blackjack, and Gin Rummy. Private hands on phones (`{ occupant }`), `createLobby`, `onPadProfile` avatars, `hostProfile`, jazz music bed, `setMenuExitsApp`. |
+| `Tsumiki` | Modern and classic 1–2P block-stacker (`game.js`): Focus Mode, reactive pentatonic music (`audioTime`, `audioEpoch`, `cancelVoices`, `duckMusic`), adaptive 4/8-way phone pads, `createLobby`. |
 | `CouchWords` | Classic 15×15 and scrolling Infinite boards. Private racks with drag-and-drop on phones (`{ occupant }`), `createLobby`, dictionary loaded with `loadText('words.txt')`. |
 | `CouchShowcase` | 4-page interactive feature showcase & real-hardware stress lab: Canvas2D/filter gallery, live `setPadLayout` switcher, foley/audio soundboard, and Sprite BunnyMark + `IOSurface` color bars + Siri Remote counter. |
 | `CouchSudoku` | 1–4 player co-op Sudoku: technique-graded puzzles, pencil notes, smart hints, phone number pads, `createLobby`. |
 | `CouchDotsTS` | Compact zero-build erasable TypeScript starter: orb-collection arena with `createLobby`, joystick + action phone pad, `onPadProfile`, per-seat `CouchKit.haptic`, and strict `erasableSyntaxOnly` typing. |
-| `web-play.html` | Single-screen browser player for the examples (`?game=CouchPoker`). Synthesizes audio via Web Audio, includes `createLobby` and keyboard/gamepad shims, and runs without the LAN pad server. |
+| `CouchLanes` | Physics prototype (`game.ts`) paired with a 19-probe `probes.json` suite for deterministic `couchkit-harness` testing. |
+| `ThreeFog3D` | Experimental 3D WebGL 2 reference (`src/main.js` + `tvos/` Xcode project) rendering Three.js under `CouchKit3D` with a 2D HUD overlay and adaptive quality stepping. |
+| `web-play.html` | Single-screen browser player for the 2D examples (`?game=CouchPoker`). Synthesizes audio via Web Audio, includes `createLobby` and keyboard/gamepad shims, and runs without the LAN pad server. |
 
-`AppleTVPlaytest/` builds standalone example apps on Apple TV hardware: `CardNight`, `CouchWords`, and `CouchShowcase`. Set your signing team in `AppleTVPlaytest/Config/Local.xcconfig` (copy `Local.xcconfig.example`). Other examples run on Apple TV by bundling their `game.ts` (or pre-stripped `game.js`) in your own app ([Quickstart](/guide/quickstart#_5-ship-to-apple-tv-release-only)).
+`AppleTVPlaytest/` builds standalone example apps on Apple TV hardware: `CardNight`, `Tsumiki`, `CouchWords`, and `CouchShowcase`. Set your signing team in `AppleTVPlaytest/Config/Local.xcconfig` (copy `Local.xcconfig.example`). Other 2D examples run on Apple TV by bundling their `game.ts` (or pre-stripped `game.js`) in your own app ([Quickstart](/guide/quickstart#_5-ship-to-apple-tv-release-only)).

@@ -32,4 +32,4 @@ Connected **phones and iPads** load `http://<tv-ip>:7742/pad` in real Safari or 
 ## Next steps
 
 - **[Quickstart →](/guide/quickstart)** — clone the repo, run an example on your Mac in one command (no Apple TV required), and write your first `game.ts` or `game.js`.
-- **[Showcase →](/showcase/)** — play four complete CouchKit games in your browser and inspect how each one is built.
+- **[Showcase →](/showcase/)** — play five complete CouchKit games in your browser and inspect how each one is built.

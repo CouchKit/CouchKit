@@ -199,6 +199,31 @@ Text mode prints one line per probe:
 
 With `--check-ts <game.ts> --json`, the output is `{ "file": "/path/game.ts", "ok": true }` (or `"ok": false` with `"error": "..."` on failure).
 
+## Repo verification (`scripts/verify`) {#repo-verification-scripts-verify}
+
+Contributors working in the CouchKit repository can run one verification entrypoint instead of chaining individual Swift, Node, Python, and `xcodebuild` commands:
+
+```bash
+./scripts/verify          # fast parallel inner loop (<10s warm)
+./scripts/verify --full   # full local pre-push suite
+```
+
+| Mode / Flag | What it runs |
+|---|---|
+| `./scripts/verify` | Parallel core Swift tests (`CouchKitTests`), JS syntax checks (`couchkit-shim.js`, `couchkit-phone.js`, `sync-web-play.mjs`), `web-play.html` sync verification (`node scripts/sync-web-play.mjs --check`), and `npm run check` (TypeScript + ESLint) when `node_modules` is installed. |
+| `./scripts/verify --full` | `npm run check` (required unless `--skip-js`), runtime JS syntax + `web-play.html` sync + `Examples/Tsumiki/game.js` + benchmark self-checks, Python device-test unit tests (`scripts/device-test/test_*.py`), `COUCHKIT_FULL_TESTS=1` across all split Swift test targets (`CouchKitTests`, `CouchKitHarnessTests`, `CouchKitPreviewTests`), `CouchKit3D` Swift tests, a tvOS Release build (`xcodebuild -scheme CouchKit -configuration Release -destination 'generic/platform=tvOS'`), and `git diff --check`. |
+| `--skip-js` | Skips standalone JS syntax, benchmark, and TypeScript/ESLint checks. Swift browser-fallback tests in `CouchKitTests` still invoke `node`. |
+| `-h`, `--help` | Print usage and exit. |
+
+Optional environment variables:
+
+| Env var | Purpose |
+|---|---|
+| `COUCHKIT_SCRATCH_PATH` | Custom SwiftPM `--scratch-path` (the `CouchKit3D` package uses `${COUCHKIT_SCRATCH_PATH}-3d`). |
+| `COUCHKIT_DERIVED_DATA` | Custom `xcodebuild -derivedDataPath` for the `--full` tvOS Release build. |
+
+CI additionally builds release CLIs (`couchkit-preview`, `couchkit-harness`), runs `--check-ts` on all TypeScript examples, executes `scripts/test-scaffold.sh`, runs headless `couchkit-harness` budget gates, and builds the VitePress docs site.
+
 ## Downstream game template
 
 `Templates/DownstreamGame/` contains drop-in guardrails for a game repository that vendors CouchKit at `Packages/CouchKit`.

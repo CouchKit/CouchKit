@@ -17,20 +17,25 @@ git clone https://github.com/CouchKit/CouchKit.git && cd CouchKit
 swift run couchkit-preview Examples/CouchPoker/game.ts --watch
 ```
 
-Scan the on-screen QR code from any phone on the same Wi-Fi (or play with keyboard arrows + `Space`). You can also gate frame budgets headlessly and typecheck all examples:
+Scan the on-screen QR code from any phone on the same Wi-Fi (or play with keyboard arrows + `Space`). You can also gate frame budgets headlessly and run the repo verification suite:
 
 ```bash
 # Headless native frame-budget & snapshot check
 swift run -c release couchkit-harness --bundle Examples/CouchPoker/game.ts \
   --out-dir /tmp/snapshots --budget-avg 12 --budget-max 45
 
-# Typecheck (strict + erasableSyntaxOnly) & lint all TypeScript examples
-npm ci && npm run check
+# Fast repo loop (<10s warm): parallel CouchKitTests + JS syntax + web-play.html sync (+ npm run check when node_modules is installed)
+./scripts/verify
+
+# Full pre-push suite: all split Swift targets, CouchKit3D, device-test Python tests, tvOS Release build, git diff --check
+npm ci && ./scripts/verify --full
 ```
+
+Optional environment variables: set `COUCHKIT_SCRATCH_PATH` to point SwiftPM at a custom scratch directory (`CouchKit3D` uses `<path>-3d`) and `COUCHKIT_DERIVED_DATA` to override `xcodebuild -derivedDataPath` in `--full`. Pass `--skip-js` to skip standalone JS/TS checks.
 
 ## Playable Examples
 
-Every example is a single zero-build `game.ts` or `game.js` file that runs unmodified in `couchkit-preview`, `couchkit-harness`, and on Apple TV.
+Each 2D example is a single zero-build `game.ts` or `game.js` file that runs unmodified in `couchkit-preview`, `couchkit-harness`, and on Apple TV.
 
 | Example | Highlights | Links |
 |---|---|---|
@@ -40,6 +45,8 @@ Every example is a single zero-build `game.ts` or `game.js` file that runs unmod
 | **CouchSudoku** | 1–4 player co-op Sudoku with simultaneous phone cursors, pencil notes, and smart hints | [Play in browser](https://couchkit.github.io/showcase/couch-sudoku) · [`game.ts`](Examples/CouchSudoku/game.ts) |
 | **CouchShowcase** | 4-page interactive feature tour & real Apple TV hardware stress lab (Canvas2D, live pad switcher, foley, BunnyMark) | [Play in browser](https://couchkit.github.io/showcase/couch-showcase) · [`game.ts`](Examples/CouchShowcase/game.ts) |
 | **CouchDotsTS** | Compact zero-build erasable TypeScript starter with lobby, joystick + action pad, profiles, and per-seat haptics | [`game.ts`](Examples/CouchDotsTS/game.ts) |
+| **CouchLanes** *(prototype)* | Physics prototype with a 19-probe `probes.json` deterministic harness suite | [`game.ts`](Examples/CouchLanes/game.ts) |
+| **ThreeFog3D** *(experimental 3D)* | WebGL 2 + Three.js reference app using `CouchKit3D` with a 2D HUD overlay and its own tvOS Xcode project | [`ThreeFog3D/`](Examples/ThreeFog3D) |
 | **Browser player** | Single-screen browser runner powering the live showcase demos (`?game=CouchPoker`) | [`web-play.html`](Examples/web-play.html) |
 
 ## Products & Packages
@@ -87,7 +94,7 @@ let cfg = CouchCanvasConfig(scriptResource: "game", padConfig: pad)   // game.ts
 window.rootViewController = CouchGameViewController(config: cfg, audioBridge: CouchAudioEngine())
 ```
 
-Always deploy to Apple TV with `-configuration Release` — Debug (`-Onone`) builds cannot hold 60 fps on the CPU Canvas2D rasterizer. You can test wirelessly on your own Apple TV with a free Personal Apple Account (see [Apple TV Setup](docs/guide/apple-tv-setup.md)).
+Always deploy to Apple TV with `-configuration Release`. Metal Canvas2D is the default on tvOS, but Debug (`-Onone`) builds still stall Swift command encoding, JavaScriptCore bridge calls, and CoreGraphics fallbacks well below 60 fps. You can test wirelessly on your own Apple TV with a free Personal Apple Account (see [Apple TV Setup](docs/guide/apple-tv-setup.md)).
 
 ## Documentation
 
@@ -102,13 +109,15 @@ Browse the full VitePress site at **[couchkit.github.io](https://couchkit.github
 | [Gamepads & Phone Controllers](docs/guide/controllers.md) | Bluetooth gamepads, Siri Remote, `CouchKit.setPadLayout`, `setPadHTML`, phases, `createLobby`, profiles |
 | [Secure Transports](docs/guide/secure-transports.md) | Opt-in `relay` and `localTls` transports via `CouchKit.configure()`, widget capability checks, loud failures, explicit fallbacks |
 | [Audio & Foley](docs/guide/audio-and-foley.md) | `CouchAudioEngine`, foley presets, ducking, built-in jazz loop, route recovery |
-| [Rendering & Performance](docs/guide/rendering-and-perf.md) | `CouchCanvasEngine`, Canvas2D subset, typography, sprite caching, `IOSurface`, `CouchKit.perf()` |
+| [Rendering & Performance](docs/guide/rendering-and-perf.md) | `CouchCanvasEngine`, Metal + CoreGraphics Canvas2D, typography, sprite caching, `IOSurface`, `CouchKit.perf()` |
 | [Saves, Profiles & Game Center](docs/guide/saves-and-game-center.md) | `localStorage` + iCloud sync, phone profiles, leaderboards & achievements |
 | [3D with CouchKit3D](docs/guide/3d.md) | Experimental opt-in WebGL 1/2 surface, HUD compositing, memory & pose helpers |
+| [Testing on Apple TV](docs/guide/testing-on-apple-tv.md) | Device test kit: real-TV golden frames, perf A/B against `main`, 4-phone pad load, memory soak, issue bundles |
 | [Security, Fit & App Store](docs/guide/security-and-fit.md) | LAN trust model, hard ceilings, genre fit, App Store submission checklist |
 | [JavaScript API](docs/reference/js-api.md) | Every `CouchKit.*` and `CouchPhone.*` member |
+| [Swift Configuration](docs/reference/configuration.md) | `CouchCanvasConfig`, `CouchMetalCanvasConfig`, `CouchPadConfig`, `CouchPadTransport`, `CouchMicroNavTuning`, `Couch3DSurfaceConfig`, diagnostic env vars |
 | [Wire Protocol](docs/reference/wire-protocol.md) | HTTP and WebSocket messages, seats, token reclaim |
-| [CLI & CI](docs/reference/cli-and-ci.md) | `couchkit-preview`, `couchkit-harness`, `Templates/DownstreamGame/` |
+| [CLI & CI](docs/reference/cli-and-ci.md) | `couchkit-preview`, `couchkit-harness`, `scripts/verify`, `Templates/DownstreamGame/` |
 | [Architecture](docs/architecture.md) | Swift ↔ JSC ↔ phone flow, repo map, and examples |
 
 To run the documentation site locally:

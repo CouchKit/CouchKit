@@ -40,18 +40,21 @@ const llmsIndex = `# CouchKit
 - [Rendering & Performance](${SITE_URL}guide/rendering-and-perf): 1280x720 Canvas2D, sprite caching, 60 fps frame budgets
 - [Saves, Profiles & Game Center](${SITE_URL}guide/saves-and-game-center): localStorage, iCloud KVS, selfies, leaderboards
 - [3D with CouchKit3D (Experimental)](${SITE_URL}guide/3d): Opt-in WebGL 1/2 layer under Canvas2D HUD
+- [Testing on Apple TV](${SITE_URL}guide/testing-on-apple-tv): Real-TV golden frames, perf A/B, 4-phone pad load, memory soak, and issue bundles
 - [Security & App Store Review](${SITE_URL}guide/security-and-fit): LAN trust model, ceilings, App Review checklist
 
 ## Reference
 - [JavaScript & TypeScript API](${SITE_URL}reference/js-api): Complete CouchKit.* and CouchPhone.* reference
+- [Swift Configuration](${SITE_URL}reference/configuration): CouchCanvasConfig, CouchMetalCanvasConfig, CouchPadConfig, CouchPadTransport, CouchMicroNavTuning, Couch3DSurfaceConfig, and diagnostic environment variables
 - [Wire Protocol](${SITE_URL}reference/wire-protocol): HTTP endpoints, WebSocket frames, seat tokens
-- [CLI & CI](${SITE_URL}reference/cli-and-ci): couchkit-preview, couchkit-harness (--check-ts, --strip-ts, --print-types, --json)
+- [CLI & CI](${SITE_URL}reference/cli-and-ci): couchkit-preview, couchkit-harness (--check-ts, --strip-ts, --print-types, --json), scripts/verify
 - [Architecture](${SITE_URL}architecture): Swift, JavaScriptCore, Metal + CoreGraphics Canvas2D, AVAudioEngine, Network.framework
 
 ## Agent Skills & Templates (in repo)
 - AGENTS.md: Repo map, verification commands, tvOS/Canvas2D invariants
 - skills/couchkit-game/SKILL.md: End-to-end game creation and visual self-verification workflow
 - skills/couchkit-phone-ui/SKILL.md: Phone layouts, custom HTML pads, guarded private sends
+- scripts/verify: Single verification entrypoint (fast inner loop and --full pre-push suite)
 - scripts/new-game.sh: One-command starter generator (arcade, dual-stick, cards, custom-html)
 - Sources/CouchKit/Resources/couchkit.d.ts: TV runtime TypeScript declarations
 - Sources/CouchKit/Resources/couchkit-phone.d.ts: Phone browser SDK TypeScript declarations
@@ -66,7 +69,10 @@ const sections = [
   ['Secure Transports Guide', stripFrontmatter(readOrEmpty(resolve(docsDir, 'guide/secure-transports.md')))],
   ['Audio & Foley Guide', stripFrontmatter(readOrEmpty(resolve(docsDir, 'guide/audio-and-foley.md')))],
   ['Rendering & Performance Guide', stripFrontmatter(readOrEmpty(resolve(docsDir, 'guide/rendering-and-perf.md')))],
+  ['3D with CouchKit3D Guide', stripFrontmatter(readOrEmpty(resolve(docsDir, 'guide/3d.md')))],
+  ['Testing on Apple TV Guide', stripFrontmatter(readOrEmpty(resolve(docsDir, 'guide/testing-on-apple-tv.md')))],
   ['CLI & CI Reference', stripFrontmatter(readOrEmpty(resolve(docsDir, 'reference/cli-and-ci.md')))],
+  ['Swift Configuration Reference', stripFrontmatter(readOrEmpty(resolve(docsDir, 'reference/configuration.md')))],
   ['JavaScript & TypeScript API Reference', stripFrontmatter(readOrEmpty(resolve(docsDir, 'reference/js-api.md')))],
   ['Ambient Types: couchkit.d.ts', '```ts\n' + readOrEmpty(resolve(repoRoot, 'Sources/CouchKit/Resources/couchkit.d.ts')) + '\n```'],
   ['Ambient Types: couchkit-phone.d.ts', '```ts\n' + readOrEmpty(resolve(repoRoot, 'Sources/CouchKit/Resources/couchkit-phone.d.ts')) + '\n```'],

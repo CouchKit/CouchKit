@@ -1268,6 +1268,49 @@ public final class CouchPadServer: @unchecked Sendable {
 
     @discardableResult
     private func processJSONPacket(_ data: Data, from conn: NWConnection) -> Bool {
+        let handledFast = data.withUnsafeBytes { rawBuf -> Bool in
+            let bytes = rawBuf.bindMemory(to: UInt8.self)
+            guard case .state(let frame) = PadStateFrameScanner.scan(bytes) else {
+                return false
+            }
+            applyStateFrame(frame, rawBytes: bytes, from: conn)
+            return true
+        }
+        if handledFast { return true }
+        return processJSONPacketFallback(data, from: conn)
+    }
+
+    private func applyStateFrame(
+        _ frame: PadStateFrame,
+        rawBytes: UnsafeBufferPointer<UInt8>,
+        from conn: NWConnection
+    ) {
+        let now = CFAbsoluteTimeGetCurrent()
+        lock.lock()
+        guard let slotIdx = connToSlot[ObjectIdentifier(conn)] else {
+            lock.unlock()
+            return
+        }
+        if let range = frame.nameRange {
+            let slice = rawBytes[range]
+            if !slots[slotIdx].name.utf8.elementsEqual(slice) {
+                slots[slotIdx].name = String(decoding: slice, as: UTF8.self)
+            }
+        } else if slots[slotIdx].name != "Phone" {
+            slots[slotIdx].name = "Phone"
+        }
+        slots[slotIdx].mx = max(-1, min(1, frame.mx))
+        slots[slotIdx].my = max(-1, min(1, frame.my))
+        slots[slotIdx].rx = max(-1, min(1, frame.rx))
+        slots[slotIdx].ry = max(-1, min(1, frame.ry))
+        slots[slotIdx].buttonsMask = frame.buttonsMask
+        slots[slotIdx].lastSeen = now
+        seatTelemetry[slotIdx].recordSample(mask: frame.buttonsMask, sentAtMs: frame.sentAtMs, now: ProcessInfo.processInfo.systemUptime)
+        lock.unlock()
+    }
+
+    @discardableResult
+    private func processJSONPacketFallback(_ data: Data, from conn: NWConnection) -> Bool {
         guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let kind = obj["t"] as? String else { return true }
         if kind == "bye" {

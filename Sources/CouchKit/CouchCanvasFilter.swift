@@ -11,6 +11,9 @@ final class CanvasFilter {
         case colorMatrix(r: CIVector, g: CIVector, b: CIVector, a: CIVector, bias: CIVector)
     }
 
+    /// Upper bound on Gaussian blur radius (px) so hostile values cannot overflow spread or stall software CI.
+    static let maxBlurSigma = 512.0
+
     let stages: [Stage]
     // Pixels a filtered draw can spread beyond the shape's own bounds (3 sigma of all blurs combined).
     let spread: CGFloat
@@ -29,12 +32,12 @@ final class CanvasFilter {
         }
         guard !stages.isEmpty else { return nil }
         self.stages = stages
-        self.spread = CGFloat((sigmaSum * 3).rounded(.up))
+        self.spread = CGFloat(min(sigmaSum * 3, Double(CouchBitmapCanvas.maxDimension)).rounded(.up))
     }
 
     private static func stage(opcode: Int, amount v: Double) -> Stage? {
         switch opcode {
-        case 0: return v > 0 ? .blur(sigma: v) : nil
+        case 0: return v > 0 ? .blur(sigma: min(v, Self.maxBlurSigma)) : nil
         case 1: return v >= 0 ? linear(slope: v, intercept: 0) : nil
         case 2: return v >= 0 ? linear(slope: v, intercept: 0.5 - 0.5 * v) : nil
         case 3:

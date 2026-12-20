@@ -645,6 +645,223 @@ final class CouchCanvasBridgeValidationTests: XCTestCase {
         XCTAssertEqual(exceptions, [])
         XCTAssertEqual(result?.toString(), "65534|2,2|0|255")
     }
+
+    func testArcAndEllipseNormalizeHugeAnglesToSingleTurn() throws {
+        ctx.exceptionHandler = { _, ex in
+            XCTFail("Unexpected JS exception: \(String(describing: ex))")
+        }
+        let tau = Double.pi * 2
+
+        // Exact trig-phase reduction across normal and extreme finite angles (including 1e300 where 53-bit fmod loses phase).
+        XCTAssertEqual(CouchBitmapCanvas.reduceAngle(0), 0)
+        XCTAssertEqual(CouchBitmapCanvas.reduceAngle(-0.0), 0)
+        XCTAssertEqual(CouchBitmapCanvas.reduceAngle(-0.0).sign, .plus)
+        XCTAssertEqual(CouchBitmapCanvas.reduceAngle(tau), 0)
+        XCTAssertEqual(CouchBitmapCanvas.reduceAngle(-tau), 0)
+        let negTurnCW = CouchBitmapCanvas.normalizeArcAngles(start: 0, end: -tau, ccw: false)
+        XCTAssertEqual(negTurnCW.start, 0)
+        XCTAssertEqual(negTurnCW.end, 0)
+        let posTurnCCW = CouchBitmapCanvas.normalizeArcAngles(start: 0, end: tau, ccw: true)
+        XCTAssertEqual(posTurnCCW.start, 0)
+        XCTAssertEqual(posTurnCCW.end, 0)
+
+        for angle in [0.0, -0.0, Double.pi, -Double.pi / 2, 1e6, Double(1 << 53), 1e300, -1e300, 1e308, -1e308] {
+            let r = CouchBitmapCanvas.reduceAngle(angle)
+            XCTAssertTrue(r.isFinite && r >= 0 && r < tau, "reduced angle must be in [0, 2π) for \(angle), got \(r)")
+            XCTAssertEqual(cos(r), cos(angle), accuracy: 1e-12, "cos phase mismatch for \(angle)")
+            XCTAssertEqual(sin(r), sin(angle), accuracy: 1e-12, "sin phase mismatch for \(angle)")
+        }
+
+        // Exact directed sweep invariants: full turns, near-2π precision boundaries, zero sweeps, and partial CW/CCW arcs.
+        for (sa, ea, ccw, expectedSweep) in [
+            (0.0, 6284.0, false, tau),
+            (0.0, 1e300, false, tau),
+            (-1e308, 1e308, false, tau),
+            (0.0, -1e300, true, -tau),
+            (1e308, -1e308, true, -tau),
+            (0.0, Double(1 << 53), false, tau),
+            (-1.0, -1.0000000000000002, false, tau),
+            (-1.0, -0.9999999999999999, true, -tau),
+            (0.0, 0.0, false, 0.0),
+            (0.0, 0.0, true, 0.0),
+            (1e300, 1e300 + 1.0, false, 0.0),
+            (0.0, -tau, false, 0.0),
+            (0.0, tau, true, 0.0),
+            (0.0, Double.pi, false, Double.pi),
+            (0.0, -Double.pi / 2, false, 3 * Double.pi / 2),
+            (3 * Double.pi / 2, Double.pi / 2, false, Double.pi),
+            (1.0, 0.5, false, tau - 0.5),
+            (0.0, Double.pi / 2, true, -3 * Double.pi / 2),
+            (0.0, -Double.pi / 2, true, -Double.pi / 2),
+            (1.0, 0.5, true, -0.5),
+        ] {
+            let (s, e) = CouchBitmapCanvas.normalizeArcAngles(start: sa, end: ea, ccw: ccw)
+            XCTAssertTrue(s.isFinite && e.isFinite, "normalized angles must be finite for (\(sa), \(ea), \(ccw))")
+            XCTAssertLessThanOrEqual(abs(Double(e - s)), tau + 1e-9, "sweep must never exceed 2π for (\(sa), \(ea), \(ccw))")
+            XCTAssertEqual(Double(e - s), expectedSweep, accuracy: 1e-12, "unexpected sweep for (\(sa), \(ea), \(ccw))")
+            XCTAssertEqual(cos(Double(s)), cos(sa), accuracy: 1e-12, "start cos mismatch for (\(sa), \(ea), \(ccw))")
+            XCTAssertEqual(sin(Double(s)), sin(sa), accuracy: 1e-12, "start sin mismatch for (\(sa), \(ea), \(ccw))")
+        }
+
+        // Opposite-direction huge-angle arcs must stay single-turn and preserve both endpoint phases.
+        for (sa, ea, ccw) in [
+            (0.0, -1e300, false),
+            (1e300, 0.0, false),
+            (1e308, -1e308, false),
+            (-1e308, 1e308, true),
+        ] {
+            let (s, e) = CouchBitmapCanvas.normalizeArcAngles(start: sa, end: ea, ccw: ccw)
+            let sweep = Double(e - s)
+            XCTAssertTrue(s.isFinite && e.isFinite)
+            if ccw {
+                XCTAssertTrue(sweep <= 0 && sweep >= -tau, "ccw sweep out of [-2π, 0] for (\(sa), \(ea)): \(sweep)")
+            } else {
+                XCTAssertTrue(sweep >= 0 && sweep <= tau, "cw sweep out of [0, 2π] for (\(sa), \(ea)): \(sweep)")
+            }
+            XCTAssertEqual(cos(Double(s)), cos(sa), accuracy: 1e-12)
+            XCTAssertEqual(sin(Double(s)), sin(sa), accuracy: 1e-12)
+            XCTAssertEqual(cos(Double(e)), cos(ea), accuracy: 1e-12)
+            XCTAssertEqual(sin(Double(e)), sin(ea), accuracy: 1e-12)
+        }
+
+        let cv = try XCTUnwrap(engine.canvas(for: id))
+        let countPathElements: () -> Int = {
+            var count = 0
+            cv.ctx?.path?.applyWithBlock { _ in count += 1 }
+            return count
+        }
+
+        let started = Date()
+        for (pos, neg) in [("6284", "-6284"), ("1e12", "-1e12"), ("2 ** 53", "-(2 ** 53)"), ("1e300", "-1e300")] {
+            // Full-sweep arc (ccw=false, 0 -> +huge) and (ccw=true, 0 -> -huge) must draw a single-turn circle.
+            js("""
+            __CK_C_RESET(\(id));
+            __CK_C_SET_FILL(\(id), 0, 255, 0, 255);
+            __CK_C_BEGIN_PATH(\(id));
+            __CK_C_ARC(\(id), 4, 4, 3, 0, \(pos), false);
+            """)
+            let arcElems = countPathElements()
+            XCTAssertGreaterThanOrEqual(arcElems, 4, "arc 0..\(pos) must not be silently dropped")
+            XCTAssertLessThanOrEqual(arcElems, 6, "arc 0..\(pos) must normalize to one turn (<= 4 Beziers)")
+            js("__CK_C_FILL(\(id), 0)")
+            XCTAssertEqual(pixel(4, 4), [0, 255, 0, 255], "arc 0..\(pos) must fill circle interior")
+
+            js("""
+            __CK_C_RESET(\(id));
+            __CK_C_SET_FILL(\(id), 0, 255, 255, 255);
+            __CK_C_BEGIN_PATH(\(id));
+            __CK_C_ARC(\(id), 4, 4, 3, 0, \(neg), true);
+            """)
+            let ccwElems = countPathElements()
+            XCTAssertGreaterThanOrEqual(ccwElems, 4, "ccw arc 0..\(neg) must not be silently dropped")
+            XCTAssertLessThanOrEqual(ccwElems, 6, "ccw arc 0..\(neg) must normalize to one turn")
+            js("__CK_C_FILL(\(id), 0)")
+            XCTAssertEqual(pixel(4, 4), [0, 255, 255, 255], "ccw arc 0..\(neg) must fill circle interior")
+
+            // Circular (rx == ry), elliptical (rx != ry), and degenerate (ry == 0) ellipses with huge angles and rotation.
+            js("""
+            __CK_C_RESET(\(id));
+            __CK_C_SET_FILL(\(id), 0, 0, 255, 255);
+            __CK_C_BEGIN_PATH(\(id));
+            __CK_C_ELLIPSE(\(id), 4, 4, 3, 3, \(pos), 0, \(pos), false);
+            """)
+            XCTAssertGreaterThanOrEqual(countPathElements(), 4)
+            XCTAssertLessThanOrEqual(countPathElements(), 6)
+            js("__CK_C_FILL(\(id), 0)")
+            XCTAssertEqual(pixel(4, 4), [0, 0, 255, 255], "circular ellipse 0..\(pos) must fill")
+
+            js("""
+            __CK_C_RESET(\(id));
+            __CK_C_SET_FILL(\(id), 255, 255, 0, 255);
+            __CK_C_BEGIN_PATH(\(id));
+            __CK_C_ELLIPSE(\(id), 4, 4, 3, 2, \(pos), 0, \(pos), false);
+            """)
+            XCTAssertGreaterThanOrEqual(countPathElements(), 4)
+            XCTAssertLessThanOrEqual(countPathElements(), 6)
+            js("__CK_C_FILL(\(id), 0)")
+            XCTAssertEqual(pixel(4, 4), [255, 255, 0, 255], "elliptical ellipse 0..\(pos) must fill")
+
+            js("""
+            __CK_C_RESET(\(id));
+            __CK_C_BEGIN_PATH(\(id));
+            __CK_C_ELLIPSE(\(id), 4, 4, 3, 0, \(pos), \(neg), \(pos), false);
+            """)
+            XCTAssertEqual(countPathElements(), 33, "degenerate ellipse must emit bounded 32-segment polyline")
+            js("__CK_C_STROKE(\(id))")
+        }
+
+        // Almost-full sweep near precision boundary must fill a full circle rather than collapsing to zero sweep.
+        js("""
+        __CK_C_RESET(\(id));
+        __CK_C_SET_FILL(\(id), 255, 0, 255, 255);
+        __CK_C_BEGIN_PATH(\(id));
+        __CK_C_ARC(\(id), 4, 4, 3, -1, -1.0000000000000002, false);
+        """)
+        XCTAssertGreaterThanOrEqual(countPathElements(), 4)
+        XCTAssertLessThanOrEqual(countPathElements(), 6)
+        js("__CK_C_FILL(\(id), 0)")
+        XCTAssertEqual(pixel(4, 4), [255, 0, 255, 255], "almost-full clockwise sweep must not collapse to zero")
+
+        // Verify ellipse rotation by 1e300 preserves exact trig phase (endpoint at sa=0 is center + (rx*cos(rot), rx*sin(rot))).
+        js("""
+        __CK_C_RESET(\(id));
+        __CK_C_BEGIN_PATH(\(id));
+        __CK_C_ELLIPSE(\(id), 4, 4, 3, 0, 1e300, 0, 0, false);
+        """)
+        let rotatedStart = try XCTUnwrap(cv.ctx?.currentPointOfPath)
+        XCTAssertEqual(Double(rotatedStart.x), 4.0 + 3.0 * cos(1e300), accuracy: 1e-11)
+        XCTAssertEqual(Double(rotatedStart.y), 4.0 + 3.0 * sin(1e300), accuracy: 1e-11)
+
+        XCTAssertLessThan(Date().timeIntervalSince(started), 2, "huge-angle arcs and ellipses stay fast")
+        assertBridgeWorks("(after huge-angle arcs)")
+    }
+
+    func testExtremeBlurFilterAndShadowBlurStayBounded() throws {
+        ctx.exceptionHandler = { _, ex in
+            XCTFail("Unexpected JS exception: \(String(describing: ex))")
+        }
+
+        let hugeFilter = try XCTUnwrap(CanvasFilter(encoded: [0, 1e300, 0, 1e300]))
+        XCTAssertTrue(hugeFilter.spread.isFinite)
+        XCTAssertEqual(hugeFilter.spread, CGFloat(CanvasFilter.maxBlurSigma * 2 * 3))
+        XCTAssertLessThanOrEqual(Double(hugeFilter.spread), Double(CouchBitmapCanvas.maxDimension))
+        for stage in hugeFilter.stages {
+            if case let .blur(sigma) = stage {
+                XCTAssertEqual(sigma, CanvasFilter.maxBlurSigma)
+            } else {
+                XCTFail("expected blur stage")
+            }
+        }
+
+        // Chain enough blur(1e300) stages (12 * 512 * 3 = 18432 > 16384) to exercise the maxDimension spread cap.
+        let saturatedEncoded = Array(repeating: [0.0, 1e300], count: 12).flatMap { $0 }
+        let saturatedFilter = try XCTUnwrap(CanvasFilter(encoded: saturatedEncoded))
+        XCTAssertEqual(saturatedFilter.stages.count, 12)
+        XCTAssertEqual(saturatedFilter.spread, CGFloat(CouchBitmapCanvas.maxDimension))
+        for stage in saturatedFilter.stages {
+            if case let .blur(sigma) = stage {
+                XCTAssertEqual(sigma, CanvasFilter.maxBlurSigma)
+            } else {
+                XCTFail("expected blur stage")
+            }
+        }
+
+        let saturatedJS = Array(repeating: "0, 1e300", count: 12).joined(separator: ", ")
+        let started = Date()
+        js("""
+        __CK_C_RESET(\(id));
+        __CK_C_SET_FILTER(\(id), [0, 1e300]);
+        __CK_C_SET_FILL(\(id), 255, 0, 0, 255);
+        __CK_C_FILL_RECT(\(id), 1, 1, 6, 6);
+        __CK_C_SET_FILTER(\(id), [\(saturatedJS)]);
+        __CK_C_FILL_RECT(\(id), 1, 1, 6, 6);
+        __CK_C_SET_FILTER(\(id), []);
+        __CK_C_SET_SHADOW(\(id), 1e300, 2, 2, 0, 0, 0, 255);
+        __CK_C_FILL_RECT(\(id), 1, 1, 6, 6);
+        """)
+        XCTAssertLessThan(Date().timeIntervalSince(started), 2, "clamped blur filter and shadow blur finish promptly")
+        assertBridgeWorks("(after extreme blur)")
+    }
 }
 
 /// Deterministic PRNG for the fuzz test (SplitMix64).

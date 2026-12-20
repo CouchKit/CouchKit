@@ -510,10 +510,79 @@ extension CouchBitmapCanvas {
         ctx?.addRect(CGRect(x: x, y: y, width: w, height: h))
     }
 
+    /// Reduces any finite angle to `[0, 2π)` while preserving exact `sin`/`cos` phase across the entire
+    /// finite `Double` range (libm Payne-Hanek reduction via `atan2(sin, cos)` avoids 53-bit `fmod` phase loss).
+    static func reduceAngle(_ angle: Double) -> Double {
+        let tau = Double.pi * 2
+        if angle == 0 || abs(angle) == tau {
+            return 0
+        }
+        if angle > 0 && angle < tau {
+            return angle
+        }
+        if angle > -tau && angle < 0 {
+            let r = angle + tau
+            return r >= tau ? 0 : r
+        }
+        var r = atan2(sin(angle), cos(angle))
+        if r < 0 { r += tau }
+        if r >= tau || r == 0 { return 0 }
+        return r
+    }
+
+    /// Reduces arbitrary finite Canvas2D arc angles to an equivalent single-turn pair (`|end - start| <= 2π`)
+    /// per the HTML Canvas 2D specification so CoreGraphics `CGContext.addArc` never iterates over unbounded
+    /// revolutions (which can hang CoreGraphics on macOS 15 or drop arcs past 1,000 turns on newer macOS).
+    static func normalizeArcAngles(start sa: Double, end ea: Double, ccw: Bool) -> (start: CGFloat, end: CGFloat) {
+        let tau = Double.pi * 2
+        let s = reduceAngle(sa)
+        if sa == ea {
+            return (CGFloat(s), CGFloat(s))
+        }
+        if !ccw {
+            if ea > sa {
+                let delta = ea - sa
+                if delta >= tau {
+                    return (CGFloat(s), CGFloat(s + tau))
+                }
+                return (CGFloat(s), CGFloat(s + delta))
+            } else {
+                let back = sa - ea
+                if back < tau {
+                    let sweep = tau - back
+                    return (CGFloat(s), CGFloat(s + sweep))
+                }
+                let e = reduceAngle(ea)
+                var sweep = e - s
+                if sweep < 0 { sweep += tau }
+                return (CGFloat(s), CGFloat(s + sweep))
+            }
+        } else {
+            if sa > ea {
+                let delta = sa - ea
+                if delta >= tau {
+                    return (CGFloat(s), CGFloat(s - tau))
+                }
+                return (CGFloat(s), CGFloat(s - delta))
+            } else {
+                let ahead = ea - sa
+                if ahead < tau {
+                    let sweep = tau - ahead
+                    return (CGFloat(s), CGFloat(s - sweep))
+                }
+                let e = reduceAngle(ea)
+                var sweep = s - e
+                if sweep < 0 { sweep += tau }
+                return (CGFloat(s), CGFloat(s - sweep))
+            }
+        }
+    }
+
     func pathArc(cx: Double, cy: Double, r: Double, sa: Double, ea: Double, ccw: Bool) {
         guard cx.isFinite, cy.isFinite, r.isFinite, sa.isFinite, ea.isFinite, r >= 0,
               let c = pathContextForMutation() else { return }
-        c.addArc(center: CGPoint(x: cx, y: cy), radius: CGFloat(r), startAngle: CGFloat(sa), endAngle: CGFloat(ea), clockwise: ccw)
+        let (s, e) = Self.normalizeArcAngles(start: sa, end: ea, ccw: ccw)
+        c.addArc(center: CGPoint(x: cx, y: cy), radius: CGFloat(r), startAngle: s, endAngle: e, clockwise: ccw)
     }
 
     func pathEllipse(cx: Double, cy: Double, rx: Double, ry: Double, rot: Double, sa: Double, ea: Double, ccw: Bool) {
@@ -521,31 +590,27 @@ extension CouchBitmapCanvas {
               rx >= 0, ry >= 0, let c = pathContextForMutation() else { return }
         let tau = Double.pi * 2
         let fullSweep = ccw ? (sa - ea >= tau) : (ea - sa >= tau)
+        let (s, e) = Self.normalizeArcAngles(start: sa, end: ea, ccw: ccw)
+        let rNorm = Self.reduceAngle(rot)
         if fullSweep && rot == 0 && sa == 0 && c.isPathEmpty && rx > 0 && ry > 0 {
             c.addEllipse(in: CGRect(x: cx - rx, y: cy - ry, width: rx * 2, height: ry * 2))
         } else if rx == ry {
+            let rotShift = CGFloat(rNorm)
             c.addArc(center: CGPoint(x: cx, y: cy), radius: CGFloat(rx),
-                     startAngle: CGFloat(sa + rot), endAngle: CGFloat(ea + rot), clockwise: ccw)
+                     startAngle: s + rotShift, endAngle: e + rotShift, clockwise: ccw)
         } else if rx > 0 && ry > 0 {
             c.saveGState()
             c.translateBy(x: CGFloat(cx), y: CGFloat(cy))
-            c.rotate(by: CGFloat(rot))
+            c.rotate(by: CGFloat(rNorm))
             c.scaleBy(x: CGFloat(rx), y: CGFloat(ry))
-            c.addArc(center: .zero, radius: 1, startAngle: CGFloat(sa), endAngle: CGFloat(ea), clockwise: ccw)
+            c.addArc(center: .zero, radius: 1, startAngle: s, endAngle: e, clockwise: ccw)
             c.restoreGState()
         } else {
-            var sweep = ea - sa
-            if fullSweep {
-                sweep = ccw ? -tau : tau
-            } else {
-                sweep = fmod(sweep, tau)
-                if !ccw && sweep < 0 { sweep += tau }
-                if ccw && sweep > 0 { sweep -= tau }
-            }
-            let cr = cos(rot), sr = sin(rot)
+            let sweep = Double(e - s)
+            let cr = cos(rNorm), sr = sin(rNorm)
             let steps = 32
             for i in 0...steps {
-                let t = sa + sweep * Double(i) / Double(steps)
+                let t = Double(s) + sweep * Double(i) / Double(steps)
                 let ux = rx * cos(t), uy = ry * sin(t)
                 let p = CGPoint(x: cx + ux * cr - uy * sr, y: cy + ux * sr + uy * cr)
                 if i == 0 && c.isPathEmpty { c.move(to: p) } else { c.addLine(to: p) }
@@ -683,7 +748,15 @@ extension CouchBitmapCanvas {
             let index = Int(glyph) & 255
             let entry = entries[index]
             if entry.glyph == glyph, entry.count >= 0, coarse || entry.tight { return entry.count }
-            let value = bound.count(path: CTFontCreatePathForGlyph(font, glyph, nil), coarse: coarse)
+            let value: CGFloat
+            if let path = CTFontCreatePathForGlyph(font, glyph, nil) {
+                value = bound.count(path: path, coarse: coarse)
+            } else {
+                var g = glyph
+                var rect = CGRect.null
+                let bounds = CTFontGetBoundingRectsForGlyphs(font, .default, &g, &rect, 1)
+                value = (!bounds.isNull && bounds.isEmpty && bounds.origin.x.isFinite && bounds.origin.y.isFinite && bounds.width.isFinite && bounds.height.isFinite) ? 0 : .infinity
+            }
             entries[index] = Entry(glyph: glyph, count: value, tight: !coarse)
             return value
         }

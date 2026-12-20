@@ -64,7 +64,7 @@ struct MetalShadowLayer {
         let bounds = user.insetBy(dx: -2, dy: -2).applying(s.ctm).integral
         guard bounds.minX >= 0, bounds.minY >= 0, bounds.maxX <= CGFloat(w), bounds.maxY <= CGFloat(h) else { return nil }
 
-        let reach = CGFloat((s.shadowBlur * 2).rounded(.up) + 2)
+        let reach = CGFloat((min(s.shadowBlur, CouchBitmapCanvas.maxShadowBlur) * 2).rounded(.up) + 2)
         let canvasRect = CGRect(x: 0, y: 0, width: w, height: h)
         let target = bounds.offsetBy(dx: CGFloat(offsetX), dy: CGFloat(offsetY))
             .insetBy(dx: -reach, dy: -reach).integral.intersection(canvasRect)

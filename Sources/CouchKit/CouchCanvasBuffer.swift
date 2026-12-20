@@ -858,6 +858,9 @@ final class CouchBitmapCanvas {
         }
     }
 
+    /// Upper bound on CoreGraphics shadow blur radius (px) so hostile blur values stay fast and finite.
+    static let maxShadowBlur = 512.0
+
     // Canvas shadow offsets are in canvas pixels and ignore the CTM; CoreGraphics shadow offsets are in the
     // (y-up) base space, so Y is negated.
     func applyShadow(_ c: CGContext) {
@@ -867,7 +870,7 @@ final class CouchBitmapCanvas {
                 CGFloat(state.shadowB) / 255.0, CGFloat(state.shadowA) / 255.0,
             ])
             c.setShadow(offset: CGSize(width: state.shadowOffsetX, height: -state.shadowOffsetY),
-                        blur: CGFloat(state.shadowBlur), color: color)
+                        blur: CGFloat(min(state.shadowBlur, Self.maxShadowBlur)), color: color)
         } else {
             c.setShadow(offset: .zero, blur: 0, color: nil)
         }
@@ -1461,7 +1464,7 @@ final class CouchBitmapCanvas {
         if activeSlot < slots.count {
             var r = device.insetBy(dx: -2, dy: -2)
             if state.shadowActive {
-                let reach = CGFloat(state.shadowBlur * 2 + 2)
+                let reach = CGFloat(min(state.shadowBlur, Self.maxShadowBlur) * 2 + 2)
                 r = r.union(r.offsetBy(dx: CGFloat(state.shadowOffsetX), dy: CGFloat(state.shadowOffsetY))
                     .insetBy(dx: -reach, dy: -reach))
             }

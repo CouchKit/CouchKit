@@ -72,17 +72,26 @@ jobs:
         run: ./scripts/test-scaffold.sh --harness .build/release/couchkit-harness
 
       - name: Headless harness runtime & frame-budget gate
-        # Generous hosted-runner headroom (25/80 ms) compared to the local 12/45 ms budget.
+        # Generous hosted-runner headroom (25/80 ms) compared to the local 12/45 ms budget across all 7 2D examples.
         run: |
+          for ex in CouchPoker CouchWords CouchSudoku CouchShowcase CouchDotsTS; do
+            .build/release/couchkit-harness \
+              --bundle "Examples/${ex}/game.ts" \
+              --out-dir "${RUNNER_TEMP:-/tmp}/ck-snaps-${ex}" \
+              --budget-avg 25 \
+              --budget-max 80 \
+              --json
+          done
           .build/release/couchkit-harness \
-            --bundle Examples/CouchPoker/game.ts \
-            --out-dir "${RUNNER_TEMP:-/tmp}/ck-snaps-poker" \
+            --bundle Examples/Tsumiki/game.js \
+            --out-dir "${RUNNER_TEMP:-/tmp}/ck-snaps-Tsumiki" \
             --budget-avg 25 \
             --budget-max 80 \
             --json
           .build/release/couchkit-harness \
-            --bundle Examples/Tsumiki/game.js \
-            --out-dir "${RUNNER_TEMP:-/tmp}/ck-snaps-tsumiki" \
+            --bundle Examples/CouchLanes/game.ts \
+            --probes Examples/CouchLanes/probes.json \
+            --out-dir "${RUNNER_TEMP:-/tmp}/ck-snaps-CouchLanes" \
             --budget-avg 25 \
             --budget-max 80 \
             --json

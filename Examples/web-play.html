@@ -5311,6 +5311,7 @@
     unlockAchievement() {},
     showGameCenter() {},
     perf() { return null; },
+    padStats() { return []; },
     loadFont(path) { return browserCanvas?.loadFont(path) ?? null; },
     loadImage(dataUrl) {
       if (browserCanvas) return browserCanvas.loadImage(dataUrl);

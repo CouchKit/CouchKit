@@ -510,6 +510,26 @@ final class CouchKitTests: XCTestCase {
         XCTAssertNil(ctx.exception)
         XCTAssertEqual(result?.toBool(), true)
     }
+
+    func testWebPlayerPadStatsReturnsEmptyArray() throws {
+        let root = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let html = try String(contentsOf: root.appendingPathComponent("Examples/web-play.html"), encoding: .utf8)
+        let start = try XCTUnwrap(html.range(of: "window.CouchKit = {")).lowerBound
+        let end = try XCTUnwrap(html[start...].range(of: "\n  };")).upperBound
+        let ctx = try XCTUnwrap(JSContext())
+        let result = ctx.evaluateScript("""
+        const window = globalThis, canvas = {};
+        \(html[start..<end])
+        const a = CouchKit.padStats();
+        const aWasEmpty = Array.isArray(a) && a.length === 0;
+        a.push({ seat: 0 });
+        const b = CouchKit.padStats();
+        aWasEmpty && Array.isArray(b) && a !== b && b.length === 0;
+        """)
+        XCTAssertNil(ctx.exception)
+        XCTAssertEqual(result?.toBool(), true)
+    }
     #endif
 
     func testSetFrameRateShimReturnsAppliedRateOrNull() throws {

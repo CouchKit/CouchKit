@@ -1702,6 +1702,7 @@ function refreshQR(): void {
 }
 
 const PAD_PANEL: Rect = { x: 440, y: CONTENT_Y, w: 816, h: 380 };
+const PAD_STATS_BAR: Rect = { x: PAD_PANEL.x + 12, y: PAD_PANEL.y + 346, w: PAD_PANEL.w - 24, h: 24 };
 const LOG_PANEL: Rect = { x: 440, y: 480, w: 488, h: 196 };
 const BADGE_PANEL: Rect = { x: 944, y: 480, w: 312, h: 196 };
 const JOIN_PANEL: Rect = { x: 24, y: CONTENT_Y, w: 400, h: 288 };
@@ -1722,7 +1723,7 @@ function presetRow(i: number): Rect {
 }
 
 function padRow(i: number): Rect {
-  return { x: PAD_PANEL.x + 12, y: PAD_PANEL.y + 56 + i * 80, w: PAD_PANEL.w - 24, h: 74 };
+  return { x: PAD_PANEL.x + 12, y: PAD_PANEL.y + 56 + i * 72, w: PAD_PANEL.w - 24, h: 68 };
 }
 
 function initPads(): void {
@@ -1818,7 +1819,7 @@ function chromePads(g: CanvasRenderingContext2D): void {
     PAD_PANEL.w,
     PAD_PANEL.h,
     'Connected pads',
-    'navigator.getGamepads()  axes  buttons  style  remote  isMicroGamepad',
+    'navigator.getGamepads()  gamepadFamily()  gp.family  padStats()',
   );
   g.fillStyle = C.faint;
   g.font = font(10, true, true);
@@ -1829,6 +1830,7 @@ function chromePads(g: CanvasRenderingContext2D): void {
     const r = padRow(i);
     well(g, r.x, r.y, r.w, r.h, 10);
   }
+  well(g, PAD_STATS_BAR.x, PAD_STATS_BAR.y, PAD_STATS_BAR.w, PAD_STATS_BAR.h, 6);
 
   panel(
     g,
@@ -1884,6 +1886,14 @@ function drawScope(x: number, y: number, ax: number, ay: number, color: string):
   ctx.fillRect(Math.round(px) - 3, Math.round(py) - 3, 6, 6);
 }
 
+function fmtStatMs(v: number | undefined): string {
+  return typeof v === 'number' && Number.isFinite(v) ? v.toFixed(0) + 'ms' : '—';
+}
+
+function fmtOptNum(v: number | undefined, digits: number): string {
+  return typeof v === 'number' && Number.isFinite(v) ? v.toFixed(digits) : '—';
+}
+
 function drawPads(t: number, list: (Gamepad | null)[]): void {
   if (pads.qr) ctx.drawImage(pads.qr, JOIN_PANEL.x + 16, JOIN_PANEL.y + 60);
   ctx.fillStyle = pads.url ? C.mint : C.faint;
@@ -1915,11 +1925,21 @@ function drawPads(t: number, list: (Gamepad | null)[]): void {
     ctx.fillRect(ar.x, ar.y, ar.w, ar.h);
   }
 
+  const seatStats = typeof CouchKit.padStats === 'function' ? CouchKit.padStats() : [];
+  const statsBySlot = new Map<number, CouchPadSeatStats>();
+  for (let i = 0; i < seatStats.length; i++) statsBySlot.set(seatStats[i].slot, seatStats[i]);
+
+  ctx.fillStyle = C.dim;
+  ctx.font = font(10, true, true);
+  ctx.textAlign = 'right';
+  ctx.fillText('family(0): ' + CouchKit.gamepadFamily(0), PAD_PANEL.x + PAD_PANEL.w - 16, PAD_PANEL.y + 28);
+  ctx.textAlign = 'left';
+
   let shown = 0;
   for (let s = 0; s < list.length && shown < 4; s++) {
     const gp = list[s];
     if (!gp || !gp.connected) continue;
-    drawPadRow(padRow(shown), gp);
+    drawPadRow(padRow(shown), gp, s, gp.remote ? statsBySlot.get(gp.index) : undefined);
     shown++;
   }
   ctx.font = font(12, false);
@@ -1929,8 +1949,39 @@ function drawPads(t: number, list: (Gamepad | null)[]): void {
     ctx.fillText(
       i === 0 ? 'No controllers yet: scan the QR, pair a DualSense / Xbox, or wake the Siri Remote.' : 'open seat',
       r.x + 16,
-      r.y + 42,
+      r.y + 38,
     );
+  }
+
+  const barY = PAD_STATS_BAR.y + 16;
+  ctx.font = font(11, true, true);
+  ctx.fillStyle = seatStats.length ? C.mint : C.faint;
+  ctx.fillText('padStats()', PAD_STATS_BAR.x + 12, barY);
+  ctx.font = font(11, false, true);
+  if (!seatStats.length) {
+    ctx.fillStyle = C.faint;
+    ctx.fillText('No phone seats', PAD_STATS_BAR.x + 96, barY, PAD_STATS_BAR.w - 108);
+  } else {
+    const maxShown = 3;
+    const parts = seatStats
+      .slice(0, maxShown)
+      .map(
+        (s) =>
+          'P' +
+          (s.slot + 1) +
+          ' rtt ' +
+          fmtStatMs(s.rttP95Ms) +
+          ' jit ' +
+          fmtStatMs(s.transitJitterP95Ms) +
+          ' latch ' +
+          s.tapsLatched,
+      );
+    if (seatStats.length > maxShown) {
+      parts.push('+' + (seatStats.length - maxShown) + ' more');
+    }
+    const summary = parts.join('   ');
+    ctx.fillStyle = C.text;
+    ctx.fillText(summary, PAD_STATS_BAR.x + 96, barY, PAD_STATS_BAR.w - 108);
   }
 
   ctx.font = font(12, false, true);
@@ -1955,27 +2006,47 @@ function drawPads(t: number, list: (Gamepad | null)[]): void {
   }
 }
 
-function drawPadRow(r: Rect, gp: Gamepad): void {
+function drawPadRow(r: Rect, gp: Gamepad, listSlot: number, seatStats?: CouchPadSeatStats): void {
   const style: CouchPadStyle = gp.style || 'xbox';
-  CouchKit.drawPadBadge(ctx, r.x + 30, r.y + 37, 16, 'A', style);
+  const apiFamily: CouchControllerFamily = CouchKit.gamepadFamily(listSlot);
+  const family: CouchControllerFamily = gp.family || apiFamily;
+  CouchKit.drawPadBadge(ctx, r.x + 30, r.y + 34, 15, 'A', style);
   ctx.fillStyle = C.text;
   ctx.font = font(14, true);
-  ctx.fillText(gp.id || 'Controller', r.x + 58, r.y + 30, 180);
+  ctx.fillText(gp.id || 'Controller', r.x + 58, r.y + 22, 180);
   ctx.fillStyle = C.dim;
   ctx.font = font(11, false, true);
   const kind = gp.remote ? 'phone' : gp.isMicroGamepad ? 'micro' : 'extended';
-  ctx.fillText('#' + gp.index + '  ' + style + '  ' + kind, r.x + 58, r.y + 48, 180);
-  ctx.fillText(gp.axes[0].toFixed(2) + ' ' + gp.axes[1].toFixed(2), r.x + 58, r.y + 64, 180);
-  drawScope(r.x + 246, r.y + 7, gp.axes[0], gp.axes[1], C.mint);
-  drawScope(r.x + 314, r.y + 7, gp.axes[2], gp.axes[3], C.pink);
+  ctx.fillText('#' + gp.index + '  ' + family + '  ' + kind, r.x + 58, r.y + 40, 180);
+  ctx.fillText(style + '  ' + gp.axes[0].toFixed(2) + ' ' + gp.axes[1].toFixed(2), r.x + 58, r.y + 56, 180);
+  drawScope(r.x + 246, r.y + 4, gp.axes[0], gp.axes[1], C.mint);
+  drawScope(r.x + 314, r.y + 4, gp.axes[2], gp.axes[3], C.pink);
   const lx = r.x + 380;
-  const ly = r.y + 26;
+  const ly = r.y + 14;
   ctx.drawImage(sprites.leds, lx, ly);
   ctx.fillStyle = 'rgba(124,240,200,0.6)';
   for (let b = 0; b < 17; b++) {
     if (gp.buttons[b] && gp.buttons[b].pressed) {
       ctx.fillRect(lx + b * (LED.w + LED.gap), ly, LED.w, LED.h);
     }
+  }
+  ctx.font = font(11, false, true);
+  if (seatStats) {
+    ctx.fillStyle = C.mint;
+    ctx.fillText(
+      'phone  rtt p95 ' +
+        fmtStatMs(seatStats.rttP95Ms) +
+        '  jit p95 ' +
+        fmtStatMs(seatStats.transitJitterP95Ms) +
+        '  latched ' +
+        seatStats.tapsLatched,
+      lx,
+      r.y + 56,
+      396,
+    );
+  } else {
+    ctx.fillStyle = C.faint;
+    ctx.fillText('gamepadFamily(' + listSlot + '): ' + apiFamily + '  style: ' + style, lx, r.y + 56, 396);
   }
 }
 
@@ -2392,8 +2463,8 @@ const LAB_MODES: readonly LabModeDef[] = [
 const BUNNY_MAX = 4000;
 const ARENA: Rect = { x: 24, y: CONTENT_Y, w: 840, h: 592 };
 const FIELD: Rect = { x: ARENA.x + 12, y: ARENA.y + 56, w: ARENA.w - 24, h: ARENA.h - 68 };
-const PERF_PANEL: Rect = { x: 880, y: CONTENT_Y, w: 376, h: 252 };
-const RGB_PANEL: Rect = { x: 880, y: 348, w: 376, h: 112 };
+const PERF_PANEL: Rect = { x: 880, y: CONTENT_Y, w: 376, h: 266 };
+const RGB_PANEL: Rect = { x: 880, y: 360, w: 376, h: 100 };
 const SIRI_PANEL: Rect = { x: 880, y: 472, w: 376, h: 204 };
 const RGB_BARS: readonly RgbBarDef[] = [
   { label: 'R', color: '#FF0000' },
@@ -2598,14 +2669,22 @@ function chromeLab(g: CanvasRenderingContext2D): void {
   g.stroke();
   g.restore();
 
-  panel(g, PERF_PANEL.x, PERF_PANEL.y, PERF_PANEL.w, PERF_PANEL.h, 'CouchKit.perf()', 'native frame + canvas telemetry');
+  panel(
+    g,
+    PERF_PANEL.x,
+    PERF_PANEL.y,
+    PERF_PANEL.w,
+    PERF_PANEL.h,
+    'CouchKit.perf()',
+    'frame, Metal Canvas2D & canvas telemetry',
+  );
   panel(g, RGB_PANEL.x, RGB_PANEL.y, RGB_PANEL.w, RGB_PANEL.h, 'IOSurface pure RGB bars', null);
   g.font = font(11, true, true);
   g.textAlign = 'center';
   for (let i = 0; i < RGB_BARS.length; i++) {
     const bx = RGB_PANEL.x + 16 + i * 70;
     g.fillStyle = C.text;
-    g.fillText(RGB_BARS[i].label, bx + 30, RGB_PANEL.y + 98);
+    g.fillText(RGB_BARS[i].label, bx + 30, RGB_PANEL.y + 88);
   }
   g.textAlign = 'left';
   g.fillStyle = C.faint;
@@ -2747,14 +2826,37 @@ function drawLab(t: number): void {
 
   const snapP = perfSnapshot();
   const p = snapP.p;
-  const rows: readonly (readonly [string, string])[] = [
-    ['fps', p.fps.toFixed(1)],
-    ['avgTickMs', p.avgTickMs.toFixed(2)],
-    ['maxTickMs', p.maxTickMs.toFixed(2)],
-    ['avgPresentMs', p.avgPresentMs.toFixed(2)],
+  const hasMetalTelemetry =
+    p.metalCanvasActive !== undefined ||
+    p.metalRoutedDraws !== undefined ||
+    p.metalFallbacks !== undefined ||
+    p.metalReadbacks !== undefined ||
+    p.metalTextureMB !== undefined;
+  const rendererLabel = !snapP.native
+    ? 'Browser / CPU'
+    : !hasMetalTelemetry
+      ? 'CPU'
+      : p.metalCanvasActive
+        ? 'Metal ON'
+        : 'Metal OFF';
+  const rows: readonly (readonly [string, string, string?])[] = [
+    ['fps', fmtOptNum(p.fps, 1)],
+    ['avgTickMs', fmtOptNum(p.avgTickMs, 2), p.avgTickMs > 12 ? C.red : undefined],
+    ['maxTickMs', fmtOptNum(p.maxTickMs, 2)],
+    ['avgRasterMs', fmtOptNum(p.avgRasterMs, 2)],
+    ['avgPresentMs', fmtOptNum(p.avgPresentMs, 2)],
     ['hitches', String(p.hitches)],
-    ['offscreen', p.offscreenCount !== undefined ? p.offscreenCount + ' / ' + p.peakOffscreenCount : 'n/a'],
-    ['canvasMB', p.totalCanvasMB !== undefined ? p.totalCanvasMB.toFixed(1) : 'n/a'],
+    ['renderer', rendererLabel, p.metalCanvasActive ? C.mint : C.dim],
+    ['metalTexMB', fmtOptNum(p.metalTextureMB, 1)],
+    ['metalRouted', fmtOptNum(p.metalRoutedDraws, 0)],
+    ['metalFallbacks', fmtOptNum(p.metalFallbacks, 0)],
+    [
+      'metalReadbacks',
+      fmtOptNum(p.metalReadbacks, 0),
+      typeof p.metalReadbacks === 'number' && p.metalReadbacks > 0 ? C.gold : undefined,
+    ],
+    ['canvasMB', fmtOptNum(p.totalCanvasMB, 1)],
+    ['offscreen', fmtOptNum(p.offscreenCount, 0) + ' / ' + fmtOptNum(p.peakOffscreenCount, 0)],
     ['source', snapP.native ? 'native' : 'JS fallback'],
   ];
   ctx.font = font(11, false, true);
@@ -2762,23 +2864,23 @@ function drawLab(t: number): void {
     const col = i % 2;
     const row = (i / 2) | 0;
     const x = PERF_PANEL.x + 16 + col * 178;
-    const y = PERF_PANEL.y + 70 + row * 20;
+    const y = PERF_PANEL.y + 66 + row * 18;
     ctx.fillStyle = C.faint;
     ctx.fillText(rows[i][0], x, y);
-    ctx.fillStyle = i === 1 && p.avgTickMs > 12 ? C.red : C.text;
+    ctx.fillStyle = rows[i][2] || C.text;
     ctx.textAlign = 'right';
     ctx.fillText(rows[i][1], x + 164, y);
     ctx.textAlign = 'left';
   }
-  drawSparkline(PERF_PANEL.x + 16, PERF_PANEL.y + 158, PERF_PANEL.w - 32, 80);
+  drawSparkline(PERF_PANEL.x + 16, PERF_PANEL.y + 186, PERF_PANEL.w - 32, 68);
 
   for (let i = 0; i < RGB_BARS.length; i++) {
     ctx.fillStyle = RGB_BARS[i].color;
-    ctx.fillRect(RGB_PANEL.x + 16 + i * 70, RGB_PANEL.y + 40, 60, 42);
+    ctx.fillRect(RGB_PANEL.x + 16 + i * 70, RGB_PANEL.y + 36, 60, 36);
   }
   ctx.strokeStyle = 'rgba(255,255,255,0.25)';
   ctx.lineWidth = 1;
-  ctx.strokeRect(RGB_PANEL.x + 16 + 4 * 70 + 0.5, RGB_PANEL.y + 40.5, 59, 41);
+  ctx.strokeRect(RGB_PANEL.x + 16 + 4 * 70 + 0.5, RGB_PANEL.y + 36.5, 59, 35);
 
   ctx.font = font(18, true, true);
   ctx.textAlign = 'center';

@@ -14,6 +14,8 @@ final class CouchGLBatchTests: XCTestCase {
     }
 
     private static let fv = [1: "uniform1fv", 2: "uniform2fv", 3: "uniform3fv", 4: "uniform4fv"]
+    private static let iv = [1: "uniform1iv", 2: "uniform2iv", 3: "uniform3iv", 4: "uniform4iv"]
+    private static let uiv = [1: "uniform1uiv", 2: "uniform2uiv", 3: "uniform3uiv", 4: "uniform4uiv"]
     private static let mat = [4: "uniformMatrix2fv", 9: "uniformMatrix3fv", 16: "uniformMatrix4fv"]
     private static let names: [Int: String] = [
         Int(COUCH_GL_OP_DRAW_ELEMENTS.rawValue): "drawElements", Int(COUCH_GL_OP_DRAW_ARRAYS.rawValue): "drawArrays",
@@ -26,6 +28,7 @@ final class CouchGLBatchTests: XCTestCase {
         Int(COUCH_GL_OP_USE_PROGRAM.rawValue): "useProgram", Int(COUCH_GL_OP_BIND_VERTEX_ARRAY.rawValue): "bindVertexArray",
         Int(COUCH_GL_OP_BIND_TEXTURE.rawValue): "bindTexture", Int(COUCH_GL_OP_ACTIVE_TEXTURE.rawValue): "activeTexture",
         Int(COUCH_GL_OP_BIND_BUFFER.rawValue): "bindBuffer", Int(COUCH_GL_OP_BIND_FRAMEBUFFER.rawValue): "bindFramebuffer",
+        Int(COUCH_GL_OP_BIND_BUFFER_BASE.rawValue): "bindBufferBase", Int(COUCH_GL_OP_BIND_BUFFER_RANGE.rawValue): "bindBufferRange",
         Int(COUCH_GL_OP_ENABLE.rawValue): "enable", Int(COUCH_GL_OP_DISABLE.rawValue): "disable",
         Int(COUCH_GL_OP_BLEND_FUNC.rawValue): "blendFunc", Int(COUCH_GL_OP_BLEND_FUNC_SEPARATE.rawValue): "blendFuncSeparate",
         Int(COUCH_GL_OP_DEPTH_MASK.rawValue): "depthMask", Int(COUCH_GL_OP_DEPTH_FUNC.rawValue): "depthFunc",
@@ -49,15 +52,21 @@ final class CouchGLBatchTests: XCTestCase {
       var bools = { depthMask: [0], colorMask: [0, 1, 2, 3] };
       var handles = { uniform1f: [0], uniform2f: [0], uniform3f: [0], uniform4f: [0], uniform1i: [0], uniform2i: [0],
         uniform3i: [0], uniform4i: [0], useProgram: [0], bindVertexArray: [0], bindTexture: [1], bindBuffer: [1],
-        bindFramebuffer: [1], uniform1fv: [0], uniform2fv: [0], uniform3fv: [0], uniform4fv: [0],
+        bindFramebuffer: [1], bindBufferBase: [2], bindBufferRange: [2],
+        uniform1fv: [0], uniform2fv: [0], uniform3fv: [0], uniform4fv: [0],
+        uniform1iv: [0], uniform2iv: [0], uniform3iv: [0], uniform4iv: [0],
+        uniform1uiv: [0], uniform2uiv: [0], uniform3uiv: [0], uniform4uiv: [0],
         uniformMatrix2fv: [0], uniformMatrix3fv: [0], uniformMatrix4fv: [0] };
       var REJECT = {};
       var vecAt = { uniform1fv: 1, uniform2fv: 1, uniform3fv: 1, uniform4fv: 1,
+        uniform1iv: 1, uniform2iv: 1, uniform3iv: 1, uniform4iv: 1,
+        uniform1uiv: 1, uniform2uiv: 1, uniform3uiv: 1, uniform4uiv: 1,
         uniformMatrix2fv: 2, uniformMatrix3fv: 2, uniformMatrix4fv: 2 };
       var arity = { drawElements: 4, drawArrays: 3, drawElementsInstanced: 5, drawArraysInstanced: 4,
         uniform1f: 2, uniform2f: 3, uniform3f: 4, uniform4f: 5, uniform1i: 2, uniform2i: 3, uniform3i: 4, uniform4i: 5,
         useProgram: 1, bindVertexArray: 1, bindTexture: 2, activeTexture: 1, bindBuffer: 2,
-        bindFramebuffer: 2, enable: 1, disable: 1, blendFunc: 2, blendFuncSeparate: 4, depthMask: 1, depthFunc: 1,
+        bindFramebuffer: 2, bindBufferBase: 3, bindBufferRange: 5,
+        enable: 1, disable: 1, blendFunc: 2, blendFuncSeparate: 4, depthMask: 1, depthFunc: 1,
         cullFace: 1, frontFace: 1, viewport: 4, scissor: 4, clear: 1, clearColor: 4, polygonOffset: 2, colorMask: 4 };
       function isFloat(name, k) { return (floats[name] || []).indexOf(k) >= 0; }
       function isBool(name, k) { return (bools[name] || []).indexOf(k) >= 0; }
@@ -74,14 +83,22 @@ final class CouchGLBatchTests: XCTestCase {
         var n = Number(v);
         return n === n ? n : 0;
       }
-      function values(v, so, sl) {
-        // The binding borrows a Float32Array's bytes and reads anything else through its `length`.
+      function values(name, v, so, sl) {
+        // The binding borrows the matching typed array's bytes and reads anything else through its `length`.
         var taProto = Object.getPrototypeOf(Float32Array.prototype);
         var tag = Object.getOwnPropertyDescriptor(taProto, Symbol.toStringTag).get.call(v);
-        var len = tag === 'Float32Array' ? Object.getOwnPropertyDescriptor(taProto, 'length').get.call(v) : 0;
-        var a = tag === 'Float32Array' ? (len > 0 ? Array.from(Float32Array.prototype.values.call(v)) : []) : Array.prototype.slice.call(v);
+        var isInt = /iv$/.test(name) && !/uiv$/.test(name);
+        var isUint = /uiv$/.test(name);
+        var want = isUint ? 'Uint32Array' : (isInt ? 'Int32Array' : 'Float32Array');
+        var proto = isUint ? Uint32Array.prototype : (isInt ? Int32Array.prototype : Float32Array.prototype);
+        var len = tag === want ? Object.getOwnPropertyDescriptor(taProto, 'length').get.call(v) : 0;
+        var a = tag === want ? (len > 0 ? Array.from(proto.values.call(v)) : []) : Array.prototype.slice.call(v);
         so = so | 0; sl = sl | 0;
-        return a.slice(so, sl ? so + sl : undefined).map(function (x) { return Math.fround(+x); });
+        return a.slice(so, sl ? so + sl : undefined).map(function (x) {
+          if (isUint) return (+x) >>> 0;
+          if (isInt) return (+x) | 0;
+          return Math.fround(+x);
+        });
       }
       var gl = {};
       names.forEach(function (name) {
@@ -94,7 +111,7 @@ final class CouchGLBatchTests: XCTestCase {
               var at = vecAt[name];
               rec.push(conv(name, 0, arguments[0]));
               if (at === 2) rec.push(arguments[1] ? 1 : 0);
-              rec.push(values(arguments[at], arguments[at + 1], arguments[at + 2]));
+              rec.push(values(name, arguments[at], arguments[at + 1], arguments[at + 2]));
             } else {
               var n = arity[name] || arguments.length;
               for (var k = 0; k < n; k++) rec.push(conv(name, k, arguments[k]));
@@ -136,6 +153,8 @@ final class CouchGLBatchTests: XCTestCase {
       var raw = Object.getPrototypeOf(gl).bufferData ? Object.getPrototypeOf(gl) : gl;
       var prog = { __id: 3 }, vao = { __id: 8 }, tex = { __id: 1 }, buf = { __id: 12 }, fb = { __id: 2 };
       var loc = { __id: 1 }, loc2 = { __id: 6 }, m = new Float32Array(16), v4 = new Float32Array(4);
+      var i4 = new Int32Array([-2147483648, -1, 42, 2147483647]);
+      var u4 = new Uint32Array([0xDEADBEEF, 0xFFFFFFFF, 0x7F800001, 0x80000000]);
       gl.viewport(0, 0, 1920, 1080); gl.scissor(960, 0, 960, 540);
       gl.clearColor(0.1, 0.2, 0.3, 1); gl.clear(16640);
       gl.enable(2929); gl.disable(3042); gl.depthFunc(515); gl.cullFace(1029); gl.frontFace(2305);
@@ -144,6 +163,13 @@ final class CouchGLBatchTests: XCTestCase {
       gl.useProgram(prog); gl.bindVertexArray(vao); gl.bindVertexArray(null);
       gl.activeTexture(33985); gl.bindTexture(3553, tex); gl.bindTexture(3553, null);
       gl.bindBuffer(34962, buf); gl.bindFramebuffer(36160, fb); gl.bindFramebuffer(36160, null);
+      gl.bindBufferBase(0x8A11, 0, buf); gl.bindBufferBase(0x8C8E, 1, buf); gl.bindBufferBase(0x8A11, 0, null);
+      gl.bindBufferBase(0x8892, 0, buf); gl.bindBufferBase(0x8A11, -1, buf); gl.bindBufferBase(0x8A11, 0, {});
+      gl.bindBufferRange(0x8A11, 2, buf, 256, 512); gl.bindBufferRange(0x8C8E, 0, buf, 0, 64); gl.bindBufferRange(0x8A11, 2, null, 0, 0);
+      gl.bindBufferRange(0x8A11, 2, null, -16, -16); gl.bindBufferRange(0x8A11, 2, buf, 0, 0);
+      gl.bindBufferRange(0x8A11, 2, buf, -1, 16); gl.bindBufferRange(0x8A11, 2, buf, 0, -4);
+      gl.bindBufferRange(0x8A11, 2, buf, 0x80000000, 16); gl.bindBufferRange(0x8A11, 2, buf, 0, 1.5);
+      gl.bindBufferRange(0x8A11, 2, {}, 0, 16);
       gl.uniform1f(loc, 0.5); gl.uniform2f(loc, 1.5, -2); gl.uniform3f(loc2, 1, 2, 3); gl.uniform4f(loc2, 1, 2, 3, 4);
       gl.uniform4f(loc2, 1, 2, 3); gl.uniform1f(null, 9); gl.uniform1f(loc, NaN); gl.uniform1i(loc);
       gl.uniform1i(loc, 7); gl.uniform2i(loc, 1, 2); gl.uniform3i(loc, 1, 2, 3); gl.uniform4i(loc, 1, 2, 3, 4);
@@ -156,6 +182,10 @@ final class CouchGLBatchTests: XCTestCase {
       gl.uniformMatrix2fv(loc, 0, new Float64Array([1.5, 2, 3, 4]));
       v4.set([0.1, 0.2, 0.3, 0.4]); gl.uniform4fv(loc, v4); v4[0] = 5;
       gl.uniform1fv(loc, [1, 2, 3]); gl.uniform2fv(loc, new Float32Array([1, 2, 3, 4])); gl.uniform3fv(loc, [1, 2, 3]);
+      gl.uniform4iv(loc, i4); i4[0] = 99;
+      gl.uniform1iv(loc, new Int32Array([-7, 8])); gl.uniform2iv(loc, [1, -2, 3, -4]); gl.uniform3iv(loc, new Int32Array([1, 2, 3]));
+      gl.uniform4uiv(loc, u4); u4[0] = 123;
+      gl.uniform1uiv(loc, new Uint32Array([0x01020304, 0xCAFEBABE])); gl.uniform2uiv(loc, [10, 20]); gl.uniform3uiv(loc, new Uint32Array([1, 2, 3]));
       gl.drawElements(4, 36, 5123, 0);
       gl.getError();
       gl.drawArrays(4, 0, 3); gl.drawElementsInstanced(4, 6, 5123, 12, 3); gl.drawArraysInstanced(4, 0, 3, 2);
@@ -163,44 +193,63 @@ final class CouchGLBatchTests: XCTestCase {
 
       // Range arguments, including a srcLength with an undefined srcOffset, and empty / unaligned vectors.
       var v8 = new Float32Array([1, 2, 3, 4, 5, 6, 7, 8]);
+      var i8 = new Int32Array([-1, -2, -3, -4, 5, 6, 7, 8]);
+      var u8 = new Uint32Array([1, 2, 3, 4, 5, 6, 7, 8]);
       gl.uniform4fv(loc, v8, 4, 4); gl.uniform4fv(loc, v8, undefined, 4); gl.uniformMatrix2fv(loc, false, v8, 4);
+      gl.uniform4iv(loc, i8, 4, 4); gl.uniform4iv(loc, i8, undefined, 4);
+      gl.uniform4uiv(loc, u8, 4, 4); gl.uniform4uiv(loc, u8, undefined, 4);
       gl.uniform1fv(loc, new Float32Array(0)); gl.uniform2fv(loc, new Float32Array(3));
       gl.uniform3fv(loc, new Float32Array(5)); gl.uniform4fv(loc, new Float32Array(3));
       gl.uniform4fv(loc, new Float32Array(5)); gl.uniformMatrix2fv(loc, false, new Float32Array(3));
       gl.uniformMatrix3fv(loc, false, new Float32Array(10)); gl.uniformMatrix4fv(loc, false, new Float32Array(15));
       gl.uniformMatrix4fv(loc, false, new Float32Array(0));
+      gl.uniform1iv(loc, new Int32Array(0)); gl.uniform2iv(loc, new Int32Array(3)); gl.uniform4iv(loc, new Int32Array(5));
+      gl.uniform1uiv(loc, new Uint32Array(0)); gl.uniform2uiv(loc, new Uint32Array(3)); gl.uniform4uiv(loc, new Uint32Array(5));
       gl.uniform4fv(loc, v8, 8, 0); gl.uniform4fv(loc, v8, -1); gl.uniform4fv(loc, v8, 0, -1);
       gl.uniform4fv({ get __id() { gl.cullFace(1028); return 1; } }, new Float32Array(3));
+      gl.uniform4iv({ get __id() { gl.cullFace(1029); return 1; } }, i4);
+      gl.uniform4uiv({ get __id() { gl.cullFace(1028); return 1; } }, u4);
       // A lying own `length` must not change how many values are sent.
       var odd = new Float32Array([9, 8, 7, 6]); Object.defineProperty(odd, 'length', { value: 4.5 });
       gl.uniform4fv(loc, odd);
+      var oddI = new Int32Array([-9, 8, -7, 6]); Object.defineProperty(oddI, 'length', { value: 2 });
+      gl.uniform4iv(loc, oddI);
+      var oddU = new Uint32Array([9, 8, 7, 6]); Object.defineProperty(oddU, 'length', { value: 2 });
+      gl.uniform4uiv(loc, oddU);
       var odd64 = new Float64Array([1, 2, 3, 4]); Object.defineProperty(odd64, 'length', { value: 2 });
       gl.uniform2fv(loc, odd64);
       Object.setPrototypeOf(odd64, Float32Array.prototype);
       gl.uniform2fv(loc, odd64);
       // A patched TypedArray set must not run while a vector record is half written.
-      var origSet = Float32Array.prototype.set;
+      var origSet = Float32Array.prototype.set, origISet = Int32Array.prototype.set, origUSet = Uint32Array.prototype.set;
       Float32Array.prototype.set = function () { gl.getError(); return origSet.apply(this, arguments); };
+      Int32Array.prototype.set = function () { gl.getError(); return origISet.apply(this, arguments); };
+      Uint32Array.prototype.set = function () { gl.getError(); return origUSet.apply(this, arguments); };
       gl.uniform4fv(loc, v4); gl.uniformMatrix4fv(loc, false, m);
-      Float32Array.prototype.set = origSet;
+      gl.uniform4iv(loc, i4); gl.uniform4uiv(loc, u4);
+      Float32Array.prototype.set = origSet; Int32Array.prototype.set = origISet; Uint32Array.prototype.set = origUSet;
 
       // Argument conversion that re-enters: queues, drains, and overflows the queue mid-call.
       gl.uniform1f(loc, { valueOf: function () { gl.enable(3042); return 2; } });
       gl.uniform2f(loc, { valueOf: function () { gl.getError(); gl.clear(1); return 1; } }, 3);
       gl.viewport(0, { valueOf: function () { for (var k = 0; k < 900; k++) gl.enable(k); return 5; } }, 6, 7);
       gl.bindBuffer(34962, { get __id() { gl.disable(2929); return 12; } });
+      gl.bindBufferBase(0x8A11, { valueOf: function () { gl.enable(2929); return 1; } }, buf);
+      gl.bindBufferRange(0x8A11, 0, buf, { valueOf: function () { gl.disable(3042); return 256; } }, 64);
       gl.uniform4fv({ get __id() { gl.cullFace(1028); return 1; } }, v4);
       // Native methods converting arguments run hot ops in place, not after themselves.
       gl.bufferData(34962, { valueOf: function () { gl.disable(2929); return 64; } }, 35044);
       gl.bufferData(34962, { valueOf: function () { gl.uniform1f(loc, 4); return 64; } }, 35044);
       gl.bufferData(34962, { valueOf: function () { gl.bindTexture(3553, tex); return 64; } }, 35044);
       gl.bufferData(34962, { valueOf: function () { gl.uniformMatrix4fv(loc, false, m); return 64; } }, 35044);
+      gl.bufferData(34962, { valueOf: function () { gl.bindBufferBase(0x8A11, 0, buf); gl.uniform4iv(loc, i4); gl.uniform4uiv(loc, u4); return 64; } }, 35044);
       // The raw prototype method still runs after everything queued before it.
       gl.enable(7); raw.bufferData.call(raw, 1, 2, 3); gl.enable(8);
 
       // Non-handles are rejected (the call is dropped) before later arguments convert; null still unbinds.
       gl.bindBuffer(34962, {}); gl.useProgram(5); gl.bindTexture(3553, 'tex'); gl.bindFramebuffer(36160, undefined);
       gl.uniform1f({}, { valueOf: function () { gl.enable(41); return 1; } }); gl.uniform4fv({}, v4);
+      gl.uniform4iv({}, i4); gl.uniform4uiv({}, u4); gl.uniform4iv(null, i4); gl.uniform4uiv(null, u4);
       gl.uniformMatrix4fv([], false, m); gl.uniform2i(null, 1, 2);
       // BigInt numbers convert like the binding's ToNumber; a zero-id placeholder is rejected, not a null.
       gl.drawElements(4, 6n, 5123, { valueOf: function () { return 12n; } }); gl.bindTexture(3553, { __id: 0 });
@@ -214,10 +263,19 @@ final class CouchGLBatchTests: XCTestCase {
       gl.colorMask({}, '', 0, NaN); gl.depthMask('x'); gl.enable('3042'); gl.drawArrays(4, undefined, '3');
       gl.drawElementsInstanced(4, '6', 5123, undefined, 2); gl.bindTexture('3553', tex); gl.activeTexture(undefined);
       // A hot op called on another receiver goes to the native method with that receiver.
-      gl.enable(43); gl.clear.call({}, 1); gl.uniform1f.call(raw === gl ? {} : {}, loc, 1); gl.enable(44);
+      gl.enable(43); gl.clear.call({}, 1); gl.uniform1f.call(raw === gl ? {} : {}, loc, 1);
+      gl.bindBufferBase.call({}, 0x8A11, 0, buf); gl.bindBufferRange.call({}, 0x8A11, 0, buf, 0, 16);
+      gl.uniform4iv.call({}, loc, i4); gl.uniform4uiv.call({}, loc, u4); gl.enable(44);
 
       gl.uniform4fv(loc, new Float32Array(8), 4, 4);
-      for (var k = 0; k < 2600; k++) { m[1] = k; gl.uniformMatrix4fv(loc, false, m); gl.drawElements(4, k, 5123, 0); }
+      for (var k = 0; k < 2600; k++) {
+        m[1] = k; i4[1] = -k; u4[1] = k >>> 0;
+        if ((k & 3) === 0) gl.bindBufferBase(0x8A11, k & 3, buf);
+        else if ((k & 3) === 1) gl.bindBufferRange(0x8A11, k & 3, buf, (k & 7) * 256, 256);
+        else if ((k & 3) === 2) gl.uniform4iv(loc, i4);
+        else gl.uniform4uiv(loc, u4);
+        gl.uniformMatrix4fv(loc, false, m); gl.drawElements(4, k, 5123, 0);
+      }
       gl.getError();
       gl.enable(9);
     })
@@ -227,15 +285,17 @@ final class CouchGLBatchTests: XCTestCase {
         let ctx = try XCTUnwrap(JSContext())
         var exceptions: [String] = []
         ctx.exceptionHandler = { _, e in exceptions.append(e?.toString() ?? "?") }
-        let names = (["getError", "bufferData"] + Self.names.values + Self.fv.values + Self.mat.values)
+        let names = (["getError", "bufferData"] + Self.names.values + Self.fv.values + Self.iv.values + Self.uiv.values + Self.mat.values)
         let fake = try XCTUnwrap(ctx.evaluateScript(Self.fakeGL)?.call(withArguments: [names]))
         let fakeGL = try XCTUnwrap(fake.objectForKeyedSubscript("gl"))
         let log = try XCTUnwrap(fake.objectForKeyedSubscript("log"))
         let harness = Harness()
         harness.replay = fake.objectForKeyedSubscript("replayed")
+        defer { harness.replay = nil }
         var gl = fakeGL
         if batched {
-            let create: @convention(block) () -> JSValue? = {
+            let create: @convention(block) () -> JSValue? = { [weak ctx] in
+                guard let ctx else { return nil }
                 var out: [JSValueRef?] = [nil, nil, nil]
                 guard couch_gl_queue_create(&harness.queue, ctx.jsGlobalContextRef, queueCapacity, payloadCapacity,
                                             &out, nil) else { return nil }
@@ -247,11 +307,19 @@ final class CouchGLBatchTests: XCTestCase {
                     guard let rec = rec?.pointee, let user else { return }
                     let h = Unmanaged<Harness>.fromOpaque(user).takeUnretainedValue()
                     let args = (0..<Int(rec.argc)).map { rec.args[$0] }
-                    let values: [Any] = (0..<rec.valueCount).map { Double(rec.values[$0]) }
                     let entry: [Any]
                     switch Int(rec.op) {
-                    case Int(COUCH_GL_OP_UNIFORM_FV.rawValue): entry = [CouchGLBatchTests.fv[Int(args[1])]!, args[0], values]
+                    case Int(COUCH_GL_OP_UNIFORM_FV.rawValue):
+                        let values: [Any] = (0..<rec.valueCount).map { Double(rec.values[$0]) }
+                        entry = [CouchGLBatchTests.fv[Int(args[1])]!, args[0], values]
+                    case Int(COUCH_GL_OP_UNIFORM_IV.rawValue):
+                        let values: [Any] = CouchGLBatchTests.loadInt32s(rec.intValues, count: rec.valueCount).map { Int($0) }
+                        entry = [CouchGLBatchTests.iv[Int(args[1])]!, args[0], values]
+                    case Int(COUCH_GL_OP_UNIFORM_UIV.rawValue):
+                        let values: [Any] = CouchGLBatchTests.loadUInt32s(rec.uintValues, count: rec.valueCount).map { UInt($0) }
+                        entry = [CouchGLBatchTests.uiv[Int(args[1])]!, args[0], values]
                     case Int(COUCH_GL_OP_UNIFORM_MATRIX.rawValue):
+                        let values: [Any] = (0..<rec.valueCount).map { Double(rec.values[$0]) }
                         entry = [CouchGLBatchTests.mat[Int(args[1])]!, args[0], args[2], values]
                     default: entry = [CouchGLBatchTests.names[Int(rec.op)]!] + args
                     }
@@ -289,12 +357,14 @@ final class CouchGLBatchTests: XCTestCase {
         let ctx = try XCTUnwrap(JSContext())
         var exceptions: [String] = []
         ctx.exceptionHandler = { _, e in exceptions.append(e?.toString() ?? "?") }
-        let names = (["getError", "bufferData"] + Self.names.values + Self.fv.values + Self.mat.values)
+        let names = (["getError", "bufferData"] + Self.names.values + Self.fv.values + Self.iv.values + Self.uiv.values + Self.mat.values)
         let fake = try XCTUnwrap(ctx.evaluateScript(Self.fakeGL)?.call(withArguments: [names]))
         let fakeGL = try XCTUnwrap(fake.objectForKeyedSubscript("gl"))
         let harness = Harness()
         harness.replay = fake.objectForKeyedSubscript("replayed")
-        let create: @convention(block) () -> JSValue? = {
+        defer { harness.replay = nil }
+        let create: @convention(block) () -> JSValue? = { [weak ctx] in
+            guard let ctx else { return nil }
             var out: [JSValueRef?] = [nil, nil, nil]
             guard couch_gl_queue_create(&harness.queue, ctx.jsGlobalContextRef, 64, 64, &out, nil) else { return nil }
             let arr = JSObjectMakeArray(ctx.jsGlobalContextRef, 3, out, nil)
@@ -316,6 +386,18 @@ final class CouchGLBatchTests: XCTestCase {
           gl.uniform4fv(loc, new Float32Array(3)); out.shortVecBypassed = !pending();
           gl.uniform2fv(loc, new Float32Array(4)); out.validVec2Queued = pending();
           gl.uniform2fv(loc, new Float32Array(5)); out.unalignedVec2Bypassed = !pending();
+          gl.uniform4iv(loc, new Int32Array(4)); out.validInt4Queued = pending();
+          gl.uniform4iv(loc, new Int32Array(0)); out.emptyInt4Bypassed = !pending();
+          gl.uniform3iv(loc, new Int32Array(6)); out.validInt3Queued = pending();
+          gl.uniform3iv(loc, new Int32Array(5)); out.unalignedInt3Bypassed = !pending();
+          gl.uniform2iv(loc, new Int32Array(2)); out.validInt2Queued = pending();
+          gl.uniform2iv(loc, new Uint32Array(2)); out.wrongTypeIntBypassed = !pending();
+          gl.uniform4uiv(loc, new Uint32Array(4)); out.validUint4Queued = pending();
+          gl.uniform4uiv(loc, new Uint32Array(0)); out.emptyUint4Bypassed = !pending();
+          gl.uniform3uiv(loc, new Uint32Array(6)); out.validUint3Queued = pending();
+          gl.uniform3uiv(loc, new Uint32Array(5)); out.unalignedUint3Bypassed = !pending();
+          gl.uniform2uiv(loc, new Uint32Array(2)); out.validUint2Queued = pending();
+          gl.uniform2uiv(loc, new Int32Array(2)); out.wrongTypeUintBypassed = !pending();
           gl.uniformMatrix4fv(loc, false, new Float32Array(16)); out.validMat4Queued = pending();
           gl.uniformMatrix4fv(loc, false, new Float32Array(15)); out.unalignedMat4Bypassed = !pending();
           gl.uniformMatrix3fv(loc, false, new Float32Array(9)); out.validMat3Queued = pending();
@@ -332,20 +414,22 @@ final class CouchGLBatchTests: XCTestCase {
         for (key, value) in parsed {
             XCTAssertTrue(value, "\(key) failed in \(result)")
         }
-        XCTAssertEqual(parsed.count, 12)
+        XCTAssertEqual(parsed.count, 24)
     }
 
     func testReentrantLocationGetterCannotCorruptBatchedPayloads() throws {
         let ctx = try XCTUnwrap(JSContext())
         var exceptions: [String] = []
         ctx.exceptionHandler = { _, e in exceptions.append(e?.toString() ?? "?") }
-        let names = (["getError", "bufferData"] + Self.names.values + Self.fv.values + Self.mat.values)
+        let names = (["getError", "bufferData"] + Self.names.values + Self.fv.values + Self.iv.values + Self.uiv.values + Self.mat.values)
         let fake = try XCTUnwrap(ctx.evaluateScript(Self.fakeGL)?.call(withArguments: [names]))
         let fakeGL = try XCTUnwrap(fake.objectForKeyedSubscript("gl"))
         let log = try XCTUnwrap(fake.objectForKeyedSubscript("log"))
         let harness = Harness()
         harness.replay = fake.objectForKeyedSubscript("replayed")
-        let create: @convention(block) () -> JSValue? = {
+        defer { harness.replay = nil }
+        let create: @convention(block) () -> JSValue? = { [weak ctx] in
+            guard let ctx else { return nil }
             var out: [JSValueRef?] = [nil, nil, nil]
             guard couch_gl_queue_create(&harness.queue, ctx.jsGlobalContextRef, 64, 64, &out, nil) else { return nil }
             let arr = JSObjectMakeArray(ctx.jsGlobalContextRef, 3, out, nil)
@@ -356,11 +440,19 @@ final class CouchGLBatchTests: XCTestCase {
                 guard let rec = rec?.pointee, let user else { return }
                 let h = Unmanaged<Harness>.fromOpaque(user).takeUnretainedValue()
                 let args = (0..<Int(rec.argc)).map { rec.args[$0] }
-                let values: [Any] = (0..<rec.valueCount).map { Double(rec.values[$0]) }
                 let entry: [Any]
                 switch Int(rec.op) {
-                case Int(COUCH_GL_OP_UNIFORM_FV.rawValue): entry = [CouchGLBatchTests.fv[Int(args[1])]!, args[0], values]
+                case Int(COUCH_GL_OP_UNIFORM_FV.rawValue):
+                    let values: [Any] = (0..<rec.valueCount).map { Double(rec.values[$0]) }
+                    entry = [CouchGLBatchTests.fv[Int(args[1])]!, args[0], values]
+                case Int(COUCH_GL_OP_UNIFORM_IV.rawValue):
+                    let values: [Any] = CouchGLBatchTests.loadInt32s(rec.intValues, count: rec.valueCount).map { Int($0) }
+                    entry = [CouchGLBatchTests.iv[Int(args[1])]!, args[0], values]
+                case Int(COUCH_GL_OP_UNIFORM_UIV.rawValue):
+                    let values: [Any] = CouchGLBatchTests.loadUInt32s(rec.uintValues, count: rec.valueCount).map { UInt($0) }
+                    entry = [CouchGLBatchTests.uiv[Int(args[1])]!, args[0], values]
                 case Int(COUCH_GL_OP_UNIFORM_MATRIX.rawValue):
+                    let values: [Any] = (0..<rec.valueCount).map { Double(rec.values[$0]) }
                     entry = [CouchGLBatchTests.mat[Int(args[1])]!, args[0], args[2], values]
                 default: entry = [CouchGLBatchTests.names[Int(rec.op)]!] + args
                 }
@@ -375,7 +467,7 @@ final class CouchGLBatchTests: XCTestCase {
         let check = try XCTUnwrap(ctx.evaluateScript("""
         (function (gl, log, pending) {
           var out = {};
-          // Getter that detaches a Float32Array must bypass queuing and never commit stale payload floats.
+          // Getter that detaches a typed array must bypass queuing and never commit stale payload values.
           if (typeof ArrayBuffer.prototype.transfer === 'function') {
             var vDetach = new Float32Array([1, 2, 3, 4]);
             var detCalls = 0;
@@ -383,6 +475,20 @@ final class CouchGLBatchTests: XCTestCase {
             out.detachBypassed = !pending();
             out.detachCalls = detCalls;
             out.detachPayloadLen = log[log.length - 1][2].length;
+
+            var iDetach = new Int32Array([-1, -2, -3, -4]);
+            var iDetCalls = 0;
+            gl.uniform4iv({ get __id() { iDetCalls++; iDetach.buffer.transfer(); return 1; } }, iDetach);
+            out.intDetachBypassed = !pending();
+            out.intDetachCalls = iDetCalls;
+            out.intDetachPayloadLen = log[log.length - 1][2].length;
+
+            var uDetach = new Uint32Array([1, 2, 3, 4]);
+            var uDetCalls = 0;
+            gl.uniform4uiv({ get __id() { uDetCalls++; uDetach.buffer.transfer(); return 1; } }, uDetach);
+            out.uintDetachBypassed = !pending();
+            out.uintDetachCalls = uDetCalls;
+            out.uintDetachPayloadLen = log[log.length - 1][2].length;
 
             var mDetach = new Float32Array(16).fill(2);
             var mDetCalls = 0;
@@ -392,12 +498,16 @@ final class CouchGLBatchTests: XCTestCase {
             out.matDetachPayloadLen = log[log.length - 1][3].length;
           } else {
             out.detachBypassed = true; out.detachCalls = 1; out.detachPayloadLen = 0;
+            out.intDetachBypassed = true; out.intDetachCalls = 1; out.intDetachPayloadLen = 0;
+            out.uintDetachBypassed = true; out.uintDetachCalls = 1; out.uintDetachPayloadLen = 0;
             out.matDetachBypassed = true; out.matDetachCalls = 1; out.matDetachPayloadLen = 0;
           }
-          // Getter that shrinks a resizable Float32Array must bypass queuing and never commit stale payload floats.
-          var vShrink = null, mShrink = null;
+          // Getter that shrinks a resizable typed array must bypass queuing and never commit stale payload values.
+          var vShrink = null, iShrink = null, uShrink = null, mShrink = null;
           try {
             vShrink = new Float32Array(new ArrayBuffer(16, { maxByteLength: 16 }));
+            iShrink = new Int32Array(new ArrayBuffer(16, { maxByteLength: 16 }));
+            uShrink = new Uint32Array(new ArrayBuffer(16, { maxByteLength: 16 }));
             mShrink = new Float32Array(new ArrayBuffer(64, { maxByteLength: 64 }));
           } catch (e) {}
           if (vShrink && vShrink.buffer.resizable) {
@@ -408,6 +518,20 @@ final class CouchGLBatchTests: XCTestCase {
             out.shrinkCalls = shCalls;
             out.shrinkPayloadLen = log[log.length - 1][2].length;
 
+            iShrink.set([-5, -6, -7, -8]);
+            var iShCalls = 0;
+            gl.uniform4iv({ get __id() { iShCalls++; iShrink.buffer.resize(0); return 1; } }, iShrink);
+            out.intShrinkBypassed = !pending();
+            out.intShrinkCalls = iShCalls;
+            out.intShrinkPayloadLen = log[log.length - 1][2].length;
+
+            uShrink.set([5, 6, 7, 8]);
+            var uShCalls = 0;
+            gl.uniform4uiv({ get __id() { uShCalls++; uShrink.buffer.resize(0); return 1; } }, uShrink);
+            out.uintShrinkBypassed = !pending();
+            out.uintShrinkCalls = uShCalls;
+            out.uintShrinkPayloadLen = log[log.length - 1][2].length;
+
             mShrink.fill(3);
             var mShCalls = 0;
             gl.uniformMatrix4fv({ get __id() { mShCalls++; mShrink.buffer.resize(0); return 1; } }, false, mShrink);
@@ -416,6 +540,8 @@ final class CouchGLBatchTests: XCTestCase {
             out.matShrinkPayloadLen = log[log.length - 1][3].length;
           } else {
             out.shrinkBypassed = true; out.shrinkCalls = 1; out.shrinkPayloadLen = 0;
+            out.intShrinkBypassed = true; out.intShrinkCalls = 1; out.intShrinkPayloadLen = 0;
+            out.uintShrinkBypassed = true; out.uintShrinkCalls = 1; out.uintShrinkPayloadLen = 0;
             out.matShrinkBypassed = true; out.matShrinkCalls = 1; out.matShrinkPayloadLen = 0;
           }
           return JSON.stringify(out);
@@ -424,18 +550,11 @@ final class CouchGLBatchTests: XCTestCase {
         let result = try XCTUnwrap(check.call(withArguments: [gl, log, isPending]).toString())
         XCTAssertEqual(exceptions, [])
         let parsed = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(result.utf8)) as? [String: Any])
-        XCTAssertEqual(parsed["detachBypassed"] as? Bool, true, result)
-        XCTAssertEqual(parsed["detachCalls"] as? Int, 1, result)
-        XCTAssertEqual(parsed["detachPayloadLen"] as? Int, 0, result)
-        XCTAssertEqual(parsed["matDetachBypassed"] as? Bool, true, result)
-        XCTAssertEqual(parsed["matDetachCalls"] as? Int, 1, result)
-        XCTAssertEqual(parsed["matDetachPayloadLen"] as? Int, 0, result)
-        XCTAssertEqual(parsed["shrinkBypassed"] as? Bool, true, result)
-        XCTAssertEqual(parsed["shrinkCalls"] as? Int, 1, result)
-        XCTAssertEqual(parsed["shrinkPayloadLen"] as? Int, 0, result)
-        XCTAssertEqual(parsed["matShrinkBypassed"] as? Bool, true, result)
-        XCTAssertEqual(parsed["matShrinkCalls"] as? Int, 1, result)
-        XCTAssertEqual(parsed["matShrinkPayloadLen"] as? Int, 0, result)
+        for prefix in ["detach", "intDetach", "uintDetach", "matDetach", "shrink", "intShrink", "uintShrink", "matShrink"] {
+            XCTAssertEqual(parsed["\(prefix)Bypassed"] as? Bool, true, "\(prefix): \(result)")
+            XCTAssertEqual(parsed["\(prefix)Calls"] as? Int, 1, "\(prefix): \(result)")
+            XCTAssertEqual(parsed["\(prefix)PayloadLen"] as? Int, 0, "\(prefix): \(result)")
+        }
     }
 
     func testBatchUniformLocationLookupAndVersionGating() throws {
@@ -453,10 +572,13 @@ final class CouchGLBatchTests: XCTestCase {
               __registerBatch: function () { return [Q, P, H, null, function (o) { return registered.get(o) || 0; }, version]; },
               __flushBatch: function () { H[0] = 0; H[1] = 0; },
               uniform4fv: function () { H[0] = 0; H[1] = 0; nativeCalls.push(['fv', arguments.length]); },
+              uniform4iv: function () { H[0] = 0; H[1] = 0; nativeCalls.push(['iv', arguments.length]); },
+              uniform4uiv: function () { H[0] = 0; H[1] = 0; nativeCalls.push(['uiv', arguments.length]); },
               uniformMatrix4fv: function () { H[0] = 0; H[1] = 0; nativeCalls.push(['mat', arguments.length]); },
             };
             var w = wrap(gl, []);
             var v4 = new Float32Array([1, 2, 3, 4]), m4 = new Float32Array(16);
+            var i4 = new Int32Array([-1, 2, -3, 4]), u4 = new Uint32Array([1, 2, 3, 0xDEADBEEF]);
             var getterRan = false;
             var synthetic = { __id: 42 };
             var getterLoc = { get __id() { getterRan = true; return 42; } };
@@ -470,18 +592,54 @@ final class CouchGLBatchTests: XCTestCase {
             w.uniform4fv(valid, v4, 5, 99);
             var extraFvQueued = H[0] > 0;
             w.__flushBatch();
+
+            w.uniform4iv(valid, i4);
+            var validIvQueued = H[0] > 0 && Q[0] === 37 && Q[1] === 42;
+            w.uniform4iv(synthetic, i4);
+            var syntheticIvBypassed = H[0] === 0;
+            w.uniform4iv(getterLoc, i4);
+            var getterIvBypassed = H[0] === 0 && !getterRan;
+            w.uniform4iv(valid, i4, 5, 99);
+            var extraIvQueued = H[0] > 0;
+            w.__flushBatch();
+
+            w.uniform4uiv(valid, u4);
+            var validUivQueued = H[0] > 0 && Q[0] === 38 && Q[1] === 42;
+            w.__flushBatch();
+            w.uniform4uiv(synthetic, u4);
+            var syntheticUivBypassed = H[0] === 0;
+            w.uniform4uiv(getterLoc, u4);
+            var getterUivBypassed = H[0] === 0 && !getterRan;
+            w.uniform4uiv(valid, u4, 5, 99);
+            var extraUivQueued = H[0] > 0;
+            w.__flushBatch();
+
             w.uniformMatrix4fv(valid, false, m4, 5, 99);
             var extraMatQueued = H[0] > 0;
             w.__flushBatch();
             w.uniform4fv(valid);
-            var shortArgc = nativeCalls[nativeCalls.length - 1][1];
+            var shortFvArgc = nativeCalls[nativeCalls.length - 1][1];
+            w.uniform4iv(valid);
+            var shortIvArgc = nativeCalls[nativeCalls.length - 1][1];
+            w.uniform4uiv(valid);
+            var shortUivArgc = nativeCalls[nativeCalls.length - 1][1];
             return {
               validQueued: validQueued,
               syntheticBypassed: syntheticBypassed,
               getterBypassed: getterBypassed,
               extraFvQueued: extraFvQueued,
+              validIvQueued: validIvQueued,
+              syntheticIvBypassed: syntheticIvBypassed,
+              getterIvBypassed: getterIvBypassed,
+              extraIvQueued: extraIvQueued,
+              validUivQueued: validUivQueued,
+              syntheticUivBypassed: syntheticUivBypassed,
+              getterUivBypassed: getterUivBypassed,
+              extraUivQueued: extraUivQueued,
               extraMatQueued: extraMatQueued,
-              shortArgc: shortArgc,
+              shortFvArgc: shortFvArgc,
+              shortIvArgc: shortIvArgc,
+              shortUivArgc: shortUivArgc,
               nativeCount: nativeCalls.length,
             };
           }
@@ -496,15 +654,116 @@ final class CouchGLBatchTests: XCTestCase {
         XCTAssertEqual(gl1["syntheticBypassed"] as? Bool, true, result)
         XCTAssertEqual(gl1["getterBypassed"] as? Bool, true, result)
         XCTAssertEqual(gl1["extraFvQueued"] as? Bool, true, "WebGL 1 ignores extra range args and stays batched")
+        XCTAssertEqual(gl1["validIvQueued"] as? Bool, true, result)
+        XCTAssertEqual(gl1["syntheticIvBypassed"] as? Bool, true, result)
+        XCTAssertEqual(gl1["getterIvBypassed"] as? Bool, true, result)
+        XCTAssertEqual(gl1["extraIvQueued"] as? Bool, true, "WebGL 1 ignores extra range args for uniform*iv")
+        XCTAssertEqual(gl1["validUivQueued"] as? Bool, false, "WebGL 1 never queues uniform*uiv")
+        XCTAssertEqual(gl1["extraUivQueued"] as? Bool, false, result)
         XCTAssertEqual(gl1["extraMatQueued"] as? Bool, true, "WebGL 1 ignores extra range args and stays batched")
-        XCTAssertEqual(gl1["shortArgc"] as? Int, 1, "Fallback preserves exact arguments.length")
+        XCTAssertEqual(gl1["shortFvArgc"] as? Int, 1, "Fallback preserves exact arguments.length")
+        XCTAssertEqual(gl1["shortIvArgc"] as? Int, 1, "Fallback preserves exact arguments.length")
+        XCTAssertEqual(gl1["shortUivArgc"] as? Int, 1, "Fallback preserves exact arguments.length")
 
         XCTAssertEqual(gl2["validQueued"] as? Bool, true, result)
         XCTAssertEqual(gl2["syntheticBypassed"] as? Bool, true, result)
         XCTAssertEqual(gl2["getterBypassed"] as? Bool, true, result)
         XCTAssertEqual(gl2["extraFvQueued"] as? Bool, false, "WebGL 2 routes extra range args to native")
+        XCTAssertEqual(gl2["validIvQueued"] as? Bool, true, result)
+        XCTAssertEqual(gl2["syntheticIvBypassed"] as? Bool, true, result)
+        XCTAssertEqual(gl2["getterIvBypassed"] as? Bool, true, result)
+        XCTAssertEqual(gl2["extraIvQueued"] as? Bool, false, "WebGL 2 routes extra range args for uniform*iv to native")
+        XCTAssertEqual(gl2["validUivQueued"] as? Bool, true, result)
+        XCTAssertEqual(gl2["syntheticUivBypassed"] as? Bool, true, result)
+        XCTAssertEqual(gl2["getterUivBypassed"] as? Bool, true, result)
+        XCTAssertEqual(gl2["extraUivQueued"] as? Bool, false, "WebGL 2 routes extra range args for uniform*uiv to native")
         XCTAssertEqual(gl2["extraMatQueued"] as? Bool, false, "WebGL 2 routes extra range args to native")
-        XCTAssertEqual(gl2["shortArgc"] as? Int, 1, "Fallback preserves exact arguments.length")
+        XCTAssertEqual(gl2["shortFvArgc"] as? Int, 1, "Fallback preserves exact arguments.length")
+        XCTAssertEqual(gl2["shortIvArgc"] as? Int, 1, "Fallback preserves exact arguments.length")
+        XCTAssertEqual(gl2["shortUivArgc"] as? Int, 1, "Fallback preserves exact arguments.length")
+    }
+
+    func testBindBufferBaseAndRangeBatchingAndFallthrough() throws {
+        let ctx = try XCTUnwrap(JSContext())
+        var exceptions: [String] = []
+        ctx.exceptionHandler = { _, e in exceptions.append(e?.toString() ?? "?") }
+        let result = try XCTUnwrap(ctx.evaluateScript("""
+        (function (wrap) {
+          function makeCase(version) {
+            var Q = new Float64Array(64), P = new Float32Array(64), H = new Int32Array(3);
+            var validBuf = {}, registeredBufs = new WeakMap();
+            registeredBufs.set(validBuf, 77);
+            var retained = [], nativeCalls = [];
+            var gl = {
+              __registerBatch: function () {
+                return [Q, P, H, function (x) { retained.push(x); }, null, version, function (o) { return registeredBufs.get(o) || 0; }];
+              },
+              __flushBatch: function () { H[0] = 0; H[1] = 0; },
+              bindBufferBase: function () { H[0] = 0; nativeCalls.push(['base', arguments.length]); },
+              bindBufferRange: function () { H[0] = 0; nativeCalls.push(['range', arguments.length]); },
+            };
+            var w = wrap(gl, []);
+            var getterRan = false;
+            var synthetic = { __id: 77 };
+            var getterBuf = { get __id() { getterRan = true; return 77; } };
+            var out = {};
+
+            w.bindBufferBase(0x8A11, 2, validBuf);
+            out.baseUboQueued = H[0] === 4 && Q[0] === 35 && Q[1] === 0x8A11 && Q[2] === 2 && Q[3] === 77 && retained.length === 1;
+            w.__flushBatch();
+            w.bindBufferBase(0x8C8E, 0, null);
+            out.baseTfNullQueued = H[0] === 4 && Q[0] === 35 && Q[1] === 0x8C8E && Q[2] === 0 && Q[3] === 0 && retained.length === 1;
+            w.__flushBatch();
+            w.bindBufferBase(0x8892, 0, validBuf); out.baseBadTargetBypassed = H[0] === 0;
+            w.bindBufferBase(0x8A11, -1, validBuf); out.baseNegIdxBypassed = H[0] === 0;
+            w.bindBufferBase(0x8A11, 1.5, validBuf); out.baseFracIdxBypassed = H[0] === 0;
+            w.bindBufferBase(0x8A11, 0x100000000, validBuf); out.baseBigIdxBypassed = H[0] === 0;
+            w.bindBufferBase(0x8A11, 0, synthetic); out.baseSyntheticBypassed = H[0] === 0;
+            w.bindBufferBase(0x8A11, 0, getterBuf); out.baseGetterBypassed = H[0] === 0 && !getterRan;
+            w.bindBufferBase(0x8A11, 0, 123); out.basePrimBypassed = H[0] === 0;
+            w.bindBufferBase(0x8A11, 0); out.baseShortArgc = nativeCalls[nativeCalls.length - 1][1];
+
+            w.bindBufferRange(0x8A11, 3, validBuf, 256, 0x7fffffff);
+            out.rangeUboQueued = H[0] === 6 && Q[0] === 36 && Q[1] === 0x8A11 && Q[2] === 3 && Q[3] === 77 && Q[4] === 256 && Q[5] === 0x7fffffff && retained.length === 2;
+            w.__flushBatch();
+            w.bindBufferRange(0x8C8E, 1, null, 0, 0);
+            out.rangeNullQueued = H[0] === 6 && Q[0] === 36 && Q[3] === 0 && retained.length === 2;
+            w.__flushBatch();
+            w.bindBufferRange(0x8A11, 1, null, -16, -16);
+            out.rangeNullNegQueued = H[0] === 6 && Q[0] === 36 && Q[3] === 0 && Q[4] === -16 && Q[5] === -16 && retained.length === 2;
+            w.__flushBatch();
+            w.bindBufferRange(0x8892, 0, validBuf, 0, 16); out.rangeBadTargetBypassed = H[0] === 0;
+            w.bindBufferRange(0x8A11, 0, validBuf, -1, 16); out.rangeNegOffBypassed = H[0] === 0;
+            w.bindBufferRange(0x8A11, 0, validBuf, 0, -1); out.rangeNegSizeBypassed = H[0] === 0;
+            w.bindBufferRange(0x8A11, 0, validBuf, 0, 0); out.rangeZeroSizeBypassed = H[0] === 0;
+            w.bindBufferRange(0x8A11, 0, validBuf, 0x80000000, 16); out.rangeOverflowOffBypassed = H[0] === 0;
+            w.bindBufferRange(0x8A11, 0, validBuf, 0, 0x80000000); out.rangeOverflowSizeBypassed = H[0] === 0;
+            w.bindBufferRange(0x8A11, 0, validBuf, NaN, 16); out.rangeNanOffBypassed = H[0] === 0;
+            w.bindBufferRange(0x8A11, 0, validBuf, 0, Infinity); out.rangeInfSizeBypassed = H[0] === 0;
+            w.bindBufferRange(0x8A11, 0, validBuf, 1.5, 16); out.rangeFracOffBypassed = H[0] === 0;
+            w.bindBufferRange(0x8A11, 0, synthetic, 0, 16); out.rangeSyntheticBypassed = H[0] === 0;
+            w.bindBufferRange(0x8A11, 0, getterBuf, 0, 16); out.rangeGetterBypassed = H[0] === 0 && !getterRan;
+            w.bindBufferRange(0x8A11, 0, validBuf, 0); out.rangeShortArgc = nativeCalls[nativeCalls.length - 1][1];
+            return out;
+          }
+          return JSON.stringify({ gl1: makeCase(1), gl2: makeCase(2) });
+        })
+        """)?.call(withArguments: [ctx.evaluateScript(CouchGLBatch.script) as Any])?.toString())
+        XCTAssertEqual(exceptions, [])
+        let parsed = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(result.utf8)) as? [String: [String: Any]])
+        let gl1 = try XCTUnwrap(parsed["gl1"])
+        let gl2 = try XCTUnwrap(parsed["gl2"])
+        XCTAssertEqual(gl1["baseUboQueued"] as? Bool, false, "WebGL 1 never queues bindBufferBase")
+        XCTAssertEqual(gl1["baseTfNullQueued"] as? Bool, false, "WebGL 1 never queues bindBufferBase")
+        XCTAssertEqual(gl1["rangeUboQueued"] as? Bool, false, "WebGL 1 never queues bindBufferRange")
+        XCTAssertEqual(gl1["rangeNullQueued"] as? Bool, false, "WebGL 1 never queues bindBufferRange")
+        XCTAssertEqual(gl1["rangeNullNegQueued"] as? Bool, false, "WebGL 1 never queues bindBufferRange")
+
+        XCTAssertEqual(gl2["baseShortArgc"] as? Int, 2, result)
+        XCTAssertEqual(gl2["rangeShortArgc"] as? Int, 4, result)
+        for (key, value) in gl2 where key != "baseShortArgc" && key != "rangeShortArgc" {
+            XCTAssertEqual(value as? Bool, true, "\(key) failed in \(result)")
+        }
     }
 
     func testDecoderStopsAtMalformedRecords() {
@@ -516,21 +775,76 @@ final class CouchGLBatchTests: XCTestCase {
 
         var truncated: [Double] = [Double(COUCH_GL_OP_VIEWPORT.rawValue), 0, 0, 1920]
         XCTAssertEqual(couch_gl_batch_decode(&truncated, truncated.count, nil, 0, sink, &count), 0)
+        var truncBase: [Double] = [Double(COUCH_GL_OP_BIND_BUFFER_BASE.rawValue), 0x8A11, 0]
+        XCTAssertEqual(couch_gl_batch_decode(&truncBase, truncBase.count, nil, 0, sink, &count), 0)
+        var okBase: [Double] = [Double(COUCH_GL_OP_BIND_BUFFER_BASE.rawValue), 0x8A11, 0, 7]
+        XCTAssertEqual(couch_gl_batch_decode(&okBase, okBase.count, nil, 0, sink, &count), 1)
+        var truncRange: [Double] = [Double(COUCH_GL_OP_BIND_BUFFER_RANGE.rawValue), 0x8A11, 0, 7, 256]
+        XCTAssertEqual(couch_gl_batch_decode(&truncRange, truncRange.count, nil, 0, sink, &count), 0)
+        var okRange: [Double] = [Double(COUCH_GL_OP_BIND_BUFFER_RANGE.rawValue), 0x8A11, 0, 7, 256, 512]
+        XCTAssertEqual(couch_gl_batch_decode(&okRange, okRange.count, nil, 0, sink, &count), 1)
 
         var p: [Float] = [1, 2, 3, 4]
-        for bad: [Double] in [[2, 4], [0, 4.5], [0.5, 2], [0, 1e300], [-1, 2], [.nan, 1]] {
-            var rec: [Double] = [Double(COUCH_GL_OP_UNIFORM_FV.rawValue), 1, 4] + bad
-            XCTAssertEqual(couch_gl_batch_decode(&rec, rec.count, &p, p.count, sink, &count), 0, "\(bad)")
+        for op in [COUCH_GL_OP_UNIFORM_FV, COUCH_GL_OP_UNIFORM_IV, COUCH_GL_OP_UNIFORM_UIV] {
+            for bad: [Double] in [[2, 4], [0, 4.5], [0.5, 2], [0, 1e300], [-1, 2], [.nan, 1]] {
+                var rec: [Double] = [Double(op.rawValue), 1, 4] + bad
+                XCTAssertEqual(couch_gl_batch_decode(&rec, rec.count, &p, p.count, sink, &count), 0, "\(op) \(bad)")
+            }
+            var inRange: [Double] = [Double(op.rawValue), 1, 4, 0, 4]
+            XCTAssertEqual(couch_gl_batch_decode(&inRange, inRange.count, &p, p.count, sink, &count), 1, "\(op)")
         }
-        var inRange: [Double] = [Double(COUCH_GL_OP_UNIFORM_FV.rawValue), 1, 4, 0, 4]
-        XCTAssertEqual(couch_gl_batch_decode(&inRange, inRange.count, &p, p.count, sink, &count), 1)
+
+        // Verify bit-exact int32 and uint32 payload decoding (including sNaN bit pattern 0x7F800001)
+        // via raw-byte loads (SE-0107 compliant over Float-bound storage).
+        let rawBits: [UInt32] = [0x8000_0000, 0xFFFF_FFFF, 0x7F80_0001, 0xDEAD_BEEF]
+        let rawPayload: [Float] = rawBits.map { Float(bitPattern: $0) }
+        var decodedI: [Int32] = []
+        var decodedU: [UInt32] = []
+        var recI: [Double] = [Double(COUCH_GL_OP_UNIFORM_IV.rawValue), 1, 4, 0, 4]
+        var recU: [Double] = [Double(COUCH_GL_OP_UNIFORM_UIV.rawValue), 1, 4, 0, 4]
+        rawPayload.withUnsafeBufferPointer { buf in
+            let sinkI: CouchGLBatchSink = { op, user in
+                guard let op = op?.pointee, let user else { return }
+                let out = user.assumingMemoryBound(to: [Int32].self)
+                out.pointee = CouchGLBatchTests.loadInt32s(op.intValues, count: op.valueCount)
+            }
+            let sinkU: CouchGLBatchSink = { op, user in
+                guard let op = op?.pointee, let user else { return }
+                let out = user.assumingMemoryBound(to: [UInt32].self)
+                out.pointee = CouchGLBatchTests.loadUInt32s(op.uintValues, count: op.valueCount)
+            }
+            withUnsafeMutablePointer(to: &decodedI) { outPtr in
+                XCTAssertEqual(couch_gl_batch_decode(&recI, recI.count, buf.baseAddress, buf.count, sinkI, outPtr), 1)
+            }
+            withUnsafeMutablePointer(to: &decodedU) { outPtr in
+                XCTAssertEqual(couch_gl_batch_decode(&recU, recU.count, buf.baseAddress, buf.count, sinkU, outPtr), 1)
+            }
+        }
+        XCTAssertEqual(decodedI, rawBits.map { Int32(bitPattern: $0) })
+        XCTAssertEqual(decodedU, rawBits)
+    }
+
+    private static func loadInt32s(_ ptr: UnsafePointer<Int32>?, count: Int) -> [Int32] {
+        guard let ptr, count > 0 else { return [] }
+        let raw = UnsafeRawBufferPointer(start: UnsafeRawPointer(ptr), count: count * MemoryLayout<UInt32>.stride)
+        return (0..<count).map {
+            Int32(bitPattern: raw.loadUnaligned(fromByteOffset: $0 * MemoryLayout<UInt32>.stride, as: UInt32.self))
+        }
+    }
+
+    private static func loadUInt32s(_ ptr: UnsafePointer<UInt32>?, count: Int) -> [UInt32] {
+        guard let ptr, count > 0 else { return [] }
+        let raw = UnsafeRawBufferPointer(start: UnsafeRawPointer(ptr), count: count * MemoryLayout<UInt32>.stride)
+        return (0..<count).map {
+            raw.loadUnaligned(fromByteOffset: $0 * MemoryLayout<UInt32>.stride, as: UInt32.self)
+        }
     }
 
     func testQueueDrainClampsTheRecordCount() throws {
         let ctx = try XCTUnwrap(JSContext())
         var queue = CouchGLQueue()
         var out: [JSValueRef?] = [nil, nil, nil]
-        XCTAssertTrue(couch_gl_queue_create(&queue, ctx.jsGlobalContextRef, 8, 4, &out, nil))
+        XCTAssertTrue(couch_gl_queue_create(&queue, ctx.jsGlobalContextRef, 8, 8, &out, nil))
         defer { couch_gl_queue_destroy(&queue) }
         for k in 0..<4 { queue.queue[2 * k] = Double(COUCH_GL_OP_ENABLE.rawValue); queue.queue[2 * k + 1] = 2929 }
         queue.header[0] = Int32.max
@@ -543,6 +857,32 @@ final class CouchGLBatchTests: XCTestCase {
         queue.header[0] = -5
         XCTAssertFalse(couch_gl_queue_pending(&queue))
         XCTAssertEqual(couch_gl_queue_drain(&queue, sink, &count), 0)
+
+        // Submitted payloadCount must be snapshotted and clamped before zeroing: a record claiming 4 elements
+        // when only 1 was submitted (even within payloadCapacity = 8) must fail immediately rather than reading
+        // stale previous-frame payload values.
+        for k in 0..<8 { queue.payload[k] = Float(k + 1) }
+        for op in [COUCH_GL_OP_UNIFORM_FV, COUCH_GL_OP_UNIFORM_IV, COUCH_GL_OP_UNIFORM_UIV] {
+            queue.queue[0] = Double(op.rawValue); queue.queue[1] = 1; queue.queue[2] = 4; queue.queue[3] = 0; queue.queue[4] = 4
+            queue.header[0] = 5
+            queue.header[1] = 1
+            XCTAssertEqual(couch_gl_queue_drain(&queue, sink, &count), 0, "\(op) must reject slice past submitted payloadCount")
+            XCTAssertEqual(queue.header[0], 0)
+            XCTAssertEqual(queue.header[1], 0)
+
+            queue.header[0] = 5
+            queue.header[1] = -4
+            XCTAssertEqual(couch_gl_queue_drain(&queue, sink, &count), 0, "\(op) must clamp negative payloadCount to 0")
+
+            queue.header[0] = 5
+            queue.header[1] = Int32.max
+            XCTAssertEqual(couch_gl_queue_drain(&queue, sink, &count), 1, "\(op) clamps oversized payloadCount to capacity")
+
+            queue.queue[4] = 9
+            queue.header[0] = 5
+            queue.header[1] = Int32.max
+            XCTAssertEqual(couch_gl_queue_drain(&queue, sink, &count), 0, "\(op) still rejects slice past payloadCapacity")
+        }
     }
 
     func testHandleRegistryChecksKindOwnerAndGeneration() {

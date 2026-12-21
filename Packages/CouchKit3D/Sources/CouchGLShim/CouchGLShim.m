@@ -696,9 +696,9 @@ enum {
 };
 
 static JSValueRef obj_track_invoke(JSContextRef ctx, CouchGLContext *c, int op, uint32_t a, uint32_t b,
-                                   JSValueRef argC, uint32_t d) {
-    if (!c || !c->fbTrackFn || !c->seqCtx) return JSValueMakeNull(ctx);
-    JSContextRef callCtx = ctx ? ctx : c->seqCtx;
+                                   JSValueRef argC, double d) {
+    JSContextRef callCtx = ctx ? ctx : (c ? c->seqCtx : NULL);
+    if (!c || !c->fbTrackFn || !c->seqCtx || !callCtx) return callCtx ? JSValueMakeNull(callCtx) : NULL;
     if (ctx && c->seqCtx != JSContextGetGlobalContext(ctx)) return JSValueMakeNull(ctx);
     JSValueRef args[5] = {
         JSValueMakeNumber(callCtx, op),
@@ -712,9 +712,13 @@ static JSValueRef obj_track_invoke(JSContextRef ctx, CouchGLContext *c, int op, 
     return (!exc && res) ? res : JSValueMakeNull(callCtx);
 }
 
-static void obj_track_call(CouchGLContext *c, int op, uint32_t a, uint32_t b, JSValueRef argC) {
+static void obj_track_call_d(CouchGLContext *c, int op, uint32_t a, uint32_t b, JSValueRef argC, double d) {
     if (!c || !c->fbTrackFn || !c->seqCtx) return;
-    (void)obj_track_invoke(NULL, c, op, a, b, argC, 0);
+    (void)obj_track_invoke(NULL, c, op, a, b, argC, d);
+}
+
+static void obj_track_call(CouchGLContext *c, int op, uint32_t a, uint32_t b, JSValueRef argC) {
+    obj_track_call_d(c, op, a, b, argC, 0);
 }
 
 static JSValueRef obj_track_lookup(JSContextRef ctx, CouchGLContext *c, int kind, uint32_t name) {
@@ -1416,8 +1420,10 @@ static JSValueRef wrap_object_tracked(JSContextRef ctx, CouchGLContext *c, JSCla
         int kind = handle_kind(cls);
         if ((kind >= COUCH_GL_HANDLE_SHADER && kind <= COUCH_GL_HANDLE_VERTEX_ARRAY) ||
             kind == COUCH_GL_HANDLE_SAMPLER || kind == COUCH_GL_HANDLE_QUERY ||
-            kind == COUCH_GL_HANDLE_TRANSFORM_FEEDBACK)
-            obj_track_call(c, 0, (uint32_t)kind, name, obj);
+            kind == COUCH_GL_HANDLE_TRANSFORM_FEEDBACK) {
+            double id = (double)(uintptr_t)JSObjectGetPrivate((JSObjectRef)obj);
+            obj_track_call_d(c, 0, (uint32_t)kind, name, obj, id);
+        }
     }
     return obj;
 }
@@ -2283,7 +2289,7 @@ GLFN(getUniformLocation) {
     if (obj && JSValueIsObject(ctx, obj)) {
         double id = (double)(uintptr_t)JSObjectGetPrivate((JSObjectRef)obj);
         couch_gl_handle_set_meta(id, program, program_link_gen(C_, program));
-        obj_track_call(C_, 27, 0, 0, obj);
+        obj_track_call_d(C_, 27, 0, 0, obj, id);
     }
     return obj;
 }
@@ -5794,16 +5800,23 @@ GLFN(uniform4ui) { (void)fn; return uniform_ui(ctx, self, argc, argv, exc, 4, "u
 // the data, or a count that is zero or not a multiple of `width`, is INVALID_VALUE.
 static JSValueRef uniform_uiv(JSContextRef ctx, JSObjectRef self, size_t argc, const JSValueRef argv[], JSValueRef *exc,
                               size_t width, const char *fn) {
-    STATE();
+    STATE_RAW();
     if (!webgl2_receiver(ctx, C_, fn, exc) || !require_args(ctx, argc, 2, fn, exc)) UNDEF;
     int32_t loc;
-    LocationStatus status = location_arg(ctx, C_, argc, argv, 0, fn, &loc, NULL, exc);
+    double locId = 0;
+    LocationStatus status = location_arg(ctx, C_, argc, argv, 0, fn, &loc, &locId, exc);
     if (status == LOC_THREW) UNDEF;
     IntArg ia;
     bool ok = int32_arg(ctx, C_, argc, argv, 1, 2, kJSTypedArrayTypeUint32Array, &ia, exc);
-    if ((exc && *exc) || (status == LOC_OK && loc < 0)) { free(ia.heap); UNDEF; }
+    if ((exc && *exc) || is_context_lost(C_)) { free(ia.heap); UNDEF; }
     if (status == LOC_FOREIGN) { raise_error(C_, COUCH_GL_INVALID_OPERATION); free(ia.heap); UNDEF; }
-    if (!ok || ia.n == 0 || ia.n % width) { raise_error(C_, COUCH_GL_INVALID_VALUE); free(ia.heap); UNDEF; }
+    if (loc < 0) { free(ia.heap); UNDEF; }
+    if (!ok || ia.n == 0 || (ia.n % width) != 0) { raise_error(C_, COUCH_GL_INVALID_VALUE); free(ia.heap); UNDEF; }
+    if (!uniform_location_valid_for_current_program(C_, locId, &loc)) {
+        raise_error(C_, COUCH_GL_INVALID_OPERATION);
+        free(ia.heap);
+        UNDEF;
+    }
     const uint32_t *v = (const uint32_t *)ia.p;
     switch (width) {
         case 1: canvas_native_webgl2_uniform1uiv(loc, v, ia.n, S); break;
@@ -6561,7 +6574,7 @@ static void track_indexed_buffer_bind(CouchGLContext *C_, uint32_t target, uint3
     if ((uint32_t)actualSlot == buffer) {
         if (buffer && handleId) latch_buffer_target_kind(C_, handleId, target);
         if (isTF && buffer) C_->anyTFBufferEverBound = true;
-        obj_track_call(C_, 25, isTF ? 1u : 0u, index, buffer ? bufObj : NULL);
+        obj_track_call_d(C_, 25, isTF ? 1u : 0u, index, buffer ? bufObj : NULL, buffer);
     }
     if (isTF) {
         GLint curGen = 0;
@@ -6608,8 +6621,18 @@ GLFN(bindBufferRange) {
     if (!buffer_status(C_, ctx, argv[2], &buffer)) UNDEF;
     double handleId = buffer ? (double)(uintptr_t)JSObjectGetPrivate((JSObjectRef)argv[2]) : 0;
     if (buffer && !buffer_target_kind_compatible(C_, handleId, target)) UNDEF;
-    // GL checks the index, a negative offset or size, and UNIFORM_BUFFER_OFFSET_ALIGNMENT.
-    canvas_native_webgl2_bind_buffer_range(target, index, buffer, (intptr_t)idl_i64(offsetArg), (intptr_t)idl_i64(sizeArg), S);
+    int64_t offset = idl_i64(offsetArg), size = idl_i64(sizeArg);
+    if (buffer) {
+        if (offset < 0 || size <= 0) {
+            raise_error(C_, COUCH_GL_INVALID_VALUE);
+            UNDEF;
+        }
+        // GL checks the index and UNIFORM_BUFFER_OFFSET_ALIGNMENT.
+        canvas_native_webgl2_bind_buffer_range(target, index, buffer, (intptr_t)offset, (intptr_t)size, S);
+    } else {
+        // WebGL 2 §3.7.16 / GLES 3.0.6 §2.10.1.1: null/0 unbinds and ignores offset/size.
+        canvas_native_webgl2_bind_buffer_base(target, index, 0, S);
+    }
     track_indexed_buffer_bind(C_, target, index, buffer, handleId, argv[2]);
     UNDEF;
 }
@@ -7398,6 +7421,19 @@ static inline int64_t b_i64(double d) {
     if (!isfinite(d) || d >= 9.2e18 || d <= -9.2e18) return 0;
     return (int64_t)d;
 }
+static inline size_t b_vec_width(double d) {
+    if (d == 1.0) return 1;
+    if (d == 2.0) return 2;
+    if (d == 3.0) return 3;
+    if (d == 4.0) return 4;
+    return 0;
+}
+static inline size_t b_mat_width(double d) {
+    if (d == 4.0) return 4;
+    if (d == 9.0) return 9;
+    if (d == 16.0) return 16;
+    return 0;
+}
 // A queued handle of 0 is an explicit null (unbind, or location -1); any other id that does not resolve for
 // this context and kind was rejected, and the op is skipped exactly like the direct binding.
 static inline bool b_resolve(double d, int kind, uint32_t owner, int64_t none, int64_t *name) {
@@ -7445,8 +7481,8 @@ static void exec_batch_op(const CouchGLBatchOp *r, void *user) {
         case COUCH_GL_OP_UNIFORM3I: { LOC(loc, 0); canvas_native_webgl_uniform3i(loc, BI(1), BI(2), BI(3), S); break; }
         case COUCH_GL_OP_UNIFORM4I: { LOC(loc, 0); canvas_native_webgl_uniform4i(loc, BI(1), BI(2), BI(3), BI(4), S); break; }
         case COUCH_GL_OP_UNIFORM_FV: {
-            size_t w = (size_t)b_i64(a[1]), n = r->valueCount;
-            if (w < 1 || w > 4) break;
+            size_t w = b_vec_width(a[1]), n = r->valueCount;
+            if (w == 0) break;
             if (a[0] == 0) break;
             int64_t locName = -1;
             uint32_t locProg = 0, locGen = 0;
@@ -7468,8 +7504,8 @@ static void exec_batch_op(const CouchGLBatchOp *r, void *user) {
             break;
         }
         case COUCH_GL_OP_UNIFORM_MATRIX: {
-            size_t w = (size_t)b_i64(a[1]), n = r->valueCount;
-            if (w != 4 && w != 9 && w != 16) break;
+            size_t w = b_mat_width(a[1]), n = r->valueCount;
+            if (w == 0) break;
             bool transpose = BB(2);
             if (a[0] == 0) {
                 if (c->version < 2 && transpose) raise_error(c, COUCH_GL_INVALID_VALUE);
@@ -7542,6 +7578,108 @@ static void exec_batch_op(const CouchGLBatchOp *r, void *user) {
         case COUCH_GL_OP_CLEAR_COLOR: canvas_native_webgl_clear_color(BF(0), BF(1), BF(2), BF(3), S); break;
         case COUCH_GL_OP_POLYGON_OFFSET: canvas_native_webgl_polygon_offset(BF(0), BF(1), S); break;
         case COUCH_GL_OP_COLOR_MASK: canvas_native_webgl_color_mask(BB(0), BB(1), BB(2), BB(3), S); break;
+        case COUCH_GL_OP_BIND_BUFFER_BASE: {
+            if (c->version < 2) break;
+            ((CouchGLContext *)c)->hadBatchedFbBind = true;
+            uint32_t target = idl_u32(a[0]), index = idl_u32(a[1]);
+            if (target != COUCH_GL_UNIFORM_BUFFER && target != COUCH_GL_TRANSFORM_FEEDBACK_BUFFER) {
+                raise_error(c, COUCH_GL_INVALID_ENUM);
+                break;
+            }
+            uint32_t buf = 0;
+            double handleId = a[2];
+            if (handleId != 0) {
+                int64_t name = 0;
+                if (couch_gl_handle_status(handleId, COUCH_GL_HANDLE_BUFFER, owner, &name) != COUCH_GL_HANDLE_LIVE) {
+                    raise_error(c, COUCH_GL_INVALID_OPERATION);
+                    break;
+                }
+                buf = (uint32_t)name;
+            }
+            if (buf && !buffer_target_kind_compatible(c, handleId, target)) break;
+            canvas_native_webgl2_bind_buffer_base(target, index, buf, S);
+            track_indexed_buffer_bind(c, target, index, buf, handleId, NULL);
+            break;
+        }
+        case COUCH_GL_OP_BIND_BUFFER_RANGE: {
+            if (c->version < 2) break;
+            ((CouchGLContext *)c)->hadBatchedFbBind = true;
+            uint32_t target = idl_u32(a[0]), index = idl_u32(a[1]);
+            if (target != COUCH_GL_UNIFORM_BUFFER && target != COUCH_GL_TRANSFORM_FEEDBACK_BUFFER) {
+                raise_error(c, COUCH_GL_INVALID_ENUM);
+                break;
+            }
+            uint32_t buf = 0;
+            double handleId = a[2];
+            if (handleId != 0) {
+                int64_t name = 0;
+                if (couch_gl_handle_status(handleId, COUCH_GL_HANDLE_BUFFER, owner, &name) != COUCH_GL_HANDLE_LIVE) {
+                    raise_error(c, COUCH_GL_INVALID_OPERATION);
+                    break;
+                }
+                buf = (uint32_t)name;
+            }
+            if (buf && !buffer_target_kind_compatible(c, handleId, target)) break;
+            int64_t offset = idl_i64(a[3]), size = idl_i64(a[4]);
+            if (buf) {
+                if (offset < 0 || size <= 0) {
+                    raise_error(c, COUCH_GL_INVALID_VALUE);
+                    break;
+                }
+                canvas_native_webgl2_bind_buffer_range(target, index, buf, (intptr_t)offset, (intptr_t)size, S);
+            } else {
+                canvas_native_webgl2_bind_buffer_base(target, index, 0, S);
+            }
+            track_indexed_buffer_bind(c, target, index, buf, handleId, NULL);
+            break;
+        }
+        case COUCH_GL_OP_UNIFORM_IV: {
+            size_t w = b_vec_width(a[1]), n = r->valueCount;
+            if (w == 0) break;
+            if (a[0] == 0) break;
+            int64_t locName = -1;
+            uint32_t locProg = 0, locGen = 0;
+            if (!couch_gl_handle_get_meta(a[0], COUCH_GL_HANDLE_UNIFORM_LOCATION, owner, &locName, &locProg, &locGen) ||
+                locName < 0) {
+                raise_error(c, COUCH_GL_INVALID_OPERATION);
+                break;
+            }
+            if (n == 0 || (n % w) != 0 || !r->intValues) { raise_error(c, COUCH_GL_INVALID_VALUE); break; }
+            if (!uniform_location_matches_current_program(c, locProg, locGen)) {
+                raise_error(c, COUCH_GL_INVALID_OPERATION);
+                break;
+            }
+            int32_t loc = (int32_t)locName;
+            if (w == 1) canvas_native_webgl_uniform1iv(loc, r->intValues, n, S);
+            else if (w == 2) canvas_native_webgl_uniform2iv(loc, r->intValues, n, S);
+            else if (w == 3) canvas_native_webgl_uniform3iv(loc, r->intValues, n, S);
+            else canvas_native_webgl_uniform4iv(loc, r->intValues, n, S);
+            break;
+        }
+        case COUCH_GL_OP_UNIFORM_UIV: {
+            if (c->version < 2) break;
+            size_t w = b_vec_width(a[1]), n = r->valueCount;
+            if (w == 0) break;
+            if (a[0] == 0) break;
+            int64_t locName = -1;
+            uint32_t locProg = 0, locGen = 0;
+            if (!couch_gl_handle_get_meta(a[0], COUCH_GL_HANDLE_UNIFORM_LOCATION, owner, &locName, &locProg, &locGen) ||
+                locName < 0) {
+                raise_error(c, COUCH_GL_INVALID_OPERATION);
+                break;
+            }
+            if (n == 0 || (n % w) != 0 || !r->uintValues) { raise_error(c, COUCH_GL_INVALID_VALUE); break; }
+            if (!uniform_location_matches_current_program(c, locProg, locGen)) {
+                raise_error(c, COUCH_GL_INVALID_OPERATION);
+                break;
+            }
+            int32_t loc = (int32_t)locName;
+            if (w == 1) canvas_native_webgl2_uniform1uiv(loc, r->uintValues, n, S);
+            else if (w == 2) canvas_native_webgl2_uniform2uiv(loc, r->uintValues, n, S);
+            else if (w == 3) canvas_native_webgl2_uniform3uiv(loc, r->uintValues, n, S);
+            else canvas_native_webgl2_uniform4uiv(loc, r->uintValues, n, S);
+            break;
+        }
         default: break;
     }
 }
@@ -7549,17 +7687,18 @@ static void exec_batch_op(const CouchGLBatchOp *r, void *user) {
 #define BATCH_RECORDS 16384
 #define BATCH_PAYLOAD 32768
 
-// __registerBatch() -> [records, payload, header, retainFB, locLookup, version] once per context, null
+// __registerBatch() -> [records, payload, header, retainFB, locLookup, version, bufLookup] once per context, null
 // afterwards (arrays already handed out stay valid until the context is finalized, so they are never replaced).
 GLFN(__registerBatch) {
     STATE_RAW();
     if (C_->queue.header) return JSValueMakeNull(ctx);
-    JSValueRef arrays[6];
+    JSValueRef arrays[7];
     if (!couch_gl_queue_create(&C_->queue, ctx, BATCH_RECORDS, BATCH_PAYLOAD, arrays, exc)) return JSValueMakeNull(ctx);
     arrays[3] = fb_track_retainer(ctx, C_);
     arrays[4] = obj_track_invoke(ctx, C_, 28, 0, 0, NULL, 0);
     arrays[5] = JSValueMakeNumber(ctx, C_->version);
-    return JSObjectMakeArray(ctx, 6, arrays, exc);
+    arrays[6] = obj_track_invoke(ctx, C_, 29, 0, 0, NULL, 0);
+    return JSObjectMakeArray(ctx, 7, arrays, exc);
 }
 // __flushBatch(): entering any native method drains the queue.
 GLFN(__flushBatch) { STATE_RAW(); UNDEF; }
@@ -8309,7 +8448,7 @@ static void install_seq_helper(JSGlobalContextRef ctx, CouchGLContext *c) {
     static const char *kFbTrackHelper =
         "(function(){'use strict';"
         "var Mp=Map,WM=WeakMap,K=[null,new Mp(),new Mp(),new Mp(),new Mp(),new Mp(),new Mp(),new Mp(),null,new Mp(),new Mp(),new Mp()];"
-        "var R=new Set(),AS=new WM(),FA=new WM(),VB=new WM(),DV=new Mp(),SU=new Mp(),AQ=new Mp(),UB=new Mp(),TFB=new WM(),DTFB=new Mp(),UL=new WM(),WR=WeakRef,call=Function.prototype.call,bind=Function.prototype.bind;"
+        "var R=new Set(),AS=new WM(),FA=new WM(),VB=new WM(),DV=new Mp(),SU=new Mp(),AQ=new Mp(),UB=new Mp(),TFB=new WM(),DTFB=new Mp(),UL=new WM(),BF=new WM(),WR=WeakRef,call=Function.prototype.call,bind=Function.prototype.bind;"
         "var oCreate=Object.create,TE=TypeError,RE=RangeError;"
         "var mGet=bind.call(call,Mp.prototype.get),mSet=bind.call(call,Mp.prototype.set);"
         "var mDel=bind.call(call,Mp.prototype.delete),mClr=bind.call(call,Mp.prototype.clear),mForEach=bind.call(call,Mp.prototype.forEach);"
@@ -8328,12 +8467,12 @@ static void install_seq_helper(JSGlobalContextRef ctx, CouchGLContext *c) {
         "function vaoMap(a,create){if(a===0)return DV;var v=deref(7,a);if(!v)return null;var m=wmGet(VB,v);if(!m&&create){m=new Mp();wmSet(VB,v,m);}return m;}"
         "function tfMap(a,create){if(a===0)return DTFB;var t=deref(11,a);if(!t)return null;var m=wmGet(TFB,t);if(!m&&create){m=new Mp();wmSet(TFB,t,m);}return m;}"
         "return function(op,a,b,c,d){"
-        "if(op===0){var m=K[a];if(!m)return null;if(mSize(m)>128)mForEach(m,function(w,k){if(!wDeref(w))mDel(m,k);});if(b&&c)mSet(m,b,new WR(c));return null;}"
+        "if(op===0){var m=K[a];if(!m)return null;if(mSize(m)>128)mForEach(m,function(w,k){if(!wDeref(w))mDel(m,k);});if(b&&c){mSet(m,b,new WR(c));if(a===3&&d)wmSet(BF,c,d);}return null;}"
         "if(op===1)return deref(a,b);"
         "if(op===2){var f=deref(5,a);if(b&1){dN=a;dO=f;}if(b&2){rN=a;rO=f;}return null;}"
         "if(op===3){var o3=deref(a,b);var m3=K[a];if(m3)mDel(m3,b);"
         "if(a===5){if(dN===b){dN=0;dO=null;}if(rN===b){rN=0;rO=null;}if(o3)wmDel(FA,o3);}"
-        "else if(a===3){var b3=c||o3;if(abN===b){abN=0;abO=null;}if(tfbN===b){tfbN=0;tfbO=null;}if(b3){mForEach(UB,function(v,u){if(v===b3)mDel(UB,u);});var mt3=tfMap(tfN,false);if(mt3)mForEach(mt3,function(v,u){if(v===b3)mDel(mt3,u);});}}"
+        "else if(a===3){var b3=c||o3;if(abN===b){abN=0;abO=null;}if(tfbN===b){tfbN=0;tfbO=null;}if(b3){wmDel(BF,b3);mForEach(UB,function(v,u){if(v===b3)mDel(UB,u);});var mt3=tfMap(tfN,false);if(mt3)mForEach(mt3,function(v,u){if(v===b3)mDel(mt3,u);});}}"
         "else if(a===2){if(o3)wmDel(AS,o3);}"
         "else if(a===7){if(vaN===b){vaN=0;vaO=null;}if(o3)wmDel(VB,o3);}"
         "else if(a===9){var target3=c||o3;if(target3)mForEach(SU,function(v,u){if(v===target3)mDel(SU,u);});}"
@@ -8342,7 +8481,7 @@ static void install_seq_helper(JSGlobalContextRef ctx, CouchGLContext *c) {
         "return null;}"
         "if(op===4){sClr(R);return null;}"
         "if(op===5){return function(x){if(x)sAdd(R,x);};}"
-        "if(op===6){for(var i=1;i<K.length;i++)if(K[i])mClr(K[i]);sClr(R);mClr(DV);mClr(SU);mClr(AQ);mClr(UB);mClr(DTFB);AS=new WM();FA=new WM();VB=new WM();TFB=new WM();UL=new WM();dN=0;dO=null;rN=0;rO=null;abN=0;abO=null;tfbN=0;tfbO=null;vaN=0;vaO=null;tfN=0;tfO=null;return null;}"
+        "if(op===6){for(var i=1;i<K.length;i++)if(K[i])mClr(K[i]);sClr(R);mClr(DV);mClr(SU);mClr(AQ);mClr(UB);mClr(DTFB);AS=new WM();FA=new WM();VB=new WM();TFB=new WM();UL=new WM();BF=new WM();dN=0;dO=null;rN=0;rO=null;abN=0;abO=null;tfbN=0;tfbO=null;vaN=0;vaO=null;tfN=0;tfO=null;return null;}"
         "if(op===7){var o7=deref(3,a);abN=a;abO=o7;return null;}"
         "if(op===8){var p8=deref(2,a);if(!p8||!b||!c)return null;var ms=wmGet(AS,p8);if(!ms){ms=new Mp();wmSet(AS,p8,ms);}mSet(ms,b,c);return null;}"
         "if(op===9){var p9=deref(2,a);if(!p9)return null;var ms9=wmGet(AS,p9);if(ms9){mDel(ms9,b);if(mSize(ms9)===0)wmDel(AS,p9);}return null;}"
@@ -8361,10 +8500,11 @@ static void install_seq_helper(JSGlobalContextRef ctx, CouchGLContext *c) {
         "if(op===22){var o22=c||deref(11,a);tfN=a;tfO=a?o22:null;return null;}"
         "if(op===23){if(c===null||(typeof c!=='object'&&typeof c!=='function'))throw new TE('parameter is not a sequence');var out=oCreate(null),i23=0;for(var x23 of c){if(i23>=16777216)throw new RE('sequence is too long');out[i23++]=`${x23}`;}out.length=i23;return out;}"
         "if(op===24){var o24=c||deref(3,a);tfbN=a;tfbO=a?o24:null;return null;}"
-        "if(op===25){var m25=a?tfMap(tfN,!!c):UB;if(m25){if(c)mSet(m25,b,c);else mDel(m25,b);}return null;}"
+        "if(op===25){var o25=c||(d?deref(3,d):null);var m25=a?tfMap(tfN,!!o25):UB;if(m25){if(o25)mSet(m25,b,o25);else mDel(m25,b);}return null;}"
         "if(op===26){var m26=a?tfMap(tfN,false):UB;var o26=m26?mGet(m26,b):null;return o26||deref(3,d);}"
-        "if(op===27){if(c)wmSet(UL,c,c.__id);return null;}"
+        "if(op===27){if(c&&d)wmSet(UL,c,d);return null;}"
         "if(op===28){return function(o){return wmGet(UL,o)||0;};}"
+        "if(op===29){return function(o){return wmGet(BF,o)||0;};}"
         "return null;};})()";
     c->seqCtx = ctx;
     JSValueRef exc = NULL;

@@ -58,13 +58,19 @@ public enum CouchGLBatch {
       var retainFB = typeof arrays[3] === 'function' ? arrays[3] : null;
       var locLookup = typeof arrays[4] === 'function' ? arrays[4] : null;
       var version = typeof arrays[5] === 'number' ? arrays[5] : 2;
+      var bufLookup = typeof arrays[6] === 'function' ? arrays[6] : null;
       var nativeFlush = bound(gl.__flushBatch, gl);
       var QCAP = Q.length, PCAP = P.length;
       var TypedArrayProto = getProto(Float32Array.prototype);
       function intrinsic(name) { return bind.call(Function.prototype.call, getDesc(TypedArrayProto, name).get); }
       // The element type and length come from the view's internal slots, not its prototype or own properties.
       var typeOf = intrinsic(Symbol.toStringTag), lengthOf = intrinsic('length');
+      var bufferOf = intrinsic('buffer'), byteOffsetOf = intrinsic('byteOffset'), byteLengthOf = intrinsic('byteLength');
+      var PI = new Int32Array(bufferOf(P), byteOffsetOf(P), byteLengthOf(P) >>> 2);
+      var PU = new Uint32Array(bufferOf(P), byteOffsetOf(P), byteLengthOf(P) >>> 2);
       var setPayload = bound(Float32Array.prototype.set, P);
+      var setIntPayload = bound(Int32Array.prototype.set, PI);
+      var setUintPayload = bound(Uint32Array.prototype.set, PU);
       // H = [records, payload, nativeDepth]. Arguments are converted before space is reserved, so a
       // valueOf that queues or flushes cannot interleave with a half-written record; while a native
       // method is running (nativeDepth > 0) hot ops call straight through so they keep call order.
@@ -151,11 +157,12 @@ public enum CouchGLBatch {
       uni('uniform1f', 5, 1, true); uni('uniform2f', 6, 2, true); uni('uniform3f', 7, 3, true); uni('uniform4f', 8, 4, true);
       uni('uniform1i', 9, 1, false); uni('uniform2i', 10, 2, false); uni('uniform3i', 11, 3, false); uni('uniform4i', 12, 4, false);
 
-      // Only whole Float32Array views with a non-empty, width-aligned element count and (on WebGL 2) no
-      // (srcOffset, srcLength) range are queued: the location handle is resolved first without running user
-      // code, the element count comes from the intrinsic getter, and copying runs no user code between
-      // measuring and setPayload. Foreign, synthetic, accessor-bearing, empty, unaligned, detached, oversized,
-      // ranged (WebGL 2), or non-Float32Array calls fall through to native with exact arguments.
+      // Only whole Float32Array / Int32Array / Uint32Array views with a non-empty, width-aligned element count
+      // and (on WebGL 2) no (srcOffset, srcLength) range are queued: the location handle is resolved first
+      // without running user code, the element count comes from the intrinsic getter, and copying runs no user
+      // code between measuring and setPayload / setIntPayload / setUintPayload. Foreign, synthetic,
+      // accessor-bearing, empty, unaligned, detached, oversized, ranged (WebGL 2), or mismatched typed-array
+      // calls fall through to native with exact arguments.
       function uniformLocId(l) {
         if (l === null || l === undefined) return 0;
         if (typeof l !== 'object' && typeof l !== 'function') return -1;
@@ -163,8 +170,15 @@ public enum CouchGLBatch {
         var d = getDesc(l, '__id');
         return (d && hasOwn(d, 'value') && typeof d.value === 'number' && d.value > 0 && d.value < 1 / 0) ? d.value : -1;
       }
-      function vecLength(v, width) {
-        if (typeOf(v) !== 'Float32Array') return -1;
+      function bufferObjId(b) {
+        if (b === null || b === undefined) return 0;
+        if (typeof b !== 'object' && typeof b !== 'function') return -1;
+        if (bufLookup) return bufLookup(b) || -1;
+        var d = getDesc(b, '__id');
+        return (d && hasOwn(d, 'value') && typeof d.value === 'number' && d.value > 0 && d.value < 1 / 0) ? d.value : -1;
+      }
+      function vecLength(v, tag, width) {
+        if (typeOf(v) !== tag) return -1;
         var n = lengthOf(v);
         return (n > 0 && n <= PCAP && n % width === 0) ? n : -1;
       }
@@ -174,20 +188,46 @@ public enum CouchGLBatch {
         var loc = uniformLocId(l);
         if (loc < 0) return apply(rf, gl, arguments);
         var extra = arguments.length > 2 && version >= 2 && (so !== undefined || sl !== undefined);
-        var n = !extra ? vecLength(v, width) : -1;
+        var n = !extra ? vecLength(v, 'Float32Array', width) : -1;
         if (n < 0) return apply(rf, gl, arguments);
         var i = H[0], p = H[1];
         if (i > QCAP - 5 || p + n > PCAP) { nativeFlush(); i = 0; p = 0; }
         setPayload(v, p);
         Q[i] = 13; Q[i + 1] = loc; Q[i + 2] = width; Q[i + 3] = p; Q[i + 4] = n; H[0] = i + 5; H[1] = p + n; }); }
       fv('uniform1fv', 1); fv('uniform2fv', 2); fv('uniform3fv', 3); fv('uniform4fv', 4);
+      function iv(name, width) { var nf = native(name), rf = raw(name); if (nf) def(name, function (l, v, so, sl) {
+        if (this !== w) return apply(rf, this, arguments);
+        if (H[2] !== 0) return apply(rf, gl, arguments);
+        var loc = uniformLocId(l);
+        if (loc < 0) return apply(rf, gl, arguments);
+        var extra = arguments.length > 2 && version >= 2 && (so !== undefined || sl !== undefined);
+        var n = !extra ? vecLength(v, 'Int32Array', width) : -1;
+        if (n < 0) return apply(rf, gl, arguments);
+        var i = H[0], p = H[1];
+        if (i > QCAP - 5 || p + n > PCAP) { nativeFlush(); i = 0; p = 0; }
+        setIntPayload(v, p);
+        Q[i] = 37; Q[i + 1] = loc; Q[i + 2] = width; Q[i + 3] = p; Q[i + 4] = n; H[0] = i + 5; H[1] = p + n; }); }
+      iv('uniform1iv', 1); iv('uniform2iv', 2); iv('uniform3iv', 3); iv('uniform4iv', 4);
+      function uiv(name, width) { var nf = native(name), rf = raw(name); if (nf) def(name, function (l, v, so, sl) {
+        if (this !== w) return apply(rf, this, arguments);
+        if (H[2] !== 0 || version < 2) return apply(rf, gl, arguments);
+        var loc = uniformLocId(l);
+        if (loc < 0) return apply(rf, gl, arguments);
+        var extra = arguments.length > 2 && (so !== undefined || sl !== undefined);
+        var n = !extra ? vecLength(v, 'Uint32Array', width) : -1;
+        if (n < 0) return apply(rf, gl, arguments);
+        var i = H[0], p = H[1];
+        if (i > QCAP - 5 || p + n > PCAP) { nativeFlush(); i = 0; p = 0; }
+        setUintPayload(v, p);
+        Q[i] = 38; Q[i + 1] = loc; Q[i + 2] = width; Q[i + 3] = p; Q[i + 4] = n; H[0] = i + 5; H[1] = p + n; }); }
+      uiv('uniform1uiv', 1); uiv('uniform2uiv', 2); uiv('uniform3uiv', 3); uiv('uniform4uiv', 4);
       function mat(name, width) { var nf = native(name), rf = raw(name); if (nf) def(name, function (l, t, v, so, sl) {
         if (this !== w) return apply(rf, this, arguments);
         if (H[2] !== 0) return apply(rf, gl, arguments);
         var loc = uniformLocId(l);
         if (loc < 0) return apply(rf, gl, arguments);
         var extra = arguments.length > 3 && version >= 2 && (so !== undefined || sl !== undefined);
-        var n = !extra ? vecLength(v, width) : -1;
+        var n = !extra ? vecLength(v, 'Float32Array', width) : -1;
         if (n < 0) return apply(rf, gl, arguments);
         t = t ? 1 : 0;
         var i = H[0], p = H[1];
@@ -229,6 +269,28 @@ public enum CouchGLBatch {
         var i = H[0]; if (i > QCAP - 3) { nativeFlush(); i = 0; }
         if (o && (t === 0x8892 || t === 0x8C8E) && retainFB) retainFB(rawObj);
         Q[i] = 19; Q[i + 1] = t; Q[i + 2] = o; H[0] = i + 3; });
+      var bindBufBaseNative = native('bindBufferBase'), bindBufBaseRaw = raw('bindBufferBase');
+      if (bindBufBaseNative) def('bindBufferBase', function (t, idx, b) {
+        if (this !== w) return apply(bindBufBaseRaw, this, arguments);
+        if (H[2] !== 0 || version < 2 || arguments.length < 3) return apply(bindBufBaseRaw, gl, arguments);
+        if ((t !== 0x8A11 && t !== 0x8C8E) || typeof idx !== 'number' || (idx >>> 0) !== idx) return apply(bindBufBaseRaw, gl, arguments);
+        var bid = bufferObjId(b);
+        if (bid < 0) return apply(bindBufBaseRaw, gl, arguments);
+        var i = H[0]; if (i > QCAP - 4) { nativeFlush(); i = 0; }
+        if (bid && retainFB) retainFB(b);
+        Q[i] = 35; Q[i + 1] = t; Q[i + 2] = idx; Q[i + 3] = bid; H[0] = i + 4; });
+      var bindBufRangeNative = native('bindBufferRange'), bindBufRangeRaw = raw('bindBufferRange');
+      if (bindBufRangeNative) def('bindBufferRange', function (t, idx, b, off, sz) {
+        if (this !== w) return apply(bindBufRangeRaw, this, arguments);
+        if (H[2] !== 0 || version < 2 || arguments.length < 5) return apply(bindBufRangeRaw, gl, arguments);
+        if ((t !== 0x8A11 && t !== 0x8C8E) || typeof idx !== 'number' || (idx >>> 0) !== idx) return apply(bindBufRangeRaw, gl, arguments);
+        var bid = bufferObjId(b);
+        if (bid < 0) return apply(bindBufRangeRaw, gl, arguments);
+        if (typeof off !== 'number' || (off | 0) !== off || (bid !== 0 && off < 0)) return apply(bindBufRangeRaw, gl, arguments);
+        if (typeof sz !== 'number' || (sz | 0) !== sz || (bid !== 0 && sz <= 0)) return apply(bindBufRangeRaw, gl, arguments);
+        var i = H[0]; if (i > QCAP - 6) { nativeFlush(); i = 0; }
+        if (bid && retainFB) retainFB(b);
+        Q[i] = 36; Q[i + 1] = t; Q[i + 2] = idx; Q[i + 3] = bid; Q[i + 4] = off; Q[i + 5] = sz; H[0] = i + 6; });
       var bindFBNative = native('bindFramebuffer'), bindFBRaw = raw('bindFramebuffer');
       if (bindFBNative) def('bindFramebuffer', function (t, o) {
         if (this !== w) return apply(bindFBRaw, this, [t, o]);

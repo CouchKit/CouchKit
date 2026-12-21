@@ -187,6 +187,10 @@ typedef enum CouchGLBatchOpCode {
     COUCH_GL_OP_CLEAR_COLOR,              // r, g, b, a
     COUCH_GL_OP_POLYGON_OFFSET,           // factor, units
     COUCH_GL_OP_COLOR_MASK,               // r, g, b, a (0 / 1)
+    COUCH_GL_OP_BIND_BUFFER_BASE,         // target, index, buffer
+    COUCH_GL_OP_BIND_BUFFER_RANGE,        // target, index, buffer, offset, size
+    COUCH_GL_OP_UNIFORM_IV,               // loc, width (1-4), payloadOffset, payloadCount
+    COUCH_GL_OP_UNIFORM_UIV,              // loc, width (1-4), payloadOffset, payloadCount
     COUCH_GL_OP_COUNT
 } CouchGLBatchOpCode;
 
@@ -196,6 +200,10 @@ typedef struct CouchGLBatchOp {
     const double *args;
     /// Vector payload for UNIFORM_FV / UNIFORM_MATRIX (already bounds-checked), else NULL.
     const float *values;
+    /// Integer vector payload for UNIFORM_IV (already bounds-checked), else NULL.
+    const int32_t *intValues;
+    /// Unsigned integer vector payload for UNIFORM_UIV (already bounds-checked), else NULL.
+    const uint32_t *uintValues;
     size_t valueCount;
 } CouchGLBatchOp;
 

@@ -41,6 +41,10 @@ static const signed char kOpArgc[COUCH_GL_OP_COUNT] = {
     [COUCH_GL_OP_CLEAR_COLOR] = 4,
     [COUCH_GL_OP_POLYGON_OFFSET] = 2,
     [COUCH_GL_OP_COLOR_MASK] = 4,
+    [COUCH_GL_OP_BIND_BUFFER_BASE] = 3,
+    [COUCH_GL_OP_BIND_BUFFER_RANGE] = 5,
+    [COUCH_GL_OP_UNIFORM_IV] = 4,
+    [COUCH_GL_OP_UNIFORM_UIV] = 4,
 };
 
 int couch_gl_batch_op_argc(int op) {
@@ -62,13 +66,19 @@ size_t couch_gl_batch_decode(const double *queue, size_t count, const float *pay
         int op = (int)d;
         int argc = couch_gl_batch_op_argc(op);
         if (argc < 0 || i + 1 + (size_t)argc > count) break;
-        CouchGLBatchOp rec = { op, argc, queue + i + 1, NULL, 0 };
-        if (op == COUCH_GL_OP_UNIFORM_FV || op == COUCH_GL_OP_UNIFORM_MATRIX) {
-            size_t at = op == COUCH_GL_OP_UNIFORM_FV ? 2 : 3;
+        CouchGLBatchOp rec = { op, argc, queue + i + 1, NULL, NULL, NULL, 0 };
+        if (op == COUCH_GL_OP_UNIFORM_FV || op == COUCH_GL_OP_UNIFORM_MATRIX ||
+            op == COUCH_GL_OP_UNIFORM_IV || op == COUCH_GL_OP_UNIFORM_UIV) {
+            size_t at = op == COUCH_GL_OP_UNIFORM_MATRIX ? 3 : 2;
             double off = rec.args[at], n = rec.args[at + 1];
             if (!is_index(off, payloadCount) || !is_index(n, payloadCount) || off + n > (double)payloadCount) break;
-            rec.values = payload ? payload + (size_t)off : NULL;
-            rec.valueCount = payload ? (size_t)n : 0;
+            if (payload) {
+                const void *ptr = payload + (size_t)off;
+                if (op == COUCH_GL_OP_UNIFORM_IV) rec.intValues = (const int32_t *)ptr;
+                else if (op == COUCH_GL_OP_UNIFORM_UIV) rec.uintValues = (const uint32_t *)ptr;
+                else rec.values = (const float *)ptr;
+                rec.valueCount = (size_t)n;
+            }
         }
         sink(&rec, user);
         delivered++;
@@ -411,9 +421,11 @@ void couch_gl_queue_destroy(CouchGLQueue *queue) {
 size_t couch_gl_queue_drain(CouchGLQueue *queue, CouchGLBatchSink sink, void *user) {
     if (!couch_gl_queue_pending(queue)) return 0;
     int32_t n = queue->header[COUCH_GL_QUEUE_RECORDS];
+    int32_t p = queue->header[COUCH_GL_QUEUE_PAYLOAD];
     size_t count = (size_t)n < queue->queueCapacity ? (size_t)n : queue->queueCapacity;
+    size_t payloadCount = p <= 0 ? 0 : ((size_t)p < queue->payloadCapacity ? (size_t)p : queue->payloadCapacity);
     // Cleared first: the replay never re-enters JS, but a stale count must not survive a partial decode.
     queue->header[COUCH_GL_QUEUE_RECORDS] = 0;
     queue->header[COUCH_GL_QUEUE_PAYLOAD] = 0;
-    return couch_gl_batch_decode(queue->queue, count, queue->payload, queue->payloadCapacity, sink, user);
+    return couch_gl_batch_decode(queue->queue, count, queue->payload, payloadCount, sink, user);
 }

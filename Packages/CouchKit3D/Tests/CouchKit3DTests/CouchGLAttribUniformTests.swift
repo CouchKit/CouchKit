@@ -944,26 +944,37 @@ final class CouchGLAttribUniformNativeTests: XCTestCase {
           const Q = arrays[0], P = arrays[1], H = arrays[2];
           function makeProg(g) {
             const vs = g.createShader(g.VERTEX_SHADER);
-            g.shaderSource(vs, 'attribute vec2 pos; void main() { gl_Position = vec4(pos, 0.0, 1.0); }');
+            g.shaderSource(vs, \(isWebGL2 ? "'#version 300 es\\nin vec2 pos; void main() { gl_Position = vec4(pos, 0.0, 1.0); }'" : "'attribute vec2 pos; void main() { gl_Position = vec4(pos, 0.0, 1.0); }'"));
             g.compileShader(vs);
             const fs = g.createShader(g.FRAGMENT_SHADER);
-            g.shaderSource(fs, 'precision mediump float; uniform vec4 f4; uniform mat4 m4; void main() { gl_FragColor = m4 * f4; }');
+            g.shaderSource(fs, \(isWebGL2 ? "'#version 300 es\\nprecision highp float; precision highp int; uniform vec4 f4; uniform ivec4 i4; uniform uvec4 u4; uniform mat4 m4; out vec4 o; void main() { o = m4 * f4 + vec4(i4) + vec4(u4); }'" : "'precision mediump float; uniform vec4 f4; uniform ivec4 i4; uniform mat4 m4; void main() { gl_FragColor = m4 * f4 + vec4(i4); }'"));
             g.compileShader(fs);
             const p = g.createProgram();
             g.attachShader(p, vs); g.attachShader(p, fs); g.linkProgram(p);
             return p;
           }
+          const isWebGL2 = \(isWebGL2 ? "true" : "false");
+          const PI = new Int32Array(P.buffer, P.byteOffset, P.byteLength >>> 2);
+          const PU = new Uint32Array(P.buffer, P.byteOffset, P.byteLength >>> 2);
           const p = makeProg(gl);
           const pOther = makeProg(gl);
           const pForeign = makeProg(otherRawGL);
           gl.useProgram(p);
           const lf4 = gl.getUniformLocation(p, 'f4');
+          const li4 = gl.getUniformLocation(p, 'i4');
+          const lu4 = isWebGL2 ? gl.getUniformLocation(p, 'u4') : null;
           const lm4 = gl.getUniformLocation(p, 'm4');
           const lf4Other = gl.getUniformLocation(pOther, 'f4');
+          const li4Other = gl.getUniformLocation(pOther, 'i4');
+          const lu4Other = isWebGL2 ? gl.getUniformLocation(pOther, 'u4') : null;
           const lm4Other = gl.getUniformLocation(pOther, 'm4');
           const lf4Foreign = otherRawGL.getUniformLocation(pForeign, 'f4');
+          const li4Foreign = otherRawGL.getUniformLocation(pForeign, 'i4');
+          const lu4Foreign = isWebGL2 ? otherRawGL.getUniformLocation(pForeign, 'u4') : null;
           const lm4Foreign = otherRawGL.getUniformLocation(pForeign, 'm4');
           gl.uniform4fv(lf4, new Float32Array([0.25, 0.5, 0.75, 1.0]));
+          gl.uniform4iv(li4, new Int32Array([-10, 20, -30, 40]));
+          if (isWebGL2) gl.uniform4uiv(lu4, new Uint32Array([10, 20, 30, 40]));
           gl.uniformMatrix4fv(lm4, false, new Float32Array([
             0.25, 0, 0, 0,  0, 0.5, 0, 0,  0, 0, 0.75, 0,  0, 0, 0, 1.0
           ]));
@@ -977,6 +988,20 @@ final class CouchGLAttribUniformNativeTests: XCTestCase {
             gl.__flushBatch();
             return gl.getError();
           }
+          function replayIV(locId, width, count, vals) {
+            for (let k = 0; k < count; k++) PI[k] = vals ? vals[k % vals.length] : 7;
+            Q[0] = 37; Q[1] = locId; Q[2] = width; Q[3] = 0; Q[4] = count;
+            H[0] = 5; H[1] = count;
+            gl.__flushBatch();
+            return gl.getError();
+          }
+          function replayUIV(locId, width, count, vals) {
+            for (let k = 0; k < count; k++) PU[k] = vals ? vals[k % vals.length] : 7;
+            Q[0] = 38; Q[1] = locId; Q[2] = width; Q[3] = 0; Q[4] = count;
+            H[0] = 5; H[1] = count;
+            gl.__flushBatch();
+            return gl.getError();
+          }
           function replayMat(locId, width, transpose, count, fillVal) {
             const v = fillVal === undefined ? 1.0 : fillVal;
             for (let k = 0; k < count; k++) P[k] = v;
@@ -985,7 +1010,7 @@ final class CouchGLAttribUniformNativeTests: XCTestCase {
             gl.__flushBatch();
             return gl.getError();
           }
-          // Same-batch useProgram(pOther) followed by uniform4fv(lf4) must reject lf4 as wrong-program.
+          // Same-batch useProgram(pOther) followed by uniform4fv/iv/uiv(old loc) must reject as wrong-program.
           for (let k = 0; k < 4; k++) P[k] = 9.0;
           Q[0] = 15; Q[1] = pOther.__id;
           Q[2] = 13; Q[3] = lf4.__id; Q[4] = 4; Q[5] = 0; Q[6] = 4;
@@ -994,80 +1019,252 @@ final class CouchGLAttribUniformNativeTests: XCTestCase {
           gl.__flushBatch();
           const batchSwitchWrongProg = gl.getError();
 
+          for (let k = 0; k < 4; k++) PI[k] = 99;
+          Q[0] = 15; Q[1] = pOther.__id;
+          Q[2] = 37; Q[3] = li4.__id; Q[4] = 4; Q[5] = 0; Q[6] = 4;
+          Q[7] = 15; Q[8] = p.__id;
+          H[0] = 9; H[1] = 4;
+          gl.__flushBatch();
+          const batchSwitchWrongProgIV = gl.getError();
+
           const fvWrongProg = replayFV(lf4Other.__id, 4, 4, 9.0);
+          const ivWrongProg = replayIV(li4Other.__id, 4, 4, [99]);
           const matWrongProg = replayMat(lm4Other.__id, 16, 0, 16, 9.0);
           const fvForeign = replayFV(lf4Foreign.__id, 4, 4, 9.0);
+          const ivForeign = replayIV(li4Foreign.__id, 4, 4, [99]);
           const matForeign = replayMat(lm4Foreign.__id, 16, 0, 16, 9.0);
           const fvBogus = replayFV(999999, 4, 4, 9.0);
+          const ivBogus = replayIV(999999, 4, 4, [99]);
           const matWrongKind = replayMat(p.__id, 16, 0, 16, 9.0);
           const f4Unchanged = Array.from(gl.getUniform(p, lf4));
+          const i4Unchanged = Array.from(gl.getUniform(p, li4));
 
           const fvZero = replayFV(lf4.__id, 4, 0);
           const fvShort = replayFV(lf4.__id, 4, 3);
           const fvOver = replayFV(lf4.__id, 4, 5);
           const fvValid = replayFV(lf4.__id, 4, 4);
           const fvNullBad = replayFV(0, 4, 3);
+          const fvFracWidth = replayFV(lf4.__id, 4.5, 4, 9.0);
+          // Submitted payloadCount (H[1]=1) < record count (4): must stop before reading stale P[1..3].
+          P[0] = 9.0; P[1] = 9.0; P[2] = 9.0; P[3] = 9.0;
+          Q[0] = 13; Q[1] = lf4.__id; Q[2] = 4; Q[3] = 0; Q[4] = 4;
+          H[0] = 5; H[1] = 1;
+          gl.__flushBatch();
+          const fvPastPayload = gl.getError();
+          const f4AfterBadBatch = Array.from(gl.getUniform(p, lf4));
+
+          const ivZero = replayIV(li4.__id, 4, 0);
+          const ivShort = replayIV(li4.__id, 4, 3);
+          const ivOver = replayIV(li4.__id, 4, 5);
+          const ivValid = replayIV(li4.__id, 4, 4, [-2147483648, -1, 42, 2147483647]);
+          const ivFracWidth = replayIV(li4.__id, 4.5, 4, [99, 99, 99, 99]);
+          PI[0] = 77; PI[1] = 77; PI[2] = 77; PI[3] = 77;
+          Q[0] = 37; Q[1] = li4.__id; Q[2] = 4; Q[3] = 0; Q[4] = 4;
+          H[0] = 5; H[1] = 1;
+          gl.__flushBatch();
+          const ivPastPayload = gl.getError();
+          const i4Updated = Array.from(gl.getUniform(p, li4));
+          const ivNullBad = replayIV(0, 4, 3);
           const matZero = replayMat(lm4.__id, 16, 0, 0);
           const matShort = replayMat(lm4.__id, 16, 0, 15);
           const matOver = replayMat(lm4.__id, 16, 0, 20);
           const matValid = replayMat(lm4.__id, 16, 0, 16);
+          const matFracWidth = replayMat(lm4.__id, 16.5, 0, 16, 9.0);
+          const m4Diag = [0, 5, 10, 15].map((k) => gl.getUniform(p, lm4)[k]);
           const matNullBad = replayMat(0, 16, 0, 15);
           const matTranspose = replayMat(lm4.__id, 16, 1, 16);
           const matNullTranspose = replayMat(0, 16, 1, 16);
 
-          // Relink p and verify stale lf4 / lm4 fail in batch replay without mutating uniforms.
+          // WebGL 2-only ops: UIV, BIND_BUFFER_BASE, BIND_BUFFER_RANGE (ignored safely on WebGL 1).
+          let uivRes = null, uboReplay = null;
+          if (isWebGL2) {
+            const uivWrongProg = replayUIV(lu4Other.__id, 4, 4, [99]);
+            const uivForeign = replayUIV(lu4Foreign.__id, 4, 4, [99]);
+            const uivBogus = replayUIV(999999, 4, 4, [99]);
+            const u4Unchanged = Array.from(gl.getUniform(p, lu4));
+            const uivZero = replayUIV(lu4.__id, 4, 0);
+            const uivShort = replayUIV(lu4.__id, 4, 3);
+            const uivOver = replayUIV(lu4.__id, 4, 5);
+            const uivValid = replayUIV(lu4.__id, 4, 4, [0xDEADBEEF, 0xFFFFFFFF, 0x7F800001, 42]);
+            const uivFracWidth = replayUIV(lu4.__id, 4.5, 4, [99, 99, 99, 99]);
+            PU[0] = 77; PU[1] = 77; PU[2] = 77; PU[3] = 77;
+            Q[0] = 38; Q[1] = lu4.__id; Q[2] = 4; Q[3] = 0; Q[4] = 4;
+            H[0] = 5; H[1] = 1;
+            gl.__flushBatch();
+            const uivPastPayload = gl.getError();
+            const u4Updated = Array.from(gl.getUniform(p, lu4));
+            const uivNullBad = replayUIV(0, 4, 3);
+            uivRes = { uivWrongProg, uivForeign, uivBogus, u4Unchanged, uivZero, uivShort, uivOver, uivValid, uivFracWidth, uivPastPayload, u4Updated, uivNullBad };
+
+            function replayBase(target, index, bufId) {
+              Q[0] = 35; Q[1] = target; Q[2] = index; Q[3] = bufId;
+              H[0] = 4; H[1] = 0;
+              gl.__flushBatch();
+              return gl.getError();
+            }
+            function replayRange(target, index, bufId, off, sz) {
+              Q[0] = 36; Q[1] = target; Q[2] = index; Q[3] = bufId; Q[4] = off; Q[5] = sz;
+              H[0] = 6; H[1] = 0;
+              gl.__flushBatch();
+              return gl.getError();
+            }
+            const ubo = gl.createBuffer();
+            gl.bindBuffer(gl.UNIFORM_BUFFER, ubo);
+            gl.bufferData(gl.UNIFORM_BUFFER, 512, gl.STATIC_DRAW);
+            const idxBuf = gl.createBuffer();
+            gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, idxBuf);
+            gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, 16, gl.STATIC_DRAW);
+            const delBuf = gl.createBuffer();
+            gl.deleteBuffer(delBuf);
+            const foreignBuf = otherRawGL.createBuffer();
+            const align = gl.getParameter(gl.UNIFORM_BUFFER_OFFSET_ALIGNMENT);
+            const maxBindings = gl.getParameter(gl.MAX_UNIFORM_BUFFER_BINDINGS);
+            while (gl.getError() !== gl.NO_ERROR) {}
+            const baseOk = replayBase(gl.UNIFORM_BUFFER, 1, ubo.__id);
+            const baseBoundMatches = gl.getIndexedParameter(gl.UNIFORM_BUFFER_BINDING, 1) === ubo;
+            const rangeOk = replayRange(gl.UNIFORM_BUFFER, 1, ubo.__id, align, 64);
+            const rangeStart = gl.getIndexedParameter(gl.UNIFORM_BUFFER_START, 1);
+            const rangeSize = gl.getIndexedParameter(gl.UNIFORM_BUFFER_SIZE, 1);
+            const baseUnbind = replayBase(gl.UNIFORM_BUFFER, 1, 0);
+            const baseUnboundNull = gl.getIndexedParameter(gl.UNIFORM_BUFFER_BINDING, 1) === null;
+            replayBase(gl.UNIFORM_BUFFER, 1, ubo.__id);
+            const rangeNullZero = replayRange(gl.UNIFORM_BUFFER, 1, 0, 0, 0);
+            const rangeNullZeroUnbound = gl.getIndexedParameter(gl.UNIFORM_BUFFER_BINDING, 1) === null;
+            replayBase(gl.UNIFORM_BUFFER, 1, ubo.__id);
+            const rangeNullNeg = replayRange(gl.UNIFORM_BUFFER, 1, 0, -16, -16);
+            const rangeNullNegUnbound = gl.getIndexedParameter(gl.UNIFORM_BUFFER_BINDING, 1) === null;
+            const baseBadTarget = replayBase(0x1234, 0, ubo.__id);
+            const rangeBadTarget = replayRange(0x1234, 0, ubo.__id, 0, 16);
+            const baseDeleted = replayBase(gl.UNIFORM_BUFFER, 0, delBuf.__id);
+            const rangeForeign = replayRange(gl.UNIFORM_BUFFER, 0, foreignBuf.__id, 0, 16);
+            const baseBogus = replayBase(gl.UNIFORM_BUFFER, 0, 999999);
+            const baseWrongKind = replayBase(gl.UNIFORM_BUFFER, 0, p.__id);
+            const baseElementConflict = replayBase(gl.UNIFORM_BUFFER, 0, idxBuf.__id);
+            const rangeElementConflict = replayRange(gl.UNIFORM_BUFFER, 0, idxBuf.__id, 0, 16);
+            const rangeNegOff = replayRange(gl.UNIFORM_BUFFER, 0, ubo.__id, -1, 16);
+            const rangeNegSize = replayRange(gl.UNIFORM_BUFFER, 0, ubo.__id, 0, -16);
+            const rangeZeroSize = replayRange(gl.UNIFORM_BUFFER, 0, ubo.__id, 0, 0);
+            const basePastMax = replayBase(gl.UNIFORM_BUFFER, maxBindings, ubo.__id);
+            uboReplay = {
+              baseOk, baseBoundMatches, rangeOk, rangeStartMatches: rangeStart === align, rangeSize,
+              baseUnbind, baseUnboundNull, rangeNullZero, rangeNullZeroUnbound, rangeNullNeg, rangeNullNegUnbound,
+              baseBadTarget, rangeBadTarget, baseDeleted, rangeForeign,
+              baseBogus, baseWrongKind, baseElementConflict, rangeElementConflict,
+              rangeNegOff, rangeNegSize, rangeZeroSize, basePastMax,
+            };
+          } else {
+            // On WebGL 1, WebGL 2 opcodes in raw queue must be ignored cleanly without GL errors.
+            Q[0] = 35; Q[1] = 0x8A11; Q[2] = 0; Q[3] = 0;
+            Q[4] = 36; Q[5] = 0x8A11; Q[6] = 0; Q[7] = 0; Q[8] = 0; Q[9] = 16;
+            Q[10] = 38; Q[11] = li4.__id; Q[12] = 4; Q[13] = 0; Q[14] = 4;
+            H[0] = 15; H[1] = 4;
+            gl.__flushBatch();
+            uivRes = gl.getError();
+          }
+
+          // Relink p and verify stale lf4 / li4 / lu4 / lm4 fail in batch replay without mutating uniforms.
           gl.linkProgram(p);
           gl.useProgram(p);
           const freshF4 = gl.getUniformLocation(p, 'f4');
+          const freshI4 = gl.getUniformLocation(p, 'i4');
+          const freshU4 = isWebGL2 ? gl.getUniformLocation(p, 'u4') : null;
           gl.uniform4fv(freshF4, new Float32Array([0.25, 0.5, 0.75, 1.0]));
+          gl.uniform4iv(freshI4, new Int32Array([-10, 20, -30, 40]));
+          if (isWebGL2) gl.uniform4uiv(freshU4, new Uint32Array([10, 20, 30, 40]));
           while (gl.getError() !== gl.NO_ERROR) {}
           const fvStale = replayFV(lf4.__id, 4, 4, 9.0);
+          const ivStale = replayIV(li4.__id, 4, 4, [99]);
+          const uivStale = isWebGL2 ? replayUIV(lu4.__id, 4, 4, [99]) : 0;
           const matStale = replayMat(lm4.__id, 16, 0, 16, 9.0);
           const f4AfterRelink = Array.from(gl.getUniform(p, freshF4));
+          const i4AfterRelink = Array.from(gl.getUniform(p, freshI4));
+          const u4AfterRelink = isWebGL2 ? Array.from(gl.getUniform(p, freshU4)) : null;
 
           // Deferred deletion: deleteProgram(pDel) while pDel is current keeps its locations valid
           // in batch replay until a batched useProgram switches away, after which they are rejected.
           const pDel = makeProg(gl);
           gl.useProgram(pDel);
           const delF4 = gl.getUniformLocation(pDel, 'f4');
+          const delI4 = gl.getUniformLocation(pDel, 'i4');
+          const delU4 = isWebGL2 ? gl.getUniformLocation(pDel, 'u4') : null;
           const delM4 = gl.getUniformLocation(pDel, 'm4');
           gl.deleteProgram(pDel);
           while (gl.getError() !== gl.NO_ERROR) {}
           const delCurrentFV = replayFV(delF4.__id, 4, 4, 0.5);
+          const delCurrentIV = replayIV(delI4.__id, 4, 4, [1, 2, 3, 4]);
+          const delCurrentUIV = isWebGL2 ? replayUIV(delU4.__id, 4, 4, [1, 2, 3, 4]) : 0;
           const delCurrentMat = replayMat(delM4.__id, 16, 0, 16, 0.5);
           // Switch away via batched COUCH_GL_OP_USE_PROGRAM (op 15) and verify stale locations reject.
           Q[0] = 15; Q[1] = p.__id;
           H[0] = 2; H[1] = 0;
           gl.__flushBatch();
           const delAfterSwitchFV = replayFV(delF4.__id, 4, 4, 9.0);
+          const delAfterSwitchIV = replayIV(delI4.__id, 4, 4, [99]);
+          const delAfterSwitchUIV = isWebGL2 ? replayUIV(delU4.__id, 4, 4, [99]) : 0;
           const delAfterSwitchMat = replayMat(delM4.__id, 16, 0, 16, 9.0);
 
           return JSON.stringify({
-            batchSwitchWrongProg, fvWrongProg, matWrongProg,
-            fvForeign, matForeign, fvBogus, matWrongKind,
-            f4Unchanged,
-            fvZero, fvShort, fvOver, fvValid, fvNullBad,
-            matZero, matShort, matOver, matValid, matNullBad,
+            batchSwitchWrongProg, batchSwitchWrongProgIV,
+            fvWrongProg, ivWrongProg, matWrongProg,
+            fvForeign, ivForeign, matForeign, fvBogus, ivBogus, matWrongKind,
+            f4Unchanged, i4Unchanged,
+            fvZero, fvShort, fvOver, fvValid, fvNullBad, fvFracWidth, fvPastPayload, f4AfterBadBatch,
+            ivZero, ivShort, ivOver, ivValid, ivFracWidth, ivPastPayload, i4Updated, ivNullBad,
+            matZero, matShort, matOver, matValid, matFracWidth, m4Diag, matNullBad,
             matTranspose, matNullTranspose,
-            fvStale, matStale, f4AfterRelink,
-            delCurrentFV, delCurrentMat, delAfterSwitchFV, delAfterSwitchMat,
+            uivRes, uboReplay,
+            fvStale, ivStale, uivStale, matStale,
+            f4AfterRelink, i4AfterRelink, u4AfterRelink,
+            delCurrentFV, delCurrentIV, delCurrentUIV, delCurrentMat,
+            delAfterSwitchFV, delAfterSwitchIV, delAfterSwitchUIV, delAfterSwitchMat,
           });
         })()
         """)?.toString())
         XCTAssertEqual(rawExceptions, [])
-        expect(res, [
-            "batchSwitchWrongProg": 1282, "fvWrongProg": 1282, "matWrongProg": 1282,
-            "fvForeign": 1282, "matForeign": 1282, "fvBogus": 1282, "matWrongKind": 1282,
+        var expected: [String: Any] = [
+            "batchSwitchWrongProg": 1282, "batchSwitchWrongProgIV": 1282,
+            "fvWrongProg": 1282, "ivWrongProg": 1282, "matWrongProg": 1282,
+            "fvForeign": 1282, "ivForeign": 1282, "matForeign": 1282,
+            "fvBogus": 1282, "ivBogus": 1282, "matWrongKind": 1282,
             "f4Unchanged": [0.25, 0.5, 0.75, 1.0],
+            "i4Unchanged": [-10, 20, -30, 40],
             "fvZero": 1281, "fvShort": 1281, "fvOver": 1281, "fvValid": 0, "fvNullBad": 0,
-            "matZero": 1281, "matShort": 1281, "matOver": 1281, "matValid": 0, "matNullBad": 0,
+            "fvFracWidth": 0, "fvPastPayload": 0, "f4AfterBadBatch": [1.0, 1.0, 1.0, 1.0],
+            "ivZero": 1281, "ivShort": 1281, "ivOver": 1281, "ivValid": 0,
+            "ivFracWidth": 0, "ivPastPayload": 0,
+            "i4Updated": [-2147483648, -1, 42, 2147483647], "ivNullBad": 0,
+            "matZero": 1281, "matShort": 1281, "matOver": 1281, "matValid": 0, "matFracWidth": 0,
+            "m4Diag": [1.0, 1.0, 1.0, 1.0], "matNullBad": 0,
             "matTranspose": isWebGL2 ? 0 : 1281,
             "matNullTranspose": isWebGL2 ? 0 : 1281,
-            "fvStale": 1282, "matStale": 1282,
+            "fvStale": 1282, "ivStale": 1282, "uivStale": isWebGL2 ? 1282 : 0, "matStale": 1282,
             "f4AfterRelink": [0.25, 0.5, 0.75, 1.0],
-            "delCurrentFV": 0, "delCurrentMat": 0,
-            "delAfterSwitchFV": 1282, "delAfterSwitchMat": 1282,
-        ])
+            "i4AfterRelink": [-10, 20, -30, 40],
+            "delCurrentFV": 0, "delCurrentIV": 0, "delCurrentUIV": 0, "delCurrentMat": 0,
+            "delAfterSwitchFV": 1282, "delAfterSwitchIV": 1282, "delAfterSwitchUIV": isWebGL2 ? 1282 : 0, "delAfterSwitchMat": 1282,
+        ]
+        if isWebGL2 {
+            expected["u4AfterRelink"] = [10, 20, 30, 40]
+            expected["uivRes"] = [
+                "uivWrongProg": 1282, "uivForeign": 1282, "uivBogus": 1282,
+                "u4Unchanged": [10, 20, 30, 40],
+                "uivZero": 1281, "uivShort": 1281, "uivOver": 1281, "uivValid": 0,
+                "uivFracWidth": 0, "uivPastPayload": 0,
+                "u4Updated": [0xDEADBEEF, 0xFFFFFFFF, 0x7F800001, 42], "uivNullBad": 0,
+            ]
+            expected["uboReplay"] = [
+                "baseOk": 0, "baseBoundMatches": true, "rangeOk": 0, "rangeStartMatches": true, "rangeSize": 64,
+                "baseUnbind": 0, "baseUnboundNull": true,
+                "rangeNullZero": 0, "rangeNullZeroUnbound": true, "rangeNullNeg": 0, "rangeNullNegUnbound": true,
+                "baseBadTarget": 1280, "rangeBadTarget": 1280,
+                "baseDeleted": 1282, "rangeForeign": 1282, "baseBogus": 1282, "baseWrongKind": 1282,
+                "baseElementConflict": 1282, "rangeElementConflict": 1282,
+                "rangeNegOff": 1281, "rangeNegSize": 1281, "rangeZeroSize": 1281, "basePastMax": 1281,
+            ]
+        } else {
+            expected["uivRes"] = 0
+        }
+        expect(res, expected)
         withExtendedLifetime((rawSurface, rawHost, otherSurface, otherHost)) {}
     }
 
@@ -1180,6 +1377,396 @@ final class CouchGLAttribUniformNativeTests: XCTestCase {
 
     func testDeletedCurrentProgramUniformsOnWebGL2() throws {
         try checkDeletedCurrentProgramUniforms(version: .webgl2)
+    }
+
+    /// Verifies WebGL 2 `uniform{1,2,3,4}uiv` batched vs direct parity, including bit-exact high bits
+    /// (sNaN bit pattern `0x7F800001`), wrong-program, same-batch program switch, post-relink stale,
+    /// deleted-current program + name reuse, synthetic/getter location rejection, and invalid lengths/ranges.
+    func testUnsignedUniformBatchedMatchesDirect() throws {
+        try makeGL(.webgl2)
+        js(uintProgram)
+        let result = json("""
+        const direct = Object.getPrototypeOf(gl);
+        const vs = '#version 300 es\\nin vec2 pos; void main() { gl_Position = vec4(pos, 0.0, 1.0); }';
+        const fs = `#version 300 es
+          precision highp float; precision highp int;
+          uniform uint u1; uniform uvec2 u2; uniform uvec3 u3; uniform uvec4 u4;
+          uniform int which;
+          out vec4 o;
+          void main() {
+            uvec4 v;
+            if (which == 1) v = uvec4(u1 & 255u, (u1 >> 8) & 255u, (u1 >> 16) & 255u, u1 >> 24);
+            else if (which == 2) v = uvec4(u2, 0u, 255u);
+            else if (which == 3) v = uvec4(u3, 255u);
+            else v = u4;
+            o = vec4(v) / 255.0;
+          }`;
+        const other = link(vs, fs, ['pos']);
+        const otherU4 = gl.getUniformLocation(other, 'u4');
+
+        function runPath(ctx) {
+          const e = () => ctx.getError();
+          const p = link(vs, fs, ['pos']);
+          ctx.useProgram(p);
+          const U = (n) => ctx.getUniformLocation(p, n);
+          const show = (n) => { ctx.uniform1i(U('which'), n); return draw(); };
+          const l1 = U('u1'), l2 = U('u2'), l3 = U('u3'), l4 = U('u4');
+          drainErrors();
+
+          // Valid Uint32Array writes (including sNaN bit pattern 0x7F800001 to prove bit-exact payload transfer).
+          ctx.uniform1uiv(l1, new Uint32Array([0x7F800001]));
+          ctx.uniform2uiv(l2, new Uint32Array([11, 22]));
+          ctx.uniform3uiv(l3, new Uint32Array([33, 44, 55]));
+          ctx.uniform4uiv(l4, new Uint32Array([66, 77, 88, 99]));
+          const baseErr = e();
+          const basePx = [show(1), show(2), show(3), show(4)];
+
+          // Empty / unaligned / bad range -> INVALID_VALUE, uniforms unchanged.
+          const bad = [
+            (ctx.uniform1uiv(l1, new Uint32Array(0)), e()),
+            (ctx.uniform2uiv(l2, new Uint32Array(3)), e()),
+            (ctx.uniform3uiv(l3, new Uint32Array(5)), e()),
+            (ctx.uniform4uiv(l4, new Uint32Array(3)), e()),
+            (ctx.uniform4uiv(l4, new Uint32Array(4), 4, 0), e()),
+            (ctx.uniform4uiv(l4, new Uint32Array(4), -1), e()),
+            (ctx.uniform4uiv(l4, new Uint32Array(4), 0, -1), e()),
+          ];
+
+          // Wrong program & same-batch useProgram switch -> INVALID_OPERATION.
+          const wrongProg = (ctx.uniform4uiv(otherU4, new Uint32Array([1, 2, 3, 4])), e());
+          ctx.useProgram(other);
+          ctx.uniform4uiv(l4, new Uint32Array([1, 2, 3, 4]));
+          ctx.useProgram(p);
+          const batchSwitchWrong = e();
+          const unchangedPx = show(4);
+
+          // Synthetic / getter location -> TypeError, getter must not run.
+          let getterRan = false;
+          const uArr = new Uint32Array([1, 2, 3, 4]);
+          const evilLoc = { get __id() { getterRan = true; return l4.__id; } };
+          const types = [
+            thrown(() => ctx.uniform4uiv({ __id: l4.__id }, uArr)),
+            thrown(() => ctx.uniform4uiv(evilLoc, uArr)),
+            thrown(() => ctx.uniform4uiv(l4)),
+          ];
+
+          // Relink stale location -> INVALID_OPERATION.
+          ctx.linkProgram(p);
+          ctx.useProgram(p);
+          const fresh4 = ctx.getUniformLocation(p, 'u4');
+          ctx.uniform4uiv(fresh4, new Uint32Array([66, 77, 88, 99]));
+          const staleErr = (ctx.uniform4uiv(l4, new Uint32Array([1, 2, 3, 4])), e());
+          const afterRelinkPx = show(4);
+
+          // Deleted current program stays valid while current, then rejects after switching away.
+          const pDel = link(vs, fs, ['pos']);
+          const delU4 = ctx.getUniformLocation(pDel, 'u4');
+          const delWhich = ctx.getUniformLocation(pDel, 'which');
+          ctx.useProgram(pDel);
+          ctx.deleteProgram(pDel);
+          drainErrors();
+          ctx.uniform4uiv(delU4, new Uint32Array([12, 34, 56, 78]));
+          const delCurrentErr = e();
+          ctx.uniform1i(delWhich, 4);
+          const delCurrentPx = draw();
+          ctx.useProgram(p);
+          const delAfterSwitchErr = (ctx.uniform4uiv(delU4, new Uint32Array([1, 2, 3, 4])), e());
+
+          return {
+            baseErr, basePx, bad, wrongProg, batchSwitchWrong, unchangedPx,
+            types, getterRan, staleErr, afterRelinkPx,
+            delCurrentErr, delCurrentPx, delAfterSwitchErr, endErr: e(),
+          };
+        }
+        const batched = runPath(gl);
+        const raw = runPath(direct);
+        return { batched, raw, identical: JSON.stringify(batched) === JSON.stringify(raw) };
+        """)
+        guard let root = try? JSONSerialization.jsonObject(with: Data(result.utf8)) as? [String: Any],
+              let batched = root["batched"] as? [String: Any] else {
+            return XCTFail("not a JSON object: \(result)")
+        }
+        XCTAssertEqual(root["identical"] as? Bool, true, "batched and direct uniform*uiv must match: \(result)")
+        XCTAssertEqual(batched["baseErr"] as? Int, 0)
+        XCTAssertEqual(batched["basePx"] as? [[Int]], [[0x01, 0x00, 0x80, 0x7F], [11, 22, 0, 255], [33, 44, 55, 255], [66, 77, 88, 99]])
+        XCTAssertEqual(batched["bad"] as? [Int], Array(repeating: 1281, count: 7))
+        XCTAssertEqual(batched["wrongProg"] as? Int, 1282)
+        XCTAssertEqual(batched["batchSwitchWrong"] as? Int, 1282)
+        XCTAssertEqual(batched["unchangedPx"] as? [Int], [66, 77, 88, 99])
+        XCTAssertEqual(batched["types"] as? [String], ["TypeError", "TypeError", "TypeError"])
+        XCTAssertEqual(batched["getterRan"] as? Bool, false)
+        XCTAssertEqual(batched["staleErr"] as? Int, 1282)
+        XCTAssertEqual(batched["afterRelinkPx"] as? [Int], [66, 77, 88, 99])
+        XCTAssertEqual(batched["delCurrentErr"] as? Int, 0)
+        XCTAssertEqual(batched["delCurrentPx"] as? [Int], [12, 34, 56, 78])
+        XCTAssertEqual(batched["delAfterSwitchErr"] as? Int, 1282)
+        XCTAssertEqual(batched["endErr"] as? Int, 0)
+    }
+
+    /// Verifies WebGL 2 `bindBufferBase` and `bindBufferRange` batched vs direct parity: UBO draws
+    /// interleaved in a single batch without intermediate flushes, `getIndexedParameter` object identity,
+    /// `null` unbind, target-kind conflict (including same-batch), foreign/deleted/synthetic/getter buffers,
+    /// invalid target/index/offset/size, and `TRANSFORM_FEEDBACK_BUFFER` indexed binding tracking.
+    func testBatchedUBOBindBufferBaseAndRangeParity() throws {
+        try makeGL(.webgl2)
+        let other = Couch3DSurface(config: Couch3DSurfaceConfig(version: .webgl2, antialias: false, globalName: "otherGL"))
+        let otherHost = UIView(frame: CGRect(x: 0, y: 0, width: 16, height: 16))
+        other.mount(in: otherHost)
+        other.install(into: ctx)
+        try XCTSkipIf(other.activeVersion != .webgl2, "could not create second WebGL 2 context")
+        let result = json("""
+        const direct = Object.getPrototypeOf(gl);
+        const prog = link(
+          '#version 300 es\\nin vec2 pos; void main() { gl_Position = vec4(pos, 0.0, 1.0); }',
+          `#version 300 es
+          precision highp float;
+          layout(std140) uniform Tint { vec4 color; };
+          out vec4 o;
+          void main() { o = color; }`,
+          ['pos']
+        );
+        gl.useProgram(prog); fullScreen();
+        const blockIdx = gl.getUniformBlockIndex(prog, 'Tint');
+        gl.uniformBlockBinding(prog, blockIdx, 2);
+        const align = gl.getParameter(gl.UNIFORM_BUFFER_OFFSET_ALIGNMENT);
+        const maxBindings = gl.getParameter(gl.MAX_UNIFORM_BUFFER_BINDINGS);
+        const foreignBuf = otherGL.createBuffer();
+
+        function runPath(ctx) {
+          const e = () => ctx.getError();
+          drainErrors();
+          const uboA = ctx.createBuffer();
+          ctx.bindBuffer(ctx.UNIFORM_BUFFER, uboA);
+          ctx.bufferData(ctx.UNIFORM_BUFFER, new Float32Array([0.2, 0.4, 0.6, 0.8]), ctx.STATIC_DRAW);
+
+          const uboB = ctx.createBuffer();
+          const rangeData = new Float32Array((align * 2) / 4);
+          rangeData.set([0.8, 0.2, 0.4, 1.0], 0);
+          rangeData.set([0.4, 0.8, 0.2, 0.6], align / 4);
+          ctx.bindBuffer(ctx.UNIFORM_BUFFER, uboB);
+          ctx.bufferData(ctx.UNIFORM_BUFFER, rangeData, ctx.STATIC_DRAW);
+
+          // Draw-order interleaving across scissor halves in one batch (no flush between UBO binds and draws).
+          ctx.clearColor(0, 0, 0, 0); ctx.clear(ctx.COLOR_BUFFER_BIT);
+          ctx.enable(ctx.SCISSOR_TEST);
+          ctx.scissor(0, 0, 32, 64);
+          ctx.bindBufferBase(ctx.UNIFORM_BUFFER, 2, uboA);
+          ctx.drawArrays(ctx.TRIANGLES, 0, 3);
+          ctx.scissor(32, 0, 32, 64);
+          ctx.bindBufferRange(ctx.UNIFORM_BUFFER, 2, uboB, align, 16);
+          ctx.drawArrays(ctx.TRIANGLES, 0, 3);
+          ctx.disable(ctx.SCISSOR_TEST);
+          const leftPx = new Uint8Array(4), rightPx = new Uint8Array(4);
+          ctx.readPixels(16, 32, 1, 1, ctx.RGBA, ctx.UNSIGNED_BYTE, leftPx);
+          ctx.readPixels(48, 32, 1, 1, ctx.RGBA, ctx.UNSIGNED_BYTE, rightPx);
+          const drawErr = e();
+
+          // Indexed binding tracking & object identity + null unbind.
+          const boundB = ctx.getIndexedParameter(ctx.UNIFORM_BUFFER_BINDING, 2) === uboB;
+          const boundStart = ctx.getIndexedParameter(ctx.UNIFORM_BUFFER_START, 2) === align;
+          const boundSize = ctx.getIndexedParameter(ctx.UNIFORM_BUFFER_SIZE, 2);
+          ctx.bindBufferBase(ctx.UNIFORM_BUFFER, 2, null);
+          const unboundNull = ctx.getIndexedParameter(ctx.UNIFORM_BUFFER_BINDING, 2) === null;
+          const unbindErr = e();
+
+          // WebGL 2 §3.7.16: bindBufferRange with null unbinds and must accept 0 or negative offset/size.
+          ctx.bindBufferBase(ctx.UNIFORM_BUFFER, 2, uboB);
+          ctx.bindBufferRange(ctx.UNIFORM_BUFFER, 2, null, 0, 0);
+          const rangeNullZeroErr = e();
+          const rangeNullZeroUnbound = ctx.getIndexedParameter(ctx.UNIFORM_BUFFER_BINDING, 2) === null;
+          ctx.bindBufferBase(ctx.UNIFORM_BUFFER, 2, uboB);
+          ctx.bindBufferRange(ctx.UNIFORM_BUFFER, 2, null, -16, -16);
+          const rangeNullNegErr = e();
+          const rangeNullNegUnbound = ctx.getIndexedParameter(ctx.UNIFORM_BUFFER_BINDING, 2) === null;
+
+          // Transform feedback indexed & generic binding tracking.
+          const tfBuf = ctx.createBuffer();
+          ctx.bindBufferBase(ctx.TRANSFORM_FEEDBACK_BUFFER, 0, tfBuf);
+          const tfIndexedOk = ctx.getIndexedParameter(ctx.TRANSFORM_FEEDBACK_BUFFER_BINDING, 0) === tfBuf;
+          const tfGenericOk = ctx.getParameter(ctx.TRANSFORM_FEEDBACK_BUFFER_BINDING) === tfBuf;
+          ctx.bindBufferBase(ctx.TRANSFORM_FEEDBACK_BUFFER, 0, null);
+          const tfUnboundNull = ctx.getIndexedParameter(ctx.TRANSFORM_FEEDBACK_BUFFER_BINDING, 0) === null;
+          const tfErr = e();
+
+          // Validation errors: invalid target, out-of-range index, negative/overflow offset/size, deleted/foreign/element-array buffer.
+          const delBuf = ctx.createBuffer();
+          ctx.deleteBuffer(delBuf);
+          const idxBuf = ctx.createBuffer();
+          // Same-batch bindBuffer(ELEMENT_ARRAY_BUFFER) + bindBufferBase(UNIFORM_BUFFER) must reject!
+          ctx.bindBuffer(ctx.ELEMENT_ARRAY_BUFFER, idxBuf);
+          ctx.bindBufferBase(ctx.UNIFORM_BUFFER, 2, idxBuf);
+          const sameBatchConflict = e();
+          ctx.bindBufferRange(ctx.UNIFORM_BUFFER, 2, idxBuf, 0, 16);
+          const rangeConflict = e();
+
+          // 64-bit positive aligned offset (> INT32_MAX) falls back to native and preserves exact 64-bit start.
+          ctx.bindBufferRange(ctx.UNIFORM_BUFFER, 2, uboB, 0x80000000, 16);
+          const largeOffsetErr = e();
+          const largeOffsetStart = ctx.getIndexedParameter(ctx.UNIFORM_BUFFER_START, 2);
+          ctx.bindBufferBase(ctx.UNIFORM_BUFFER, 2, null);
+
+          const errs = [
+            (ctx.bindBufferBase(0x1234, 0, uboA), e()),
+            (ctx.bindBufferRange(0x1234, 0, uboA, 0, 16), e()),
+            (ctx.bindBufferBase(ctx.UNIFORM_BUFFER, maxBindings, uboA), e()),
+            (ctx.bindBufferBase(ctx.UNIFORM_BUFFER, -1, uboA), e()),
+            (ctx.bindBufferRange(ctx.UNIFORM_BUFFER, 2, uboB, -align, 16), e()),
+            (ctx.bindBufferRange(ctx.UNIFORM_BUFFER, 2, uboB, 0, -16), e()),
+            (ctx.bindBufferRange(ctx.UNIFORM_BUFFER, 2, uboB, 0, 0), e()),
+            (ctx.bindBufferRange(ctx.UNIFORM_BUFFER, 2, uboB, 0x80000001, 16), e()),
+            (ctx.bindBufferBase(ctx.UNIFORM_BUFFER, 2, delBuf), e()),
+            (ctx.bindBufferRange(ctx.UNIFORM_BUFFER, 2, delBuf, 0, 16), e()),
+            (ctx.bindBufferBase(ctx.UNIFORM_BUFFER, 2, foreignBuf), e()),
+            (ctx.bindBufferRange(ctx.UNIFORM_BUFFER, 2, foreignBuf, 0, 16), e()),
+          ];
+
+          // Synthetic / getter / non-WebGLBuffer / missing args -> TypeError, getter must not run.
+          let bufGetterRan = false;
+          const evilBuf = { get __id() { bufGetterRan = true; return uboA.__id; } };
+          const types = [
+            thrown(() => ctx.bindBufferBase(ctx.UNIFORM_BUFFER, 2, { __id: uboA.__id })),
+            thrown(() => ctx.bindBufferBase(ctx.UNIFORM_BUFFER, 2, evilBuf)),
+            thrown(() => ctx.bindBufferBase(ctx.UNIFORM_BUFFER, 2, {})),
+            thrown(() => ctx.bindBufferBase(ctx.UNIFORM_BUFFER, 2)),
+            thrown(() => ctx.bindBufferRange(ctx.UNIFORM_BUFFER, 2, { __id: uboA.__id }, 0, 16)),
+            thrown(() => ctx.bindBufferRange(ctx.UNIFORM_BUFFER, 2, evilBuf, 0, 16)),
+            thrown(() => ctx.bindBufferRange(ctx.UNIFORM_BUFFER, 2, 123, 0, 16)),
+            thrown(() => ctx.bindBufferRange(ctx.UNIFORM_BUFFER, 2, uboA, 0)),
+          ];
+
+          ctx.deleteBuffer(uboA); ctx.deleteBuffer(uboB); ctx.deleteBuffer(tfBuf); ctx.deleteBuffer(idxBuf);
+          return {
+            leftPx: Array.from(leftPx), rightPx: Array.from(rightPx), drawErr,
+            boundB, boundStart, boundSize, unboundNull, unbindErr,
+            rangeNullZeroErr, rangeNullZeroUnbound, rangeNullNegErr, rangeNullNegUnbound,
+            tfIndexedOk, tfGenericOk, tfUnboundNull, tfErr,
+            sameBatchConflict, rangeConflict, largeOffsetErr, largeOffsetStart, errs, types, bufGetterRan, endErr: e(),
+          };
+        }
+        const batched = runPath(gl);
+        const raw = runPath(direct);
+        return { batched, raw, identical: JSON.stringify(batched) === JSON.stringify(raw) };
+        """)
+        guard let root = try? JSONSerialization.jsonObject(with: Data(result.utf8)) as? [String: Any],
+              let batched = root["batched"] as? [String: Any] else {
+            return XCTFail("not a JSON object: \(result)")
+        }
+        XCTAssertEqual(root["identical"] as? Bool, true, "batched and direct bindBufferBase/Range must match: \(result)")
+        XCTAssertEqual(batched["leftPx"] as? [Int], [51, 102, 153, 204])
+        XCTAssertEqual(batched["rightPx"] as? [Int], [102, 204, 51, 153])
+        XCTAssertEqual(batched["drawErr"] as? Int, 0)
+        XCTAssertEqual(batched["boundB"] as? Bool, true)
+        XCTAssertEqual(batched["boundStart"] as? Bool, true)
+        XCTAssertEqual(batched["boundSize"] as? Int, 16)
+        XCTAssertEqual(batched["unboundNull"] as? Bool, true)
+        XCTAssertEqual(batched["unbindErr"] as? Int, 0)
+        XCTAssertEqual(batched["rangeNullZeroErr"] as? Int, 0)
+        XCTAssertEqual(batched["rangeNullZeroUnbound"] as? Bool, true)
+        XCTAssertEqual(batched["rangeNullNegErr"] as? Int, 0)
+        XCTAssertEqual(batched["rangeNullNegUnbound"] as? Bool, true)
+        XCTAssertEqual(batched["tfIndexedOk"] as? Bool, true)
+        XCTAssertEqual(batched["tfGenericOk"] as? Bool, true)
+        XCTAssertEqual(batched["tfUnboundNull"] as? Bool, true)
+        XCTAssertEqual(batched["tfErr"] as? Int, 0)
+        XCTAssertEqual(batched["sameBatchConflict"] as? Int, 1282)
+        XCTAssertEqual(batched["rangeConflict"] as? Int, 1282)
+        XCTAssertEqual(batched["largeOffsetErr"] as? Int, 0)
+        XCTAssertEqual((batched["largeOffsetStart"] as? NSNumber)?.int64Value, 0x80000000)
+        XCTAssertEqual(batched["errs"] as? [Int], [1280, 1280, 1281, 1281, 1281, 1281, 1281, 1281, 1282, 1282, 1282, 1282])
+        XCTAssertEqual(batched["types"] as? [String], Array(repeating: "TypeError", count: 8))
+        XCTAssertEqual(batched["bufGetterRan"] as? Bool, false)
+        XCTAssertEqual(batched["endErr"] as? Int, 0)
+        withExtendedLifetime((other, otherHost)) {}
+    }
+
+    /// Regression test: defining a non-writable `Object.prototype.__id` must not poison WeakMap handle
+    /// registration for `createBuffer` / `getUniformLocation`; batched `bindBufferBase`, `bindBufferRange`,
+    /// `uniform4iv`, `uniform4uiv`, and `uniform4fv` still resolve to the real native handles.
+    func testPrototypePollutedIdDoesNotBreakBatchedBufferOrUniformHandles() throws {
+        try makeGL(.webgl2)
+        let result = json("""
+        const prog = link(
+          '#version 300 es\\nin vec2 pos; void main() { gl_Position = vec4(pos, 0.0, 1.0); }',
+          `#version 300 es
+          precision highp float; precision highp int;
+          layout(std140) uniform Tint { vec4 uboColor; };
+          uniform ivec4 i4;
+          uniform uvec4 u4;
+          uniform vec4 f4;
+          uniform int mode;
+          out vec4 o;
+          void main() {
+            if (mode == 0) o = uboColor;
+            else if (mode == 1) o = vec4(i4) / 255.0;
+            else if (mode == 2) o = vec4(u4) / 255.0;
+            else o = f4;
+          }`,
+          ['pos']
+        );
+        gl.useProgram(prog); fullScreen();
+        const blockIdx = gl.getUniformBlockIndex(prog, 'Tint');
+        gl.uniformBlockBinding(prog, blockIdx, 1);
+        const modeLoc = gl.getUniformLocation(prog, 'mode');
+        const align = gl.getParameter(gl.UNIFORM_BUFFER_OFFSET_ALIGNMENT);
+        drainErrors();
+
+        Object.defineProperty(Object.prototype, '__id', { value: 999, writable: false, configurable: true });
+        try {
+          const ubo = gl.createBuffer();
+          const rangeData = new Float32Array((align * 2) / 4);
+          rangeData.set([0.2, 0.4, 0.6, 0.8], 0);
+          rangeData.set([0.8, 0.6, 0.4, 0.2], align / 4);
+          gl.bindBufferBase(gl.UNIFORM_BUFFER, 1, ubo);
+          gl.bufferData(gl.UNIFORM_BUFFER, rangeData, gl.STATIC_DRAW);
+
+          const locI4 = gl.getUniformLocation(prog, 'i4');
+          const locU4 = gl.getUniformLocation(prog, 'u4');
+          const locF4 = gl.getUniformLocation(prog, 'f4');
+
+          // Confirm Object.prototype.__id shadowed JSObjectSetProperty on both handles.
+          const bufPolluted = ubo.__id === 999;
+          const locPolluted = locI4.__id === 999 && locU4.__id === 999 && locF4.__id === 999;
+
+          const baseBound = gl.getIndexedParameter(gl.UNIFORM_BUFFER_BINDING, 1) === ubo;
+          gl.uniform1i(modeLoc, 0);
+          const basePx = draw();
+
+          gl.bindBufferRange(gl.UNIFORM_BUFFER, 1, ubo, align, 16);
+          const rangeStart = gl.getIndexedParameter(gl.UNIFORM_BUFFER_START, 1) === align;
+          const rangePx = draw();
+
+          gl.uniform4iv(locI4, new Int32Array([12, 34, 56, 78]));
+          gl.uniform1i(modeLoc, 1);
+          const ivPx = draw();
+          const ivVal = Array.from(gl.getUniform(prog, locI4));
+
+          gl.uniform4uiv(locU4, new Uint32Array([90, 110, 130, 150]));
+          gl.uniform1i(modeLoc, 2);
+          const uivPx = draw();
+          const uivVal = Array.from(gl.getUniform(prog, locU4));
+
+          gl.uniform4fv(locF4, new Float32Array([0.2, 0.4, 0.6, 0.8]));
+          gl.uniform1i(modeLoc, 3);
+          const fvPx = draw();
+
+          gl.bindBufferBase(gl.UNIFORM_BUFFER, 1, null);
+          gl.deleteBuffer(ubo);
+          return {
+            bufPolluted, locPolluted, baseBound, basePx, rangeStart, rangePx,
+            ivPx, ivVal, uivPx, uivVal, fvPx, err: gl.getError(),
+          };
+        } finally {
+          delete Object.prototype.__id;
+        }
+        """)
+        expect(result, [
+            "bufPolluted": true, "locPolluted": true,
+            "baseBound": true, "basePx": [51, 102, 153, 204],
+            "rangeStart": true, "rangePx": [204, 153, 102, 51],
+            "ivPx": [12, 34, 56, 78], "ivVal": [12, 34, 56, 78],
+            "uivPx": [90, 110, 130, 150], "uivVal": [90, 110, 130, 150],
+            "fvPx": [51, 102, 153, 204], "err": 0,
+        ])
     }
 
     private func expect(_ result: String, _ expected: [String: Any], file: StaticString = #filePath, line: UInt = #line) {

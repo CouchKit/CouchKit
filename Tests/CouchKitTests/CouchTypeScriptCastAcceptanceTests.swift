@@ -4,9 +4,9 @@ import XCTest
 /// Casts to every type form in common positions must stay accepted: the
 /// postfix-operator guards may reject a swallowed comparison, never a valid cast.
 final class CouchTypeScriptCastAcceptanceTests: XCTestCase {
-    // Types that open with `<<` (`Box<<T>(x: T) => T>`) are left out: the lexer reads
-    // `<<` as a shift there and rejects them loudly, as on main.
     private let types: [String] = [
+        #"Box<<T>(x: T) => T>"#,
+        #"Box<Box<<T>(x: T) => T>>"#,
         #"NS.Box<Array<number>>"#,
         #"-1"#,
         #"-1n"#,
@@ -90,5 +90,22 @@ final class CouchTypeScriptCastAcceptanceTests: XCTestCase {
             }
         }
         XCTAssertEqual(checked, types.count * forms.count)
+    }
+
+    func testValidGenericCallTypeArgumentsAreAccepted() {
+        let prelude = "const f: any = (v: any) => v;\n"
+        let callTypes = types.filter { $0 != "const" }
+        var checked = 0
+        for type in callTypes {
+            for call in ["f!<\(type)>(7);", "f!<\(type)>\n(7);", "f!\n<\(type)>(7);"] {
+                let source = prelude + call + "\n"
+                XCTAssertNoThrow(
+                    try CouchTypeScriptStripper.validateAndStrip(source: source, url: URL(fileURLWithPath: "/tmp/call.ts")),
+                    source
+                )
+                checked += 1
+            }
+        }
+        XCTAssertEqual(checked, callTypes.count * 3)
     }
 }

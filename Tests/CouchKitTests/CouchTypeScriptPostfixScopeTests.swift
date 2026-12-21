@@ -5,7 +5,6 @@ import XCTest
 /// Scope of the no-build stripper's postfix `as` / `satisfies` / `!` support.
 /// Expected values come from TypeScript's own `transpileModule` output. Rejected
 /// cases are outside the supported scope and must fail loudly, never miscompile.
-/// A generic call after a non-null assertion (`f!<T>(x)`) is out of scope.
 final class CouchTypeScriptPostfixScopeTests: XCTestCase {
     private func run(_ ts: String) throws -> String? {
         let js = try CouchTypeScriptStripper.validateAndStrip(source: ts, url: URL(fileURLWithPath: "/tmp/scope.ts"))
@@ -155,9 +154,98 @@ final class CouchTypeScriptPostfixScopeTests: XCTestCase {
             ("generic call (main supported)", #"""
             const id = <T,>(x: T): T => x; id<number>(4)
             """#, "4"),
+            ("generic call after non-null bang", #"""
+            const id: (<T>(x: T) => T) | null = (x) => x; id!<number>(4)
+            """#, "4"),
+            ("x! as number < 3", #"""
+            const x = 5;
+            x! as number < 3;
+            """#, "false"),
+            ("comparison after non-generic cast", #"""
+            const x = 3; [x as number < 5, 4 > -3]
+            """#, "[true,true]"),
+            ("split >> after generic cast", #"""
+            type N<T> = number; const x = 8; x as N<1>> -3
+            """#, "true"),
+            ("split >>> after nested generic cast", #"""
+            type B<T> = number; const x = -8; x as B<B<1>>>>> 1
+            """#, "2147483644"),
             ("postfix ! then ?.", #"""
             const o: {a?: {b: number}} | null = {a: {b: 2}}; o!.a?.b
             """#, "2"),
+            ("bang comparison paren arith", #"""
+            const a: any = () => 7; [a! < (1 + 1), 4 > (3)]
+            """#, "[false,true]"),
+            ("double angle shift", #"""
+            const a: any = () => 7; [a << (1 + 1) > (1), 4 > (3)]
+            """#, "[false,true]"),
+            ("multiline generic call before paren", #"""
+            const f = <T,>(x: T) => x; type T = number; const T = 1; f!<T>
+            (7)
+            """#, "7"),
+            ("multiline generic call before angle", #"""
+            const f = <T,>(x: T) => x; type T = number; const T = 1; f!
+            <T>(7)
+            """#, "7"),
+            ("ASI expr then label unary !", #"""
+            let n = 0; 0
+            lbl: {} !false && ++n; n
+            """#, "1"),
+            ("ASI arrow block then fn unary !", #"""
+            let n = 0; const f = () => {}
+            function g() {} !false && ++n; n
+            """#, "1"),
+            ("arrow default >= with return type", #"""
+            type N<T> = number; const f = (x: N<1>=1): number => x; f()
+            """#, "1"),
+            ("this.x comparison not type ref", #"""
+            const o = { x: 2, test() { const a: any = () => 7; return [a! < this.x, 4 > (3)]; } }; o.test()
+            """#, "[false,true]"),
+            ("depth exhaustion does not poison angle memo", #"""
+            const f = <T,>(x: number) => x; const a = 1; a < f<((((((((((((((2))))))))))))))>(7)
+            """#, "true"),
+            ("Array.of generic call", #"""
+            Array.of<number>(7)
+            """#, "[7]"),
+            ("Array.of ASI label unary !", #"""
+            let n = 0; Array.of
+            lbl: {} !false && ++n; n
+            """#, "1"),
+            ("obj.in ASI label unary !", #"""
+            let n = 0; const obj = { in: 1 }; obj.in
+            lbl: {} !false && ++n; n
+            """#, "1"),
+            ("obj.return ASI label unary !", #"""
+            let n = 0; const obj = { return: 1 }; obj.return
+            lbl: {} !false && ++n; n
+            """#, "1"),
+            ("obj.delete and obj.from generic calls", #"""
+            const obj = { delete: <T,>(x: T) => x, from: <T,>(x: T) => x }; [obj.delete<number>(7), obj.from<number>(8)]
+            """#, "[7,8]"),
+            ("obj.as as", #"""
+            const obj={as:3}; obj.as as number
+            """#, "3"),
+            ("obj.satisfies satisfies", #"""
+            const obj={satisfies:4}; obj.satisfies satisfies number
+            """#, "4"),
+            ("obj?.as as", #"""
+            const obj={as:3}; obj?.as as number
+            """#, "3"),
+            ("obj.as ASI then typed", #"""
+            const obj={as:3};
+            const m = obj.as
+            const nextTyped: number = 6;
+            m + nextTyped
+            """#, "9"),
+            ("kw member in for header", #"""
+            const kw={const:1}; let s=0; for (let k = 0; k < (kw.const as number); k++) { s += 1; } s
+            """#, "1"),
+            ("ternary arrow return types", #"""
+            type Box<T> = T; const cond = true;
+            const r1 = (cond ? (a): number => a : (b): number => b)(7);
+            const r2 = (cond ? (a): Box<1> => a : 0 as any)(1);
+            [r1, r2]
+            """#, "[7,1]"),
         ]
         for (name, source, expected) in cases {
             XCTAssertEqual(try run(source), expected, name)
@@ -172,34 +260,16 @@ final class CouchTypeScriptPostfixScopeTests: XCTestCase {
             type Mode='a'|'b';
             r.length
             """#),
-            ("obj.as as", #"""
-            const obj={as:3}; obj.as as number
-            """#),
-            ("obj.satisfies satisfies", #"""
-            const obj={satisfies:4}; obj.satisfies satisfies number
-            """#),
             ("obj.const as", #"""
             const obj={const:5}; obj.const as number
             """#),
-            ("obj?.as as", #"""
-            const obj={as:3}; obj?.as as number
-            """#),
             ("as as number", #"""
             const as = 2; as as number
-            """#),
-            ("obj.as ASI then typed", #"""
-            const obj={as:3};
-            const m = obj.as
-            const nextTyped: number = 6;
-            m + nextTyped
             """#),
             ("kw member stmt as", #"""
             const kw={const:1,for:4}; kw.const as number;
             kw.for as number;
             7
-            """#),
-            ("kw member in for header", #"""
-            const kw={const:1}; let s=0; for (let k = 0; k < (kw.const as number); k++) { s += 1; } s
             """#),
             ("kw member sum", #"""
             const kw={class:2,function:3,else:5}; (kw.class as number) + (kw.function as number) + (kw.else as number)
@@ -220,10 +290,6 @@ final class CouchTypeScriptPostfixScopeTests: XCTestCase {
              return (x ?? 0) + y;
             }
             const it = g(); it.next(); it.next(1).value as number
-            """#),
-            ("x! as number < 3", #"""
-            const x = 5;
-            x! as number < 3;
             """#),
             ("x!! / division", #"""
             const x = 8; x!! / (2 as number);

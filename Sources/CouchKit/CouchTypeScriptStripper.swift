@@ -99,12 +99,33 @@ private enum TokKind: Equatable {
 
 private struct Token {
     let kind: TokKind
-    let start: Int
+    var start: Int
+    var rawStart: Int
     let end: Int
     let line: Int
-    let col: Int
+    var col: Int
     let precededByNewline: Bool
-    let text: String
+    var text: String
+
+    init(
+        kind: TokKind,
+        start: Int,
+        rawStart: Int? = nil,
+        end: Int,
+        line: Int,
+        col: Int,
+        precededByNewline: Bool,
+        text: String
+    ) {
+        self.kind = kind
+        self.start = start
+        self.rawStart = rawStart ?? start
+        self.end = end
+        self.line = line
+        self.col = col
+        self.precededByNewline = precededByNewline
+        self.text = text
+    }
 }
 
 private struct Lexer {
@@ -279,7 +300,7 @@ private struct Lexer {
                 }
                 let txt = slice(start, pos)
                 tokens.append(Token(kind: .ident, start: start, end: pos, line: tokLine, col: tokCol, precededByNewline: hadNewline, text: txt))
-                canStartRegex = Self.regexAfterKeywords.contains(txt)
+                canStartRegex = (lastTokenText != "." && lastTokenText != "?.") && Self.regexAfterKeywords.contains(txt)
                 lastTokenKind = .ident
                 lastTokenText = txt
                 continue
@@ -549,16 +570,46 @@ private struct Lexer {
 private struct Stripper {
     let bytes: [UInt8]
     var out: [UInt8]
-    let tokens: [Token]
+    var tokens: [Token]
     let filename: String?
     var idx: Int = 0
-    /// Token indices blanked by a postfix `as T`, `satisfies T` or `!` operator.
-    var postfixBlankedTokenIdx = Set<Int>()
-    /// Set when `skipBalancedAngles` reached `;` or EOF without its `>`.
+    /// Byte offsets (`tok.start`) of tokens blanked by a postfix `as T`, `satisfies T` or `!` operator.
+    var postfixBlankedTokenStarts = Set<Int>()
+    /// Byte offsets (`tok.start`) of tokens blanked specifically by a postfix `!` assertion.
+    var postfixBangTokenStarts = Set<Int>()
+    /// Byte offsets (`tok.start`) of `}` tokens closing statement blocks or declarations
+    /// (blocks, function/class declarations, arrow bodies, erased TS declarations),
+    /// which never end an expression for a following postfix `!` / `as` / `satisfies`.
+    var statementCloseBraces = Set<Int>()
+    /// Byte offsets (`tok.start`) of `}` tokens closing arrow function block bodies (`() => {}`, `x => {}`).
+    /// Like `statementCloseBraces`, they reject postfix `!`/`as`/`satisfies`, but unlike statement blocks
+    /// they complete an expression across a newline (ASI) boundary.
+    var arrowBlockCloseBraces = Set<Int>()
+    /// Set when `skipBalancedAngles` reached `;` or EOF without its `>` or saw invalid `<<` nesting.
     var unclosedTypeArguments = false
-    /// Indices of `)` tokens that close an `if`/`while`/`for`/`with` header.
+    /// Undo log active only during speculative lookahead (`tryParseArrowFunction` / `type` rollback)
+    /// so in-place token splits can be reverted if lookahead fails.
+    var tokenUndoLog: [(Int, Token)]? = nil
+    /// Memoized open-angle token indices whose `<...>` content failed type-argument syntax parsing,
+    /// guaranteeing linear time even on chained `<` comparison expressions.
+    var failedAngleListStarts = Set<Int>()
+    /// Memoized open-angle token indices proven unclosed before their enclosing `;`/`)`/`]`/`}`/EOF
+    /// during `skipBalancedAngles`, mapping `<` index -> stop index (strictly `> start`),
+    /// preventing repeated full-suffix scans while guaranteeing forward progress.
+    var unclosedAngleEnds: [Int: Int] = [:]
+    /// Memoized open-angle token indices that bailed out during speculative `skipBalancedAngles`
+    /// (bare `?` or expression-only keyword), mapping `<` index -> stop index (strictly `> start`).
+    var failedSpeculativeAngleEnds: [Int: Int] = [:]
+    /// Memoized `:` token indices after `)` where speculative arrow return-type lookahead failed.
+    var failedSpeculativeReturnColons = Set<Int>()
+    /// Byte offsets (`tok.start`) of `)` tokens that close an `if`/`while`/`for`/`with` header.
     /// Such a `)` never ends an expression, so a following `!` or `as` is not postfix.
     let controlHeaderCloses: Set<Int>
+    /// Precomputed matching closing delimiter token indices (valid across the entire run
+    /// because `tokens` is never resized by insertions or removals).
+    let matchingParen: [Int: Int]
+    let matchingBracket: [Int: Int]
+    let matchingBrace: [Int: Int]
 
     init(bytes: [UInt8], tokens: [Token], filename: String?) {
         self.bytes = bytes
@@ -566,19 +617,43 @@ private struct Stripper {
         self.tokens = tokens
         self.filename = filename
         var closes = Set<Int>()
-        var open: [Int] = []
+        var parens: [Int: Int] = [:]
+        var brackets: [Int: Int] = [:]
+        var braces: [Int: Int] = [:]
+        var openParen: [Int] = []
+        var openBracket: [Int] = []
+        var openBrace: [Int] = []
         for (i, tok) in tokens.enumerated() where tok.kind == .punct {
-            if tok.text == "(" {
-                open.append(i)
-            } else if tok.text == ")", let o = open.popLast(), o > 0 {
-                var k = o - 1
-                if tokens[k].kind == .ident && tokens[k].text == "await" && k > 0 { k -= 1 }
-                let kw = tokens[k]
-                let isMember = k > 0 && (tokens[k - 1].text == "." || tokens[k - 1].text == "?.")
-                if kw.kind == .ident && !isMember && ["if", "while", "for", "with"].contains(kw.text) { closes.insert(i) }
+            switch tok.text {
+            case "(":
+                openParen.append(i)
+            case ")":
+                if let o = openParen.popLast() {
+                    parens[o] = i
+                    if o > 0 {
+                        var k = o - 1
+                        if tokens[k].kind == .ident && tokens[k].text == "await" && k > 0 { k -= 1 }
+                        let kw = tokens[k]
+                        let isMember = k > 0 && (tokens[k - 1].text == "." || tokens[k - 1].text == "?.")
+                        if kw.kind == .ident && !isMember && ["if", "while", "for", "with"].contains(kw.text) { closes.insert(tok.start) }
+                    }
+                }
+            case "[":
+                openBracket.append(i)
+            case "]":
+                if let o = openBracket.popLast() { brackets[o] = i }
+            case "{":
+                openBrace.append(i)
+            case "}":
+                if let o = openBrace.popLast() { braces[o] = i }
+            default:
+                break
             }
         }
         controlHeaderCloses = closes
+        matchingParen = parens
+        matchingBracket = brackets
+        matchingBrace = braces
     }
 
     var cur: Token { tokens[min(idx, tokens.count - 1)] }
@@ -604,13 +679,23 @@ private struct Stripper {
     mutating func blankTokens(_ startIdx: Int, _ endIdx: Int) {
         guard startIdx < endIdx, startIdx >= 0, endIdx <= tokens.count else { return }
         let startByte = tokens[startIdx].start
-        let endByte = tokens[endIdx - 1].end
+        var endByte = tokens[endIdx - 1].end
+        if endIdx < tokens.count && tokens[endIdx].rawStart < tokens[endIdx].start {
+            endByte = max(endByte, tokens[endIdx].start)
+            tokens[endIdx].rawStart = tokens[endIdx].start
+        }
         blankBytes(startByte, endByte)
     }
 
-    mutating func blankPostfixOperator(_ startIdx: Int, _ endIdx: Int) {
+    mutating func blankPostfixOperator(_ startIdx: Int, _ endIdx: Int, isNonNullBang: Bool = false) {
         blankTokens(startIdx, endIdx)
-        postfixBlankedTokenIdx.formUnion(startIdx..<endIdx)
+        for k in startIdx..<endIdx {
+            let s = tokens[k].start
+            postfixBlankedTokenStarts.insert(s)
+            if isNonNullBang {
+                postfixBangTokenStarts.insert(s)
+            }
+        }
     }
 
     /// Last token before `idx` outside a blanked postfix operator.
@@ -626,15 +711,46 @@ private struct Stripper {
 
     private func lastLiveIndex(before idx: Int) -> Int? {
         var i = idx - 1
-        while i >= 0 && postfixBlankedTokenIdx.contains(i) { i -= 1 }
+        while i >= 0 && postfixBlankedTokenStarts.contains(tokens[i].start) { i -= 1 }
         return i >= 0 ? i : nil
     }
 
     /// Whether the live token before `idx` ends an expression (a control
-    /// header's closing `)` does not).
+    /// header's closing `)` or a block/declaration's closing `}` does not).
     private func liveExpressionEnds(before idx: Int) -> Bool {
         guard let i = lastLiveIndex(before: idx) else { return false }
-        return tokenCanEndExpression(tokens[i]) && !controlHeaderCloses.contains(i)
+        let tok = tokens[i]
+        return tokenCanEndExpression(at: i)
+            && !controlHeaderCloses.contains(tok.start)
+            && !statementCloseBraces.contains(tok.start)
+    }
+
+    /// Whether the live token before `idx` completes an expression/statement for ASI
+    /// across a newline boundary (includes arrow function block bodies `() => {}`).
+    private func endsExpressionForASI(before idx: Int) -> Bool {
+        guard let i = lastLiveIndex(before: idx) else { return false }
+        let tok = tokens[i]
+        if arrowBlockCloseBraces.contains(tok.start) { return true }
+        if tok.kind == .ident && tok.text == "return" { return true }
+        return tokenCanEndExpression(at: i)
+            && !controlHeaderCloses.contains(tok.start)
+            && !statementCloseBraces.contains(tok.start)
+    }
+
+    /// Whether `<` or `<<` at `idx` can start generic call/instantiation type arguments.
+    /// Walks back through blanked postfix `!` assertions (`f!<T>(x)`, `f!!<T>(x)`),
+    /// but refuses to cross blanked `as` / `satisfies` casts (`x as number < 5, 4 > (3)`).
+    private func canStartCallTypeArgs(before idx: Int) -> Bool {
+        var i = idx - 1
+        while i >= 0 && postfixBangTokenStarts.contains(tokens[i].start) {
+            i -= 1
+        }
+        guard i >= 0 else { return false }
+        let tok = tokens[i]
+        if postfixBlankedTokenStarts.contains(tok.start) { return false }
+        if controlHeaderCloses.contains(tok.start) { return false }
+        if statementCloseBraces.contains(tok.start) { return false }
+        return tokenCanStartTypeArgs(at: i)
     }
 
     /// An erased statement (`type`, `interface`, `declare`, `import type`) may
@@ -656,12 +772,22 @@ private struct Stripper {
 
     // MARK: Statement / Block Parsing
 
-    private mutating func parseBlockContents(untilCloseBrace: Bool) throws {
+    private mutating func parseBlockContents(
+        untilCloseBrace: Bool,
+        recordStatementClose: Bool = false,
+        recordArrowClose: Bool = false
+    ) throws {
         var atStatementStart = true
 
         while cur.kind != .eof {
             let loopStart = idx
             if untilCloseBrace && cur.text == "}" {
+                if recordStatementClose {
+                    statementCloseBraces.insert(cur.start)
+                }
+                if recordArrowClose {
+                    arrowBlockCloseBraces.insert(cur.start)
+                }
                 idx += 1
                 return
             }
@@ -701,31 +827,35 @@ private struct Stripper {
 
             // `function` declaration or expression
             if cur.kind == .ident && cur.text == "function" {
-                try parseFunction(isStatement: atStatementStart)
-                atStatementStart = true
+                let isStmt = atStatementStart || (cur.precededByNewline && endsExpressionForASI(before: idx))
+                try parseFunction(isStatement: isStmt)
+                atStatementStart = isStmt
                 continue
             }
 
             // `async function`
             if cur.kind == .ident && cur.text == "async" && peek(1).kind == .ident && peek(1).text == "function" && !peek(1).precededByNewline {
+                let isStmt = atStatementStart || (cur.precededByNewline && endsExpressionForASI(before: idx))
                 let asyncIdx = idx
                 idx += 1
-                try parseFunction(isStatement: atStatementStart, modifierStartIdx: asyncIdx)
-                atStatementStart = true
+                try parseFunction(isStatement: isStmt, modifierStartIdx: asyncIdx)
+                atStatementStart = isStmt
                 continue
             }
 
             // `abstract class` or `class`
             if cur.kind == .ident && cur.text == "abstract" && peek(1).kind == .ident && peek(1).text == "class" && !peek(1).precededByNewline {
+                let isStmt = atStatementStart || (cur.precededByNewline && endsExpressionForASI(before: idx))
                 blankTokens(idx, idx + 1)
                 idx += 1
-                try parseClass()
-                atStatementStart = true
+                try parseClass(isStatement: isStmt)
+                atStatementStart = isStmt
                 continue
             }
             if cur.kind == .ident && cur.text == "class" {
-                try parseClass()
-                atStatementStart = true
+                let isStmt = atStatementStart || (cur.precededByNewline && endsExpressionForASI(before: idx))
+                try parseClass(isStatement: isStmt)
+                atStatementStart = isStmt
                 continue
             }
 
@@ -740,7 +870,7 @@ private struct Stripper {
                     blankTokens(colonIdx, idx)
                 }
                 if cur.text == ")" { idx += 1 }
-                atStatementStart = false
+                atStatementStart = true
                 continue
             }
 
@@ -763,6 +893,12 @@ private struct Stripper {
                 atStatementStart = true
                 continue
             }
+            if (atStatementStart || (cur.precededByNewline && endsExpressionForASI(before: idx))) && cur.kind == .ident && peek(1).text == ":" {
+                // Labeled statement (`label: { ... }`)
+                idx += 2
+                atStatementStart = true
+                continue
+            }
             if cur.kind == .ident && cur.text == "for" {
                 idx += 1
                 if cur.kind == .ident && cur.text == "await" { idx += 1 }
@@ -776,10 +912,11 @@ private struct Stripper {
 
             // Block `{ ... }` vs Object literal `{ ... }`
             if cur.text == "{" {
-                if atStatementStart || isPreviousBlockOpener() {
+                let isArrowBody = idx > 0 && tokens[idx - 1].text == "=>"
+                if atStatementStart || isPreviousBlockOpener() || (cur.precededByNewline && endsExpressionForASI(before: idx)) {
                     idx += 1
-                    try parseBlockContents(untilCloseBrace: true)
-                    atStatementStart = true
+                    try parseBlockContents(untilCloseBrace: true, recordStatementClose: true, recordArrowClose: isArrowBody)
+                    atStatementStart = !isArrowBody
                 } else {
                     try parseObjectLiteral()
                     atStatementStart = false
@@ -851,11 +988,14 @@ private struct Stripper {
                     if cur.kind == .ident && cur.text == "extends" {
                         idx += 1
                         while cur.kind != .eof && cur.text != "{" {
-                            if cur.text == "<" { skipBalancedAngles() }
+                            if cur.text == "<" || cur.text == "<<" { skipBalancedAngles() }
                             else { idx += 1 }
                         }
                     }
                     if cur.text == "{" { skipBalancedBraces() }
+                    if idx > start && tokens[idx - 1].text == "}" {
+                        statementCloseBraces.insert(tokens[idx - 1].start)
+                    }
                     blankTokens(start, idx)
                     terminateExpression(beforeErasedStatementAt: start)
                     return true
@@ -871,15 +1011,26 @@ private struct Stripper {
                 if afterName.text == "=" || afterName.text == "<" {
                     let start = idx
                     idx += 2 // type Name
+                    tokenUndoLog = []
                     if cur.text == "<" { skipBalancedAngles() }
                     if cur.text == "=" {
+                        tokenUndoLog = nil
                         idx += 1
                         skipTypeAliasRHS()
                         if cur.text == ";" { idx += 1 }
+                        if idx > start && tokens[idx - 1].text == "}" {
+                            statementCloseBraces.insert(tokens[idx - 1].start)
+                        }
                         blankTokens(start, idx)
                         terminateExpression(beforeErasedStatementAt: start)
                         return true
                     } else {
+                        if let undo = tokenUndoLog {
+                            for (i, oldTok) in undo.reversed() {
+                                tokens[i] = oldTok
+                            }
+                        }
+                        tokenUndoLog = nil
                         // Roll back if it wasn't actually a type alias
                         idx = start
                     }
@@ -894,6 +1045,9 @@ private struct Stripper {
                 let start = idx
                 idx += 1
                 skipAmbientDeclaration()
+                if idx > start && tokens[idx - 1].text == "}" {
+                    statementCloseBraces.insert(tokens[idx - 1].start)
+                }
                 blankTokens(start, idx)
                 terminateExpression(beforeErasedStatementAt: start)
                 return true
@@ -944,6 +1098,7 @@ private struct Stripper {
             if peek(1).text == "{" && peek(2).text == "}" {
                 let start = idx
                 idx += 3
+                statementCloseBraces.insert(tokens[idx - 1].start)
                 if cur.text == ";" { idx += 1 }
                 blankTokens(start, idx)
                 terminateExpression(beforeErasedStatementAt: start)
@@ -1013,7 +1168,7 @@ private struct Stripper {
         // Body vs overload signature (no `{`)
         if cur.text == "{" {
             idx += 1
-            try parseBlockContents(untilCloseBrace: true)
+            try parseBlockContents(untilCloseBrace: true, recordStatementClose: isStatement)
         } else if isStatement {
             // Overload signature (`function foo(x: number): void;`) -> erase entire signature!
             if cur.text == ";" { idx += 1 }
@@ -1033,14 +1188,36 @@ private struct Stripper {
         if tokens[afterParen].text == "=>" && !tokens[afterParen].precededByNewline {
             arrowIdx = afterParen
         } else if tokens[afterParen].text == ":" {
+            if failedSpeculativeReturnColons.contains(afterParen) {
+                return false
+            }
             // Look ahead past return type to confirm `=>`
             let saved = idx
+            let savedUnclosed = unclosedTypeArguments
+            tokenUndoLog = []
             idx = afterParen + 1
-            skipType(stopAtComma: false, stopAtAssign: false, stopAtCloseAngle: false, stopAtArrow: true, stopAtBrace: false)
-            if cur.text == "=>" && !cur.precededByNewline {
+            unclosedTypeArguments = false
+            skipType(
+                stopAtComma: false,
+                stopAtAssign: false,
+                stopAtCloseAngle: false,
+                stopAtArrow: true,
+                stopAtBrace: false,
+                speculative: true
+            )
+            if !unclosedTypeArguments && cur.text == "=>" && !cur.precededByNewline {
                 returnColonIdx = afterParen
                 arrowIdx = idx
+            } else {
+                failedSpeculativeReturnColons.insert(afterParen)
+                if let undo = tokenUndoLog {
+                    for (i, oldTok) in undo.reversed() {
+                        tokens[i] = oldTok
+                    }
+                }
             }
+            unclosedTypeArguments = savedUnclosed
+            tokenUndoLog = nil
             idx = saved
         }
 
@@ -1060,7 +1237,7 @@ private struct Stripper {
         if cur.text == "=>" { idx += 1 }
         if cur.text == "{" {
             idx += 1
-            try parseBlockContents(untilCloseBrace: true)
+            try parseBlockContents(untilCloseBrace: true, recordStatementClose: true, recordArrowClose: true)
         }
         return true
     }
@@ -1140,7 +1317,7 @@ private struct Stripper {
 
     // MARK: Classes
 
-    private mutating func parseClass() throws {
+    private mutating func parseClass(isStatement: Bool) throws {
         idx += 1 // class
         if cur.kind == .ident && cur.text != "extends" && cur.text != "implements" {
             idx += 1
@@ -1155,7 +1332,7 @@ private struct Stripper {
         if cur.kind == .ident && cur.text == "extends" {
             idx += 1
             while cur.kind != .eof && cur.text != "{" && !(cur.kind == .ident && cur.text == "implements") {
-                if cur.text == "<" {
+                if cur.text == "<" || cur.text == "<<" {
                     let s = idx
                     skipBalancedAngles()
                     blankTokens(s, idx)
@@ -1172,7 +1349,7 @@ private struct Stripper {
             let s = idx
             idx += 1
             while cur.kind != .eof && cur.text != "{" {
-                if cur.text == "<" { skipBalancedAngles() }
+                if cur.text == "<" || cur.text == "<<" { skipBalancedAngles() }
                 else { idx += 1 }
             }
             blankTokens(s, idx)
@@ -1226,7 +1403,7 @@ private struct Stripper {
             // `static { ... }` static initialization block
             if cur.text == "{" {
                 idx += 1
-                try parseBlockContents(untilCloseBrace: true)
+                try parseBlockContents(untilCloseBrace: true, recordStatementClose: true)
                 continue
             }
 
@@ -1278,7 +1455,7 @@ private struct Stripper {
                 }
                 if cur.text == "{" {
                     idx += 1
-                    try parseBlockContents(untilCloseBrace: true)
+                    try parseBlockContents(untilCloseBrace: true, recordStatementClose: true)
                 } else {
                     // Abstract method or overload signature
                     if cur.text == ";" { idx += 1 }
@@ -1306,7 +1483,12 @@ private struct Stripper {
             }
         }
 
-        if cur.text == "}" { idx += 1 }
+        if cur.text == "}" {
+            if isStatement {
+                statementCloseBraces.insert(cur.start)
+            }
+            idx += 1
+        }
     }
 
     private func isIndexSignature(at start: Int) -> Bool {
@@ -1503,15 +1685,18 @@ private struct Stripper {
             let before = idx
             try handleExpressionToken(atStatementStart: &atStart)
             if idx == before { idx += 1 }
-            prevEndedExpr = liveExpressionEnds(before: idx)
+            prevEndedExpr = endsExpressionForASI(before: idx)
         }
     }
 
     private func continuesExpressionOnNewLine(_ tok: Token) -> Bool {
+        if tok.kind == .templateNoSub || tok.kind == .templateHead {
+            return true
+        }
         switch tok.text {
         case ".", "?.", "?", ":", "&&", "||", "??", "+", "-", "*", "/", "%", "**",
-             "==", "===", "!=", "!==", "<", ">", "<=", ">=", "&", "|", "^", "=>",
-             "as", "satisfies", "instanceof", "in", ",", "(", "[":
+             "==", "===", "!=", "!==", "<", ">", "<=", ">=", "<<", ">>", ">>>",
+             "&", "|", "^", "=>", "as", "satisfies", "instanceof", "in", ",", "(", "[":
             return true
         default:
             return false
@@ -1539,10 +1724,11 @@ private struct Stripper {
             return
         }
         if tok.text == "{" {
+            let isArrowBody = idx > 0 && tokens[idx - 1].text == "=>"
             if isPreviousBlockOpener() {
                 idx += 1
-                try parseBlockContents(untilCloseBrace: true)
-                atStatementStart = true
+                try parseBlockContents(untilCloseBrace: true, recordStatementClose: true, recordArrowClose: isArrowBody)
+                atStatementStart = !isArrowBody
             } else {
                 try parseObjectLiteral()
                 atStatementStart = false
@@ -1562,14 +1748,14 @@ private struct Stripper {
             return
         }
         if tok.kind == .ident && tok.text == "class" {
-            try parseClass()
+            try parseClass(isStatement: false)
             atStatementStart = false
             return
         }
         if tok.kind == .ident && tok.text == "abstract" && peek(1).kind == .ident && peek(1).text == "class" && !peek(1).precededByNewline {
             blankTokens(idx, idx + 1)
             idx += 1
-            try parseClass()
+            try parseClass(isStatement: false)
             atStatementStart = false
             return
         }
@@ -1593,7 +1779,7 @@ private struct Stripper {
                 idx += 1
                 unclosedTypeArguments = false
                 skipType(stopAtComma: true, stopAtAssign: true, stopAtCloseAngle: false, stopAtArrow: true, stopAtBrace: false)
-                if unclosedTypeArguments || !spanIsTypeSyntax(s + 1, idx) || (cur.text == "<" && !cur.precededByNewline) {
+                if unclosedTypeArguments || !spanIsTypeSyntax(s + 1, idx) || cur.text == "=" || cur.text == ">>=" || cur.text == ">>>=" {
                     throw unsupported(
                         tok,
                         feature: "a comparison or operator directly after `\(tok.text) Type`",
@@ -1614,20 +1800,19 @@ private struct Stripper {
             }
         }
 
-        // Postfix non-null assertion `expr!` (not `!=`, not prefix `!expr`, not on new line)
-        // After `}` (a block close as often as an object literal) the `!` is erased
-        // as on main, but a later `as` does not chain through it.
+        // Postfix non-null assertion `expr!` (not `!=`, not prefix `!expr`, not on new line,
+        // and never after a statement block or declaration closing `}`).
         if tok.text == "!" && !tok.precededByNewline {
             if liveExpressionEnds(before: idx) {
-                if lastLiveToken(before: idx)?.text == "}" { blankTokens(idx, idx + 1) } else { blankPostfixOperator(idx, idx + 1) }
+                blankPostfixOperator(idx, idx + 1, isNonNullBang: true)
                 idx += 1
                 atStatementStart = false
                 return
             }
         }
 
-        // Generic call / instantiation type arguments: `fn<A, B>(...)`, `new Map<string, number>()`, `tag<T>`...``
-        if tok.text == "<" && !tok.precededByNewline && idx > 0 && tokenCanStartTypeArgs(tokens[idx - 1]) {
+        // Generic call / instantiation type arguments: `fn<A, B>(...)`, `f!<T>(...)`, `new Map<string, number>()`, `tag<T>`...``
+        if (tok.text == "<" || tok.text == "<<") && canStartCallTypeArgs(before: idx) {
             if let afterAngle = matchCallTypeArguments(from: idx) {
                 blankTokens(idx, afterAngle)
                 idx = afterAngle
@@ -1644,8 +1829,8 @@ private struct Stripper {
         }
 
         idx += 1
-        if tok.kind == .ident && (tok.text == "return" || tok.text == "else" || tok.text == "do" || tok.text == "try" || tok.text == "finally") {
-            atStatementStart = (tok.text == "else" || tok.text == "do" || tok.text == "try" || tok.text == "finally")
+        if tok.kind == .ident && (tok.text == "return" || tok.text == "else" || tok.text == "do" || tok.text == "try" || tok.text == "catch" || tok.text == "finally") {
+            atStatementStart = (tok.text == "else" || tok.text == "do" || tok.text == "try" || tok.text == "catch" || tok.text == "finally")
         } else {
             atStatementStart = false
         }
@@ -1674,10 +1859,15 @@ private struct Stripper {
             case "&&", "||", "??", "*", "/", "%", "**", "==", "===", "!=", "!==", "<=",
                  "++", "--", "!", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "~", "^":
                 return false
-            case "-":
-                if !(next.kind == .number || next.text == "readonly" || next.text == "?") { return false }
-            case "+":
-                if !(next.kind == .number || next.text == "readonly" || next.text == "?") { return false }
+            case "-", "+":
+                if next.text == "readonly" || next.text == "?" { continue }
+                guard next.kind == .number else { return false }
+                if i > start {
+                    let prev = tokens[i - 1]
+                    if prev.kind == .number || prev.kind == .string || prev.text == ")" || prev.text == "]" || prev.text == "}" {
+                        return false
+                    }
+                }
             default:
                 continue
             }
@@ -1699,18 +1889,38 @@ private struct Stripper {
         if i > 0 && (tokens[i - 1].text == "." || tokens[i - 1].text == "?." || tokens[i - 1].text == "typeof") { return false }
         switch tokens[i].text {
         case "number", "string", "boolean", "bigint", "symbol", "object", "any", "unknown",
-             "never", "void", "undefined", "null", "const", "this", "true", "false":
+             "never", "void", "undefined", "null", "this", "true", "false":
             return true
         default:
             return false
         }
     }
 
-    private func tokenCanEndExpression(_ tok: Token) -> Bool {
+    private func isMemberProperty(at i: Int) -> Bool {
+        i > 0 && tokens[i].kind == .ident && (tokens[i - 1].text == "." || tokens[i - 1].text == "?.")
+    }
+
+    /// Keywords that are never valid as standalone type names or unenclosed type tokens
+    /// (when not accessed as member properties after `.`/`?.`).
+    private func isExpressionOnlyKeyword(_ text: String) -> Bool {
+        switch text {
+        case "class", "function", "return", "throw", "var",
+             "if", "else", "for", "while", "do", "switch",
+             "try", "catch", "finally", "break", "continue",
+             "debugger", "with":
+            return true
+        default:
+            return false
+        }
+    }
+
+    private func tokenCanEndExpression(at i: Int) -> Bool {
+        let tok = tokens[i]
         switch tok.kind {
         case .number, .string, .templateNoSub, .templateTail, .regex:
             return true
         case .ident:
+            if isMemberProperty(at: i) { return true }
             switch tok.text {
             case "return", "throw", "case", "in", "of", "instanceof", "typeof",
                  "void", "delete", "new", "await", "yield", "else", "do",
@@ -1726,18 +1936,19 @@ private struct Stripper {
         }
     }
 
-    private func tokenCanStartTypeArgs(_ tok: Token) -> Bool {
+    private func tokenCanStartTypeArgs(at i: Int) -> Bool {
+        let tok = tokens[i]
         if tok.kind == .ident {
-            return tokenCanEndExpression(tok)
+            return tokenCanEndExpression(at: i)
         }
-        return tok.text == ")" || tok.text == "]"
+        return tok.text == ")" || tok.text == "]" || tok.text == "?."
     }
 
     private func canStartGenericArrow() -> Bool {
         guard idx > 0 else { return true }
         let prev = tokens[idx - 1]
-        if prev.kind == .ident && prev.text == "async" { return true }
-        return !tokenCanEndExpression(prev)
+        if prev.kind == .ident && prev.text == "async" && !isMemberProperty(at: idx - 1) { return true }
+        return !liveExpressionEnds(before: idx)
     }
 
     // MARK: Type Grammar Skipping
@@ -1752,7 +1963,8 @@ private struct Stripper {
         stopAtCloseAngle: Bool,
         stopAtArrow: Bool,
         stopAtBrace: Bool,
-        isAliasRHS: Bool = false
+        isAliasRHS: Bool = false,
+        speculative: Bool = false
     ) {
         var expectType = true
         var conditionalDepth = 0
@@ -1788,19 +2000,24 @@ private struct Stripper {
                 }
                 if cur.kind == .ident && t == "typeof" {
                     idx += 1
-                    // `typeof a.b.c` or `typeof import(...)`
+                    // `typeof a.b.c` or `typeof import(...)` (with optional instantiation type args `<...>`)
                     if cur.kind == .ident {
                         let isImport = cur.text == "import"
                         idx += 1
                         if isImport && cur.text == "(" { skipBalancedParens() }
                         while cur.text == "." && peek(1).kind == .ident { idx += 2 }
+                        if !cur.precededByNewline && (cur.text == "<" || cur.text == "<<") {
+                            if !skipBalancedAngles(stopOnBareTernary: speculative) { break }
+                        }
                     }
                     expectType = false
                     continue
                 }
                 if cur.kind == .ident && t == "new" {
                     idx += 1
-                    if cur.text == "<" { skipBalancedAngles() }
+                    if cur.text == "<" {
+                        if !skipBalancedAngles(stopOnBareTernary: speculative) { break }
+                    }
                     if cur.text == "(" { skipBalancedParens() }
                     if cur.text == "=>" { idx += 1; continue }
                     expectType = false
@@ -1808,7 +2025,7 @@ private struct Stripper {
                 }
                 // Generic function type `<T>(...) => R`
                 if t == "<" {
-                    skipBalancedAngles()
+                    if !skipBalancedAngles(stopOnBareTernary: speculative) { break }
                     if cur.text == "(" {
                         skipBalancedParens()
                         if cur.text == "=>" {
@@ -1850,6 +2067,10 @@ private struct Stripper {
                 }
                 // Identifiers (including dotted `A.B.C` and `import("...").Foo`)
                 if cur.kind == .ident {
+                    if speculative && isExpressionOnlyKeyword(t) && !isMemberProperty(at: idx) {
+                        unclosedTypeArguments = true
+                        break
+                    }
                     idx += 1
                     while cur.text == "." && peek(1).kind == .ident {
                         idx += 2
@@ -1876,11 +2097,11 @@ private struct Stripper {
                 break
             } else {
                 // Postfix & binary type continuations
-                if t == "<" {
-                    // Type arguments follow a type name (`Array<number>`, `typeof f<T>`),
+                if t == "<" || t == "<<" {
+                    // Type arguments follow a type name (`Array<number>`, `typeof f<T>`, `Box<<T>(v: T) => T>`),
                     // never a keyword, literal or parenthesized type.
                     if !cur.precededByNewline && tokens[idx - 1].kind == .ident && !isKeywordType(at: idx - 1) {
-                        skipBalancedAngles()
+                        if !skipBalancedAngles(stopOnBareTernary: speculative) { break }
                         continue
                     }
                     break
@@ -1965,7 +2186,7 @@ private struct Stripper {
                 skipBalancedBrackets()
                 continue
             }
-            if cur.text == "<" {
+            if cur.text == "<" || cur.text == "<<" {
                 skipBalancedAngles()
                 continue
             }
@@ -2002,18 +2223,7 @@ private struct Stripper {
     // MARK: Balanced Delimiter Helpers & Disambiguation
 
     private func findMatchingParen(from start: Int) -> Int? {
-        guard start < tokens.count && tokens[start].text == "(" else { return nil }
-        var depth = 0
-        var j = start
-        while j < tokens.count && tokens[j].kind != .eof {
-            if tokens[j].text == "(" { depth += 1 }
-            else if tokens[j].text == ")" {
-                depth -= 1
-                if depth == 0 { return j }
-            }
-            j += 1
-        }
-        return nil
+        matchingParen[start]
     }
 
     /// Checks whether `<...>` starting at `start` is a valid generic arrow type parameter list
@@ -2075,11 +2285,15 @@ private struct Stripper {
                 if t == ";" { return nil }
             }
             if t == "<" { angle += 1 }
+            else if t == "<<" { angle += 2 }
             else if t == ">" {
                 if angle > 0 { angle -= 1 }
                 else { return consumed ? j : nil }
             } else if t == ">>" {
                 if angle >= 2 { angle -= 2 }
+                else { return nil }
+            } else if t == ">>>" {
+                if angle >= 3 { angle -= 3 }
                 else { return nil }
             } else if t == "(" { paren += 1 }
             else if t == ")" { paren -= 1; if paren < 0 { return nil } }
@@ -2093,114 +2307,791 @@ private struct Stripper {
         return nil
     }
 
+    /// Read-only recursive-descent cursor for validating TypeScript type-argument lists `<T, U>`
+    /// in call/instantiation position without mutating `tokens`. Tracks a per-token byte offset
+    /// so compound angle tokens (`<<`, `>>`, `>>>`, `>=`, `>>=`, `>>>=`) are split virtually.
+    private struct TypeCursor {
+        let tokens: [Token]
+        let matchingParen: [Int: Int]
+        var index: Int
+        var offset: Int = 0
+        /// Set whenever a recursive parse check stops due to the depth guard rather than invalid syntax,
+        /// so outer callers never poison `failedStarts` with a depth-exhausted inner `<`.
+        var hitDepthLimit: Bool = false
+
+        var isEOF: Bool { index >= tokens.count || tokens[index].kind == .eof }
+        var curTok: Token { tokens[min(index, tokens.count - 1)] }
+
+        private func closeAngleCount(_ text: String) -> Int {
+            switch text {
+            case ">", ">=": return 1
+            case ">>", ">>=": return 2
+            case ">>>", ">>>=": return 3
+            default: return 0
+            }
+        }
+
+        private func isKeywordTypeName(_ text: String) -> Bool {
+            switch text {
+            case "number", "string", "boolean", "bigint", "symbol", "object", "any", "unknown",
+                 "never", "void", "undefined", "null", "this", "true", "false":
+                return true
+            default:
+                return false
+            }
+        }
+
+        private func isStandaloneReservedTypeName(_ text: String) -> Bool {
+            switch text {
+            case "this", "true", "false", "null", "void":
+                return true
+            default:
+                return false
+            }
+        }
+
+        private func isReservedNonTypeKeyword(_ text: String) -> Bool {
+            switch text {
+            case "super", "break", "case", "catch", "class", "const", "continue", "debugger",
+                 "default", "delete", "do", "else", "enum", "export", "extends", "finally",
+                 "for", "function", "if", "import", "in", "instanceof", "new", "return",
+                 "switch", "throw", "try", "typeof", "var", "while", "with":
+                return true
+            default:
+                return false
+            }
+        }
+
+        func peekIsOpenAngle() -> Bool {
+            guard !isEOF else { return false }
+            if offset == 0 { return curTok.text == "<" || curTok.text == "<<" }
+            return curTok.text == "<<" && offset == 1
+        }
+
+        mutating func consumeOpenAngle() -> Bool {
+            guard !isEOF else { return false }
+            if curTok.text == "<" && offset == 0 {
+                index += 1
+                return true
+            }
+            if curTok.text == "<<" {
+                if offset == 0 {
+                    offset = 1
+                    return true
+                }
+                if offset == 1 {
+                    offset = 0
+                    index += 1
+                    return true
+                }
+            }
+            return false
+        }
+
+        func peekIsCloseAngle() -> Bool {
+            guard !isEOF else { return false }
+            return offset < closeAngleCount(curTok.text)
+        }
+
+        mutating func consumeCloseAngle() -> Bool {
+            guard !isEOF else { return false }
+            let t = curTok.text
+            let angles = closeAngleCount(t)
+            guard offset < angles else { return false }
+            offset += 1
+            if offset == t.count {
+                offset = 0
+                index += 1
+            }
+            return true
+        }
+
+        func peekIsEquals() -> Bool {
+            guard !isEOF else { return false }
+            if offset == 0 { return curTok.text == "=" }
+            let t = curTok.text
+            return t.hasSuffix("=") && offset == closeAngleCount(t)
+        }
+
+        mutating func consumeEquals() -> Bool {
+            guard peekIsEquals() else { return false }
+            offset = 0
+            index += 1
+            return true
+        }
+
+        func peekText(_ s: String) -> Bool {
+            guard !isEOF && offset == 0 else { return false }
+            return curTok.text == s
+        }
+
+        mutating func consumeText(_ s: String) -> Bool {
+            guard peekText(s) else { return false }
+            index += 1
+            return true
+        }
+
+        func peekIdent(_ s: String? = nil) -> Bool {
+            guard !isEOF && offset == 0 && curTok.kind == .ident else { return false }
+            if let s { return curTok.text == s }
+            return true
+        }
+
+        mutating func consumeIdent(_ s: String? = nil) -> Bool {
+            guard peekIdent(s) else { return false }
+            index += 1
+            return true
+        }
+
+        mutating func parseAngleTypeArgList(failedStarts: inout Set<Int>, depth: Int) -> Bool {
+            guard depth < 64 else {
+                hitDepthLimit = true
+                return false
+            }
+            let startIdx = index
+            let startOffset = offset
+            if startOffset == 0 && failedStarts.contains(startIdx) { return false }
+            guard consumeOpenAngle() else { return false }
+            let hadDepthLimitBefore = hitDepthLimit
+            hitDepthLimit = false
+            var sawArg = false
+            while !isEOF && !peekIsCloseAngle() {
+                guard parseType(allowConditional: true, failedStarts: &failedStarts, depth: depth + 1) else {
+                    let exhausted = hitDepthLimit
+                    hitDepthLimit = hadDepthLimitBefore || exhausted
+                    if startOffset == 0 && !exhausted { failedStarts.insert(startIdx) }
+                    return false
+                }
+                sawArg = true
+                if consumeText(",") { continue }
+                break
+            }
+            guard sawArg && consumeCloseAngle() else {
+                let exhausted = hitDepthLimit
+                hitDepthLimit = hadDepthLimitBefore || exhausted
+                if startOffset == 0 && !exhausted { failedStarts.insert(startIdx) }
+                return false
+            }
+            hitDepthLimit = hadDepthLimitBefore || hitDepthLimit
+            return true
+        }
+
+        mutating func parseType(allowConditional: Bool, failedStarts: inout Set<Int>, depth: Int) -> Bool {
+            guard depth < 64 else {
+                hitDepthLimit = true
+                return false
+            }
+            guard parseUnionOrIntersection(failedStarts: &failedStarts, depth: depth + 1) else { return false }
+            if allowConditional && consumeIdent("extends") {
+                guard parseType(allowConditional: false, failedStarts: &failedStarts, depth: depth + 1) else { return false }
+                guard consumeText("?") else { return false }
+                guard parseType(allowConditional: true, failedStarts: &failedStarts, depth: depth + 1) else { return false }
+                guard consumeText(":") else { return false }
+                guard parseType(allowConditional: true, failedStarts: &failedStarts, depth: depth + 1) else { return false }
+            }
+            return true
+        }
+
+        private mutating func parseUnionOrIntersection(failedStarts: inout Set<Int>, depth: Int) -> Bool {
+            if peekText("|") || peekText("&") { index += 1 }
+            guard parseTypeTerm(failedStarts: &failedStarts, depth: depth + 1) else { return false }
+            while peekText("|") || peekText("&") {
+                index += 1
+                guard parseTypeTerm(failedStarts: &failedStarts, depth: depth + 1) else { return false }
+            }
+            return true
+        }
+
+        private mutating func parseTypeTerm(failedStarts: inout Set<Int>, depth: Int) -> Bool {
+            guard depth < 64 else {
+                hitDepthLimit = true
+                return false
+            }
+            guard !isEOF else { return false }
+            // `abstract new (...) => R` or `new <T>(...) => R`
+            if peekIdent("abstract") && index + 1 < tokens.count && tokens[index + 1].kind == .ident && tokens[index + 1].text == "new" {
+                index += 1
+            }
+            if consumeIdent("new") {
+                if peekIsOpenAngle() {
+                    guard parseTypeParamList(failedStarts: &failedStarts, depth: depth + 1) else { return false }
+                }
+                guard parseParamList(failedStarts: &failedStarts, depth: depth + 1) else { return false }
+                guard consumeText("=>") else { return false }
+                return parseReturnType(failedStarts: &failedStarts, depth: depth + 1)
+            }
+            // Generic function type `<T>(params) => ReturnType`
+            if peekIsOpenAngle() {
+                guard parseTypeParamList(failedStarts: &failedStarts, depth: depth + 1) else { return false }
+                guard parseParamList(failedStarts: &failedStarts, depth: depth + 1) else { return false }
+                guard consumeText("=>") else { return false }
+                return parseReturnType(failedStarts: &failedStarts, depth: depth + 1)
+            }
+            if consumeIdent("readonly") || consumeIdent("keyof") || consumeIdent("unique") {
+                return parseTypeTerm(failedStarts: &failedStarts, depth: depth + 1)
+            }
+            if consumeIdent("infer") {
+                guard consumeIdent() else { return false }
+                if consumeIdent("extends") {
+                    guard parseType(allowConditional: false, failedStarts: &failedStarts, depth: depth + 1) else { return false }
+                }
+                return true
+            }
+            if consumeIdent("typeof") {
+                if peekIdent("import") && index + 1 < tokens.count && tokens[index + 1].text == "(" {
+                    guard parseImportType(failedStarts: &failedStarts, depth: depth + 1) else { return false }
+                } else {
+                    guard consumeIdent() else { return false }
+                    while consumeText(".") {
+                        guard consumeIdent() else { return false }
+                    }
+                    if peekIsOpenAngle() && !curTok.precededByNewline {
+                        guard parseAngleTypeArgList(failedStarts: &failedStarts, depth: depth + 1) else { return false }
+                    }
+                }
+                return parsePostfixBrackets(failedStarts: &failedStarts, depth: depth + 1)
+            }
+            guard parsePrimaryType(failedStarts: &failedStarts, depth: depth + 1) else { return false }
+            return parsePostfixBrackets(failedStarts: &failedStarts, depth: depth + 1)
+        }
+
+        private mutating func parsePostfixBrackets(failedStarts: inout Set<Int>, depth: Int) -> Bool {
+            while peekText("[") && !curTok.precededByNewline {
+                index += 1
+                if consumeText("]") { continue }
+                guard parseType(allowConditional: true, failedStarts: &failedStarts, depth: depth + 1) else { return false }
+                guard consumeText("]") else { return false }
+            }
+            return true
+        }
+
+        private mutating func parsePrimaryType(failedStarts: inout Set<Int>, depth: Int) -> Bool {
+            guard depth < 64 else {
+                hitDepthLimit = true
+                return false
+            }
+            guard !isEOF else { return false }
+
+            // Parenthesized type `(T)` vs function type `(params) => ReturnType`
+            if peekText("(") {
+                guard let closeParen = matchingParen[index] else { return false }
+                if closeParen + 1 < tokens.count && tokens[closeParen + 1].text == "=>" && !tokens[closeParen + 1].precededByNewline {
+                    guard parseParamList(failedStarts: &failedStarts, depth: depth + 1) else { return false }
+                    guard consumeText("=>") else { return false }
+                    return parseReturnType(failedStarts: &failedStarts, depth: depth + 1)
+                }
+                index += 1
+                guard parseType(allowConditional: true, failedStarts: &failedStarts, depth: depth + 1) else { return false }
+                return consumeText(")")
+            }
+
+            // Tuple type `[T, U?]` / `[x: number, ...rest: boolean[]]`
+            if consumeText("[") {
+                while !isEOF && !peekText("]") {
+                    _ = consumeText("...")
+                    if peekIdent() {
+                        if index + 1 < tokens.count && tokens[index + 1].text == ":" {
+                            index += 2
+                        } else if index + 2 < tokens.count && tokens[index + 1].text == "?" && tokens[index + 2].text == ":" {
+                            index += 3
+                        }
+                    }
+                    guard parseType(allowConditional: true, failedStarts: &failedStarts, depth: depth + 1) else { return false }
+                    _ = consumeText("?")
+                    if consumeText(",") { continue }
+                    break
+                }
+                return consumeText("]")
+            }
+
+            // Object type literal `{ ... }` or mapped type `{ [K in T]: U }`
+            if peekText("{") {
+                return parseObjectType(failedStarts: &failedStarts, depth: depth + 1)
+            }
+
+            // Negative numeric literal type `-1`, `-1n`
+            if peekText("-") && index + 1 < tokens.count && tokens[index + 1].kind == .number {
+                index += 2
+                return true
+            }
+
+            // Literal types: string, number, template literal
+            if offset == 0 && (curTok.kind == .string || curTok.kind == .number || curTok.kind == .templateNoSub) {
+                index += 1
+                return true
+            }
+            if offset == 0 && curTok.kind == .templateHead {
+                index += 1
+                while !isEOF {
+                    guard parseType(allowConditional: true, failedStarts: &failedStarts, depth: depth + 1) else { return false }
+                    guard !isEOF && offset == 0 else { return false }
+                    if curTok.kind == .templateMiddle {
+                        index += 1
+                        continue
+                    }
+                    if curTok.kind == .templateTail {
+                        index += 1
+                        return true
+                    }
+                    return false
+                }
+                return false
+            }
+
+            // `import("mod").Thing<T>`
+            if peekIdent("import") && index + 1 < tokens.count && tokens[index + 1].text == "(" {
+                return parseImportType(failedStarts: &failedStarts, depth: depth + 1)
+            }
+
+            // Standalone reserved keyword types (`this`, `true`, `false`, `null`, `void`)
+            // never accept `.member` qualification or `<...>` type arguments.
+            if peekIdent() {
+                let firstText = curTok.text
+                if isStandaloneReservedTypeName(firstText) {
+                    index += 1
+                    return true
+                }
+                if isReservedNonTypeKeyword(firstText) {
+                    return false
+                }
+                let firstIdx = index
+                var hasDot = false
+                index += 1
+                while consumeText(".") {
+                    hasDot = true
+                    guard consumeIdent() else { return false }
+                }
+                if peekIsOpenAngle() && !curTok.precededByNewline && (hasDot || !isKeywordTypeName(tokens[firstIdx].text)) {
+                    guard parseAngleTypeArgList(failedStarts: &failedStarts, depth: depth + 1) else { return false }
+                }
+                return true
+            }
+
+            return false
+        }
+
+        private mutating func parseImportType(failedStarts: inout Set<Int>, depth: Int) -> Bool {
+            guard consumeIdent("import"), consumeText("(") else { return false }
+            guard !isEOF && offset == 0 && curTok.kind == .string else { return false }
+            index += 1
+            if consumeText(",") {
+                guard skipBalanced(open: "{", close: "}") else { return false }
+            }
+            guard consumeText(")") else { return false }
+            while consumeText(".") {
+                guard consumeIdent() else { return false }
+            }
+            if peekIsOpenAngle() && !curTok.precededByNewline {
+                guard parseAngleTypeArgList(failedStarts: &failedStarts, depth: depth + 1) else { return false }
+            }
+            return true
+        }
+
+        private func isMappedTypeStart() -> Bool {
+            var k = index
+            if k < tokens.count && (tokens[k].text == "+" || tokens[k].text == "-") { k += 1 }
+            if k < tokens.count && tokens[k].kind == .ident && tokens[k].text == "readonly" { k += 1 }
+            return k + 2 < tokens.count
+                && tokens[k].text == "["
+                && tokens[k + 1].kind == .ident
+                && tokens[k + 2].kind == .ident
+                && tokens[k + 2].text == "in"
+        }
+
+        private mutating func parseObjectType(failedStarts: inout Set<Int>, depth: Int) -> Bool {
+            guard depth < 64 else {
+                hitDepthLimit = true
+                return false
+            }
+            guard consumeText("{") else { return false }
+            if consumeText("}") { return true }
+
+            // Mapped type `{ -readonly [K in keyof T as U]-?: V }`
+            if isMappedTypeStart() {
+                if peekText("+") || peekText("-") { index += 1 }
+                _ = consumeIdent("readonly")
+                guard consumeText("["), consumeIdent(), consumeIdent("in") else { return false }
+                guard parseType(allowConditional: true, failedStarts: &failedStarts, depth: depth + 1) else { return false }
+                if consumeIdent("as") {
+                    guard parseType(allowConditional: true, failedStarts: &failedStarts, depth: depth + 1) else { return false }
+                }
+                guard consumeText("]") else { return false }
+                if (peekText("+") || peekText("-")) && index + 1 < tokens.count && tokens[index + 1].text == "?" {
+                    index += 2
+                } else {
+                    _ = consumeText("?")
+                }
+                if consumeText(":") {
+                    guard parseType(allowConditional: true, failedStarts: &failedStarts, depth: depth + 1) else { return false }
+                }
+                _ = consumeText(";") || consumeText(",")
+                return consumeText("}")
+            }
+
+            while !isEOF && !peekText("}") {
+                if consumeText(";") || consumeText(",") { continue }
+
+                // Call signature: `<T>(...): R` or `(...): R`
+                if peekIsOpenAngle() || peekText("(") {
+                    if peekIsOpenAngle() {
+                        guard parseTypeParamList(failedStarts: &failedStarts, depth: depth + 1) else { return false }
+                    }
+                    guard parseParamList(failedStarts: &failedStarts, depth: depth + 1) else { return false }
+                    if consumeText(":") {
+                        guard parseReturnType(failedStarts: &failedStarts, depth: depth + 1) else { return false }
+                    }
+                } else if peekIdent("new") && index + 1 < tokens.count && (tokens[index + 1].text == "(" || tokens[index + 1].text == "<" || tokens[index + 1].text == "<<") {
+                    // Construct signature: `new <T>(...): R`
+                    index += 1
+                    if peekIsOpenAngle() {
+                        guard parseTypeParamList(failedStarts: &failedStarts, depth: depth + 1) else { return false }
+                    }
+                    guard parseParamList(failedStarts: &failedStarts, depth: depth + 1) else { return false }
+                    if consumeText(":") {
+                        guard parseReturnType(failedStarts: &failedStarts, depth: depth + 1) else { return false }
+                    }
+                } else {
+                    // Optional `readonly` / `get` / `set` modifier when followed by a property name
+                    if peekIdent("readonly") || peekIdent("get") || peekIdent("set") {
+                        let nextText = index + 1 < tokens.count ? tokens[index + 1].text : ""
+                        if nextText != ":" && nextText != "?" && nextText != "(" && nextText != "<" && nextText != ";" && nextText != "," && nextText != "}" {
+                            index += 1
+                        }
+                    }
+
+                    if peekText("[") {
+                        if index + 2 < tokens.count && tokens[index + 1].kind == .ident && tokens[index + 2].text == ":" {
+                            // Index signature: `[key: string]: T`
+                            index += 3
+                            guard parseType(allowConditional: true, failedStarts: &failedStarts, depth: depth + 1) else { return false }
+                            guard consumeText("]"), consumeText(":") else { return false }
+                            guard parseType(allowConditional: true, failedStarts: &failedStarts, depth: depth + 1) else { return false }
+                        } else {
+                            // Computed property or method: `[Symbol.iterator](): Iterator<T>` / `[+1]: number`
+                            guard skipBalanced(open: "[", close: "]") else { return false }
+                            _ = consumeText("?")
+                            if peekIsOpenAngle() || peekText("(") {
+                                if peekIsOpenAngle() {
+                                    guard parseTypeParamList(failedStarts: &failedStarts, depth: depth + 1) else { return false }
+                                }
+                                guard parseParamList(failedStarts: &failedStarts, depth: depth + 1) else { return false }
+                                if consumeText(":") {
+                                    guard parseReturnType(failedStarts: &failedStarts, depth: depth + 1) else { return false }
+                                }
+                            } else if consumeText(":") {
+                                guard parseType(allowConditional: true, failedStarts: &failedStarts, depth: depth + 1) else { return false }
+                            } else {
+                                return false
+                            }
+                        }
+                    } else if offset == 0 && (curTok.kind == .ident || curTok.kind == .string || curTok.kind == .number) {
+                        index += 1
+                        _ = consumeText("?")
+                        if peekIsOpenAngle() || peekText("(") {
+                            if peekIsOpenAngle() {
+                                guard parseTypeParamList(failedStarts: &failedStarts, depth: depth + 1) else { return false }
+                            }
+                            guard parseParamList(failedStarts: &failedStarts, depth: depth + 1) else { return false }
+                            if consumeText(":") {
+                                guard parseReturnType(failedStarts: &failedStarts, depth: depth + 1) else { return false }
+                            }
+                        } else if consumeText(":") {
+                            guard parseType(allowConditional: true, failedStarts: &failedStarts, depth: depth + 1) else { return false }
+                        }
+                        // Property without `: Type` (implicit `any`, e.g. `{ x }` or `{ x? }`) is valid TS;
+                        // the member-separator check below still rejects `{ x = 1 }` or `{ x + 1 }`.
+                    } else {
+                        return false
+                    }
+                }
+
+                if consumeText(";") || consumeText(",") { continue }
+                if peekText("}") { break }
+                if !isEOF && offset == 0 && curTok.precededByNewline { continue }
+                return false
+            }
+
+            return consumeText("}")
+        }
+
+        private mutating func parseTypeParamList(failedStarts: inout Set<Int>, depth: Int) -> Bool {
+            guard depth < 64 else {
+                hitDepthLimit = true
+                return false
+            }
+            guard consumeOpenAngle() else { return false }
+            var sawParam = false
+            while !isEOF && !peekIsCloseAngle() {
+                while peekIdent("const") || peekIdent("in") || peekIdent("out") {
+                    if index + 1 < tokens.count && tokens[index + 1].kind == .ident && tokens[index + 1].text != "extends" {
+                        index += 1
+                    } else {
+                        break
+                    }
+                }
+                guard consumeIdent() else { return false }
+                sawParam = true
+                if consumeIdent("extends") {
+                    guard parseType(allowConditional: true, failedStarts: &failedStarts, depth: depth + 1) else { return false }
+                }
+                if consumeEquals() {
+                    guard parseType(allowConditional: true, failedStarts: &failedStarts, depth: depth + 1) else { return false }
+                }
+                if consumeText(",") { continue }
+                break
+            }
+            guard sawParam else { return false }
+            return consumeCloseAngle()
+        }
+
+        private mutating func parseParamList(failedStarts: inout Set<Int>, depth: Int) -> Bool {
+            guard depth < 64 else {
+                hitDepthLimit = true
+                return false
+            }
+            guard consumeText("(") else { return false }
+            while !isEOF && !peekText(")") {
+                _ = consumeText("...")
+                if peekIdent() {
+                    index += 1
+                } else if peekText("{") {
+                    guard skipBalanced(open: "{", close: "}") else { return false }
+                } else if peekText("[") {
+                    guard skipBalanced(open: "[", close: "]") else { return false }
+                } else {
+                    return false
+                }
+                _ = consumeText("?")
+                if consumeText(":") {
+                    guard parseType(allowConditional: true, failedStarts: &failedStarts, depth: depth + 1) else { return false }
+                }
+                if consumeText(",") { continue }
+                break
+            }
+            return consumeText(")")
+        }
+
+        private mutating func parseReturnType(failedStarts: inout Set<Int>, depth: Int) -> Bool {
+            if peekIdent("asserts") && index + 1 < tokens.count && tokens[index + 1].kind == .ident {
+                index += 2
+                if consumeIdent("is") {
+                    return parseType(allowConditional: true, failedStarts: &failedStarts, depth: depth + 1)
+                }
+                return true
+            }
+            if peekIdent() && index + 1 < tokens.count && tokens[index + 1].kind == .ident && tokens[index + 1].text == "is" {
+                index += 2
+                return parseType(allowConditional: true, failedStarts: &failedStarts, depth: depth + 1)
+            }
+            return parseType(allowConditional: true, failedStarts: &failedStarts, depth: depth + 1)
+        }
+
+        private mutating func skipBalanced(open: String, close: String) -> Bool {
+            guard consumeText(open) else { return false }
+            var depth = 1
+            while !isEOF && depth > 0 {
+                if curTok.text == open { depth += 1 }
+                else if curTok.text == close { depth -= 1 }
+                index += 1
+            }
+            return depth == 0
+        }
+    }
+
     /// Matches call / instantiation type arguments `fn<A, B>(...)` or `tag<T>`...`` without false
-    /// positives on `<` / `>` binary comparisons like `a < b && c > (d)`.
-    private func matchCallTypeArguments(from start: Int) -> Int? {
-        guard start < tokens.count && tokens[start].text == "<" else { return nil }
-        var j = start + 1
-        var angle = 1
-        var paren = 0
-        var bracket = 0
-        var brace = 0
-        var sawContent = false
-
-        while j < tokens.count && tokens[j].kind != .eof {
-            let tok = tokens[j]
-            let t = tok.text
-
-            // Disallow expression-only operators at depth 0 inside type args
-            if paren == 0 && bracket == 0 && brace == 0 {
-                switch t {
-                case ";", "&&", "||", "??", "==", "===", "!=", "!==", "<=", ">=",
-                     "+", "*", "/", "%", "**", "+=", "-=", "*=", "/=", "=",
-                     "++", "--", "^", "~":
-                    return nil
-                default: break
-                }
-            }
-
-            if t == "(" { paren += 1 }
-            else if t == ")" { paren -= 1; if paren < 0 { return nil } }
-            else if t == "[" { bracket += 1 }
-            else if t == "]" { bracket -= 1; if bracket < 0 { return nil } }
-            else if t == "{" { brace += 1 }
-            else if t == "}" { brace -= 1; if brace < 0 { return nil } }
-            else if paren == 0 && bracket == 0 && brace == 0 {
-                if t == "<" {
-                    angle += 1
-                } else if t == ">" {
-                    angle -= 1
-                    if angle == 0 {
-                        let after = j + 1
-                        guard sawContent, after < tokens.count else { return nil }
-                        let follow = tokens[after]
-                        // Call `fn<T>(...)`, optional call `fn<T>?.(...)`, or tagged template ``fn<T>`...` ``
-                        if !follow.precededByNewline &&
-                            (follow.text == "(" || follow.text == "?." || follow.kind == .templateNoSub || follow.kind == .templateHead) {
-                            return after
-                        }
-                        return nil
-                    }
-                } else if t == ">>" {
-                    angle -= 2
-                    if angle == 0 {
-                        let after = j + 1
-                        guard sawContent, after < tokens.count else { return nil }
-                        let follow = tokens[after]
-                        if !follow.precededByNewline &&
-                            (follow.text == "(" || follow.text == "?." || follow.kind == .templateNoSub || follow.kind == .templateHead) {
-                            return after
-                        }
-                        return nil
-                    }
-                    if angle < 0 { return nil }
-                } else if t == ">>>" {
-                    angle -= 3
-                    if angle == 0 {
-                        let after = j + 1
-                        guard sawContent, after < tokens.count else { return nil }
-                        let follow = tokens[after]
-                        if !follow.precededByNewline &&
-                            (follow.text == "(" || follow.text == "?." || follow.kind == .templateNoSub || follow.kind == .templateHead) {
-                            return after
-                        }
-                        return nil
-                    }
-                    if angle < 0 { return nil }
-                }
-            }
-
-            sawContent = true
-            j += 1
+    /// positives on `<` / `>` comparisons or `<<` shifts like `[a! < (1 + 1), 4 > (3)]` or `[a << (1 + 1) > (1), 4 > (3)]`.
+    private mutating func matchCallTypeArguments(from start: Int) -> Int? {
+        guard start < tokens.count && (tokens[start].text == "<" || tokens[start].text == "<<") else { return nil }
+        var cursor = TypeCursor(tokens: tokens, matchingParen: matchingParen, index: start, offset: 0)
+        guard cursor.parseAngleTypeArgList(failedStarts: &failedAngleListStarts, depth: 0) else { return nil }
+        guard cursor.offset == 0 else { return nil }
+        let after = cursor.index
+        guard after < tokens.count else { return nil }
+        let follow = tokens[after]
+        // Call `fn<T>(...)`, optional call `fn<T>?.(...)`, or tagged template ``fn<T>`...` `` (including across newlines).
+        let isOptionalCall = follow.text == "?." && after + 1 < tokens.count && tokens[after + 1].text == "("
+        if follow.text == "(" || isOptionalCall || follow.kind == .templateNoSub || follow.kind == .templateHead {
+            return after
         }
         return nil
     }
 
-    private mutating func skipBalancedAngles() {
-        guard cur.text == "<" else { return }
-        var depth = 1
+    /// Splits `count` leading `>` characters off a compound closing-angle token (`>>`, `>>>`, `>=`, `>>=`, `>>>=`)
+    /// strictly in place without inserting into `tokens`, keeping all token indices stable and O(1).
+    /// Returns `true` when the remainder merged into `tokens[tokenIdx + 1]` (caller should advance `idx`),
+    /// or `false` when `tokens[tokenIdx]` now holds the remainder itself (caller leaves `idx` at `tokenIdx`).
+    private mutating func splitClosingAngle(at tokenIdx: Int, consumeAngles count: Int) -> Bool {
+        let tok = tokens[tokenIdx]
+        let leftEnd = tok.start + count
+        let remText = String(tok.text.dropFirst(count))
+        let remStart = leftEnd
+        let remCol = tok.col + count
+
+        if tokenIdx + 1 < tokens.count {
+            let next = tokens[tokenIdx + 1]
+            if next.kind == .punct && next.start == tok.end {
+                let merged = remText + next.text
+                if ["==", "===", "=>", ">>", ">>>", ">=", ">>=", ">>>="].contains(merged) {
+                    if tokenUndoLog != nil {
+                        tokenUndoLog?.append((tokenIdx, tok))
+                        tokenUndoLog?.append((tokenIdx + 1, next))
+                    }
+                    tokens[tokenIdx] = Token(
+                        kind: .punct,
+                        start: tok.start,
+                        rawStart: tok.rawStart,
+                        end: leftEnd,
+                        line: tok.line,
+                        col: tok.col,
+                        precededByNewline: tok.precededByNewline,
+                        text: String(repeating: ">", count: count)
+                    )
+                    tokens[tokenIdx + 1] = Token(
+                        kind: .punct,
+                        start: remStart,
+                        rawStart: remStart,
+                        end: next.end,
+                        line: tok.line,
+                        col: remCol,
+                        precededByNewline: false,
+                        text: merged
+                    )
+                    return true
+                }
+            }
+        }
+
+        if tokenUndoLog != nil {
+            tokenUndoLog?.append((tokenIdx, tok))
+        }
+        tokens[tokenIdx] = Token(
+            kind: .punct,
+            start: remStart,
+            rawStart: tok.rawStart,
+            end: tok.end,
+            line: tok.line,
+            col: remCol,
+            precededByNewline: false,
+            text: remText
+        )
+        return false
+    }
+
+    @discardableResult
+    private mutating func skipBalancedAngles(stopOnBareTernary: Bool = false) -> Bool {
+        guard cur.text == "<" || cur.text == "<<" else { return true }
+        if let stopIdx = unclosedAngleEnds[idx] {
+            unclosedTypeArguments = true
+            idx = max(stopIdx, idx + 1)
+            return false
+        }
+        if stopOnBareTernary, let stopIdx = failedSpeculativeAngleEnds[idx] {
+            unclosedTypeArguments = true
+            idx = max(stopIdx, idx + 1)
+            return false
+        }
+        var depth = cur.text == "<<" ? 2 : 1
+        var expectedParenAtDepth: [Int] = cur.text == "<<" ? [1] : []
+        var openAngleIndices: [Int] = cur.text == "<<" ? [idx, idx] : [idx]
+        var conditionalDepthStack: [Int] = cur.text == "<<" ? [0, 0] : [0]
         idx += 1
         while cur.kind != .eof && depth > 0 {
             let t = cur.text
-            if t == ";" { break }
-            if t == "<" { depth += 1; idx += 1 }
-            else if let width = closingAngleWidth(t) {
-                // A closing token wider than the open depth, or one that leaves an
-                // `=` behind at depth 0, carries operator text past the type
-                // (`N<1>> -3`, `N<1>>= x`): flag it so casts reject loudly.
-                if width > depth || (depth == width && t.hasSuffix("=")) { unclosedTypeArguments = true }
-                depth = max(0, depth - width)
+            if t == ";" || t == ")" || t == "]" || t == "}" { break }
+            if t == "<" {
+                depth += 1
+                openAngleIndices.append(idx)
+                conditionalDepthStack.append(0)
                 idx += 1
-            } else if t == "(" { skipBalancedParens() }
-            else if t == "[" { skipBalancedBrackets() }
-            else if t == "{" { skipBalancedBraces() }
-            else { idx += 1 }
+            } else if t == "<<" {
+                depth += 2
+                expectedParenAtDepth.append(depth - 1)
+                openAngleIndices.append(idx)
+                openAngleIndices.append(idx)
+                conditionalDepthStack.append(0)
+                conditionalDepthStack.append(0)
+                idx += 1
+            } else if let width = closingAngleWidth(t) {
+                let newDepth = depth - width
+                if let expected = expectedParenAtDepth.last, newDepth <= expected {
+                    if newDepth < expected || t.hasSuffix("=") {
+                        unclosedTypeArguments = true
+                        return false
+                    }
+                    expectedParenAtDepth.removeLast()
+                    openAngleIndices.removeLast(width)
+                    conditionalDepthStack.removeLast(width)
+                    depth = newDepth
+                    idx += 1
+                    if cur.text != "(" {
+                        unclosedTypeArguments = true
+                        return false
+                    }
+                    continue
+                }
+                if width > depth || (width == depth && t.hasSuffix("=")) {
+                    // Split closing `>` bytes from any trailing operator (`>`, `>=`, `>>`, `>>>`, `=`, `=>`, etc.).
+                    let merged = splitClosingAngle(at: idx, consumeAngles: depth)
+                    openAngleIndices.removeAll()
+                    conditionalDepthStack.removeAll()
+                    depth = 0
+                    if merged {
+                        idx += 1
+                    }
+                } else {
+                    openAngleIndices.removeLast(width)
+                    conditionalDepthStack.removeLast(width)
+                    depth = newDepth
+                    idx += 1
+                }
+            } else if stopOnBareTernary && cur.kind == .ident && t == "extends" && !isMemberProperty(at: idx) {
+                conditionalDepthStack[conditionalDepthStack.count - 1] += 1
+                idx += 1
+            } else if stopOnBareTernary && cur.kind == .ident && isExpressionOnlyKeyword(t) && !isMemberProperty(at: idx) {
+                unclosedTypeArguments = true
+                for openIdx in openAngleIndices {
+                    failedSpeculativeAngleEnds[openIdx] = max(idx, openIdx + 1)
+                }
+                return false
+            } else if stopOnBareTernary && t == "?" {
+                if conditionalDepthStack[conditionalDepthStack.count - 1] > 0 {
+                    conditionalDepthStack[conditionalDepthStack.count - 1] -= 1
+                    idx += 1
+                } else {
+                    unclosedTypeArguments = true
+                    for openIdx in openAngleIndices {
+                        failedSpeculativeAngleEnds[openIdx] = max(idx, openIdx + 1)
+                    }
+                    return false
+                }
+            } else if t == "(" {
+                skipBalancedParens()
+            } else if t == "[" {
+                skipBalancedBrackets()
+            } else if t == "{" {
+                skipBalancedBraces()
+            } else {
+                idx += 1
+            }
         }
-        if depth > 0 { unclosedTypeArguments = true }
+        if depth > 0 || !expectedParenAtDepth.isEmpty {
+            unclosedTypeArguments = true
+            if depth > 0 {
+                for openIdx in openAngleIndices {
+                    unclosedAngleEnds[openIdx] = max(idx, openIdx + 1)
+                }
+            }
+            return false
+        }
+        return true
     }
 
     private mutating func skipBalancedParens() {
         guard cur.text == "(" else { return }
+        if let close = matchingParen[idx] {
+            idx = close + 1
+            return
+        }
         var depth = 0
         while cur.kind != .eof {
             if cur.text == "(" { depth += 1 }
@@ -2216,6 +3107,10 @@ private struct Stripper {
 
     private mutating func skipBalancedBrackets() {
         guard cur.text == "[" else { return }
+        if let close = matchingBracket[idx] {
+            idx = close + 1
+            return
+        }
         var depth = 0
         while cur.kind != .eof {
             if cur.text == "[" { depth += 1 }
@@ -2231,6 +3126,10 @@ private struct Stripper {
 
     private mutating func skipBalancedBraces() {
         guard cur.text == "{" else { return }
+        if let close = matchingBrace[idx] {
+            idx = close + 1
+            return
+        }
         var depth = 0
         while cur.kind != .eof {
             if cur.text == "{" { depth += 1 }

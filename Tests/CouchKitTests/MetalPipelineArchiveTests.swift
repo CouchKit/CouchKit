@@ -908,25 +908,98 @@ final class MetalPipelineArchiveTests: XCTestCase {
     XCTAssertEqual(warmOpaque.pipelineArchiveStats.cacheMisses, 0)
     XCTAssertEqual(warmOpaque.pipelineArchiveStats.serializeSuccessCount, 0)
 
-    // Adding composited pipelines appends to the same presenter archive without losing opaque ones.
+    // Adding composited pipelines either appends on GPUs that bake blend state into the
+    // shader epilogue (e.g. Apple Silicon AGXMetal) or hits the existing archive directly on
+    // GPUs with fixed-function blend state (e.g. Apple Paravirtual GPU).
     let composited = try ResidentMetalPresenter(
       device: device, compositeBackground: true, pipelineCacheDirectory: cacheDir
     )
     XCTAssertTrue(composited.pipelineArchiveStats.loadedFromDisk)
-    XCTAssertEqual(composited.pipelineArchiveStats.cacheMisses, 2)
-    XCTAssertEqual(composited.pipelineArchiveStats.serializeSuccessCount, 1)
+    let compositedStats = (
+      composited.pipelineArchiveStats.cacheHits,
+      composited.pipelineArchiveStats.cacheMisses,
+      composited.pipelineArchiveStats.serializeSuccessCount
+    )
+    XCTAssertTrue(
+      compositedStats == (0, 2, 1) || compositedStats == (2, 0, 0),
+      "Expected (0, 2, 1) for compiled blend state or (2, 0, 0) for fixed-function blend state, got \(compositedStats)"
+    )
 
     let warmOpaqueAgain = try ResidentMetalPresenter(
       device: device, compositeBackground: false, pipelineCacheDirectory: cacheDir
     )
     XCTAssertEqual(warmOpaqueAgain.pipelineArchiveStats.cacheHits, 2)
     XCTAssertEqual(warmOpaqueAgain.pipelineArchiveStats.cacheMisses, 0)
+    XCTAssertEqual(warmOpaqueAgain.pipelineArchiveStats.serializeSuccessCount, 0)
 
     let warmComposited = try ResidentMetalPresenter(
       device: device, compositeBackground: true, pipelineCacheDirectory: cacheDir
     )
     XCTAssertEqual(warmComposited.pipelineArchiveStats.cacheHits, 2)
     XCTAssertEqual(warmComposited.pipelineArchiveStats.cacheMisses, 0)
+    XCTAssertEqual(warmComposited.pipelineArchiveStats.serializeSuccessCount, 0)
+
+    // Verify that reusing cached presenter binaries preserves distinct opaque vs alpha-composited
+    // blend behavior over a non-black clearColor on both GPU architectures.
+    let queue = try XCTUnwrap(device.makeCommandQueue())
+    let srcDesc = MTLTextureDescriptor.texture2DDescriptor(
+      pixelFormat: .bgra8Unorm, width: 4, height: 4, mipmapped: false
+    )
+    srcDesc.usage = [.shaderRead]
+    srcDesc.storageMode = .shared
+    let sourceTexture = try XCTUnwrap(device.makeTexture(descriptor: srcDesc))
+    // Premultiplied 50% alpha green in BGRA8: B=0, G=128, R=0, A=128.
+    let srcPixels = [UInt8](repeating: 0, count: 4 * 4 * 4).enumerated().map { idx, _ -> UInt8 in
+      (idx % 4 == 1 || idx % 4 == 3) ? 128 : 0
+    }
+    sourceTexture.replace(
+      region: MTLRegionMake2D(0, 0, 4, 4),
+      mipmapLevel: 0,
+      withBytes: srcPixels,
+      bytesPerRow: 4 * 4
+    )
+
+    let dstDesc = MTLTextureDescriptor.texture2DDescriptor(
+      pixelFormat: .bgra8Unorm, width: 4, height: 4, mipmapped: false
+    )
+    dstDesc.usage = [.renderTarget, .shaderRead]
+    dstDesc.storageMode = .shared
+
+    func renderCenterPixel(with presenter: ResidentMetalPresenter) throws -> [UInt8] {
+      let target = try XCTUnwrap(device.makeTexture(descriptor: dstDesc))
+      let cmd = try XCTUnwrap(queue.makeCommandBuffer())
+      let encoded = presenter.encode(
+        cmd, sourceTexture, into: target, pixelated: true,
+        clearColor: MTLClearColorMake(1, 0, 0, 1)
+      )
+      XCTAssertTrue(encoded)
+      cmd.commit()
+      cmd.waitUntilCompleted()
+      XCTAssertEqual(cmd.status, .completed)
+      XCTAssertNil(cmd.error)
+      var pixel = [UInt8](repeating: 0, count: 4)
+      target.getBytes(
+        &pixel, bytesPerRow: 4 * 4,
+        from: MTLRegionMake2D(2, 2, 1, 1), mipmapLevel: 0
+      )
+      return pixel
+    }
+
+    let opaquePixel = try renderCenterPixel(with: warmOpaqueAgain)
+    let compositedPixel = try renderCenterPixel(with: warmComposited)
+
+    // Opaque presenter overwrites target directly with source (B=0, G=128, R=0, A=128).
+    XCTAssertEqual(opaquePixel[0], 0)
+    XCTAssertEqual(opaquePixel[1], 128)
+    XCTAssertEqual(opaquePixel[2], 0)
+    XCTAssertEqual(opaquePixel[3], 128)
+
+    // Composited presenter blends premultiplied green over opaque red clearColor (R≈127, G=128, B=0, A=255).
+    XCTAssertEqual(compositedPixel[0], 0)
+    XCTAssertEqual(compositedPixel[1], 128)
+    XCTAssertTrue((126...128).contains(compositedPixel[2]), "Expected blended red channel ~127, got \(compositedPixel)")
+    XCTAssertEqual(compositedPixel[3], 255)
+    XCTAssertNotEqual(opaquePixel, compositedPixel)
   }
 
   func testConcurrentInitializationsShareCacheDirectorySafely() throws {

@@ -66,7 +66,7 @@ Add `CouchKit` in your `Package.swift`:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/CouchKit/CouchKit.git", from: "0.4.1"),
+    .package(url: "https://github.com/CouchKit/CouchKit.git", from: "0.5.0"),
 ],
 targets: [
     .target(
@@ -78,7 +78,7 @@ targets: [
 ]
 ```
 
-Or in Xcode: **File → Add Package Dependencies…** and enter `https://github.com/CouchKit/CouchKit.git` (minimum version `0.4.1`, or track `branch: "main"` for unreleased commits).
+Or in Xcode: **File → Add Package Dependencies…** and enter `https://github.com/CouchKit/CouchKit.git` (minimum version `0.5.0`, or track `branch: "main"` for unreleased commits).
 
 > **Experimental 3D (`CouchKit3D`):** `Packages/CouchKit3D` is an experimental opt-in package that depends on core `CouchKit` via `path: "../.."`. To use it, clone this repository and add `Packages/CouchKit3D` as a local Swift package — see [`Packages/CouchKit3D/README.md`](Packages/CouchKit3D/README.md).
 

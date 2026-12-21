@@ -4,6 +4,36 @@ All notable changes to CouchKit are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) (`0.x` pre-1.0 minor releases may include breaking changes).
 
+## [0.5.0] - 2026-12-21
+
+### Added
+- Resident Metal Canvas2D renderer on tvOS with automatic CoreGraphics fallback and zero-readback `CAMetalLayer` presentation. Common `fillRect`, `clearRect`, `drawImage` sprites, solid paths and residual strokes, cached GPU text coverage masks (`fillText` and `strokeText`), and supported `CouchDrawList` commands run directly on Metal. Compiled render and compute pipelines persist on disk in an `MTLBinaryArchive` under `Library/Caches/CouchKit/MetalPipelines` on Apple GPU Family 3+ / Mac GPU Family 2 devices (and compile directly without archiving on Apple TV HD / A8), and unused pipelines compile lazily on first use.
+- Swift Metal Canvas2D configuration and telemetry: `CouchMetalCanvasConfig` (`.enabledDefault` starts at a `32 MiB` texture budget and scales adaptively up to `80 MiB` while keeping a `256 MiB` memory reserve; `.disabled` forces CPU CoreGraphics), `CouchCanvasConfig.metalCanvas`, `CouchMetalCanvasTelemetry`, `CouchMetalCanvasError`, and `CouchCanvasEngine` methods `enableMetalCanvas(device:config:)`, `disableMetalCanvas()`, `isMetalCanvasConfigured`, `isMetalCanvasActive`, `metalCanvasTelemetry()`, `metalPerfFields()`, `presentResidentMetal(into:pixelated:clearColor:)`, and `encodeResidentMetal(...)`. `CouchKit.perf()` adds `metalCanvasActive`, `metalRoutedDraws`, `metalFallbacks`, `metalReadbacks`, `metalWaits`, and `metalTextureMB` whenever Metal Canvas2D is configured.
+- TV runtime Web APIs so stock Three.js `GLTFLoader.parse` works directly on `.glb` buffers with embedded PNG/JPEG textures: `TextDecoder`, `TextEncoder`, `AbortController`, `AbortSignal`, `self`, `Blob`, `URL` / `URL.createObjectURL` / `URL.revokeObjectURL`, local in-memory `fetch` for `blob:` and `data:` URLs (network URLs reject with `TypeError`), `createImageBitmap(blob)`, and full-resolution `blob:` URL decoding in `HTMLImageElement` (up to `16,384 px`).
+- `CouchKit3D` (experimental) completes Khronos WebGL 1.0 and WebGL 2.0 IDL coverage (excluding `makeXRCompatible()`, as Apple TV has no WebXR runtime):
+  - WebGL 2 sampler objects (`createSampler`, `deleteSampler`, `isSampler`, `bindSampler`, `samplerParameteri`/`f`, `getSamplerParameter`), query objects (`createQuery`, `deleteQuery`, `isQuery`, `beginQuery`, `endQuery`, `getQuery`, `getQueryParameter` with event-loop deferred availability), and transform feedback (`createTransformFeedback`, `deleteTransformFeedback`, `isTransformFeedback`, `bindTransformFeedback`, `beginTransformFeedback`, `endTransformFeedback`, `pauseTransformFeedback`, `resumeTransformFeedback`, `transformFeedbackVaryings`, `getTransformFeedbackVarying`).
+  - Inspection getters, predicates, and remaining WebGL 1/2 methods: `getFramebufferAttachmentParameter`, `getRenderbufferParameter`, `getBufferParameter`, `getUniform`, `getVertexAttrib`, `getVertexAttribOffset`, `getAttachedShaders`, `getIndexedParameter`, `getInternalformatParameter`, `getFragDataLocation`, `validateProgram`, `is*` predicates, `copyBufferSubData`, `drawRangeElements`, `sampleCoverage`, integer vertex attributes (`vertexAttribI4i`/`I4ui`/`I4iv`/`I4uiv`), and non-square matrix uniforms (`uniformMatrix{2x3,3x2,2x4,4x2,3x4,4x3}fv`).
+  - Driver-probed extension objects via `getSupportedExtensions()` and `getExtension(name)`: `EXT_color_buffer_float`, `EXT_color_buffer_half_float`, `EXT_float_blend`, `OES_texture_float_linear`, `OES_texture_half_float_linear`, `EXT_texture_filter_anisotropic`, `WEBGL_debug_renderer_info`, and `WEBGL_lose_context` (`loseContext()` and `restoreContext()` dispatching `webglcontextlost` and `webglcontextrestored` asynchronously on `gl.canvas`).
+  - Native `CouchGLBatch` batching for `bindBufferBase`, `bindBufferRange`, `uniform*iv`, and `uniform*uiv`.
+- Swift Configuration reference (`docs/reference/configuration.md`), local verification runner (`scripts/verify`, with `--full` for heavy stress and fuzz suites), browser-player sync tool (`scripts/sync-web-play.mjs`), `CouchKit.padStats()` support in `Examples/web-play.html`, and optional build-slot coordination (`BUILD_SLOT` / `BUILD_SLOT_JOBS`) in `scripts/device-test`.
+
+### Changed
+- **Breaking (Canvas2D resource caps and bounds):** `CouchCanvasEngine` caps live offscreen canvases (`defaultMaxOffscreenCanvases = 256`, configurable via `maxOffscreenCanvases`) and patterns (`defaultMaxPatterns = 256`, configurable via `maxPatterns`). Applied blur sigma and `shadowBlur` clamp at `512` while preserving the assigned JS getter values, filter spread caps at `16,384 px`, painted dash work is bounded across contours and stroked glyphs, and extreme finite CoreGraphics geometry and filter inputs clamp safely instead of stalling or crashing.
+- **Breaking (`CouchKit3D` uniform validation):** `uniform*fv`, `uniform*iv`, and `uniformMatrix*fv` validate array lengths, `srcOffset`/`srcLength` ranges, and uniform locations strictly per the WebGL specification.
+- Canvas2D path batches dispatch through the JavaScriptCore C API, QR rasters cache by payload, exact 2× `lighter` draws use an accelerated fast path, and `CouchPadServer` parses 60 Hz phone state frames with a zero-allocation UTF-8 scanner.
+- Pruned obsolete internal `COUCHKIT_*` A/B environment variables; the four supported diagnostic flags (`COUCHKIT_METAL_CANVAS`, `COUCHKIT_HUD_GL`, `COUCHKIT_HUD_GL_STATS`, `COUCHKIT_GL_MASK_RIGHT_SHIFT`) are documented in `docs/reference/configuration.md`.
+- `ThreeFog3D` adds quality-governor step-up hysteresis, stall filtering, and a 60 fps automatic floor.
+- Split Swift package test targets into `CouchKitTests`, `CouchKitHarnessTests`, and `CouchKitPreviewTests`, and wired all seven 2D examples into CI.
+
+### Fixed
+- `ctx.reset()` now clears the underlying clip region, including transformed clips.
+- Normalized `arc()` and `ellipse()` angles to a single turn (with trigonometric reduction for extreme finite angles) so CoreGraphics no longer hangs in unbounded Bezier loops or drops multi-turn arcs.
+- `CouchTypeScriptStripper` fixes ASI statement boundaries, generic call expressions, and nested closing angle brackets (`>>`, `>>>`).
+- `CouchKit3D` (experimental) automatically masks variable right shifts (`>>` and `>>=`) in GLSL ES 3.00 shaders on Apple TV HD (A8), including comma-separated `const` declarations and block-scoped variables, while keeping `getShaderSource()` equal to the original shader source.
+- `CouchKit3D` (experimental) handles WebGL 2 default-framebuffer `drawBuffers`, `readBuffer`, and `getParameter` calls per spec.
+
+`CouchKit3D` remains experimental and is used as a local path package from a clone of this repository (`Packages/CouchKit3D`); it is not part of the tagged `CouchKit` product.
+
 ## [0.4.1] - 2026-12-16
 
 ### Added

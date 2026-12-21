@@ -2605,7 +2605,7 @@
       }
     }
 
-    // Hosts without __CK_C_PATH_BATCH (or with COUCHKIT_PATH_BATCH=0) send each path call straight to native.
+    // Hosts without __CK_C_PATH_BATCH send each path call straight to native.
     if (!pathBatchNative) {
       const direct = [null, bridge.__CK_C_BEGIN_PATH, bridge.__CK_C_MOVE_TO, bridge.__CK_C_LINE_TO,
         bridge.__CK_C_CLOSE_PATH, bridge.__CK_C_QUAD_TO, bridge.__CK_C_BEZIER_TO, bridge.__CK_C_ARC_TO,

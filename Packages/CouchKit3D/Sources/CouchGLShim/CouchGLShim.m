@@ -546,7 +546,6 @@ typedef struct CouchGLContext {
     int overlayTextureWidth[COUCH_GL_OVERLAY_TEXTURES], overlayTextureHeight[COUCH_GL_OVERLAY_TEXTURES];
     int32_t overlayFramebuffer;
     int overlayMaxTextureSize, overlayMaxDrawBuffers;
-    bool overlayBGRA;  // COUCHKIT_HUD_GL_FORMAT=bgra: upload as BGRA (the driver's native order) + texture swizzle
     // Zero-copy frames: one texture per canvas IOSurface (retained), and the surfaces the GPU may still read,
     // each holding an IOSurface use count until its fence signals.
     int overlaySurfaceSupport;  // 0 untried, 1 works, -1 failed
@@ -7865,15 +7864,9 @@ bool couch_gl_overlay_prepare(JSObjectRef gl) {
         glUseProgram(program);
         glUniform1i(glGetUniformLocation(program, "overlay"), 0);
         glGenVertexArrays(1, &c->overlayVAO);
-        const char *format = getenv("COUCHKIT_HUD_GL_FORMAT");
-        c->overlayBGRA = format && strcmp(format, "bgra") == 0;
         glGenTextures(COUCH_GL_OVERLAY_TEXTURES, c->overlayTextures);
         for (int t = 0; t < COUCH_GL_OVERLAY_TEXTURES; t++) {
             glBindTexture(GL_TEXTURE_2D, c->overlayTextures[t]);
-            if (c->overlayBGRA) {  // the canvas bytes are RGBA; sampling swaps them back
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_R, GL_BLUE);
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_B, GL_RED);
-            }
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
@@ -7899,8 +7892,8 @@ bool couch_gl_overlay_prepare(JSObjectRef gl) {
         c->overlayProgram = 0;
     }
     if (err != GL_NO_ERROR) NSLog(@"[CouchKit3D] overlay prepare GL error 0x%x", err);
-    NSLog(@"[CouchKit3D] overlay compositor %s (default framebuffer %d, upload %s)",
-          c->overlayReady > 0 ? "ready" : "unavailable", c->overlayFramebuffer, c->overlayBGRA ? "bgra" : "rgba");
+    NSLog(@"[CouchKit3D] overlay compositor %s (default framebuffer %d)",
+          c->overlayReady > 0 ? "ready" : "unavailable", c->overlayFramebuffer);
     return c->overlayReady > 0;
 }
 
@@ -8135,10 +8128,7 @@ static bool overlay_composite(JSObjectRef gl, const CouchGLOverlay *o, bool stat
     glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
     glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
     if (o->reallocate || c->overlayTextureWidth[t] != o->width || c->overlayTextureHeight[t] != o->height) {
-        if (c->overlayBGRA)
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, o->width, o->height, 0, GL_BGRA_EXT, GL_UNSIGNED_BYTE, o->bytes);
-        else
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, o->width, o->height, 0, GL_RGBA, GL_UNSIGNED_BYTE, o->bytes);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, o->width, o->height, 0, GL_RGBA, GL_UNSIGNED_BYTE, o->bytes);
         c->overlayTextureWidth[t] = o->width;
         c->overlayTextureHeight[t] = o->height;
         uploaded = (uint64_t)o->width * (uint64_t)o->height * 4;
@@ -8151,7 +8141,7 @@ static bool overlay_composite(JSObjectRef gl, const CouchGLOverlay *o, bool stat
             int32_t x1 = r.x + r.width > o->width ? o->width : r.x + r.width;
             int32_t y1 = r.y + r.height > o->height ? o->height : r.y + r.height;
             if (x0 >= x1 || y0 >= y1) continue;
-            glTexSubImage2D(GL_TEXTURE_2D, 0, x0, y0, x1 - x0, y1 - y0, c->overlayBGRA ? GL_BGRA_EXT : GL_RGBA, GL_UNSIGNED_BYTE,
+            glTexSubImage2D(GL_TEXTURE_2D, 0, x0, y0, x1 - x0, y1 - y0, GL_RGBA, GL_UNSIGNED_BYTE,
                             o->bytes + (size_t)y0 * o->rowBytes + (size_t)x0 * 4);
             uploaded += (uint64_t)(x1 - x0) * (uint64_t)(y1 - y0) * 4;
             call->uploads++;

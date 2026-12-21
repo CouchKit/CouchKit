@@ -801,7 +801,7 @@ extension CouchCanvasEngine {
         let pathOpArity = [-1, 0, 2, 2, 0, 4, 6, 5, 4, 6, 8, 5, 8]
         let drawOpArity = [4, 10, 4, 1]
         let drawOpBase = pathOpArity.count
-        let drawBatchOn = drawBatchEnabled && ProcessInfo.processInfo.environment["COUCHKIT_PATH_BATCH"] != "0"
+        let drawBatchOn = drawBatchEnabled
         let stateBatchOn = drawBatchOn && drawStateBatchEnabled
         let stateOpArity = stateBatchOn ? QueuedCanvasState.allCases.map(\.arity) : []
         let pathBatchArity = drawBatchOn ? pathOpArity + drawOpArity + stateOpArity : pathOpArity
@@ -986,13 +986,11 @@ extension CouchCanvasEngine {
             flushRecorded()
         }
 
-        if ProcessInfo.processInfo.environment["COUCHKIT_PATH_BATCH"] != "0" {
-            CouchFastFunction.define(jsCtx, "__CK_C_PATH_BATCH", pathBatchFn)
-            // The shim queues draw commands only when this flag is true.
-            jsCtx.setObject(drawBatchOn, forKeyedSubscript: "__CK_C_DRAW_BATCH" as NSString)
-            jsCtx.setObject(stateBatchOn, forKeyedSubscript: "__CK_C_DRAW_STATE_BATCH" as NSString)
-            drawBatchContext = drawBatchOn ? jsCtx : nil
-        }
+        CouchFastFunction.define(jsCtx, "__CK_C_PATH_BATCH", pathBatchFn)
+        // The shim queues draw commands only when this flag is true.
+        jsCtx.setObject(drawBatchOn, forKeyedSubscript: "__CK_C_DRAW_BATCH" as NSString)
+        jsCtx.setObject(stateBatchOn, forKeyedSubscript: "__CK_C_DRAW_STATE_BATCH" as NSString)
+        drawBatchContext = drawBatchOn ? jsCtx : nil
 
         CouchFastFunction.define(jsCtx, "__CK_C_FILL") { [weak self] args in
             guard let self = self, let id = args.int(0), let rule = args.int(1),

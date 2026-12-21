@@ -41,8 +41,6 @@ enum CouchMachClock {
 // tiles are guaranteed zero, so a full-canvas clearRect only has to zero the marked tiles. A HUD that clears and
 // redraws a few panels each frame then touches a fraction of the buffer instead of all of it.
 struct CanvasTileMask {
-    // COUCHKIT_TILE_CLEAR=0 marks every write as full-canvas (the pre-tile behavior), for A/B measurement.
-    static let enabled = ProcessInfo.processInfo.environment["COUCHKIT_TILE_CLEAR"] != "0"
     static let tileShift = 5
     static let tileSize = 1 << tileShift
     let width: Int
@@ -93,7 +91,6 @@ struct CanvasTileMask {
     // Marks the tiles overlapping the half-open pixel rect [x0, x1) x [y0, y1) (top-left origin), clamped.
     mutating func mark(x0: Int, y0: Int, x1: Int, y1: Int) {
         if isFull { return }
-        guard Self.enabled else { markAll(); return }
         let cx0 = max(0, x0), cy0 = max(0, y0), cx1 = min(width, x1), cy1 = min(height, y1)
         guard cx0 < cx1, cy0 < cy1 else { return }
         markedPixels += (cx1 - cx0) * (cy1 - cy0)
@@ -1359,10 +1356,7 @@ final class CouchBitmapCanvas {
     // `overlayTargets[k]` is copy k's pending damage (nil: needs a full upload). `layerStale` says whether a
     // layer still needs the current pixels published (writes, GL frames, which leave the layer empty);
     // snapshots do not clear it, only a drawable or image presentation does.
-    static let overlayRingSize: Int = {
-        let n = Int(ProcessInfo.processInfo.environment["COUCHKIT_HUD_GL_RING"] ?? "") ?? 3
-        return max(1, min(CouchOverlayFrame.maxTargets, n))
-    }()
+    static let overlayRingSize = 3
     private var overlayTargets: [CanvasTileMask?] = []
     private var overlayCurrent = 0
     private var overlayDamage = CanvasTileMask(width: 0, height: 0)

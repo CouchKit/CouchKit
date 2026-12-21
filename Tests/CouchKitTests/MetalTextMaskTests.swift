@@ -186,7 +186,7 @@ final class MetalTextMaskTests: XCTestCase {
     func testTransformsClippingCompositesAndHostBatchingParity() throws {
         // Test under .standardHost (drawBatching + drawStateBatching + fastShimStateSkips enabled)
         // as well as transforms (subpixel translate, scale, rotate, mirror), clips, and composite modes.
-        let hostConfig = CouchMetalCanvasConfig.enabledDefault.forStandardHost(environment: [:])
+        let hostConfig = CouchMetalCanvasConfig.enabledDefault.forStandardHost()
         XCTAssertEqual(hostConfig.rendererOptions, .standardHost)
 
         let result = try runParity(width: 256, height: 192, config: hostConfig, maxAllowedError: 0, script: """

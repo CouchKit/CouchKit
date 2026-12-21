@@ -63,11 +63,9 @@ public struct CouchMetalCanvasConfig: Sendable, Equatable {
     }
 
     /// Returns a copy configured for a standard frame-loop host (`CouchGameViewController`).
-    func forStandardHost(
-        environment: [String: String] = ProcessInfo.processInfo.environment
-    ) -> CouchMetalCanvasConfig {
+    func forStandardHost() -> CouchMetalCanvasConfig {
         var resolved = self
-        resolved.rendererOptions = rendererOptions.forStandardHost(environment: environment)
+        resolved.rendererOptions = rendererOptions.forStandardHost()
         return resolved
     }
 

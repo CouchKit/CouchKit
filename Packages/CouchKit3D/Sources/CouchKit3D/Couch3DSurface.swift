@@ -150,7 +150,7 @@ public final class Couch3DSurface {
         }
         var gl = nativeGL
         var batched = false
-        if CouchGLBatch.isEnabled, let wrapped = CouchGLBatch.wrap(nativeGL, in: jsCtx, methodNames: Self.methodNames(version: Int32(version.rawValue))) {
+        if let wrapped = CouchGLBatch.wrap(nativeGL, in: jsCtx, methodNames: Self.methodNames(version: Int32(version.rawValue))) {
             gl = wrapped
             batched = true
             if !config.globalName.isEmpty {
@@ -166,7 +166,7 @@ public final class Couch3DSurface {
            ProcessInfo.processInfo.environment["COUCHKIT_HUD_GL"] != "0" {
             compositesHUD = couch_gl_overlay_prepare(glRef)
         }
-        NSLog("[CouchKit3D] HUD composite %@", compositesHUD ? (Self.prefersZeroCopy ? "gl (zero-copy)" : "gl (texture upload)") : "layer")
+        NSLog("[CouchKit3D] HUD composite %@", compositesHUD ? "gl (zero-copy)" : "layer")
         let attrs: [String: Any] = [
             "alpha": false, "antialias": config.antialias, "depth": config.depth, "stencil": config.stencil,
             "premultipliedAlpha": true, "preserveDrawingBuffer": config.preserveDrawingBuffer,
@@ -187,11 +187,9 @@ public final class Couch3DSurface {
 
     public var compositesOverlay: Bool { compositesHUD }
 
-    /// The composite samples the canvas IOSurface in place (zero-copy) and uploads only when that is unavailable;
-    /// `COUCHKIT_HUD_GL_UPLOAD=texture` forces the upload path (A/B).
-    private static let prefersZeroCopy = ProcessInfo.processInfo.environment["COUCHKIT_HUD_GL_UPLOAD"] != "texture"
+    /// The composite samples the canvas IOSurface in place (zero-copy) and uploads only when that is unavailable.
     public var overlayAcceptsSurfaces: Bool {
-        guard compositesHUD, Self.prefersZeroCopy, let ref = nativeGL?.jsValueRef else { return false }
+        guard compositesHUD, let ref = nativeGL?.jsValueRef else { return false }
         return couch_gl_overlay_surface_usable(ref)
     }
 

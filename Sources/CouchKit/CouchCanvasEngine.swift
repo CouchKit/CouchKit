@@ -843,7 +843,7 @@ public final class CouchCanvasEngine {
             drawn = c.convertToDeviceSpace(quad)
         }
         c.restoreGState()
-        if drawImageMarksExtent, !drawn.isNull {
+        if !drawn.isNull {
             // markDirty widens the rect for antialiasing and the shadow, and treats unbounded composites as
             // damage everywhere.
             dst.markDirty(device: drawn.insetBy(dx: -1, dy: -1))
@@ -851,10 +851,6 @@ public final class CouchCanvasEngine {
             dst.markDirty()
         }
     }
-
-    // COUCHKIT_DRAWIMAGE_EXTENT=0 marks a slow-path drawImage as damage everywhere (the previous behavior), which
-    // makes every swap-chain buffer copy the whole canvas; for A/B measurement.
-    static let drawImageMarksExtent = ProcessInfo.processInfo.environment["COUCHKIT_DRAWIMAGE_EXTENT"] != "0"
 
     // Decodes a data: URL (or bare base64) into a new offscreen CouchBitmapCanvas, capped at 512 px on its longest
     // side so JS-side Image/Audio decode never explodes the pool. Returns [id, width, height] or an empty array.

@@ -16,10 +16,8 @@ import JavaScriptCore
 /// itself (or an object inheriting from it); a call whose receiver does not reach a native context (for
 /// example a `Proxy` around it, which JavaScriptCore's C API does not see through) is a no-op.
 public enum CouchGLBatch {
-    /// `COUCHKIT_GL_BATCH=0` publishes the raw native context instead (A/B switch).
-    public static var isEnabled: Bool {
-        ProcessInfo.processInfo.environment["COUCHKIT_GL_BATCH"] != "0"
-    }
+    /// GL command batching is always enabled when the native queue is available.
+    public static var isEnabled: Bool { true }
 
     /// Wraps `gl`, which must expose `__registerBatch` / `__flushBatch`. Returns nil (and logs why) when
     /// the batch cannot be installed, in which case callers keep using `gl` directly.

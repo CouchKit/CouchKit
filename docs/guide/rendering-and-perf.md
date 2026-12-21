@@ -107,12 +107,13 @@ Custom hosts start with CPU rendering. Call `try engine.enableMetalCanvas()` bef
 **GPU operations**
 - **Common `fillRect` operations**: solid unclipped, offscreen-clamped, integer-rect-clipped, and fractional clipped fills (`source-over`, `lighter`, `destination-out`) on the main canvas and admitted offscreen canvases.
 - **Solid path and residual stroke coverage**: unantialiased solid path fills (`fill`), cached path/coverage masks, residual and translucent solid strokes (`stroke`), additive solid geometry, and covered/reflection path clips under the default Metal configuration.
+- **Cached GPU text coverage masks (`fillText` / `strokeText`)**: common solid `fillText` and `strokeText` draws (supporting `textAlign`, `textBaseline`, `maxWidth`, `letterSpacing`, transforms, `globalAlpha`, `source-over` / `lighter` / `destination-out`, integer rect clips, and covered convex path clips) execute via bounded LRU-cached GPU text masks with `0` GPU-to-CPU readbacks; color emoji/glyphs, gradients, patterns, shadows, `ctx.filter`, unsupported clips, and other composite modes fall back cleanly to CoreGraphics.
 - **Common sprite `drawImage` operations**: 1:1 unclipped and rect-clipped blits, scaled/mirrored/quarter-turn mapped `source-over` sprites, exact 2× and direct fractional `lighter` blits, full-source compositing, and optional bounded sampled windows for budget-refused sources.
 - **Resident presentation without CPU readback**: `CouchGameViewController` presents the resident Metal destination directly into a BGRA8 `CAMetalLayer` via `ResidentMetalPresenter` (honoring `pixelated` nearest/linear filtering and `backgroundColor`), with `0` CPU readbacks on pure GPU frames.
 - **Deferred `putImageData` uploads**: pixel uploads track dirty rectangles and upload on demand rather than forcing readbacks.
 
 **CPU fallback and read boundaries:**
-- Other operations (`strokeRect`, `fillText`, `strokeText`, `ctx.filter` including `blur()`, antialiased or gradient/pattern-painted paths and strokes, gradients, patterns, shadows, unsupported arbitrary path clips, `drawList` replay) and explicit CPU reads (`getImageData`, `toDataURL`, `createPattern`, and developer error overlays) synchronize GPU-owned pixels back to the CPU backing automatically, then re-upload only the dirty region on the next GPU draw.
+- Other operations (`strokeRect`, `ctx.filter` including `blur()`, antialiased or gradient/pattern-painted paths and strokes, gradient/pattern/shadowed/filtered/emoji text, gradients, patterns, shadows, unsupported arbitrary path clips, `drawList` replay) and explicit CPU reads (`getImageData`, `toDataURL`, `createPattern`, and developer error overlays) synchronize GPU-owned pixels back to the CPU backing automatically, then re-upload only the dirty region on the next GPU draw.
 - `clearRect` full-canvas clears and `ctx.reset()` skip GPU readback while preserving clip reset and ordering.
 - The host uses CPU presentation if no device or resident session is available. A missed drawable keeps the previous frame. After a Metal error, the host resumes CPU drawing only if retirement synchronizes the canvas successfully. If `try engine.disableMetalCanvas()` throws, discard the engine. The standard host stops the session in that case.
 
@@ -121,7 +122,7 @@ Custom hosts start with CPU rendering. Call `try engine.enableMetalCanvas()` bef
 - JS: `CouchKit.perf()` exposes `metalCanvasActive`, `metalRoutedDraws`, `metalFallbacks`, `metalReadbacks`, `metalWaits`, and `metalTextureMB` when configured.
 
 **Remaining gaps:**
-- GPU-accelerated text coverage masks (`fillText` / `strokeText`), `ctx.filter` (including `blur()`), shadows, gradients/patterns, `drawList` replay, and unsupported arbitrary path clips remain on the CPU/CoreGraphics fallback path under default Metal presets; solid unantialiased path fills and residual/translucent solid strokes already route through GPU coverage masks.
+- `ctx.filter` (including `blur()`), shadows, gradients/patterns, color emoji text runs, `drawList` replay, and unsupported arbitrary path clips remain on the CPU/CoreGraphics fallback path under default Metal presets; common solid `fillText`/`strokeText`, solid unantialiased path fills, and residual/translucent solid strokes route through GPU coverage masks.
 - `couchkit-preview` and `couchkit-harness` remain on the CPU reference path by default.
 
 | Area | Supported |

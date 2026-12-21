@@ -62,6 +62,9 @@ struct MetalRendererOptions: Sendable, Equatable {
     /// Route opaque solid residual fills and strokes through GPU coverage masks.
     var residualSolidDraws: Bool
 
+    /// Route common solid `fillText` and `strokeText` draws through cached GPU text coverage masks.
+    var textMasks: Bool
+
     /// Route clipped solid fills and blurred sprites through the frosted-clip coverage path.
     /// Off in production presets; enabled selectively in unit tests exercising coverage-probe sync.
     var frostedClippedDraws: Bool
@@ -89,6 +92,7 @@ struct MetalRendererOptions: Sendable, Equatable {
         lighterRoutes: true,
         reflections: true,
         residualSolidDraws: true,
+        textMasks: true,
         frostedClippedDraws: false,
         drawBatching: false,
         drawStateBatching: false,
@@ -108,6 +112,7 @@ struct MetalRendererOptions: Sendable, Equatable {
         lighterRoutes: true,
         reflections: true,
         residualSolidDraws: true,
+        textMasks: true,
         frostedClippedDraws: false,
         drawBatching: true,
         drawStateBatching: true,
@@ -126,6 +131,7 @@ struct MetalRendererOptions: Sendable, Equatable {
         lighterRoutes: false,
         reflections: false,
         residualSolidDraws: false,
+        textMasks: false,
         frostedClippedDraws: false,
         drawBatching: false,
         drawStateBatching: false,

@@ -41,17 +41,33 @@ private let spriteShader = """
       uint4 pp;       // premultiplied paint channels for paint alpha < 1
       uint4 p8;       // straight paint bytes for paint alpha 1
       uint pa8;
-      uint opaque;
+      uint opaque;    // bit 0: opaque; bits 1..2: mode (0=sourceOver, 1=lighter, 2=destinationOut); bit 3: pureBlackFloor
       uint2 origin;
   };
 
   // Programmable blending: the mask came from clear-canvas draws, and the destination is read only here, as the
-  // blend input. Paint alpha 1 rounds through (t + t>>8 + 1)>>8; anything else is integer source-over.
+  // blend input. Matches MetalTextMask.blend bit-for-bit across source-over, lighter, and destination-out.
   static uint4 textBlend(uint4 d, uint c, constant TextPaint &p) {
-      if (p.opaque != 0) {
+      bool isOpaque = (p.opaque & 1u) != 0u;
+      uint mode = (p.opaque >> 1u) & 3u;
+      bool blackFloor = (p.opaque & 8u) != 0u;
+      if (mode == 1u) {
+          uint4 sc = (p.pp * c + 127u) / 255u;
+          return min(d + sc, uint4(255u));
+      }
+      if (mode == 2u) {
+          uint sa = isOpaque ? c : (c * p.pa8 + 127u) / 255u;
+          uint4 y = d * (255u - sa);
+          return blackFloor ? (y / 255u) : ((y + 127u) / 255u);
+      }
+      if (isOpaque) {
           uint4 x = uint4(p.p8.rgb, 255u) * c;
           uint4 y = d * (255u - c);
-          return (x + y + (x >> 8) + (y >> 8) + 2u) >> 8;
+          uint4 out = (x + y + (x >> 8) + (y >> 8) + 2u) >> 8;
+          if (blackFloor && p.p8.x == 0u && p.p8.y == 0u && p.p8.z == 0u) {
+              out.rgb = (d.rgb * (255u - c)) / 255u;
+          }
+          return out;
       }
       uint sa = (c * p.pa8 + 127u) / 255u;
       uint4 sc = (p.pp * c + 127u) / 255u;
@@ -298,6 +314,7 @@ final class ResidentMetalCanvas {
     var shadowUploads = 0, shadowBytes = 0, paintedMasks = 0, paintedBytes = 0
     var textReuseHits = 0
     var textMasks = 0, textGuarded = 0, textDraws = 0, textUploads = 0, textBytes = 0, textHits = 0
+    var textGPUResidentBytes = 0, textGPUEvictions = 0
     var proxyBlits = 0, proxyBytes = 0, encodedOutputs = 0, missedOutputs = 0
     var skippedSnapshots = 0, skippedSnapshotBytes = 0, snapshotReadSubmissions = 0
     // Admitted canvas draws only. Upload, snapshot and presentation encoders are separate.
@@ -589,6 +606,16 @@ final class ResidentMetalCanvas {
   private(set) var liveTextureBytes = 0
   var windowCount: Int { windowIDs.count }
 
+  /// Recomputed ground-truth sum of resident texture bytes across surfaces, sprite asset, cached sprites/windows,
+  /// and cached GPU text mask textures. Used to verify `liveTextureBytes` accounting stays exact.
+  var expectedLiveTextureBytes: Int {
+    let surfaceBytes = surfaces?.bytes ?? 0
+    let assetBytes = asset?.allocatedSize ?? 0
+    let cachedBytes = cached.values.reduce(0) { $0 + $1.allocatedSize }
+    let textBytes = textMaskTextures.values.reduce(0) { $0 + $1.texture.allocatedSize }
+    return surfaceBytes + assetBytes + cachedBytes + textBytes
+  }
+
   private func addTextureBytes(_ delta: Int) {
     liveTextureBytes += delta
     ledger.update { $0.textureBytes += delta }
@@ -704,6 +731,11 @@ final class ResidentMetalCanvas {
     let texture: MTLTexture
     var lastUse: Int
   }
+  private struct TextMaskTexture {
+    weak var identity: MetalTextMask.CacheIdentity?
+    let texture: MTLTexture
+    var lastUse: Int
+  }
 
   let options: MetalRendererOptions
   private(set) var mappedInstances = 0
@@ -716,6 +748,47 @@ final class ResidentMetalCanvas {
   private(set) var passGroupingSavedSwitches = 0
   var pathMaskGPUByteLimit = 4 << 20
   private var pathMaskTextures: [ObjectIdentifier: PathMaskTexture] = [:]
+  var textMaskGPUByteLimit = 4 << 20
+  var textMaskGPUEntryLimit = 128
+  private var textMaskTextures: [UInt64: TextMaskTexture] = [:]
+  var textMaskTextureCount: Int { textMaskTextures.count }
+  private(set) var textMaskBytes = 0
+
+  /// Evicts idle GPU text mask textures (orphaned entries first, then LRU) to reclaim at least `needBytes`
+  /// from `liveTextureBytes`. Never touches textures referenced by in-flight submissions.
+  @discardableResult
+  func evictIdleTextMasks(needBytes: Int = Int.max) -> Int {
+    guard !textMaskTextures.isEmpty else { return 0 }
+    let oldestInFlight = ledger.oldestInFlight ?? Int.max
+    var freed = 0
+    let dead = textMaskTextures.filter { $0.value.identity == nil && $0.value.lastUse < oldestInFlight }.map(\.key)
+    for key in dead {
+      if let old = textMaskTextures.removeValue(forKey: key) {
+        let size = old.texture.allocatedSize
+        freed += size
+        textMaskBytes -= size
+        addTextureBytes(-size)
+        ledger.update {
+          $0.textGPUResidentBytes -= size
+          $0.textGPUEvictions += 1
+        }
+      }
+    }
+    while freed < needBytes {
+      guard let oldest = textMaskTextures.filter({ $0.value.lastUse < oldestInFlight })
+        .min(by: { $0.value.lastUse < $1.value.lastUse }) else { break }
+      textMaskTextures.removeValue(forKey: oldest.key)
+      let size = oldest.value.texture.allocatedSize
+      freed += size
+      textMaskBytes -= size
+      addTextureBytes(-size)
+      ledger.update {
+        $0.textGPUResidentBytes -= size
+        $0.textGPUEvictions += 1
+      }
+    }
+    return freed
+  }
 
   private let onDemandSnapshot: Bool
   private var snapshotPending = false
@@ -822,10 +895,17 @@ final class ResidentMetalCanvas {
     surfaces = next
     snapshotPending = false
     fresh = true
+    textMaskTextures.removeAll()
+    textMaskBytes = 0
+    pathMaskTextures.removeAll()
+    ledger.update {
+      $0.textGPUResidentBytes = 0
+      $0.maskGPUResidentBytes = 0
+    }
     setTextureBytes(next.bytes + (asset?.allocatedSize ?? 0))
   }
   func replaceSprite(_ rgba: [UInt8], _ w: Int, _ h: Int) throws {
-    guard let surfaces else { throw Failure.disposed }
+    guard surfaces != nil else { throw Failure.disposed }
     try ledger.check()
     guard metrics.inFlight == 0 else { throw Failure.busy }
     guard cached.isEmpty else { throw Failure.unsupported }
@@ -836,12 +916,14 @@ final class ResidentMetalCanvas {
         region: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0,
         withBytes: $0.baseAddress!, bytesPerRow: w * 4)
     }
+    let oldAssetBytes = asset?.allocatedSize ?? 0
     asset = next
-    liveTextureBytes = surfaces.bytes + next.allocatedSize
+    let delta = next.allocatedSize - oldAssetBytes
+    liveTextureBytes += delta
     ledger.update {
       $0.uploads += 1
       $0.uploadBytes += rgba.count
-      $0.textureBytes = surfaces.bytes + next.allocatedSize
+      $0.textureBytes += delta
     }
   }
   func dispose() throws {
@@ -854,7 +936,12 @@ final class ResidentMetalCanvas {
     asset = nil
     surfaces = nil
     pathMaskTextures.removeAll()
-    ledger.update { $0.maskGPUResidentBytes = 0 }
+    textMaskTextures.removeAll()
+    textMaskBytes = 0
+    ledger.update {
+      $0.maskGPUResidentBytes = 0
+      $0.textGPUResidentBytes = 0
+    }
     ledger.dropPool()
     setTextureBytes(0)
   }
@@ -936,7 +1023,7 @@ final class ResidentMetalCanvas {
   }
 
   @discardableResult
-  func submit(_ ops: [Op], uploads: [Upload] = [], present: Presentation? = nil) throws -> Bool {
+  func submit(_ ops: [Op], uploads: [Upload] = [], present: Presentation? = nil, budgetLimit: Int? = nil) throws -> Bool {
     guard let s = surfaces else { throw Failure.disposed }
     try ledger.check()
     guard metrics.inFlight < 3 else {
@@ -1075,6 +1162,7 @@ final class ResidentMetalCanvas {
       return (maskPage, origin)
     }
     var usedPathMasks = Set<ObjectIdentifier>()
+    var usedTextMasks = Set<UInt64>()
     let oldestInFlight = ledger.oldestInFlight
     func evictPathMask() -> Bool {
       // A texture used by this encoder or an admitted buffer must remain charged.
@@ -1086,6 +1174,40 @@ final class ResidentMetalCanvas {
       ledger.update { $0.maskGPUResidentBytes -= oldest.value.texture.allocatedSize }
       return true
     }
+    func purgeDeadTextMasks() {
+      let limitSerial = oldestInFlight ?? Int.max
+      let dead = textMaskTextures.filter {
+        $0.value.identity == nil && !usedTextMasks.contains($0.key) && $0.value.lastUse < limitSerial
+      }.map(\.key)
+      for key in dead {
+        if let old = textMaskTextures.removeValue(forKey: key) {
+          let size = old.texture.allocatedSize
+          textMaskBytes -= size
+          addTextureBytes(-size)
+          ledger.update {
+            $0.textGPUResidentBytes -= size
+            $0.textGPUEvictions += 1
+          }
+        }
+      }
+    }
+    func evictTextMask() -> Bool {
+      let limitSerial = oldestInFlight ?? Int.max
+      let oldest = textMaskTextures.filter {
+        !usedTextMasks.contains($0.key) && $0.value.lastUse < limitSerial
+      }.min { $0.value.lastUse < $1.value.lastUse }
+      guard let oldest else { return false }
+      textMaskTextures.removeValue(forKey: oldest.key)
+      let size = oldest.value.texture.allocatedSize
+      textMaskBytes -= size
+      addTextureBytes(-size)
+      ledger.update {
+        $0.textGPUResidentBytes -= size
+        $0.textGPUEvictions += 1
+      }
+      return true
+    }
+    purgeDeadTextMasks()
     if !options.fastPipelines {
       while evictPathMask() {}
     }
@@ -1602,8 +1724,14 @@ final class ResidentMetalCanvas {
         e.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
         drawCalls += 1
       case .text(let target, let m):
+        let identity = m.cacheIdentity
+        let key = identity?.id
         let texture: MTLTexture
-        if let (previous, cached) = lastText, previous.width == m.width, previous.height == m.height,
+        if let key, let cached = textMaskTextures[key], cached.identity === identity {
+          texture = cached.texture
+          usedTextMasks.insert(key)
+          ledger.update { $0.textHits += 1 }
+        } else if let (previous, cached) = lastText, previous.width == m.width, previous.height == m.height,
            previous.texels == m.texels {
           texture = cached
           ledger.update { $0.textHits += 1 }
@@ -1619,7 +1747,32 @@ final class ResidentMetalCanvas {
           }
           texture = made
           lastText = (m, made)
-          stagingBytes += made.allocatedSize
+          var cachedInGPU = false
+          if let identity, let key, textMaskTextures[key] == nil {
+            let size = made.allocatedSize
+            let textCap = min(textMaskGPUByteLimit, budgetLimit ?? textMaskGPUByteLimit)
+            let fitsBudget: () -> Bool = {
+              let withinCap = self.textMaskBytes + size <= textCap
+              let withinTotal = budgetLimit.map { self.liveTextureBytes + size <= $0 } ?? true
+              return self.textMaskTextures.count < self.textMaskGPUEntryLimit && withinCap && withinTotal
+            }
+            if size <= textCap && (budgetLimit.map { size <= $0 } ?? true) {
+              while !fitsBudget() {
+                guard evictTextMask() else { break }
+              }
+              if fitsBudget() {
+                textMaskTextures[key] = TextMaskTexture(identity: identity, texture: made, lastUse: 0)
+                usedTextMasks.insert(key)
+                textMaskBytes += size
+                addTextureBytes(size)
+                ledger.update { $0.textGPUResidentBytes += size }
+                cachedInGPU = true
+              }
+            }
+          }
+          if !cachedInGPU {
+            stagingBytes += made.allocatedSize
+          }
           ledger.update {
             $0.uploads += 1
             $0.uploadBytes += m.texels.count
@@ -1793,6 +1946,7 @@ final class ResidentMetalCanvas {
     for upload in uploads { if case .cached(let id) = upload.slot { lastUse[id] = serial } }
     try ledger.admit(buffer, arena: arena, mappedDraws: mappedCount, stagingBytes: stagingBytes, completion: hooks.completion)
     for key in usedPathMasks { pathMaskTextures[key]?.lastUse = serial }
+    for key in usedTextMasks { textMaskTextures[key]?.lastUse = serial }
     admitted = true
     snapshotPending = deferred
     ledger.update {

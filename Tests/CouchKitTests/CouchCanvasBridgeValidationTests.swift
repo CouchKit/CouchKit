@@ -2263,8 +2263,8 @@ final class CouchCanvasBridgeValidationTests: XCTestCase {
             let beforeExtreme = snapshot(eng)
             let activeBeforeExtreme = eng.isMetalCanvasActive
 
-            // Extreme-value operations: Metal-routed stroke & post-extreme fillRect alongside
-            // intentional CPU fallbacks for strokeRect, text, extreme blur, and shadowed path draws.
+            // Extreme-value operations: Metal-routed stroke, text, & post-extreme fillRect alongside
+            // intentional CPU fallbacks for strokeRect, extreme blur, and shadowed path draws.
             jsCtx.evaluateScript("""
             (function () {
               var g = globalThis._eg;
@@ -2284,7 +2284,7 @@ final class CouchCanvasBridgeValidationTests: XCTestCase {
               g.strokeStyle = '#c04020';
               g.strokeRect(20, 20, 24, 24);
 
-              // Extreme font size (1e9px and 1e300px) on fillText and strokeText (intentional CPU fallback).
+              // Extreme font size (1e9px and 1e300px) on fillText and strokeText (clamped to 1024px, routed on Metal).
               g.fillStyle = '#ffffff';
               g.font = '1e9px sans-serif';
               g.fillText('H', 0, 60);
@@ -2377,17 +2377,19 @@ final class CouchCanvasBridgeValidationTests: XCTestCase {
             metal.afterExtreme.terminalCPU[op, default: 0] - metal.beforeExtreme.terminalCPU[op, default: 0]
         }
 
-        XCTAssertEqual(metal.afterExtreme.telemetry.routedTotal - metal.beforeExtreme.telemetry.routedTotal, 3,
-                       "extreme clamped stroke + offscreen sprite fillRect + post-extreme fillRect must route on Metal beyond initial background fill")
+        XCTAssertEqual(metal.afterExtreme.telemetry.routedTotal - metal.beforeExtreme.telemetry.routedTotal, 5,
+                       "extreme clamped stroke + fillText + strokeText + offscreen sprite fillRect + post-extreme fillRect must route on Metal beyond initial background fill")
         XCTAssertEqual(routedDelta(.stroke), 1, "extreme lineWidth/miterLimit stroke must route on Metal")
+        XCTAssertEqual(routedDelta(.fillText), 1, "extreme clamped fillText must route on Metal")
+        XCTAssertEqual(routedDelta(.strokeText), 1, "extreme clamped strokeText must route on Metal")
         XCTAssertEqual(routedDelta(.fillRect), 2, "offscreen sprite fillRect + post-extreme main fillRect must route on Metal")
 
         XCTAssertEqual(fallbackDelta(.strokeRect), 1, "extreme strokeRect must record intentional CPU fallback")
         XCTAssertEqual(terminalDelta(.strokeRect), 1)
-        XCTAssertEqual(fallbackDelta(.fillText), 1, "extreme fillText must record intentional CPU fallback")
-        XCTAssertEqual(terminalDelta(.fillText), 1)
-        XCTAssertEqual(fallbackDelta(.strokeText), 1, "extreme strokeText must record intentional CPU fallback")
-        XCTAssertEqual(terminalDelta(.strokeText), 1)
+        XCTAssertEqual(fallbackDelta(.fillText), 0, "extreme clamped fillText routes via GPU text mask")
+        XCTAssertEqual(terminalDelta(.fillText), 0)
+        XCTAssertEqual(fallbackDelta(.strokeText), 0, "extreme clamped strokeText routes via GPU text mask")
+        XCTAssertEqual(terminalDelta(.strokeText), 0)
         XCTAssertGreaterThanOrEqual(fallbackDelta(.drawImage), 1, "extreme blur drawImage must record intentional CPU fallback")
         XCTAssertEqual(terminalDelta(.drawImage), 1)
         XCTAssertGreaterThanOrEqual(fallbackDelta(.fillRect), 1, "extreme blur fillRect must record intentional CPU fallback")

@@ -106,6 +106,7 @@ final class ResidentMetalRendererTests: XCTestCase {
         XCTAssertTrue(route.options.fastFills)
         XCTAssertTrue(route.options.lighterRoutes)
         XCTAssertTrue(route.options.reflections)
+        XCTAssertTrue(route.options.textMasks)
         XCTAssertTrue(route.movingReflections.fastAnalytical)
         XCTAssertFalse(route.options.fastAxisUV, "fastAxisUV must stay OFF by default")
         XCTAssertFalse(route.gpu.options.fastAxisUV, "fastAxisUV must stay OFF by default")
@@ -135,6 +136,7 @@ final class ResidentMetalRendererTests: XCTestCase {
         XCTAssertFalse(baselineRoute.options.fastCacheAdmission)
         XCTAssertFalse(baselineRoute.options.fastFills)
         XCTAssertFalse(baselineRoute.options.lighterRoutes)
+        XCTAssertFalse(baselineRoute.options.textMasks)
         XCTAssertFalse(baselineRoute.movingReflections.fastAnalytical)
         XCTAssertFalse(baselineRoute.gpu.options.fastAxisUV)
     }

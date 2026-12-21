@@ -227,6 +227,7 @@ final class CanvasMetalDiscovery {
             }
             return
         }
+        peakBytes = max(peakBytes, route.gpu.liveTextureBytes)
         defer { route.advanceFrame() }
         guard budget.isAdaptive else { return }
         let usage = CanvasTextureBudget.Usage(total: route.gpu.liveTextureBytes, baseline: route.gpu.baselineBytes)
@@ -864,9 +865,39 @@ final class CanvasMetalDiscovery {
     }
 
     func text(_ engine: CouchCanvasEngine, _ canvas: CouchBitmapCanvas, _ text: String, _ x: Double, _ y: Double,
-              _ maxWidth: Double) -> Bool {
-        reject(.fillText, .cpuOperation)
-        return false
+              _ maxWidth: Double, isStroke: Bool = false) -> Bool {
+        let draw: Draw = isStroke ? .strokeText : .fillText
+        func fail(_ why: Rejection) -> Bool {
+            reject(draw, why)
+            return false
+        }
+        guard options.textMasks else { return fail(.cpuOperation) }
+        let s = canvas.state
+        // Exact no-op guard matching CouchBitmapCanvas.drawText (checked before filter/composite).
+        if text.isEmpty || !x.isFinite || !y.isFinite || s.singular {
+            return true
+        }
+        if s.shadowActive { return fail(.shadow) }
+        if s.filter != nil { return fail(.filter) }
+        if !(0...1).contains(s.alpha) { return fail(.alpha) }
+        if isStroke ? (s.strokePaint != nil) : (s.fillPaint != nil) { return fail(.paint) }
+        if isStroke && !s.lineDash.isEmpty { return fail(.cpuOperation) }
+        guard MetalTextMask.Paint.Mode(s.composite) != nil else { return fail(.blend) }
+        let paintA = isStroke ? s.strokeA : s.fillA
+        if paintA == 0 || s.alpha == 0 {
+            return true
+        }
+        if s.clipped && !s.hasClipRect {
+            guard options.clippedDraws, s.convexClip != nil else { return fail(.clip) }
+        }
+        guard let route = attach(engine, canvas, nil, draw, fullSource: false) else { return false }
+        if let why = route.text(text, x, y, maxWidth, on: canvas, isStroke: isStroke,
+                                allowPartialOverlap: true, reuse: true, movingReuse: true) {
+            return fail(why)
+        }
+        peakBytes = max(peakBytes, route.gpu.liveTextureBytes)
+        record(draw, accepted: true)
+        return true
     }
 
     func record(_ draw: Draw, accepted: Bool) {

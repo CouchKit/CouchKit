@@ -1203,7 +1203,7 @@ extension CouchCanvasEngine {
                   let cv = self.stateCanvas(for: id) else { return }
             let mw = maxWidth.isNaN ? -1 : maxWidth
             if let rec = cv.recorder { rec.recordFillText(text, x: x, y: y, maxWidth: mw); return }
-            if self.discovery?.text(self, cv, text, x, y, mw) == true { return }
+            if self.discovery?.text(self, cv, text, x, y, mw, isStroke: false) == true { return }
             guard self.resident == nil || self.acquireCPU(id) else { return }
             self.discovery?.recordTerminalCPU(.fillText)
             self.measureRaster {
@@ -1216,8 +1216,8 @@ extension CouchCanvasEngine {
                   let cv = self.stateCanvas(for: id) else { return }
             let mw = maxWidth.isNaN ? -1 : maxWidth
             if let rec = cv.recorder { rec.recordStrokeText(text, x: x, y: y, maxWidth: mw); return }
+            if self.discovery?.text(self, cv, text, x, y, mw, isStroke: true) == true { return }
             guard self.resident == nil || self.acquireCPU(id) else { return }
-            self.discovery?.reject(.strokeText)
             self.discovery?.recordTerminalCPU(.strokeText)
             self.measureRaster {
                 cv.drawText(text, x: x, y: y, maxWidth: mw, isStroke: true)

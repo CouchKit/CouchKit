@@ -455,6 +455,11 @@ final class ImmediateMetalSession {
         let bytes = canvas.width * canvas.height * 4
         let available = limit - protected
         if evicting, gpu.cachedCount < entries { makeRoom(bytes, limit: available) }
+        else if gpu.cachedCount < entries, bytes > available - gpu.liveTextureBytes, gpu.textMaskBytes > 0 {
+            if gpu.evictIdleTextMasks(needBytes: bytes - (available - gpu.liveTextureBytes)) > 0 {
+                budgetEpoch &+= 1
+            }
+        }
         let hotPromote = options.fastCacheAdmission
             && !evicting && ((backings[canvas.id]?.windowUploadedBytes ?? 0) >= max(256 << 10, bytes)
                              && ((backings[canvas.id]?.counters.cpuWrites ?? 0) <= 1 || (backings[canvas.id]?.staticFrames ?? 0) >= 2))
@@ -477,6 +482,11 @@ final class ImmediateMetalSession {
                                        limit: available, maxEntries: entries) { allocated in
                 requiredBytes = allocated
                 if evicting || hotPromote { self.makeRoom(allocated, limit: available) }
+                else if allocated > available - self.gpu.liveTextureBytes, self.gpu.textMaskBytes > 0 {
+                    if self.gpu.evictIdleTextMasks(needBytes: allocated - (available - self.gpu.liveTextureBytes)) > 0 {
+                        self.budgetEpoch &+= 1
+                    }
+                }
                 if hotPromote, allocated > available - self.gpu.liveTextureBytes {
                     _ = self.evictColdIdleSources(needBytes: allocated - (available - self.gpu.liveTextureBytes),
                                                   needSlot: false, minColdFrames: 12)
@@ -507,6 +517,11 @@ final class ImmediateMetalSession {
                               limit: available, maxEntries: entries) { allocated in
                     requiredBytes = allocated
                     if evicting { self.makeRoom(allocated, limit: available) }
+                    else if allocated > available - self.gpu.liveTextureBytes, self.gpu.textMaskBytes > 0 {
+                        if self.gpu.evictIdleTextMasks(needBytes: allocated - (available - self.gpu.liveTextureBytes)) > 0 {
+                            self.budgetEpoch &+= 1
+                        }
+                    }
                 }
             }
             catch {
@@ -557,10 +572,16 @@ final class ImmediateMetalSession {
         }
     }
 
-    /// Frees window bytes for a whole texture, but only when evicting windows would be enough.
+    /// Frees window and idle text-mask bytes for a whole texture when reclaiming them would be enough.
     private func makeRoom(_ bytes: Int, limit: Int) {
+        let deficit = bytes - (limit - gpu.liveTextureBytes)
+        guard deficit > 0 else { return }
+        let freedText = gpu.evictIdleTextMasks(needBytes: deficit)
+        if freedText > 0 { budgetEpoch &+= 1 }
+        let remaining = bytes - (limit - gpu.liveTextureBytes)
+        guard remaining > 0 else { return }
         let reclaimable = (windows.values.filter(evictable) + orphans.filter(evictable)).reduce(0) { $0 + $1.bytes }
-        guard bytes > limit - gpu.liveTextureBytes, bytes <= limit - gpu.liveTextureBytes + reclaimable else { return }
+        guard remaining <= reclaimable else { return }
         while bytes > limit - gpu.liveTextureBytes, evictOne() {}
     }
 
@@ -1216,7 +1237,15 @@ final class ImmediateMetalSession {
     }
 
     private var textReuse = MetalTextReuse()
+    private let textScratch = CouchBitmapCanvas(id: -1)
     private var movingTextCalibrated: Bool?
+    var textReuseStats: MetalTextReuse.Stats { textReuse.stats }
+    var textReuseBytes: Int { textReuse.bytes }
+    var textReuseCount: Int { textReuse.count }
+
+    func configureTextReuse(byteLimit: Int = MetalTextReuse.byteLimit, entryLimit: Int = MetalTextReuse.entryLimit) {
+        textReuse = MetalTextReuse(byteLimit: byteLimit, entryLimit: entryLimit)
+    }
     private static func reuse<Value>(
         _ cache: inout MetalCoverageReuse<Value>, _ key: MetalCoverageKey?, _ gpu: GPU,
         _ category: GPU.AssistCategory, size: (Value) -> Int, build: () -> Value?
@@ -1274,15 +1303,26 @@ final class ImmediateMetalSession {
         }
     }
 
-    /// Nil when the label was admitted, otherwise the guard that stopped it. A label that got as far as drawing on
-    /// scratch bitmaps counts as one CPU assist whether or not it was admitted.
-    func text(_ text: String, _ x: Double, _ y: Double, _ maxWidth: Double, on canvas: CouchBitmapCanvas, allowPartialOverlap: Bool,
-              reuse: Bool, movingReuse: Bool) -> CanvasMetalDiscovery.Rejection? {
+    /// Nil when the label was admitted (or is an exact no-op), otherwise the guard that stopped it. A label that
+    /// got as far as drawing on scratch bitmaps counts as one CPU assist whether or not it was admitted.
+    func text(_ text: String, _ x: Double, _ y: Double, _ maxWidth: Double, on canvas: CouchBitmapCanvas,
+              isStroke: Bool = false, allowPartialOverlap: Bool, reuse: Bool, movingReuse: Bool) -> CanvasMetalDiscovery.Rejection? {
         let s = canvas.state
         guard let backing = writableBacking(canvas.id), backing.canvas === canvas, canvas.recorder == nil,
-              !s.singular, !s.clipped || s.hasClipRect, !s.shadowActive, s.filter == nil, s.composite == .sourceOver,
-              (0...1).contains(s.alpha), s.fillPaint == nil else { return .boundsOrCapacity }
-        var anchor = movingReuse ? MetalTextVerticalAnchor(text, x: x, y: y, maxWidth: maxWidth, canvas: canvas) : nil
+              let destSize = gpu.size(of: backing.target),
+              destSize.width == canvas.width, destSize.height == canvas.height,
+              !s.singular, !s.shadowActive, s.filter == nil, (0...1).contains(s.alpha),
+              isStroke ? (s.strokePaint == nil) : (s.fillPaint == nil),
+              MetalTextMask.Paint.Mode(s.composite) != nil else { return .boundsOrCapacity }
+        let convexClip = (s.clipped && !s.hasClipRect) ? s.convexClip : nil
+        guard !s.clipped || s.hasClipRect || convexClip != nil else { return .clip }
+
+        let effectiveCTM = canvas.effectiveTextCTM()
+        let activeClipRect = s.hasClipRect ? (x0: s.clipX0, y0: s.clipY0, x1: s.clipX1, y1: s.clipY1) : nil
+
+        var anchor = (!isStroke && movingReuse)
+            ? MetalTextVerticalAnchor(text, x: x, y: y, maxWidth: maxWidth, canvas: canvas, effectiveCTM: effectiveCTM)
+            : nil
         if anchor != nil {
             if movingTextCalibrated == nil {
                 let result = gpu.measureAssist(.textMask, counted: { $0.draws > 0 }) { MetalTextVerticalAnchor.calibrate() }
@@ -1291,39 +1331,94 @@ final class ImmediateMetalSession {
             }
             if movingTextCalibrated != true { anchor = nil }
         }
-        let key = reuse || movingReuse ? MetalTextReuse.Key(text, x: x, y: y, maxWidth: maxWidth, canvas: canvas,
-                                                            partialOverlap: allowPartialOverlap,
-                                                            relocatesVertically: anchor != nil) : nil
-        if let key, let mask = textReuse.lookup(key, anchor: anchor, height: canvas.height, refresh: movingReuse) {
-            guard mask.texels.count <= 8 * 1024 * 1024 - rasterBytes,
+        let anchor2D = (reuse && anchor == nil)
+            ? MetalTextIntegerAnchor(x: x, y: y, canvas: canvas, effectiveCTM: effectiveCTM)
+            : nil
+
+        let verticalKey = (anchor != nil)
+            ? MetalTextReuse.Key(text, x: x, y: y, maxWidth: maxWidth, canvas: canvas,
+                                 partialOverlap: allowPartialOverlap, relocatesVertically: true,
+                                 relocates2D: false, isStroke: isStroke, effectiveCTM: effectiveCTM)
+            : nil
+        let key2D = (anchor2D != nil)
+            ? MetalTextReuse.Key(text, x: x, y: y, maxWidth: maxWidth, canvas: canvas,
+                                 partialOverlap: allowPartialOverlap, relocatesVertically: false,
+                                 relocates2D: true, isStroke: isStroke, effectiveCTM: effectiveCTM)
+            : nil
+        let exactKey = (reuse || movingReuse)
+            ? MetalTextReuse.Key(text, x: x, y: y, maxWidth: maxWidth, canvas: canvas,
+                                 partialOverlap: allowPartialOverlap, relocatesVertically: false,
+                                 relocates2D: false, isStroke: isStroke, effectiveCTM: effectiveCTM)
+            : nil
+
+        var cachedMask: MetalTextMask?
+        if let verticalKey {
+            cachedMask = textReuse.lookup(verticalKey, anchor: anchor,
+                                          width: destSize.width, height: destSize.height,
+                                          clipRect: activeClipRect, refresh: true)
+        } else if let key2D {
+            cachedMask = textReuse.lookup(key2D, anchor: nil, anchor2D: anchor2D,
+                                          width: destSize.width, height: destSize.height,
+                                          clipRect: activeClipRect, refresh: true)
+        }
+        if cachedMask == nil, let exactKey {
+            cachedMask = textReuse.lookup(exactKey, anchor: nil,
+                                          width: destSize.width, height: destSize.height,
+                                          clipRect: activeClipRect, refresh: true)
+        }
+        if let mask = cachedMask {
+            if let hull = convexClip,
+               !hull.covers(minX: Double(mask.x - 1), minY: Double(mask.y - 1),
+                            maxX: Double(mask.x + mask.width + 1), maxY: Double(mask.y + mask.height + 1)) {
+                return .clip
+            }
+            guard mask.x >= 0, mask.y >= 0, mask.width > 0, mask.height > 0,
+                  mask.x + mask.width <= destSize.width, mask.y + mask.height <= destSize.height,
+                  mask.texels.count <= 8 * 1024 * 1024 - rasterBytes,
                   append(.text(backing.target, mask), to: canvas) else { return .boundsOrCapacity }
             rasterBytes += mask.texels.count
             gpu.noteTextReuse()
             return nil
         }
+
         let outcome: MetalTextMask.Outcome = gpu.measureAssist(.textMask, counted: { outcome in
             switch outcome {
             case .rejected(_, let draws): return draws > 0
+            case .empty(let draws): return draws > 0
             case .mask(let mask): return mask.draws > 0
             }
         }) {
-            canvas.textMask(text, x: x, y: y, maxWidth: maxWidth, allowPartialOverlap: allowPartialOverlap)
+            canvas.textMask(text, x: x, y: y, maxWidth: maxWidth, isStroke: isStroke,
+                            allowPartialOverlap: allowPartialOverlap, scratch: textScratch,
+                            effectiveCTM: effectiveCTM)
         }
         switch outcome {
         case .rejected(let why, let draws):
             gpu.noteText(draws: draws, admitted: false)
             return why
+        case .empty(let draws):
+            gpu.noteText(draws: draws, admitted: true)
+            return nil
         case .mask(let mask):
-            guard mask.texels.count <= 8 * 1024 * 1024 - rasterBytes else {
+            guard mask.x >= 0, mask.y >= 0, mask.width > 0, mask.height > 0,
+                  mask.x + mask.width <= destSize.width, mask.y + mask.height <= destSize.height,
+                  mask.texels.count <= 8 * 1024 * 1024 - rasterBytes else {
                 gpu.noteText(draws: mask.draws, admitted: false)
                 return .boundsOrCapacity
             }
-            rasterBytes += mask.texels.count
-            gpu.noteText(draws: mask.draws, admitted: true)
-            guard append(.text(backing.target, mask), to: canvas) else { return .boundsOrCapacity }
-            if let key, anchor == nil || (mask.y > 0 && mask.y + mask.height < canvas.height) {
-                textReuse.insert(mask, for: key, anchor: anchor)
+            var toAppend = mask
+            if let verticalKey, let anchor, mask.isComplete && mask.y > 0 && mask.y + mask.height < canvas.height {
+                toAppend = textReuse.insert(mask, for: verticalKey, anchor: anchor)
+            } else if let key2D, let anchor2D,
+                      mask.isComplete && mask.x > 0 && mask.y > 0
+                          && mask.x + mask.width < canvas.width && mask.y + mask.height < canvas.height {
+                toAppend = textReuse.insert(mask, for: key2D, anchor2D: anchor2D)
+            } else if let exactKey {
+                toAppend = textReuse.insert(mask, for: exactKey)
             }
+            rasterBytes += toAppend.texels.count
+            gpu.noteText(draws: toAppend.draws, admitted: true)
+            guard append(.text(backing.target, toAppend), to: canvas) else { return .boundsOrCapacity }
             return nil
         }
     }
@@ -2418,11 +2513,12 @@ final class ImmediateMetalSession {
             if present != nil { backings[main.id]?.referenced = true }
             let encoded: Bool
             let uploads = backings.values.compactMap { $0.upload() } + windowUploads
-            do { encoded = try gpu.submit(pending, uploads: uploads, present: present) }
+            let activeBudget = textureBudget?.admissionLimit() ?? limit
+            do { encoded = try gpu.submit(pending, uploads: uploads, present: present, budgetLimit: activeBudget) }
             catch GPU.Failure.busy {
                 retries += 1
                 try gpu.drain()
-                encoded = try gpu.submit(pending, uploads: uploads, present: present)
+                encoded = try gpu.submit(pending, uploads: uploads, present: present, budgetLimit: activeBudget)
             }
             for backing in backings.values {
                 if backing.referenced { backing.lastUsed = frame }
@@ -2470,6 +2566,14 @@ final class ImmediateMetalSession {
     func trim(excess: Int, coldFrames: Int) -> CanvasTextureBudget.TrimReport {
         var report = CanvasTextureBudget.TrimReport(remainingExcess: excess)
         guard failure == nil else { return report }
+        if report.remainingExcess > 0 {
+            let freedText = gpu.evictIdleTextMasks(needBytes: report.remainingExcess)
+            if freedText > 0 {
+                budgetEpoch &+= 1
+                report.freedBytes += freedText
+                report.remainingExcess = max(0, excess - report.freedBytes)
+            }
+        }
         while report.remainingExcess > 0 {
             let before = gpu.windowBytes
             guard evictOne() else { break }

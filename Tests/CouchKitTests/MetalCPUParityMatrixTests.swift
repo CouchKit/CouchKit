@@ -378,6 +378,60 @@ final class MetalCPUParityMatrixTests: XCTestCase {
                 """
             ),
             ParityScene(
+                name: "pureHUDTextZeroReadback",
+                width: 192,
+                height: 112,
+                maxChannelError: 0,
+                minRoutedFillRects: 2,
+                minRoutedDrawImages: 0,
+                expectsPureMetalZeroReadback: true,
+                expectsIntentionalFallback: false,
+                verifyPixels: { rgba, w, _, name in
+                    let bg = Self.rgbaPixel(rgba, width: w, x: 2, y: 2)
+                    let barBg = Self.rgbaPixel(rgba, width: w, x: 10, y: 10)
+                    XCTAssertEqual(bg, [15, 23, 42, 255], "[\(name)] background pixel")
+                    XCTAssertEqual(barBg, [30, 41, 59, 255], "[\(name)] HUD bar pixel")
+                    let titleHits = Self.countDistinctPixels(rgba, width: w, x0: 12, y0: 10, x1: 180, y1: 38, differingFrom: barBg)
+                    let scoreHits = Self.countDistinctPixels(rgba, width: w, x0: 20, y0: 42, x1: 172, y1: 72, differingFrom: bg)
+                    let strokeHits = Self.countDistinctPixels(rgba, width: w, x0: 24, y0: 76, x1: 168, y1: 104, differingFrom: bg)
+                    XCTAssertGreaterThan(titleHits, 40, "[\(name)] HUD title fillText must paint pixels")
+                    XCTAssertGreaterThan(scoreHits, 40, "[\(name)] squeezed HUD score fillText must paint pixels")
+                    XCTAssertGreaterThan(strokeHits, 30, "[\(name)] HUD strokeText must paint pixels")
+                },
+                script: """
+                    g.fillStyle = '#0f172a';
+                    g.fillRect(0, 0, 192, 112);
+                    g.fillStyle = '#1e293b';
+                    g.fillRect(8, 8, 176, 30);
+
+                    g.fillStyle = '#f8fafc';
+                    g.font = '700 16px sans-serif';
+                    g.textAlign = 'left';
+                    g.textBaseline = 'middle';
+                    g.letterSpacing = '1px';
+                    g.fillText('HUD READY', 16, 23);
+
+                    g.save();
+                    g.beginPath();
+                    g.rect(16, 42, 160, 30);
+                    g.clip();
+                    g.fillStyle = 'rgba(250, 204, 21, 0.85)';
+                    g.font = 'bold 18px monospace';
+                    g.textAlign = 'center';
+                    g.textBaseline = 'top';
+                    g.letterSpacing = '0px';
+                    g.fillText('SCORE 00123456', 96, 46, 128);
+                    g.restore();
+
+                    g.strokeStyle = '#38bdf8';
+                    g.lineWidth = 1.5;
+                    g.font = '700 18px sans-serif';
+                    g.textAlign = 'right';
+                    g.textBaseline = 'bottom';
+                    g.strokeText('GO!', 164, 102);
+                """
+            ),
+            ParityScene(
                 name: "textAndPath2DClip",
                 width: 128,
                 height: 96,

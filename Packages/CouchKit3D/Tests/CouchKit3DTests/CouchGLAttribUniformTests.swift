@@ -441,6 +441,747 @@ final class CouchGLAttribUniformNativeTests: XCTestCase {
         """), "[]")
     }
 
+    // MARK: - uniform{1,2,3,4}fv / uniform{1,2,3,4}iv / uniformMatrix{2,3,4}fv validation
+
+    private let floatIntMatrixProgram = """
+    const fimProgram = link(
+      'attribute vec2 pos; void main() { gl_Position = vec4(pos, 0.0, 1.0); }',
+      `precision highp float;
+      uniform float f1; uniform vec2 f2; uniform vec3 f3; uniform vec4 f4;
+      uniform int i1; uniform ivec2 i2; uniform ivec3 i3; uniform ivec4 i4;
+      uniform mat2 m2; uniform mat3 m3; uniform mat4 m4;
+      uniform int which;
+      void main() {
+        vec4 c = vec4(0.0);
+        if (which == 1) c = vec4(f1, 0.0, 0.0, 1.0);
+        else if (which == 2) c = vec4(f2, 0.0, 1.0);
+        else if (which == 3) c = vec4(f3, 1.0);
+        else if (which == 4) c = f4;
+        else if (which == 5) c = vec4(float(i1) / 255.0, 0.0, 0.0, 1.0);
+        else if (which == 6) c = vec4(vec2(i2) / 255.0, 0.0, 1.0);
+        else if (which == 7) c = vec4(vec3(i3) / 255.0, 1.0);
+        else if (which == 8) c = vec4(i4) / 255.0;
+        else if (which == 9) c = vec4(m2[0], m2[1]);
+        else if (which == 10) c = vec4(m3[0], m3[1].x);
+        else if (which == 11) c = vec4(m4[0].x, m4[1].y, m4[2].z, m4[3].w);
+        else c = vec4(m4[0].y, m4[1].x, m4[2].w, m4[3].z);
+        gl_FragColor = c;
+      }`, ['pos']);
+    gl.useProgram(fimProgram); fullScreen();
+    const UF = (name) => gl.getUniformLocation(fimProgram, name);
+    const showFIM = (n) => { gl.uniform1i(UF('which'), n); return draw(); };
+    drainErrors();
+    """
+
+    /// Exercises `uniform{1,2,3,4}fv`, `uniform{1,2,3,4}iv`, and `uniformMatrix{2,3,4}fv` across both the
+    /// batched wrapper (`gl`) and the raw native context (`Object.getPrototypeOf(gl)`), verifying exact
+    /// parity on valid updates, INVALID_VALUE for empty / unaligned / (WebGL 2) out-of-range / overflow /
+    /// negative ranges, WebGL 1 ignoring extra range arguments, WebGL 1 vs WebGL 2 `transpose`, `null`
+    /// location handling, detached buffers, wrong-program and relink-stale locations, reentrant synthetic
+    /// location getters, and TypeErrors.
+    private func checkUniformVectorAndMatrixValidation(version: Couch3DSurfaceConfig.Version) {
+        let isWebGL2 = version == .webgl2
+        let result = json("""
+        const direct = Object.getPrototypeOf(gl);
+        const isWebGL2 = \(isWebGL2 ? "true" : "false");
+        const fimVS = 'attribute vec2 pos; void main() { gl_Position = vec4(pos, 0.0, 1.0); }';
+        const fimFS = `precision highp float;
+          uniform float f1; uniform vec2 f2; uniform vec3 f3; uniform vec4 f4;
+          uniform int i1; uniform ivec2 i2; uniform ivec3 i3; uniform ivec4 i4;
+          uniform mat2 m2; uniform mat3 m3; uniform mat4 m4;
+          uniform int which;
+          void main() {
+            vec4 c = vec4(0.0);
+            if (which == 1) c = vec4(f1, 0.0, 0.0, 1.0);
+            else if (which == 2) c = vec4(f2, 0.0, 1.0);
+            else if (which == 3) c = vec4(f3, 1.0);
+            else if (which == 4) c = f4;
+            else if (which == 5) c = vec4(float(i1) / 255.0, 0.0, 0.0, 1.0);
+            else if (which == 6) c = vec4(vec2(i2) / 255.0, 0.0, 1.0);
+            else if (which == 7) c = vec4(vec3(i3) / 255.0, 1.0);
+            else if (which == 8) c = vec4(i4) / 255.0;
+            else if (which == 9) c = vec4(m2[0], m2[1]);
+            else if (which == 10) c = vec4(m3[0], m3[1].x);
+            else if (which == 11) c = vec4(m4[0].x, m4[1].y, m4[2].z, m4[3].w);
+            else c = vec4(m4[0].y, m4[1].x, m4[2].w, m4[3].z);
+            gl_FragColor = c;
+          }`;
+        const otherProg = link(fimVS, fimFS, ['pos']);
+        const otherLoc = {
+          f4: gl.getUniformLocation(otherProg, 'f4'),
+          i4: gl.getUniformLocation(otherProg, 'i4'),
+          m4: gl.getUniformLocation(otherProg, 'm4'),
+        };
+        function runPath(ctx) {
+          const e = () => ctx.getError();
+          const prog = link(fimVS, fimFS, ['pos']);
+          ctx.useProgram(prog);
+          const U = (name) => ctx.getUniformLocation(prog, name);
+          const show = (n) => { ctx.uniform1i(U('which'), n); return draw(); };
+          const l = {
+            f1: U('f1'), f2: U('f2'), f3: U('f3'), f4: U('f4'),
+            i1: U('i1'), i2: U('i2'), i3: U('i3'), i4: U('i4'),
+            m2: U('m2'), m3: U('m3'), m4: U('m4'),
+          };
+          drainErrors();
+          const out = {};
+
+          // Baseline valid values (Float32Array, Int32Array, plain Array, subarray).
+          ctx.uniform1fv(l.f1, new Float32Array([0.2]));
+          ctx.uniform2fv(l.f2, new Float32Array([0.2, 0.4]));
+          ctx.uniform3fv(l.f3, [0.2, 0.4, 0.6]);
+          ctx.uniform4fv(l.f4, new Float32Array([9, 0.2, 0.4, 0.6, 0.8, 9]).subarray(1, 5));
+          ctx.uniform1iv(l.i1, new Int32Array([51]));
+          ctx.uniform2iv(l.i2, [51, 102]);
+          ctx.uniform3iv(l.i3, new Int32Array([51, 102, 153]));
+          ctx.uniform4iv(l.i4, isWebGL2 ? [9, 51, 102, 153, 204] : [51, 102, 153, 204], isWebGL2 ? 1 : undefined, isWebGL2 ? 4 : undefined);
+          ctx.uniformMatrix2fv(l.m2, false, new Float32Array([0.2, 0.4, 0.6, 0.8]));
+          ctx.uniformMatrix3fv(l.m3, false, [0.2, 0.4, 0.6, 0.8, 0, 0, 0, 0, 0]);
+          ctx.uniformMatrix4fv(l.m4, false, new Float32Array([
+            0.2, 0, 0, 0,
+            0, 0.4, 0, 0,
+            0, 0, 0.6, 0,
+            0, 0, 0, 0.8
+          ]));
+          out.baselineErr = e();
+          out.baseline = {
+            f1: show(1), f2: show(2), f3: show(3), f4: show(4),
+            i1: show(5), i2: show(6), i3: show(7), i4: show(8),
+            m2: show(9), m3: show(10), m4: show(11),
+          };
+
+          if (isWebGL2) {
+            // WebGL 2: valid srcOffset / srcLength (including srcLength = 0 meaning "to end").
+            ctx.uniform2fv(l.f2, new Float32Array([0, 0.4, 0.8]), 1, 2);
+            ctx.uniform2fv(l.f2, [0, 0.2, 0.4], 1, 0);
+            ctx.uniform2iv(l.i2, new Int32Array([0, 51, 102]), 1, 0);
+            ctx.uniformMatrix2fv(l.m2, false, new Float32Array([9, 0.2, 0.4, 0.6, 0.8]), 1, 0);
+            out.rangeBehaviorErr = e();
+          } else {
+            // WebGL 1: extra arguments beyond the 2-arg vector / 3-arg matrix signature are ignored per WebIDL
+            // (valueOf is never called, bogus offsets don't fail valid data, and unaligned data still fails).
+            let extraTouched = false;
+            const poison = { valueOf() { extraTouched = true; throw new RangeError('should not run in WebGL 1'); } };
+            ctx.uniform2fv(l.f2, new Float32Array([0.2, 0.4]), 5, 99);
+            const e1 = e();
+            ctx.uniform2fv(l.f2, new Float32Array([0.2, 0.4]), poison, poison);
+            const e2 = e();
+            ctx.uniform2iv(l.i2, new Int32Array([51, 102]), poison, 99);
+            const e3 = e();
+            ctx.uniformMatrix2fv(l.m2, false, new Float32Array([0.2, 0.4, 0.6, 0.8]), poison, 99);
+            const e4 = e();
+            // Unaligned length (3) must still raise INVALID_VALUE even when extra args would slice to 2 on WebGL 2.
+            ctx.uniform2fv(l.f2, new Float32Array([1, 1, 1]), 1, 2);
+            const eUnaligned = e();
+            out.gl1ExtraArgs = { e1, e2, e3, e4, eUnaligned, extraTouched };
+          }
+
+          // Empty arrays / typed arrays / Sets -> INVALID_VALUE, uniforms unchanged.
+          out.empty = [
+            (ctx.uniform1fv(l.f1, []), e()),
+            (ctx.uniform1fv(l.f1, new Float32Array(0)), e()),
+            (ctx.uniform2fv(l.f2, new Float32Array(0)), e()),
+            (ctx.uniform3fv(l.f3, []), e()),
+            (ctx.uniform4fv(l.f4, new Float32Array(0)), e()),
+            (ctx.uniform4fv(l.f4, new Set()), e()),
+            (ctx.uniform1iv(l.i1, []), e()),
+            (ctx.uniform1iv(l.i1, new Int32Array(0)), e()),
+            (ctx.uniform2iv(l.i2, new Int32Array(0)), e()),
+            (ctx.uniform3iv(l.i3, []), e()),
+            (ctx.uniform4iv(l.i4, new Int32Array(0)), e()),
+            (ctx.uniformMatrix2fv(l.m2, false, new Float32Array(0)), e()),
+            (ctx.uniformMatrix3fv(l.m3, false, []), e()),
+            (ctx.uniformMatrix4fv(l.m4, false, new Float32Array(0)), e()),
+          ];
+
+          // Non-multiples of width (both shorter and longer than width) -> INVALID_VALUE, no silent truncation.
+          out.badLen = [
+            (ctx.uniform2fv(l.f2, [1]), e()),
+            (ctx.uniform2fv(l.f2, new Float32Array([1, 1, 1])), e()),
+            (ctx.uniform2fv(l.f2, [1, 1, 1]), e()),
+            (ctx.uniform3fv(l.f3, new Float32Array([1, 1])), e()),
+            (ctx.uniform3fv(l.f3, new Float32Array([1, 1, 1, 1])), e()),
+            (ctx.uniform3fv(l.f3, [1, 1, 1, 1, 1]), e()),
+            (ctx.uniform4fv(l.f4, new Float32Array([1, 1, 1])), e()),
+            (ctx.uniform4fv(l.f4, new Float32Array([1, 1, 1, 1, 1])), e()),
+            (ctx.uniform4fv(l.f4, [1, 1, 1, 1, 1, 1]), e()),
+            (ctx.uniform2iv(l.i2, [1]), e()),
+            (ctx.uniform2iv(l.i2, new Int32Array([1, 1, 1])), e()),
+            (ctx.uniform3iv(l.i3, [1, 1]), e()),
+            (ctx.uniform3iv(l.i3, new Int32Array([1, 1, 1, 1])), e()),
+            (ctx.uniform4iv(l.i4, [1, 1, 1]), e()),
+            (ctx.uniform4iv(l.i4, new Int32Array([1, 1, 1, 1, 1])), e()),
+            (ctx.uniformMatrix2fv(l.m2, false, new Float32Array(3)), e()),
+            (ctx.uniformMatrix2fv(l.m2, false, new Float32Array(5)), e()),
+            (ctx.uniformMatrix2fv(l.m2, false, [1, 1, 1, 1, 1, 1]), e()),
+            (ctx.uniformMatrix3fv(l.m3, false, new Float32Array(8)), e()),
+            (ctx.uniformMatrix3fv(l.m3, false, new Float32Array(10)), e()),
+            (ctx.uniformMatrix4fv(l.m4, false, new Float32Array(15)), e()),
+            (ctx.uniformMatrix4fv(l.m4, false, new Float32Array(20)), e()),
+          ];
+
+          const f4a = new Float32Array([1, 1, 1, 1]);
+          const i4a = new Int32Array([255, 255, 255, 255]);
+          const m4a = new Float32Array(16).fill(1);
+          if (isWebGL2) {
+            // WebGL 2 invalid srcOffset / srcLength (negative, at end with length 0, past end, overflow, unaligned slice).
+            out.badRanges = [
+              (ctx.uniform1fv(l.f1, f4a, 4, 0), e()),
+              (ctx.uniform2fv(l.f2, [1, 1, 1, 1], 4, 0), e()),
+              (ctx.uniform1iv(l.i1, i4a, 4, 0), e()),
+              (ctx.uniformMatrix4fv(l.m4, false, m4a, 16, 0), e()),
+              (ctx.uniform2fv(l.f2, f4a, 5), e()),
+              (ctx.uniform2fv(l.f2, [1, 1], 3), e()),
+              (ctx.uniform2iv(l.i2, i4a, 5), e()),
+              (ctx.uniformMatrix2fv(l.m2, false, f4a, 5), e()),
+              (ctx.uniform2fv(l.f2, f4a, -1), e()),
+              (ctx.uniform2fv(l.f2, [1, 1], -1), e()),
+              (ctx.uniform2fv(l.f2, f4a, 4294967296), e()),
+              (ctx.uniform2fv(l.f2, [1, 1], 1e20), e()),
+              (ctx.uniform2iv(l.i2, i4a, -1), e()),
+              (ctx.uniformMatrix4fv(l.m4, false, m4a, -1), e()),
+              (ctx.uniform2fv(l.f2, f4a, 0, -1), e()),
+              (ctx.uniform2fv(l.f2, [1, 1, 1, 1], 0, -2), e()),
+              (ctx.uniform2iv(l.i2, i4a, 0, -1), e()),
+              (ctx.uniformMatrix2fv(l.m2, false, f4a, 0, -1), e()),
+              (ctx.uniform2fv(l.f2, f4a, 2, 4), e()),
+              (ctx.uniform2fv(l.f2, f4a, 2, 0xFFFFFFFF), e()),
+              (ctx.uniform2fv(l.f2, [1, 1, 1, 1], 0xFFFFFFFE, 4), e()),
+              (ctx.uniform2iv(l.i2, i4a, 2, 0xFFFFFFFF), e()),
+              (ctx.uniformMatrix2fv(l.m2, false, f4a, 2, 4), e()),
+              (ctx.uniformMatrix4fv(l.m4, false, m4a, 4, 0xFFFFFFFF), e()),
+              (ctx.uniform2fv(l.f2, f4a, 1, 0), e()),
+              (ctx.uniform2fv(l.f2, f4a, 0, 3), e()),
+              (ctx.uniform4fv(l.f4, [1, 1, 1, 1], 0, 2), e()),
+              (ctx.uniform2iv(l.i2, i4a, 1, 0), e()),
+              (ctx.uniformMatrix2fv(l.m2, false, f4a, 1, 0), e()),
+              (ctx.uniformMatrix4fv(l.m4, false, m4a, 0, 12), e()),
+            ];
+          }
+
+          // Wrong-program locations -> INVALID_OPERATION without mutating the active program's uniforms.
+          out.wrongProgram = [
+            (ctx.uniform4fv(otherLoc.f4, new Float32Array([1, 1, 1, 1])), e()),
+            (ctx.uniform4iv(otherLoc.i4, new Int32Array([255, 255, 255, 255])), e()),
+            (ctx.uniformMatrix4fv(otherLoc.m4, false, m4a), e()),
+          ];
+          // Switch program and send old program's location in the same batch without an intervening flush.
+          ctx.useProgram(otherProg);
+          ctx.uniform4fv(l.f4, new Float32Array([1, 1, 1, 1]));
+          ctx.useProgram(prog);
+          out.wrongProgramInBatch = e();
+
+          // Uniform values must be completely unchanged by every rejected call above.
+          out.unchanged = {
+            f1: show(1), f2: show(2), f3: show(3), f4: show(4),
+            i1: show(5), i2: show(6), i3: show(7), i4: show(8),
+            m2: show(9), m3: show(10), m4: show(11),
+          };
+
+          // Detached buffers: pre-detached (WebGL 1 & 2) and detached inside srcOffset.valueOf() (WebGL 2) -> INVALID_VALUE.
+          if (typeof ArrayBuffer.prototype.transfer === 'function') {
+            const preF = new Float32Array([1, 1, 1, 1]); preF.buffer.transfer();
+            const preI = new Int32Array([1, 1, 1, 1]); preI.buffer.transfer();
+            const preM = new Float32Array(16).fill(1); preM.buffer.transfer();
+            const det = [
+              (ctx.uniform4fv(l.f4, preF), e()),
+              (ctx.uniform4iv(l.i4, preI), e()),
+              (ctx.uniformMatrix4fv(l.m4, false, preM), e()),
+            ];
+            if (isWebGL2) {
+              const midF = new Float32Array([1, 1, 1, 1]);
+              det.push((ctx.uniform2fv(l.f2, midF, { valueOf() { midF.buffer.transfer(); return 0; } }), e()));
+            }
+            out.detached = det;
+          } else {
+            out.detached = 'skipped';
+          }
+
+          // null location: no-op without error for vector setters and non-transposed matrices.
+          ctx.uniform2fv(null, new Float32Array([1, 2]));
+          ctx.uniform2fv(null, new Float32Array([1]));
+          ctx.uniform2fv(null, [1]);
+          ctx.uniform2fv(null, f4a, 5);
+          ctx.uniform2iv(null, [1]);
+          ctx.uniformMatrix4fv(null, false, new Float32Array(16));
+          ctx.uniformMatrix4fv(null, false, new Float32Array(3));
+          out.nullLocation = e();
+
+          // transpose = true: INVALID_VALUE on WebGL 1 (both valid and null location), valid on WebGL 2.
+          const rowMajor4 = new Float32Array([
+            0.2, 0.4, 0, 0,
+            0.6, 0.4, 0, 0,
+            0, 0, 0.6, 0.8,
+            0, 0, 0.2, 0.8
+          ]);
+          ctx.uniformMatrix2fv(l.m2, true, new Float32Array([0.2, 0.4, 0.6, 0.8]));
+          const tM2 = e();
+          ctx.uniformMatrix3fv(l.m3, true, new Float32Array([0.2, 0.4, 0.6, 0.8, 0, 0, 0, 0, 0]));
+          const tM3 = e();
+          ctx.uniformMatrix4fv(l.m4, true, rowMajor4);
+          const tM4 = e();
+          ctx.uniformMatrix4fv(null, true, rowMajor4);
+          const tNull = e();
+          out.transpose = [tM2, tM3, tM4, tNull];
+          out.transposePixel = show(12);
+
+          // Non-WebGLUniformLocation handles (including synthetic __id and reentrant getters) -> TypeError, getter never runs.
+          let locGetterRan = false;
+          const vNoDetach = new Float32Array([1, 1, 1, 1]);
+          const mNoDetach = new Float32Array(16).fill(1);
+          const evilLoc = { get __id() { locGetterRan = true; if (vNoDetach.buffer.transfer) vNoDetach.buffer.transfer(); return l.f4.__id; } };
+          out.types = [
+            thrown(() => ctx.uniform4fv(l.f4)),
+            thrown(() => ctx.uniform4fv(l.f4, null)),
+            thrown(() => ctx.uniform4fv(l.f4, 42)),
+            thrown(() => ctx.uniform4iv(l.i4)),
+            thrown(() => ctx.uniform4iv(l.i4, null)),
+            thrown(() => ctx.uniformMatrix4fv(l.m4, false)),
+            thrown(() => ctx.uniformMatrix4fv(l.m4, false, null)),
+            thrown(() => ctx.uniformMatrix4fv(l.m4, false, {})),
+            thrown(() => ctx.uniform4fv({}, vNoDetach)),
+            thrown(() => ctx.uniform4fv({ __id: l.f4.__id }, vNoDetach)),
+            thrown(() => ctx.uniform4fv(evilLoc, vNoDetach)),
+            thrown(() => ctx.uniform4fv(prog, vNoDetach)),
+            thrown(() => ctx.uniform4iv({ __id: l.i4.__id }, i4a)),
+            thrown(() => ctx.uniformMatrix4fv({ __id: l.m4.__id }, false, mNoDetach)),
+            thrown(() => ctx.uniformMatrix4fv(evilLoc, false, mNoDetach)),
+          ];
+          out.locGetterRan = locGetterRan;
+          out.vStillAttached = vNoDetach.length === 4;
+
+          // Post-relink stale locations -> INVALID_OPERATION without mutating uniforms.
+          ctx.linkProgram(prog);
+          ctx.useProgram(prog);
+          const freshF4 = ctx.getUniformLocation(prog, 'f4');
+          const freshI4 = ctx.getUniformLocation(prog, 'i4');
+          const freshM4 = ctx.getUniformLocation(prog, 'm4');
+          ctx.uniform4fv(freshF4, new Float32Array([0.2, 0.4, 0.6, 0.8]));
+          ctx.uniform4iv(freshI4, new Int32Array([51, 102, 153, 204]));
+          ctx.uniformMatrix4fv(freshM4, false, new Float32Array([
+            0.2, 0, 0, 0,
+            0, 0.4, 0, 0,
+            0, 0, 0.6, 0,
+            0, 0, 0, 0.8
+          ]));
+          out.relinkErr = [
+            e(),
+            (ctx.uniform4fv(l.f4, new Float32Array([1, 1, 1, 1])), e()),
+            (ctx.uniform4iv(l.i4, new Int32Array([255, 255, 255, 255])), e()),
+            (ctx.uniformMatrix4fv(l.m4, false, m4a), e()),
+          ];
+          out.afterRelink = { f4: show(4), i4: show(8), m4: show(11) };
+          out.endErr = e();
+          return out;
+        }
+        const batched = runPath(gl);
+        const raw = runPath(direct);
+        return { batched, raw, identical: JSON.stringify(batched) === JSON.stringify(raw) };
+        """)
+
+        guard let root = try? JSONSerialization.jsonObject(with: Data(result.utf8)) as? [String: Any],
+              let batched = root["batched"] as? [String: Any] else {
+            return XCTFail("not a JSON object: \(result)")
+        }
+        XCTAssertEqual(root["identical"] as? Bool, true, "batched and direct paths must match 100%: \(result)")
+        XCTAssertEqual(batched["baselineErr"] as? Int, 0)
+        if isWebGL2 {
+            XCTAssertEqual(batched["rangeBehaviorErr"] as? Int, 0)
+            XCTAssertEqual(batched["badRanges"] as? [Int], Array(repeating: 1281, count: 30))
+        } else {
+            let extra = batched["gl1ExtraArgs"] as? [String: Any]
+            XCTAssertEqual(extra?["e1"] as? Int, 0)
+            XCTAssertEqual(extra?["e2"] as? Int, 0)
+            XCTAssertEqual(extra?["e3"] as? Int, 0)
+            XCTAssertEqual(extra?["e4"] as? Int, 0)
+            XCTAssertEqual(extra?["eUnaligned"] as? Int, 1281)
+            XCTAssertEqual(extra?["extraTouched"] as? Bool, false)
+        }
+        XCTAssertEqual(batched["empty"] as? [Int], Array(repeating: 1281, count: 14))
+        XCTAssertEqual(batched["badLen"] as? [Int], Array(repeating: 1281, count: 22))
+        XCTAssertEqual(batched["wrongProgram"] as? [Int], [1282, 1282, 1282])
+        XCTAssertEqual(batched["wrongProgramInBatch"] as? Int, 1282)
+        XCTAssertEqual(batched["baseline"] as? NSDictionary, batched["unchanged"] as? NSDictionary,
+                       "rejected uniform calls must leave uniform values unchanged")
+        if let detached = batched["detached"] as? [Int] {
+            XCTAssertEqual(detached, Array(repeating: 1281, count: isWebGL2 ? 4 : 3))
+        } else {
+            XCTAssertEqual(batched["detached"] as? String, "skipped")
+        }
+        XCTAssertEqual(batched["nullLocation"] as? Int, 0)
+        XCTAssertEqual(batched["transpose"] as? [Int], isWebGL2 ? [0, 0, 0, 0] : [1281, 1281, 1281, 1281])
+        XCTAssertEqual(batched["transposePixel"] as? [Int], isWebGL2 ? [153, 102, 51, 204] : [0, 0, 0, 0])
+        XCTAssertEqual(batched["types"] as? [String], Array(repeating: "TypeError", count: 15))
+        XCTAssertEqual(batched["locGetterRan"] as? Bool, false)
+        XCTAssertEqual(batched["vStillAttached"] as? Bool, true)
+        XCTAssertEqual(batched["relinkErr"] as? [Int], [0, 1282, 1282, 1282])
+        XCTAssertEqual(batched["afterRelink"] as? NSDictionary,
+                       ["f4": [51, 102, 153, 204], "i4": [51, 102, 153, 204], "m4": [51, 102, 153, 204]] as NSDictionary)
+        XCTAssertEqual(batched["endErr"] as? Int, 0)
+    }
+
+    func testUniformVectorAndMatrixValidationOnWebGL1() throws {
+        try makeGL(.webgl1)
+        js(floatIntMatrixProgram)
+        checkUniformVectorAndMatrixValidation(version: .webgl1)
+    }
+
+    func testUniformVectorAndMatrixValidationOnWebGL2() throws {
+        try makeGL(.webgl2)
+        js(floatIntMatrixProgram)
+        checkUniformVectorAndMatrixValidation(version: .webgl2)
+    }
+
+    /// Cross-context foreign `WebGLUniformLocation` handles must raise INVALID_OPERATION without mutating
+    /// uniforms, while `null` / non-sequence data still throws TypeError first (WebIDL argument conversion
+    /// order), identically on batched and direct paths for WebGL 1 and WebGL 2.
+    private func checkUniformVectorAndMatrixForeignLocation(version: Couch3DSurfaceConfig.Version) throws {
+        try makeGL(version)
+        js(floatIntMatrixProgram)
+        let other = Couch3DSurface(config: Couch3DSurfaceConfig(version: version, antialias: false, globalName: "otherGL"))
+        let otherHost = UIView(frame: CGRect(x: 0, y: 0, width: 16, height: 16))
+        other.mount(in: otherHost)
+        other.install(into: ctx)
+        try XCTSkipIf(other.activeVersion != version, "could not create second \(version.contextType) context")
+        let result = json("""
+        const direct = Object.getPrototypeOf(gl);
+        const vs = otherGL.createShader(otherGL.VERTEX_SHADER);
+        otherGL.shaderSource(vs, 'attribute vec2 pos; void main() { gl_Position = vec4(pos, 0.0, 1.0); }');
+        otherGL.compileShader(vs);
+        const fs = otherGL.createShader(otherGL.FRAGMENT_SHADER);
+        otherGL.shaderSource(fs, 'precision highp float; uniform vec4 f4; uniform ivec4 i4; uniform mat4 m4; void main() { gl_FragColor = m4 * f4 + vec4(i4); }');
+        otherGL.compileShader(fs);
+        const op = otherGL.createProgram();
+        otherGL.attachShader(op, vs); otherGL.attachShader(op, fs); otherGL.linkProgram(op);
+        const foreignF4 = otherGL.getUniformLocation(op, 'f4');
+        const foreignI4 = otherGL.getUniformLocation(op, 'i4');
+        const foreignM4 = otherGL.getUniformLocation(op, 'm4');
+
+        gl.uniform4fv(UF('f4'), new Float32Array([0.2, 0.4, 0.6, 0.8]));
+        gl.uniform4iv(UF('i4'), new Int32Array([51, 102, 153, 204]));
+        gl.uniformMatrix4fv(UF('m4'), false, new Float32Array([
+          0.2, 0, 0, 0,
+          0, 0.4, 0, 0,
+          0, 0, 0.6, 0,
+          0, 0, 0, 0.8
+        ]));
+
+        function runPath(ctx) {
+          const e = () => ctx.getError();
+          drainErrors();
+          const fvErr = (ctx.uniform4fv(foreignF4, new Float32Array([1, 1, 1, 1])), e());
+          const ivErr = (ctx.uniform4iv(foreignI4, new Int32Array([255, 255, 255, 255])), e());
+          const matErr = (ctx.uniformMatrix4fv(foreignM4, false, new Float32Array(16).fill(1)), e());
+          const typeFirst = [
+            thrown(() => ctx.uniform4fv(foreignF4, null)),
+            thrown(() => ctx.uniform4iv(foreignI4, null)),
+            thrown(() => ctx.uniformMatrix4fv(foreignM4, false, null)),
+          ];
+          const errAfterTypeError = e();
+          return {
+            located: foreignF4 !== null && foreignI4 !== null && foreignM4 !== null,
+            fvErr, ivErr, matErr, typeFirst, errAfterTypeError,
+            f4: showFIM(4), i4: showFIM(8), m4: showFIM(11),
+          };
+        }
+        const batched = runPath(gl);
+        const raw = runPath(direct);
+        return { batched, raw, identical: JSON.stringify(batched) === JSON.stringify(raw) };
+        """)
+        guard let root = try? JSONSerialization.jsonObject(with: Data(result.utf8)) as? [String: Any],
+              let batched = root["batched"] as? [String: Any] else {
+            return XCTFail("not a JSON object: \(result)")
+        }
+        XCTAssertEqual(root["identical"] as? Bool, true, result)
+        XCTAssertEqual(batched["located"] as? Bool, true)
+        XCTAssertEqual(batched["fvErr"] as? Int, 1282)
+        XCTAssertEqual(batched["ivErr"] as? Int, 1282)
+        XCTAssertEqual(batched["matErr"] as? Int, 1282)
+        XCTAssertEqual(batched["typeFirst"] as? [String], ["TypeError", "TypeError", "TypeError"])
+        XCTAssertEqual(batched["errAfterTypeError"] as? Int, 0)
+        XCTAssertEqual(batched["f4"] as? [Int], [51, 102, 153, 204])
+        XCTAssertEqual(batched["i4"] as? [Int], [51, 102, 153, 204])
+        XCTAssertEqual(batched["m4"] as? [Int], [51, 102, 153, 204])
+        withExtendedLifetime((other, otherHost)) {}
+    }
+
+    func testUniformVectorAndMatrixForeignLocationOnWebGL1() throws {
+        try checkUniformVectorAndMatrixForeignLocation(version: .webgl1)
+    }
+
+    func testUniformVectorAndMatrixForeignLocationOnWebGL2() throws {
+        try checkUniformVectorAndMatrixForeignLocation(version: .webgl2)
+    }
+
+    /// Exercises `COUCH_GL_OP_UNIFORM_FV` and `COUCH_GL_OP_UNIFORM_MATRIX` replay directly in `exec_batch_op`
+    /// by writing records straight into a raw native batch queue (bypassing the JS wrapper's fallthrough),
+    /// including foreign, bogus, wrong-program (after batched `useProgram`), and post-relink stale locations.
+    private func checkBatchReplayUniformValidation(version: Couch3DSurfaceConfig.Version) throws {
+        let rawSurface = Couch3DSurface(config: Couch3DSurfaceConfig(version: version, antialias: false))
+        let rawHost = UIView(frame: CGRect(x: 0, y: 0, width: 32, height: 32))
+        rawSurface.mount(in: rawHost)
+        try XCTSkipIf(rawSurface.activeVersion != version, "CanvasNative could not create a \(version.contextType) context")
+        let otherSurface = Couch3DSurface(config: Couch3DSurfaceConfig(version: version, antialias: false))
+        let otherHost = UIView(frame: CGRect(x: 0, y: 0, width: 16, height: 16))
+        otherSurface.mount(in: otherHost)
+        try XCTSkipIf(otherSurface.activeVersion != version, "CanvasNative could not create second \(version.contextType) context")
+
+        let rawCtx = JSContext()!
+        var rawExceptions: [String] = []
+        rawCtx.exceptionHandler = { _, exc in rawExceptions.append(exc?.toString() ?? "unknown") }
+        guard let state = UnsafeMutableRawPointer(bitPattern: Int(rawSurface.canvas.nativeContext)),
+              couch_gl_install(rawCtx.jsGlobalContextRef, state, Int32(version.rawValue), "rawGL") != nil,
+              let otherState = UnsafeMutableRawPointer(bitPattern: Int(otherSurface.canvas.nativeContext)),
+              couch_gl_install(rawCtx.jsGlobalContextRef, otherState, Int32(version.rawValue), "otherRawGL") != nil else {
+            return XCTFail("couch_gl_install failed")
+        }
+        let isWebGL2 = version == .webgl2
+        let res = try XCTUnwrap(rawCtx.evaluateScript("""
+        (function () {
+          const gl = rawGL;
+          const arrays = gl.__registerBatch();
+          if (!arrays) return JSON.stringify({ error: 'no batch' });
+          const Q = arrays[0], P = arrays[1], H = arrays[2];
+          function makeProg(g) {
+            const vs = g.createShader(g.VERTEX_SHADER);
+            g.shaderSource(vs, 'attribute vec2 pos; void main() { gl_Position = vec4(pos, 0.0, 1.0); }');
+            g.compileShader(vs);
+            const fs = g.createShader(g.FRAGMENT_SHADER);
+            g.shaderSource(fs, 'precision mediump float; uniform vec4 f4; uniform mat4 m4; void main() { gl_FragColor = m4 * f4; }');
+            g.compileShader(fs);
+            const p = g.createProgram();
+            g.attachShader(p, vs); g.attachShader(p, fs); g.linkProgram(p);
+            return p;
+          }
+          const p = makeProg(gl);
+          const pOther = makeProg(gl);
+          const pForeign = makeProg(otherRawGL);
+          gl.useProgram(p);
+          const lf4 = gl.getUniformLocation(p, 'f4');
+          const lm4 = gl.getUniformLocation(p, 'm4');
+          const lf4Other = gl.getUniformLocation(pOther, 'f4');
+          const lm4Other = gl.getUniformLocation(pOther, 'm4');
+          const lf4Foreign = otherRawGL.getUniformLocation(pForeign, 'f4');
+          const lm4Foreign = otherRawGL.getUniformLocation(pForeign, 'm4');
+          gl.uniform4fv(lf4, new Float32Array([0.25, 0.5, 0.75, 1.0]));
+          gl.uniformMatrix4fv(lm4, false, new Float32Array([
+            0.25, 0, 0, 0,  0, 0.5, 0, 0,  0, 0, 0.75, 0,  0, 0, 0, 1.0
+          ]));
+          while (gl.getError() !== gl.NO_ERROR) {}
+
+          function replayFV(locId, width, count, fillVal) {
+            const v = fillVal === undefined ? 1.0 : fillVal;
+            for (let k = 0; k < count; k++) P[k] = v;
+            Q[0] = 13; Q[1] = locId; Q[2] = width; Q[3] = 0; Q[4] = count;
+            H[0] = 5; H[1] = count;
+            gl.__flushBatch();
+            return gl.getError();
+          }
+          function replayMat(locId, width, transpose, count, fillVal) {
+            const v = fillVal === undefined ? 1.0 : fillVal;
+            for (let k = 0; k < count; k++) P[k] = v;
+            Q[0] = 14; Q[1] = locId; Q[2] = width; Q[3] = transpose; Q[4] = 0; Q[5] = count;
+            H[0] = 6; H[1] = count;
+            gl.__flushBatch();
+            return gl.getError();
+          }
+          // Same-batch useProgram(pOther) followed by uniform4fv(lf4) must reject lf4 as wrong-program.
+          for (let k = 0; k < 4; k++) P[k] = 9.0;
+          Q[0] = 15; Q[1] = pOther.__id;
+          Q[2] = 13; Q[3] = lf4.__id; Q[4] = 4; Q[5] = 0; Q[6] = 4;
+          Q[7] = 15; Q[8] = p.__id;
+          H[0] = 9; H[1] = 4;
+          gl.__flushBatch();
+          const batchSwitchWrongProg = gl.getError();
+
+          const fvWrongProg = replayFV(lf4Other.__id, 4, 4, 9.0);
+          const matWrongProg = replayMat(lm4Other.__id, 16, 0, 16, 9.0);
+          const fvForeign = replayFV(lf4Foreign.__id, 4, 4, 9.0);
+          const matForeign = replayMat(lm4Foreign.__id, 16, 0, 16, 9.0);
+          const fvBogus = replayFV(999999, 4, 4, 9.0);
+          const matWrongKind = replayMat(p.__id, 16, 0, 16, 9.0);
+          const f4Unchanged = Array.from(gl.getUniform(p, lf4));
+
+          const fvZero = replayFV(lf4.__id, 4, 0);
+          const fvShort = replayFV(lf4.__id, 4, 3);
+          const fvOver = replayFV(lf4.__id, 4, 5);
+          const fvValid = replayFV(lf4.__id, 4, 4);
+          const fvNullBad = replayFV(0, 4, 3);
+          const matZero = replayMat(lm4.__id, 16, 0, 0);
+          const matShort = replayMat(lm4.__id, 16, 0, 15);
+          const matOver = replayMat(lm4.__id, 16, 0, 20);
+          const matValid = replayMat(lm4.__id, 16, 0, 16);
+          const matNullBad = replayMat(0, 16, 0, 15);
+          const matTranspose = replayMat(lm4.__id, 16, 1, 16);
+          const matNullTranspose = replayMat(0, 16, 1, 16);
+
+          // Relink p and verify stale lf4 / lm4 fail in batch replay without mutating uniforms.
+          gl.linkProgram(p);
+          gl.useProgram(p);
+          const freshF4 = gl.getUniformLocation(p, 'f4');
+          gl.uniform4fv(freshF4, new Float32Array([0.25, 0.5, 0.75, 1.0]));
+          while (gl.getError() !== gl.NO_ERROR) {}
+          const fvStale = replayFV(lf4.__id, 4, 4, 9.0);
+          const matStale = replayMat(lm4.__id, 16, 0, 16, 9.0);
+          const f4AfterRelink = Array.from(gl.getUniform(p, freshF4));
+
+          // Deferred deletion: deleteProgram(pDel) while pDel is current keeps its locations valid
+          // in batch replay until a batched useProgram switches away, after which they are rejected.
+          const pDel = makeProg(gl);
+          gl.useProgram(pDel);
+          const delF4 = gl.getUniformLocation(pDel, 'f4');
+          const delM4 = gl.getUniformLocation(pDel, 'm4');
+          gl.deleteProgram(pDel);
+          while (gl.getError() !== gl.NO_ERROR) {}
+          const delCurrentFV = replayFV(delF4.__id, 4, 4, 0.5);
+          const delCurrentMat = replayMat(delM4.__id, 16, 0, 16, 0.5);
+          // Switch away via batched COUCH_GL_OP_USE_PROGRAM (op 15) and verify stale locations reject.
+          Q[0] = 15; Q[1] = p.__id;
+          H[0] = 2; H[1] = 0;
+          gl.__flushBatch();
+          const delAfterSwitchFV = replayFV(delF4.__id, 4, 4, 9.0);
+          const delAfterSwitchMat = replayMat(delM4.__id, 16, 0, 16, 9.0);
+
+          return JSON.stringify({
+            batchSwitchWrongProg, fvWrongProg, matWrongProg,
+            fvForeign, matForeign, fvBogus, matWrongKind,
+            f4Unchanged,
+            fvZero, fvShort, fvOver, fvValid, fvNullBad,
+            matZero, matShort, matOver, matValid, matNullBad,
+            matTranspose, matNullTranspose,
+            fvStale, matStale, f4AfterRelink,
+            delCurrentFV, delCurrentMat, delAfterSwitchFV, delAfterSwitchMat,
+          });
+        })()
+        """)?.toString())
+        XCTAssertEqual(rawExceptions, [])
+        expect(res, [
+            "batchSwitchWrongProg": 1282, "fvWrongProg": 1282, "matWrongProg": 1282,
+            "fvForeign": 1282, "matForeign": 1282, "fvBogus": 1282, "matWrongKind": 1282,
+            "f4Unchanged": [0.25, 0.5, 0.75, 1.0],
+            "fvZero": 1281, "fvShort": 1281, "fvOver": 1281, "fvValid": 0, "fvNullBad": 0,
+            "matZero": 1281, "matShort": 1281, "matOver": 1281, "matValid": 0, "matNullBad": 0,
+            "matTranspose": isWebGL2 ? 0 : 1281,
+            "matNullTranspose": isWebGL2 ? 0 : 1281,
+            "fvStale": 1282, "matStale": 1282,
+            "f4AfterRelink": [0.25, 0.5, 0.75, 1.0],
+            "delCurrentFV": 0, "delCurrentMat": 0,
+            "delAfterSwitchFV": 1282, "delAfterSwitchMat": 1282,
+        ])
+        withExtendedLifetime((rawSurface, rawHost, otherSurface, otherHost)) {}
+    }
+
+    func testBatchReplayUniformValidationOnWebGL1() throws {
+        try checkBatchReplayUniformValidation(version: .webgl1)
+    }
+
+    func testBatchReplayUniformValidationOnWebGL2() throws {
+        try checkBatchReplayUniformValidation(version: .webgl2)
+    }
+
+    /// Deferred program deletion: `deleteProgram(p)` while `p` is current keeps `p`'s existing uniform
+    /// locations valid on both batched and direct paths until `useProgram(other)` switches away, after
+    /// which those locations are rejected even if GL reuses `p`'s program ID.
+    private func checkDeletedCurrentProgramUniforms(version: Couch3DSurfaceConfig.Version) throws {
+        try makeGL(version)
+        js(floatIntMatrixProgram)
+        let result = json("""
+        const direct = Object.getPrototypeOf(gl);
+        const fimVS = 'attribute vec2 pos; void main() { gl_Position = vec4(pos, 0.0, 1.0); }';
+        const fimFS = `precision highp float;
+          uniform vec4 f4; uniform ivec4 i4; uniform mat4 m4; uniform int which;
+          void main() {
+            vec4 c = vec4(0.0);
+            if (which == 4) c = f4;
+            else if (which == 8) c = vec4(i4) / 255.0;
+            else c = vec4(m4[0].x, m4[1].y, m4[2].z, m4[3].w);
+            gl_FragColor = c;
+          }`;
+        const other = link(fimVS, fimFS, ['pos']);
+        const otherF4 = gl.getUniformLocation(other, 'f4');
+        const otherWhich = gl.getUniformLocation(other, 'which');
+        gl.useProgram(other);
+        gl.uniform4fv(otherF4, new Float32Array([0.2, 0.2, 0.2, 1.0]));
+
+        function runPath(ctx) {
+          const e = () => ctx.getError();
+          const p = link(fimVS, fimFS, ['pos']);
+          const locF4 = ctx.getUniformLocation(p, 'f4');
+          const locI4 = ctx.getUniformLocation(p, 'i4');
+          const locM4 = ctx.getUniformLocation(p, 'm4');
+          const locWhich = ctx.getUniformLocation(p, 'which');
+          ctx.useProgram(p);
+          ctx.deleteProgram(p);
+          drainErrors();
+
+          ctx.uniform4fv(locF4, new Float32Array([0.2, 0.4, 0.6, 0.8]));
+          const fvErr = e();
+          ctx.uniform1i(locWhich, 4);
+          const fvPx = draw();
+
+          ctx.uniform4iv(locI4, new Int32Array([51, 102, 153, 204]));
+          const ivErr = e();
+          ctx.uniform1i(locWhich, 8);
+          const ivPx = draw();
+
+          ctx.uniformMatrix4fv(locM4, false, new Float32Array([
+            0.2, 0, 0, 0,  0, 0.4, 0, 0,  0, 0, 0.6, 0,  0, 0, 0, 0.8
+          ]));
+          const matErr = e();
+          ctx.uniform1i(locWhich, 11);
+          const matPx = draw();
+
+          // Switch away: deleted program is now truly freed and its locations must be rejected.
+          ctx.useProgram(other);
+          const afterSwitch = [
+            (ctx.uniform4fv(locF4, new Float32Array([1, 1, 1, 1])), e()),
+            (ctx.uniform4iv(locI4, new Int32Array([255, 255, 255, 255])), e()),
+            (ctx.uniformMatrix4fv(locM4, false, new Float32Array(16).fill(1)), e()),
+          ];
+          ctx.uniform1i(otherWhich, 4);
+          const otherPx = draw();
+
+          // Create & bind a fresh program (which may reuse p's GL name); old locF4 must still reject.
+          const reused = link(fimVS, fimFS, ['pos']);
+          ctx.useProgram(reused);
+          const afterReuse = (ctx.uniform4fv(locF4, new Float32Array([1, 1, 1, 1])), e());
+          ctx.useProgram(other);
+          ctx.deleteProgram(reused);
+
+          return {
+            fvErr, fvPx, ivErr, ivPx, matErr, matPx,
+            afterSwitch, otherPx, afterReuse, endErr: e(),
+          };
+        }
+        const batched = runPath(gl);
+        const raw = runPath(direct);
+        return { batched, raw, identical: JSON.stringify(batched) === JSON.stringify(raw) };
+        """)
+        guard let root = try? JSONSerialization.jsonObject(with: Data(result.utf8)) as? [String: Any],
+              let batched = root["batched"] as? [String: Any] else {
+            return XCTFail("not a JSON object: \(result)")
+        }
+        XCTAssertEqual(root["identical"] as? Bool, true, "batched and direct paths must match: \(result)")
+        XCTAssertEqual(batched["fvErr"] as? Int, 0)
+        XCTAssertEqual(batched["fvPx"] as? [Int], [51, 102, 153, 204])
+        XCTAssertEqual(batched["ivErr"] as? Int, 0)
+        XCTAssertEqual(batched["ivPx"] as? [Int], [51, 102, 153, 204])
+        XCTAssertEqual(batched["matErr"] as? Int, 0)
+        XCTAssertEqual(batched["matPx"] as? [Int], [51, 102, 153, 204])
+        XCTAssertEqual(batched["afterSwitch"] as? [Int], [1282, 1282, 1282])
+        XCTAssertEqual(batched["otherPx"] as? [Int], [51, 51, 51, 255])
+        XCTAssertEqual(batched["afterReuse"] as? Int, 1282)
+        XCTAssertEqual(batched["endErr"] as? Int, 0)
+    }
+
+    func testDeletedCurrentProgramUniformsOnWebGL1() throws {
+        try checkDeletedCurrentProgramUniforms(version: .webgl1)
+    }
+
+    func testDeletedCurrentProgramUniformsOnWebGL2() throws {
+        try checkDeletedCurrentProgramUniforms(version: .webgl2)
+    }
+
     private func expect(_ result: String, _ expected: [String: Any], file: StaticString = #filePath, line: UInt = #line) {
         guard let got = try? JSONSerialization.jsonObject(with: Data(result.utf8)) as? NSDictionary else {
             return XCTFail("not a JSON object: \(result)", file: file, line: line)

@@ -52,11 +52,16 @@ public enum CouchGLBatch {
       // cannot run code between reserving queue space and finishing a record.
       var bind = Function.prototype.bind, apply = Reflect.apply;
       function bound(fn, self) { return bind.call(fn, self); }
-      var Q = arrays[0], P = arrays[1], H = arrays[2], retainFB = typeof arrays[3] === 'function' ? arrays[3] : null;
+      var hasOwn = bound(Function.prototype.call, Object.prototype.hasOwnProperty);
+      var getDesc = Object.getOwnPropertyDescriptor, getProto = Object.getPrototypeOf;
+      var Q = arrays[0], P = arrays[1], H = arrays[2];
+      var retainFB = typeof arrays[3] === 'function' ? arrays[3] : null;
+      var locLookup = typeof arrays[4] === 'function' ? arrays[4] : null;
+      var version = typeof arrays[5] === 'number' ? arrays[5] : 2;
       var nativeFlush = bound(gl.__flushBatch, gl);
       var QCAP = Q.length, PCAP = P.length;
-      var TypedArrayProto = Object.getPrototypeOf(Float32Array.prototype);
-      function intrinsic(name) { return bind.call(Function.prototype.call, Object.getOwnPropertyDescriptor(TypedArrayProto, name).get); }
+      var TypedArrayProto = getProto(Float32Array.prototype);
+      function intrinsic(name) { return bind.call(Function.prototype.call, getDesc(TypedArrayProto, name).get); }
       // The element type and length come from the view's internal slots, not its prototype or own properties.
       var typeOf = intrinsic(Symbol.toStringTag), lengthOf = intrinsic('length');
       var setPayload = bound(Float32Array.prototype.set, P);
@@ -146,34 +151,49 @@ public enum CouchGLBatch {
       uni('uniform1f', 5, 1, true); uni('uniform2f', 6, 2, true); uni('uniform3f', 7, 3, true); uni('uniform4f', 8, 4, true);
       uni('uniform1i', 9, 1, false); uni('uniform2i', 10, 2, false); uni('uniform3i', 11, 3, false); uni('uniform4i', 12, 4, false);
 
-      // Only whole Float32Array views without a (srcOffset, length) range are queued: the native binding
-      // borrows exactly those bytes, the element count comes from the intrinsic getter, and copying them
-      // runs no user code. Anything else (ranges, other arrays, array-likes) calls the native method.
-      function vecLength(v) {
+      // Only whole Float32Array views with a non-empty, width-aligned element count and (on WebGL 2) no
+      // (srcOffset, srcLength) range are queued: the location handle is resolved first without running user
+      // code, the element count comes from the intrinsic getter, and copying runs no user code between
+      // measuring and setPayload. Foreign, synthetic, accessor-bearing, empty, unaligned, detached, oversized,
+      // ranged (WebGL 2), or non-Float32Array calls fall through to native with exact arguments.
+      function uniformLocId(l) {
+        if (l === null || l === undefined) return 0;
+        if (typeof l !== 'object' && typeof l !== 'function') return -1;
+        if (locLookup) return locLookup(l) || -1;
+        var d = getDesc(l, '__id');
+        return (d && hasOwn(d, 'value') && typeof d.value === 'number' && d.value > 0 && d.value < 1 / 0) ? d.value : -1;
+      }
+      function vecLength(v, width) {
         if (typeOf(v) !== 'Float32Array') return -1;
         var n = lengthOf(v);
-        return n <= PCAP ? n : -1;
+        return (n > 0 && n <= PCAP && n % width === 0) ? n : -1;
       }
       function fv(name, width) { var nf = native(name), rf = raw(name); if (nf) def(name, function (l, v, so, sl) {
-        if (this !== w) return apply(rf, this, [l, v, so, sl]);
-        var n = (H[2] === 0 && so === undefined && sl === undefined) ? vecLength(v) : -1;
-        if (n < 0) return nf(l, v, so, sl);
-        l = l === null || l === undefined ? 0 : (+l.__id || NaN); if (l !== l) return;
+        if (this !== w) return apply(rf, this, arguments);
+        if (H[2] !== 0) return apply(rf, gl, arguments);
+        var loc = uniformLocId(l);
+        if (loc < 0) return apply(rf, gl, arguments);
+        var extra = arguments.length > 2 && version >= 2 && (so !== undefined || sl !== undefined);
+        var n = !extra ? vecLength(v, width) : -1;
+        if (n < 0) return apply(rf, gl, arguments);
         var i = H[0], p = H[1];
         if (i > QCAP - 5 || p + n > PCAP) { nativeFlush(); i = 0; p = 0; }
         setPayload(v, p);
-        Q[i] = 13; Q[i + 1] = l; Q[i + 2] = width; Q[i + 3] = p; Q[i + 4] = n; H[0] = i + 5; H[1] = p + n; }); }
+        Q[i] = 13; Q[i + 1] = loc; Q[i + 2] = width; Q[i + 3] = p; Q[i + 4] = n; H[0] = i + 5; H[1] = p + n; }); }
       fv('uniform1fv', 1); fv('uniform2fv', 2); fv('uniform3fv', 3); fv('uniform4fv', 4);
       function mat(name, width) { var nf = native(name), rf = raw(name); if (nf) def(name, function (l, t, v, so, sl) {
-        if (this !== w) return apply(rf, this, [l, t, v, so, sl]);
-        var n = (H[2] === 0 && so === undefined && sl === undefined) ? vecLength(v) : -1;
-        if (n < 0) return nf(l, t, v, so, sl);
-        l = l === null || l === undefined ? 0 : (+l.__id || NaN); if (l !== l) return;
+        if (this !== w) return apply(rf, this, arguments);
+        if (H[2] !== 0) return apply(rf, gl, arguments);
+        var loc = uniformLocId(l);
+        if (loc < 0) return apply(rf, gl, arguments);
+        var extra = arguments.length > 3 && version >= 2 && (so !== undefined || sl !== undefined);
+        var n = !extra ? vecLength(v, width) : -1;
+        if (n < 0) return apply(rf, gl, arguments);
         t = t ? 1 : 0;
         var i = H[0], p = H[1];
         if (i > QCAP - 6 || p + n > PCAP) { nativeFlush(); i = 0; p = 0; }
         setPayload(v, p);
-        Q[i] = 14; Q[i + 1] = l; Q[i + 2] = width; Q[i + 3] = t; Q[i + 4] = p; Q[i + 5] = n; H[0] = i + 6; H[1] = p + n; }); }
+        Q[i] = 14; Q[i + 1] = loc; Q[i + 2] = width; Q[i + 3] = t; Q[i + 4] = p; Q[i + 5] = n; H[0] = i + 6; H[1] = p + n; }); }
       mat('uniformMatrix2fv', 4); mat('uniformMatrix3fv', 9); mat('uniformMatrix4fv', 16);
 
       function obj1(name, code) { var nf = native(name), rf = raw(name); if (nf) def(name, function (o) {
@@ -250,22 +270,21 @@ public enum CouchGLBatch {
       // inherited. Enumerability comes from for-in over the context (C API descriptors report static
       // functions as non-enumerable although for-in lists them), so for-in visits the same names (hoisted ones
       // first, before inherited accessors); Object.keys now lists the enumerable ones.
-      var hasOwn = Object.prototype.hasOwnProperty, constName = /^[A-Z][A-Z0-9_]*$/;
-      var getDesc = Object.getOwnPropertyDescriptor, getProto = Object.getPrototypeOf;
+      var constName = /^[A-Z][A-Z0-9_]*$/;
       var listed = Object.create(null);
       for (var key in gl) listed[key] = true;
       function dataDesc(name) {
         for (var o = gl; o !== null && o !== Object.prototype; o = getProto(o)) {
           var d;
           try { d = getDesc(o, name); } catch (e) { return null; }
-          if (d) return hasOwn.call(d, 'value') ? d : null;
+          if (d) return hasOwn(d, 'value') ? d : null;
         }
         return null;
       }
       function hoist(names) {
         for (var k = 0; k < names.length; k++) {
           var name = names[k];
-          if (typeof name !== 'string' || name.indexOf('__') === 0 || hasOwn.call(w, name)) continue;
+          if (typeof name !== 'string' || name.indexOf('__') === 0 || hasOwn(w, name)) continue;
           var d = dataDesc(name);
           if (!d) continue;
           var v = d.value;

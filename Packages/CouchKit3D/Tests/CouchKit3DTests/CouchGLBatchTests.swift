@@ -76,8 +76,10 @@ final class CouchGLBatchTests: XCTestCase {
       }
       function values(v, so, sl) {
         // The binding borrows a Float32Array's bytes and reads anything else through its `length`.
-        var tag = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Float32Array.prototype), Symbol.toStringTag).get.call(v);
-        var a = tag === 'Float32Array' ? Array.from(Float32Array.prototype.values.call(v)) : Array.prototype.slice.call(v);
+        var taProto = Object.getPrototypeOf(Float32Array.prototype);
+        var tag = Object.getOwnPropertyDescriptor(taProto, Symbol.toStringTag).get.call(v);
+        var len = tag === 'Float32Array' ? Object.getOwnPropertyDescriptor(taProto, 'length').get.call(v) : 0;
+        var a = tag === 'Float32Array' ? (len > 0 ? Array.from(Float32Array.prototype.values.call(v)) : []) : Array.prototype.slice.call(v);
         so = so | 0; sl = sl | 0;
         return a.slice(so, sl ? so + sl : undefined).map(function (x) { return Math.fround(+x); });
       }
@@ -159,9 +161,16 @@ final class CouchGLBatchTests: XCTestCase {
       gl.drawArrays(4, 0, 3); gl.drawElementsInstanced(4, 6, 5123, 12, 3); gl.drawArraysInstanced(4, 0, 3, 2);
       gl.bufferData(34962, 64, 35044);
 
-      // Range arguments, including a srcLength with an undefined srcOffset.
+      // Range arguments, including a srcLength with an undefined srcOffset, and empty / unaligned vectors.
       var v8 = new Float32Array([1, 2, 3, 4, 5, 6, 7, 8]);
       gl.uniform4fv(loc, v8, 4, 4); gl.uniform4fv(loc, v8, undefined, 4); gl.uniformMatrix2fv(loc, false, v8, 4);
+      gl.uniform1fv(loc, new Float32Array(0)); gl.uniform2fv(loc, new Float32Array(3));
+      gl.uniform3fv(loc, new Float32Array(5)); gl.uniform4fv(loc, new Float32Array(3));
+      gl.uniform4fv(loc, new Float32Array(5)); gl.uniformMatrix2fv(loc, false, new Float32Array(3));
+      gl.uniformMatrix3fv(loc, false, new Float32Array(10)); gl.uniformMatrix4fv(loc, false, new Float32Array(15));
+      gl.uniformMatrix4fv(loc, false, new Float32Array(0));
+      gl.uniform4fv(loc, v8, 8, 0); gl.uniform4fv(loc, v8, -1); gl.uniform4fv(loc, v8, 0, -1);
+      gl.uniform4fv({ get __id() { gl.cullFace(1028); return 1; } }, new Float32Array(3));
       // A lying own `length` must not change how many values are sent.
       var odd = new Float32Array([9, 8, 7, 6]); Object.defineProperty(odd, 'length', { value: 4.5 });
       gl.uniform4fv(loc, odd);
@@ -274,6 +283,228 @@ final class CouchGLBatchTests: XCTestCase {
         XCTAssertGreaterThan(direct.count, 10_000)
         XCTAssertEqual(try run(batched: true), direct)
         XCTAssertEqual(try run(batched: true, queueCapacity: 16_384, payloadCapacity: 32_768), direct)
+    }
+
+    func testEmptyAndUnalignedUniformVectorsBypassBatchQueue() throws {
+        let ctx = try XCTUnwrap(JSContext())
+        var exceptions: [String] = []
+        ctx.exceptionHandler = { _, e in exceptions.append(e?.toString() ?? "?") }
+        let names = (["getError", "bufferData"] + Self.names.values + Self.fv.values + Self.mat.values)
+        let fake = try XCTUnwrap(ctx.evaluateScript(Self.fakeGL)?.call(withArguments: [names]))
+        let fakeGL = try XCTUnwrap(fake.objectForKeyedSubscript("gl"))
+        let harness = Harness()
+        harness.replay = fake.objectForKeyedSubscript("replayed")
+        let create: @convention(block) () -> JSValue? = {
+            var out: [JSValueRef?] = [nil, nil, nil]
+            guard couch_gl_queue_create(&harness.queue, ctx.jsGlobalContextRef, 64, 64, &out, nil) else { return nil }
+            let arr = JSObjectMakeArray(ctx.jsGlobalContextRef, 3, out, nil)
+            return JSValue(jsValueRef: arr, in: ctx)
+        }
+        let drain: @convention(block) () -> Void = {
+            couch_gl_queue_drain(&harness.queue, { _, _ in }, nil)
+        }
+        ctx.evaluateScript(Self.attachNative)?.call(withArguments: [fake, create, drain])
+        let gl = try XCTUnwrap(CouchGLBatch.wrap(fakeGL, in: ctx))
+
+        let check = try XCTUnwrap(ctx.evaluateScript("""
+        (function (gl, pending) {
+          var loc = { __id: 1 };
+          var out = {};
+          gl.uniform4fv(loc, new Float32Array(4)); out.validVecQueued = pending();
+          gl.uniform4fv(loc, new Float32Array(0)); out.emptyVecBypassed = !pending();
+          gl.uniform4fv(loc, new Float32Array(8)); out.validMultiVecQueued = pending();
+          gl.uniform4fv(loc, new Float32Array(3)); out.shortVecBypassed = !pending();
+          gl.uniform2fv(loc, new Float32Array(4)); out.validVec2Queued = pending();
+          gl.uniform2fv(loc, new Float32Array(5)); out.unalignedVec2Bypassed = !pending();
+          gl.uniformMatrix4fv(loc, false, new Float32Array(16)); out.validMat4Queued = pending();
+          gl.uniformMatrix4fv(loc, false, new Float32Array(15)); out.unalignedMat4Bypassed = !pending();
+          gl.uniformMatrix3fv(loc, false, new Float32Array(9)); out.validMat3Queued = pending();
+          gl.uniformMatrix3fv(loc, false, new Float32Array(0)); out.emptyMat3Bypassed = !pending();
+          gl.uniformMatrix2fv(loc, false, new Float32Array(8)); out.validMat2Queued = pending();
+          gl.uniformMatrix2fv(loc, false, new Float32Array(6)); out.unalignedMat2Bypassed = !pending();
+          return JSON.stringify(out);
+        })
+        """))
+        let isPending: @convention(block) () -> Bool = { couch_gl_queue_pending(&harness.queue) }
+        let result = try XCTUnwrap(check.call(withArguments: [gl, isPending]).toString())
+        XCTAssertEqual(exceptions, [])
+        let parsed = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(result.utf8)) as? [String: Bool])
+        for (key, value) in parsed {
+            XCTAssertTrue(value, "\(key) failed in \(result)")
+        }
+        XCTAssertEqual(parsed.count, 12)
+    }
+
+    func testReentrantLocationGetterCannotCorruptBatchedPayloads() throws {
+        let ctx = try XCTUnwrap(JSContext())
+        var exceptions: [String] = []
+        ctx.exceptionHandler = { _, e in exceptions.append(e?.toString() ?? "?") }
+        let names = (["getError", "bufferData"] + Self.names.values + Self.fv.values + Self.mat.values)
+        let fake = try XCTUnwrap(ctx.evaluateScript(Self.fakeGL)?.call(withArguments: [names]))
+        let fakeGL = try XCTUnwrap(fake.objectForKeyedSubscript("gl"))
+        let log = try XCTUnwrap(fake.objectForKeyedSubscript("log"))
+        let harness = Harness()
+        harness.replay = fake.objectForKeyedSubscript("replayed")
+        let create: @convention(block) () -> JSValue? = {
+            var out: [JSValueRef?] = [nil, nil, nil]
+            guard couch_gl_queue_create(&harness.queue, ctx.jsGlobalContextRef, 64, 64, &out, nil) else { return nil }
+            let arr = JSObjectMakeArray(ctx.jsGlobalContextRef, 3, out, nil)
+            return JSValue(jsValueRef: arr, in: ctx)
+        }
+        let drain: @convention(block) () -> Void = {
+            let sink: CouchGLBatchSink = { rec, user in
+                guard let rec = rec?.pointee, let user else { return }
+                let h = Unmanaged<Harness>.fromOpaque(user).takeUnretainedValue()
+                let args = (0..<Int(rec.argc)).map { rec.args[$0] }
+                let values: [Any] = (0..<rec.valueCount).map { Double(rec.values[$0]) }
+                let entry: [Any]
+                switch Int(rec.op) {
+                case Int(COUCH_GL_OP_UNIFORM_FV.rawValue): entry = [CouchGLBatchTests.fv[Int(args[1])]!, args[0], values]
+                case Int(COUCH_GL_OP_UNIFORM_MATRIX.rawValue):
+                    entry = [CouchGLBatchTests.mat[Int(args[1])]!, args[0], args[2], values]
+                default: entry = [CouchGLBatchTests.names[Int(rec.op)]!] + args
+                }
+                h.replay?.call(withArguments: [entry])
+            }
+            couch_gl_queue_drain(&harness.queue, sink, Unmanaged.passUnretained(harness).toOpaque())
+        }
+        ctx.evaluateScript(Self.attachNative)?.call(withArguments: [fake, create, drain])
+        let gl = try XCTUnwrap(CouchGLBatch.wrap(fakeGL, in: ctx))
+        let isPending: @convention(block) () -> Bool = { couch_gl_queue_pending(&harness.queue) }
+
+        let check = try XCTUnwrap(ctx.evaluateScript("""
+        (function (gl, log, pending) {
+          var out = {};
+          // Getter that detaches a Float32Array must bypass queuing and never commit stale payload floats.
+          if (typeof ArrayBuffer.prototype.transfer === 'function') {
+            var vDetach = new Float32Array([1, 2, 3, 4]);
+            var detCalls = 0;
+            gl.uniform4fv({ get __id() { detCalls++; vDetach.buffer.transfer(); return 1; } }, vDetach);
+            out.detachBypassed = !pending();
+            out.detachCalls = detCalls;
+            out.detachPayloadLen = log[log.length - 1][2].length;
+
+            var mDetach = new Float32Array(16).fill(2);
+            var mDetCalls = 0;
+            gl.uniformMatrix4fv({ get __id() { mDetCalls++; mDetach.buffer.transfer(); return 1; } }, false, mDetach);
+            out.matDetachBypassed = !pending();
+            out.matDetachCalls = mDetCalls;
+            out.matDetachPayloadLen = log[log.length - 1][3].length;
+          } else {
+            out.detachBypassed = true; out.detachCalls = 1; out.detachPayloadLen = 0;
+            out.matDetachBypassed = true; out.matDetachCalls = 1; out.matDetachPayloadLen = 0;
+          }
+          // Getter that shrinks a resizable Float32Array must bypass queuing and never commit stale payload floats.
+          var vShrink = null, mShrink = null;
+          try {
+            vShrink = new Float32Array(new ArrayBuffer(16, { maxByteLength: 16 }));
+            mShrink = new Float32Array(new ArrayBuffer(64, { maxByteLength: 64 }));
+          } catch (e) {}
+          if (vShrink && vShrink.buffer.resizable) {
+            vShrink.set([5, 6, 7, 8]);
+            var shCalls = 0;
+            gl.uniform4fv({ get __id() { shCalls++; vShrink.buffer.resize(0); return 1; } }, vShrink);
+            out.shrinkBypassed = !pending();
+            out.shrinkCalls = shCalls;
+            out.shrinkPayloadLen = log[log.length - 1][2].length;
+
+            mShrink.fill(3);
+            var mShCalls = 0;
+            gl.uniformMatrix4fv({ get __id() { mShCalls++; mShrink.buffer.resize(0); return 1; } }, false, mShrink);
+            out.matShrinkBypassed = !pending();
+            out.matShrinkCalls = mShCalls;
+            out.matShrinkPayloadLen = log[log.length - 1][3].length;
+          } else {
+            out.shrinkBypassed = true; out.shrinkCalls = 1; out.shrinkPayloadLen = 0;
+            out.matShrinkBypassed = true; out.matShrinkCalls = 1; out.matShrinkPayloadLen = 0;
+          }
+          return JSON.stringify(out);
+        })
+        """))
+        let result = try XCTUnwrap(check.call(withArguments: [gl, log, isPending]).toString())
+        XCTAssertEqual(exceptions, [])
+        let parsed = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(result.utf8)) as? [String: Any])
+        XCTAssertEqual(parsed["detachBypassed"] as? Bool, true, result)
+        XCTAssertEqual(parsed["detachCalls"] as? Int, 1, result)
+        XCTAssertEqual(parsed["detachPayloadLen"] as? Int, 0, result)
+        XCTAssertEqual(parsed["matDetachBypassed"] as? Bool, true, result)
+        XCTAssertEqual(parsed["matDetachCalls"] as? Int, 1, result)
+        XCTAssertEqual(parsed["matDetachPayloadLen"] as? Int, 0, result)
+        XCTAssertEqual(parsed["shrinkBypassed"] as? Bool, true, result)
+        XCTAssertEqual(parsed["shrinkCalls"] as? Int, 1, result)
+        XCTAssertEqual(parsed["shrinkPayloadLen"] as? Int, 0, result)
+        XCTAssertEqual(parsed["matShrinkBypassed"] as? Bool, true, result)
+        XCTAssertEqual(parsed["matShrinkCalls"] as? Int, 1, result)
+        XCTAssertEqual(parsed["matShrinkPayloadLen"] as? Int, 0, result)
+    }
+
+    func testBatchUniformLocationLookupAndVersionGating() throws {
+        let ctx = try XCTUnwrap(JSContext())
+        var exceptions: [String] = []
+        ctx.exceptionHandler = { _, e in exceptions.append(e?.toString() ?? "?") }
+        let result = try XCTUnwrap(ctx.evaluateScript("""
+        (function (wrap) {
+          function makeCase(version) {
+            var Q = new Float64Array(64), P = new Float32Array(64), H = new Int32Array(3);
+            var valid = {}, registered = new WeakMap();
+            registered.set(valid, 42);
+            var nativeCalls = [];
+            var gl = {
+              __registerBatch: function () { return [Q, P, H, null, function (o) { return registered.get(o) || 0; }, version]; },
+              __flushBatch: function () { H[0] = 0; H[1] = 0; },
+              uniform4fv: function () { H[0] = 0; H[1] = 0; nativeCalls.push(['fv', arguments.length]); },
+              uniformMatrix4fv: function () { H[0] = 0; H[1] = 0; nativeCalls.push(['mat', arguments.length]); },
+            };
+            var w = wrap(gl, []);
+            var v4 = new Float32Array([1, 2, 3, 4]), m4 = new Float32Array(16);
+            var getterRan = false;
+            var synthetic = { __id: 42 };
+            var getterLoc = { get __id() { getterRan = true; return 42; } };
+
+            w.uniform4fv(valid, v4);
+            var validQueued = H[0] > 0 && Q[1] === 42;
+            w.uniform4fv(synthetic, v4);
+            var syntheticBypassed = H[0] === 0;
+            w.uniform4fv(getterLoc, v4);
+            var getterBypassed = H[0] === 0 && !getterRan;
+            w.uniform4fv(valid, v4, 5, 99);
+            var extraFvQueued = H[0] > 0;
+            w.__flushBatch();
+            w.uniformMatrix4fv(valid, false, m4, 5, 99);
+            var extraMatQueued = H[0] > 0;
+            w.__flushBatch();
+            w.uniform4fv(valid);
+            var shortArgc = nativeCalls[nativeCalls.length - 1][1];
+            return {
+              validQueued: validQueued,
+              syntheticBypassed: syntheticBypassed,
+              getterBypassed: getterBypassed,
+              extraFvQueued: extraFvQueued,
+              extraMatQueued: extraMatQueued,
+              shortArgc: shortArgc,
+              nativeCount: nativeCalls.length,
+            };
+          }
+          return JSON.stringify({ gl1: makeCase(1), gl2: makeCase(2) });
+        })
+        """)?.call(withArguments: [ctx.evaluateScript(CouchGLBatch.script) as Any])?.toString())
+        XCTAssertEqual(exceptions, [])
+        let parsed = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(result.utf8)) as? [String: [String: Any]])
+        let gl1 = try XCTUnwrap(parsed["gl1"])
+        let gl2 = try XCTUnwrap(parsed["gl2"])
+        XCTAssertEqual(gl1["validQueued"] as? Bool, true, result)
+        XCTAssertEqual(gl1["syntheticBypassed"] as? Bool, true, result)
+        XCTAssertEqual(gl1["getterBypassed"] as? Bool, true, result)
+        XCTAssertEqual(gl1["extraFvQueued"] as? Bool, true, "WebGL 1 ignores extra range args and stays batched")
+        XCTAssertEqual(gl1["extraMatQueued"] as? Bool, true, "WebGL 1 ignores extra range args and stays batched")
+        XCTAssertEqual(gl1["shortArgc"] as? Int, 1, "Fallback preserves exact arguments.length")
+
+        XCTAssertEqual(gl2["validQueued"] as? Bool, true, result)
+        XCTAssertEqual(gl2["syntheticBypassed"] as? Bool, true, result)
+        XCTAssertEqual(gl2["getterBypassed"] as? Bool, true, result)
+        XCTAssertEqual(gl2["extraFvQueued"] as? Bool, false, "WebGL 2 routes extra range args to native")
+        XCTAssertEqual(gl2["extraMatQueued"] as? Bool, false, "WebGL 2 routes extra range args to native")
+        XCTAssertEqual(gl2["shortArgc"] as? Int, 1, "Fallback preserves exact arguments.length")
     }
 
     func testDecoderStopsAtMalformedRecords() {

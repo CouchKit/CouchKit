@@ -957,13 +957,11 @@ extension CouchCanvasEngine {
               list.generation == drawListGeneration,
               !list.commands.isEmpty,
               dx.isFinite, dy.isFinite,
-              let dst = canvas(for: canvasId),
+              let dst = stateCanvas(for: canvasId),
               dst.recorder == nil,
               dst.width > 0, dst.height > 0,
               let c = dst.ctx else { return }
 
-        discovery?.reject(.drawList)
-        discovery?.recordTerminalCPU(.drawList)
         let outerState = dst.state
         let savedPath: CGPath? = c.isPathEmpty ? nil : c.path
         let savedHasPendingRect = dst.hasPendingRect
@@ -1017,31 +1015,31 @@ extension CouchCanvasEngine {
         }
         let replayBaseCtm = dst.state.ctm
         let baseAlpha = outerState.alpha
+        var fillStates: [Int: ImmediateMetalSession.FillState]? =
+            discovery?.options.fastFills == true ? [:] : nil
 
         for cmd in list.commands {
             switch cmd {
             case let .fillRect(x, y, w, h):
-                if !dst.fillRectFast(x: x, y: y, w: w, h: h) {
-                    dst.fillRectSlow(x: x, y: y, w: w, h: h)
-                }
+                guard executeFillRect(dst, x, y, w, h, fillStates: &fillStates, measure: false) else { return }
             case let .strokeRect(x, y, w, h):
-                dst.strokeRect(x: x, y: y, w: w, h: h)
+                guard executeStrokeRect(dst, x, y, w, h, measure: false) else { return }
             case let .clearRect(x, y, w, h):
-                if !dst.clearRectFast(x: x, y: y, w: w, h: h) {
-                    dst.clearRectSlow(x: x, y: y, w: w, h: h)
-                }
+                guard executeClearRect(dst, x, y, w, h, measure: false) else { return }
             case let .drawImage(srcId, srcGen, sizing, sx, sy, sw, sh, idx, idy, dw, dh):
-                guard let src = canvas(for: srcId),
+                guard let src = stateCanvas(for: srcId),
                       src.generation == srcGen,
                       src.width > 0, src.height > 0 else { continue }
                 let width = sizing == .cropped ? sw : Double(src.width)
                 let height = sizing == .cropped ? sh : Double(src.height)
-                dst.drawImage(from: src, sx: sx, sy: sy, sw: width, sh: height, dx: idx, dy: idy,
-                              dw: sizing == .natural ? width : dw, dh: sizing == .natural ? height : dh)
+                let destW = sizing == .natural ? width : dw
+                let destH = sizing == .natural ? height : dh
+                guard [sx, sy, width, height, idx, idy, destW, destH].allSatisfy({ $0.isFinite }) else { continue }
+                guard executeDrawImage(dst, src, sx, sy, width, height, idx, idy, destW, destH, measure: false) else { return }
             case let .fillText(text, x, y, maxWidth):
-                dst.drawText(text, x: x, y: y, maxWidth: maxWidth, isStroke: false)
+                guard executeText(dst, text, x, y, maxWidth, isStroke: false, measure: false) else { return }
             case let .strokeText(text, x, y, maxWidth):
-                dst.drawText(text, x: x, y: y, maxWidth: maxWidth, isStroke: true)
+                guard executeText(dst, text, x, y, maxWidth, isStroke: true, measure: false) else { return }
             case let .pathBatch(words):
                 dst.replayCompactPathBatch(words)
             case .pathStash:
@@ -1049,15 +1047,16 @@ extension CouchCanvasEngine {
             case .pathUnstash:
                 dst.unstashCurrentPath(floor: pathStashFloor)
             case let .fill(evenOdd):
-                dst.fillCurrentPath(rule: evenOdd ? .evenOdd : .winding)
+                guard executeFillPath(dst, rule: evenOdd ? .evenOdd : .winding, measure: false) else { return }
             case .stroke:
-                dst.strokeCurrentPath()
+                guard executeStrokePath(dst, measure: false) else { return }
             case .save:
                 dst.syncCGPaintIfNeeded()
                 dst.stateStack.append(dst.state)
                 c.saveGState()
             case .restore:
                 if dst.stateStack.count > stackFloor, let prev = dst.stateStack.popLast() {
+                    fillStates?.removeAll(keepingCapacity: true)
                     dst.state = prev
                     c.restoreGState()
                     dst.cgPaintDirty = true
@@ -1066,24 +1065,35 @@ extension CouchCanvasEngine {
                     c.setShouldAntialias(dst.state.smooth)
                 }
             case let .translate(x, y):
+                fillStates?.removeAll(keepingCapacity: true)
                 dst.translate(x: x, y: y)
             case let .scale(x, y):
+                fillStates?.removeAll(keepingCapacity: true)
                 dst.scale(x: x, y: y)
             case let .rotate(angle):
+                fillStates?.removeAll(keepingCapacity: true)
                 dst.rotate(angle)
             case let .transform(a, b, cc, d, e, f):
+                fillStates?.removeAll(keepingCapacity: true)
                 dst.concatUserTransform(
                     CGAffineTransform(a: CGFloat(a), b: CGFloat(b), c: CGFloat(cc), d: CGFloat(d), tx: CGFloat(e), ty: CGFloat(f))
                 )
             case let .setTransform(a, b, cc, d, e, f):
+                fillStates?.removeAll(keepingCapacity: true)
                 let m = CGAffineTransform(a: CGFloat(a), b: CGFloat(b), c: CGFloat(cc), d: CGFloat(d), tx: CGFloat(e), ty: CGFloat(f))
                 dst.setUserTransform(m.concatenating(replayBaseCtm))
             case let .fillStyle(r, g, b, a):
+                if (r, g, b, a) != (dst.state.fillR, dst.state.fillG, dst.state.fillB, dst.state.fillA) {
+                    fillStates?.removeAll(keepingCapacity: true)
+                }
                 dst.setFill(r: r, g: g, b: b, a: a)
             case let .strokeStyle(r, g, b, a):
                 dst.setStroke(r: r, g: g, b: b, a: a)
             case let .globalAlpha(a):
                 let eff = max(0.0, min(1.0, baseAlpha * a))
+                if dst.state.alpha != eff {
+                    fillStates?.removeAll(keepingCapacity: true)
+                }
                 dst.state.alpha = eff
                 c.setAlpha(CGFloat(eff))
             case let .lineWidth(lw):
@@ -1103,6 +1113,9 @@ extension CouchCanvasEngine {
                 dst.state.lineDashOffset = offset
                 dst.applyLineDash(c)
             case let .imageSmoothing(on):
+                if dst.state.smooth != on {
+                    fillStates?.removeAll(keepingCapacity: true)
+                }
                 dst.state.smooth = on
                 c.interpolationQuality = on ? .low : .none
                 c.setAllowsAntialiasing(on)
@@ -1122,6 +1135,9 @@ extension CouchCanvasEngine {
             case let .textBaseline(baseline):
                 dst.state.textBaseline = baseline
             case let .globalCompositeOperation(composite):
+                if dst.state.composite != composite {
+                    fillStates?.removeAll(keepingCapacity: true)
+                }
                 dst.state.composite = composite
                 c.setBlendMode(composite.blendMode)
             }

@@ -193,50 +193,195 @@ extension CouchCanvasEngine {
         cv.cgPaintDirty = true
     }
 
-    private func applyFillRect(_ cv: CouchBitmapCanvas, _ x: Double, _ y: Double, _ w: Double, _ h: Double,
-                               fillStates: inout [Int: ImmediateMetalSession.FillState]?) {
+    @discardableResult
+    func executeFillRect(_ cv: CouchBitmapCanvas, _ x: Double, _ y: Double, _ w: Double, _ h: Double,
+                         fillStates: inout [Int: ImmediateMetalSession.FillState]?, measure: Bool) -> Bool {
         let id = cv.id
-        if let rec = cv.recorder { rec.recordFillRect(x: x, y: y, w: w, h: h); return }
         if let discovery = self.discovery {
             let options = discovery.options
-            if options.fastFills && discovery.fractionalMask(self, cv, x, y, w, h) { return }
+            if options.fastFills && discovery.fractionalMask(self, cv, x, y, w, h) { return true }
             let reuse = fillStates != nil && (!cv.state.clipped || cv.state.hasClipRect)
             if options.fastFills,
                let result = discovery.fastFillRect(self, cv, x, y, w, h,
                                                    cached: reuse ? fillStates?[id] : nil, captureState: reuse) {
                 if let state = result.state { fillStates?[id] = state }
-                if result.accepted { return }
+                if result.accepted { return true }
             } else {
-                if options.clippedDraws, discovery.unalignedClippedFill(self, cv, x, y, w, h) { return }
-                if discovery.offscreenFill(self, cv, x, y, w, h) { return }
+                if options.clippedDraws, discovery.unalignedClippedFill(self, cv, x, y, w, h) { return true }
+                if discovery.offscreenFill(self, cv, x, y, w, h) { return true }
                 // A covered path clip is lifted for just this rectangle.
                 let restore = discovery.suspendCoveredClip(cv, x, y, w, h)
                 defer { restore() }
                 let tinted = discovery.clippedFillRect(self, cv, x, y, w, h)
-                if tinted == true { return }
+                if tinted == true { return true }
                 if tinted == nil || options.clippedDraws {
                     let result = discovery.fillRect(self, cv, x, y, w, h,
                                                     cached: reuse ? fillStates?[id] : nil, captureState: reuse)
                     if let state = result.state { fillStates?[id] = state }
-                    if result.accepted { return }
+                    if result.accepted { return true }
                 }
             }
-            if discovery.additiveGeometry(self, cv, .fillRect(CGRect(x: x, y: y, width: w, height: h))) { return }
-            if discovery.reflectionFill(self, cv, x, y, w, h) { return }
+            if discovery.additiveGeometry(self, cv, .fillRect(CGRect(x: x, y: y, width: w, height: h))) { return true }
+            if discovery.reflectionFill(self, cv, x, y, w, h) { return true }
             let rect = CGRect(x: x, y: y, width: w, height: h)
-            if discovery.residualSolidDraw(self, cv, .fillRect(rect)) { return }
+            if discovery.residualSolidDraw(self, cv, .fillRect(rect)) { return true }
             if options.fastFills, resident?.residualFillRect(cv, rect) == true {
                 discovery.record(.fillRect, accepted: true)
-                return
+                return true
             }
             discovery.commitDeferredFillRejection()
         }
-        guard self.resident == nil || self.acquireCPU(id) else { return }
+        guard self.resident == nil || self.acquireCPU(id) else { return false }
         self.discovery?.recordTerminalCPU(.fillRect)
-        self.measureRaster {
+        let runCPU = {
             if cv.fillRectFast(x: x, y: y, w: w, h: h) { return }
             cv.fillRectSlow(x: x, y: y, w: w, h: h)
         }
+        if measure { self.measureRaster(runCPU) } else { runCPU() }
+        return true
+    }
+
+    @discardableResult
+    func executeClearRect(_ cv: CouchBitmapCanvas, _ x: Double, _ y: Double, _ w: Double, _ h: Double,
+                          measure: Bool) -> Bool {
+        if let discovery = self.discovery, discovery.clearRect(self, cv, x, y, w, h) {
+            return true
+        }
+        if self.resident != nil {
+            let s = cv.state
+            let full = !s.clipped && !s.hasClipRect && !s.singular && s.simpleCtm && s.sx > 0 && s.sy > 0
+                && w > 0 && h > 0
+                && s.tx + x * s.sx <= 0 && s.ty + y * s.sy <= 0
+                && s.tx + (x + w) * s.sx >= Double(cv.width) && s.ty + (y + h) * s.sy >= Double(cv.height)
+            guard self.acquireCPU(cv.id, overwrite: full) else { return false }
+        }
+        self.discovery?.reject(.clearRect)
+        self.discovery?.recordTerminalCPU(.clearRect)
+        let runCPU = {
+            if cv.clearRectFast(x: x, y: y, w: w, h: h) { return }
+            cv.clearRectSlow(x: x, y: y, w: w, h: h)
+        }
+        if measure { self.measureRaster(runCPU) } else { runCPU() }
+        return true
+    }
+
+    @discardableResult
+    func executeStrokeRect(_ cv: CouchBitmapCanvas, _ x: Double, _ y: Double, _ w: Double, _ h: Double,
+                           measure: Bool) -> Bool {
+        guard self.resident == nil || self.acquireCPU(cv.id) else { return false }
+        self.discovery?.reject(.strokeRect)
+        self.discovery?.recordTerminalCPU(.strokeRect)
+        if measure {
+            self.measureRaster { cv.strokeRect(x: x, y: y, w: w, h: h) }
+        } else {
+            cv.strokeRect(x: x, y: y, w: w, h: h)
+        }
+        return true
+    }
+
+    @discardableResult
+    func executeFillPath(_ cv: CouchBitmapCanvas, rule: CGPathFillRule, measure: Bool) -> Bool {
+        if self.discovery?.raster(self, cv, .fill(rule)) == true { return true }
+        guard self.resident == nil || self.acquireCPU(cv.id) else { return false }
+        self.discovery?.recordTerminalCPU(.fill)
+        if measure {
+            self.measureRaster { cv.fillCurrentPath(rule: rule) }
+        } else {
+            cv.fillCurrentPath(rule: rule)
+        }
+        return true
+    }
+
+    @discardableResult
+    func executeStrokePath(_ cv: CouchBitmapCanvas, measure: Bool) -> Bool {
+        if self.discovery?.raster(self, cv, .stroke) == true { return true }
+        guard self.resident == nil || self.acquireCPU(cv.id) else { return false }
+        self.discovery?.recordTerminalCPU(.stroke)
+        if measure {
+            self.measureRaster { cv.strokeCurrentPath() }
+        } else {
+            cv.strokeCurrentPath()
+        }
+        return true
+    }
+
+    @discardableResult
+    func executeText(_ cv: CouchBitmapCanvas, _ text: String, _ x: Double, _ y: Double, _ maxWidth: Double,
+                     isStroke: Bool, measure: Bool) -> Bool {
+        if self.discovery?.text(self, cv, text, x, y, maxWidth, isStroke: isStroke) == true { return true }
+        guard self.resident == nil || self.acquireCPU(cv.id) else { return false }
+        self.discovery?.recordTerminalCPU(isStroke ? .strokeText : .fillText)
+        if measure {
+            self.measureRaster { cv.drawText(text, x: x, y: y, maxWidth: maxWidth, isStroke: isStroke) }
+        } else {
+            cv.drawText(text, x: x, y: y, maxWidth: maxWidth, isStroke: isStroke)
+        }
+        return true
+    }
+
+    @discardableResult
+    func executeDrawImage(_ dst: CouchBitmapCanvas, _ src: CouchBitmapCanvas,
+                          _ sx: Double, _ sy: Double, _ sw: Double, _ sh: Double,
+                          _ dx: Double, _ dy: Double, _ dw: Double, _ dh: Double,
+                          measure: Bool) -> Bool {
+        let dstId = dst.id
+        let srcId = src.id
+        var lighterMiss: ImmediateMetalSession.LighterImageResult?
+        if let discovery, discovery.options.fastCacheAdmission,
+           let accepted = discovery.residentSprite(self, dst, src, sx, sy, sw, sh, dx, dy, dw, dh) {
+            discovery.record(.drawImage, accepted: accepted)
+            if accepted { return true }
+        } else if let discovery = self.discovery {
+            let options = discovery.options
+            if discovery.reflection(self, dst, src, CGRect(x: sx, y: sy, width: sw, height: sh),
+                                    CGRect(x: dx, y: dy, width: dw, height: dh)) {
+                discovery.record(.drawImage, accepted: true)
+                return true
+            }
+            if discovery.skipOffscreenImage(dst, src, sx, sy, sw, sh, dx, dy, dw, dh) { return true }
+            if options.clippedDraws,
+               discovery.clippedTransform(self, dst, src, sx, sy, sw, sh, dx, dy, dw, dh) {
+                discovery.record(.drawImage, accepted: true)
+                return true
+            }
+            if options.lighterRoutes, dst.state.composite == .lighter,
+               let route = resident, !route.hasCurrentCPUPixels(dstId) {
+                _ = discovery.session(self)
+                let result = route.lighterImage(dst, src, sx, sy, sw, sh, dx, dy, dw, dh, discovery)
+                switch result {
+                case .drawn, .empty, .resident:
+                    let clip = dst.state.hasClipRect ? "rect" : dst.state.clipped ? "path" : "none"
+                    route.readSites["lighterImage.\(result.rawValue).\(clip)", default: 0] += 1
+                    discovery.record(.drawImage, accepted: true)
+                    return true
+                default: lighterMiss = result
+                }
+            }
+            if let filtered = discovery.filteredSprite(self, dst, src, sx, sy, sw, sh, dx, dy, dw, dh) {
+                if filtered { return true }
+            } else if let route = discovery.prepare(self, dst, src, dx, dy, dw, dh, sample: (sx, sy, sw, sh)) {
+                let accepted = route.image(dstId, srcId, sx, sy, sw, sh, dx, dy, dw, dh)
+                discovery.record(.drawImage, accepted: accepted)
+                if accepted { return true }
+            }
+        }
+        guard resident == nil || (acquireCPU(dstId, lighterMiss: lighterMiss) &&
+                                  acquireCPU(srcId)) else { return false }
+        self.discovery?.recordTerminalCPU(.drawImage)
+        if measure {
+            self.measureRaster {
+                dst.drawImage(from: src, sx: sx, sy: sy, sw: sw, sh: sh, dx: dx, dy: dy, dw: dw, dh: dh)
+            }
+        } else {
+            dst.drawImage(from: src, sx: sx, sy: sy, sw: sw, sh: sh, dx: dx, dy: dy, dw: dw, dh: dh)
+        }
+        return true
+    }
+
+    private func applyFillRect(_ cv: CouchBitmapCanvas, _ x: Double, _ y: Double, _ w: Double, _ h: Double,
+                               fillStates: inout [Int: ImmediateMetalSession.FillState]?) {
+        if let rec = cv.recorder { rec.recordFillRect(x: x, y: y, w: w, h: h); return }
+        executeFillRect(cv, x, y, w, h, fillStates: &fillStates, measure: true)
     }
 
     func applyDrawImage(_ dstId: Int, _ srcId: Int, _ sx: Double, _ sy: Double, _ sw: Double, _ sh: Double,
@@ -254,51 +399,7 @@ extension CouchCanvasEngine {
             )
             return
         }
-        var lighterMiss: ImmediateMetalSession.LighterImageResult?
-        if let discovery, discovery.options.fastCacheAdmission,
-           let accepted = discovery.residentSprite(self, dst, src, sx, sy, sw, sh, dx, dy, dw, dh) {
-            discovery.record(.drawImage, accepted: accepted)
-            if accepted { return }
-        } else if let discovery = self.discovery {
-            let options = discovery.options
-            if discovery.reflection(self, dst, src, CGRect(x: sx, y: sy, width: sw, height: sh),
-                                    CGRect(x: dx, y: dy, width: dw, height: dh)) {
-                discovery.record(.drawImage, accepted: true)
-                return
-            }
-            if discovery.skipOffscreenImage(dst, src, sx, sy, sw, sh, dx, dy, dw, dh) { return }
-            if options.clippedDraws,
-               discovery.clippedTransform(self, dst, src, sx, sy, sw, sh, dx, dy, dw, dh) {
-                discovery.record(.drawImage, accepted: true)
-                return
-            }
-            if options.lighterRoutes, dst.state.composite == .lighter,
-               let route = resident, !route.hasCurrentCPUPixels(dstId) {
-                _ = discovery.session(self)
-                let result = route.lighterImage(dst, src, sx, sy, sw, sh, dx, dy, dw, dh, discovery)
-                switch result {
-                case .drawn, .empty, .resident:
-                    let clip = dst.state.hasClipRect ? "rect" : dst.state.clipped ? "path" : "none"
-                    route.readSites["lighterImage.\(result.rawValue).\(clip)", default: 0] += 1
-                    discovery.record(.drawImage, accepted: true)
-                    return
-                default: lighterMiss = result
-                }
-            }
-            if let filtered = discovery.filteredSprite(self, dst, src, sx, sy, sw, sh, dx, dy, dw, dh) {
-                if filtered { return }
-            } else if let route = discovery.prepare(self, dst, src, dx, dy, dw, dh, sample: (sx, sy, sw, sh)) {
-                let accepted = route.image(dstId, srcId, sx, sy, sw, sh, dx, dy, dw, dh)
-                discovery.record(.drawImage, accepted: accepted)
-                if accepted { return }
-            }
-        }
-        guard resident == nil || (acquireCPU(dstId, lighterMiss: lighterMiss) &&
-                                  acquireCPU(srcId)) else { return }
-        self.discovery?.recordTerminalCPU(.drawImage)
-        self.measureRaster {
-            dst.drawImage(from: src, sx: sx, sy: sy, sw: sw, sh: sh, dx: dx, dy: dy, dw: dw, dh: dh)
-        }
+        executeDrawImage(dst, src, sx, sy, sw, sh, dx, dy, dw, dh, measure: true)
     }
 
     // MARK: Graphics state (color, line, transform, composite, shadow, filter)
@@ -897,25 +998,14 @@ extension CouchCanvasEngine {
             guard let self = self, let id = args.int(0), let rule = args.int(1),
                   let cv = self.stateCanvas(for: id) else { return }
             if let rec = cv.recorder { rec.recordFill(evenOdd: rule == 1); return }
-            if self.discovery?.raster(self, cv, .fill(rule == 1 ? .evenOdd : .winding)) == true { return }
-            guard self.resident == nil || self.acquireCPU(id) else { return }
-            self.discovery?.recordTerminalCPU(.fill)
-            self.measureRaster {
-                cv.fillCurrentPath(rule: rule == 1 ? .evenOdd : .winding)
-            }
+            self.executeFillPath(cv, rule: rule == 1 ? .evenOdd : .winding, measure: true)
         }
 
         CouchFastFunction.define(jsCtx, "__CK_C_STROKE") { [weak self] args in
             guard let self = self, let id = args.int(0),
                   let cv = self.stateCanvas(for: id) else { return }
             if let rec = cv.recorder { rec.recordStroke(); return }
-            if self.discovery?.raster(self, cv, .stroke) == true { return }
-            if self.discovery?.residualSolidDraw(self, cv, .stroke) == true { return }
-            guard self.resident == nil || self.acquireCPU(id) else { return }
-            self.discovery?.recordTerminalCPU(.stroke)
-            self.measureRaster {
-                cv.strokeCurrentPath()
-            }
+            self.executeStrokePath(cv, measure: true)
         }
 
         // isPointInPath / isPointInStroke take canvas-pixel coordinates (unaffected by the CTM); CoreGraphics
@@ -953,20 +1043,7 @@ extension CouchCanvasEngine {
             guard let self = self, let id = args.int(0), let x = args.double(1), let y = args.double(2), let w = args.double(3), let h = args.double(4),
                   let cv = self.stateCanvas(for: id) else { return }
             if let rec = cv.recorder { rec.recordClearRect(x: x, y: y, w: w, h: h); return }
-            if self.resident != nil {
-                let s = cv.state
-                let full = !s.clipped && !s.hasClipRect && !s.singular && s.simpleCtm && s.sx > 0 && s.sy > 0
-                    && w > 0 && h > 0
-                    && s.tx + x * s.sx <= 0 && s.ty + y * s.sy <= 0
-                    && s.tx + (x + w) * s.sx >= Double(cv.width) && s.ty + (y + h) * s.sy >= Double(cv.height)
-                guard self.acquireCPU(id, overwrite: full) else { return }
-            }
-            self.discovery?.reject(.clearRect)
-            self.discovery?.recordTerminalCPU(.clearRect)
-            self.measureRaster {
-                if cv.clearRectFast(x: x, y: y, w: w, h: h) { return }
-                cv.clearRectSlow(x: x, y: y, w: w, h: h)
-            }
+            self.executeClearRect(cv, x, y, w, h, measure: true)
         }
 
         CouchFastFunction.define(jsCtx, "__CK_C_FILL_RECT") { [weak self] args in
@@ -981,12 +1058,7 @@ extension CouchCanvasEngine {
             guard let self = self, let id = args.int(0), let x = args.double(1), let y = args.double(2), let w = args.double(3), let h = args.double(4),
                   let cv = self.stateCanvas(for: id) else { return }
             if let rec = cv.recorder { rec.recordStrokeRect(x: x, y: y, w: w, h: h); return }
-            guard self.resident == nil || self.acquireCPU(id) else { return }
-            self.discovery?.reject(.strokeRect)
-            self.discovery?.recordTerminalCPU(.strokeRect)
-            self.measureRaster {
-                cv.strokeRect(x: x, y: y, w: w, h: h)
-            }
+            self.executeStrokeRect(cv, x, y, w, h, measure: true)
         }
     }
 
@@ -1203,12 +1275,7 @@ extension CouchCanvasEngine {
                   let cv = self.stateCanvas(for: id) else { return }
             let mw = maxWidth.isNaN ? -1 : maxWidth
             if let rec = cv.recorder { rec.recordFillText(text, x: x, y: y, maxWidth: mw); return }
-            if self.discovery?.text(self, cv, text, x, y, mw, isStroke: false) == true { return }
-            guard self.resident == nil || self.acquireCPU(id) else { return }
-            self.discovery?.recordTerminalCPU(.fillText)
-            self.measureRaster {
-                cv.drawText(text, x: x, y: y, maxWidth: mw, isStroke: false)
-            }
+            self.executeText(cv, text, x, y, mw, isStroke: false, measure: true)
         }
 
         CouchFastFunction.define(jsCtx, "__CK_C_STROKE_TEXT") { [weak self] args in
@@ -1216,12 +1283,7 @@ extension CouchCanvasEngine {
                   let cv = self.stateCanvas(for: id) else { return }
             let mw = maxWidth.isNaN ? -1 : maxWidth
             if let rec = cv.recorder { rec.recordStrokeText(text, x: x, y: y, maxWidth: mw); return }
-            if self.discovery?.text(self, cv, text, x, y, mw, isStroke: true) == true { return }
-            guard self.resident == nil || self.acquireCPU(id) else { return }
-            self.discovery?.recordTerminalCPU(.strokeText)
-            self.measureRaster {
-                cv.drawText(text, x: x, y: y, maxWidth: mw, isStroke: true)
-            }
+            self.executeText(cv, text, x, y, mw, isStroke: true, measure: true)
         }
     }
 

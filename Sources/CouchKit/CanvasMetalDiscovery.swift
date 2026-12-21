@@ -789,10 +789,52 @@ final class CanvasMetalDiscovery {
 
     func deferPut() { deferredPuts += 1 }
 
+    func clearRect(_ engine: CouchCanvasEngine, _ dst: CouchBitmapCanvas,
+                   _ x: Double, _ y: Double, _ w: Double, _ h: Double) -> Bool {
+        guard x.isFinite, y.isFinite, w.isFinite, h.isFinite else { return false }
+        let s = dst.state
+        if s.singular || w == 0 || h == 0 { return true }
+        guard s.simpleCtm else { return false }
+        if s.clipped || s.hasClipRect {
+            guard options.clippedDraws, s.clipped, s.hasClipRect else { return false }
+        }
+        let rx0 = s.tx + x * s.sx
+        let ry0 = s.ty + y * s.sy
+        let rx1 = s.tx + (x + w) * s.sx
+        let ry1 = s.ty + (y + h) * s.sy
+        guard let ix0 = CouchBitmapCanvas.exactInt(min(rx0, rx1)),
+              let iy0 = CouchBitmapCanvas.exactInt(min(ry0, ry1)),
+              let ix1 = CouchBitmapCanvas.exactInt(max(rx0, rx1)),
+              let iy1 = CouchBitmapCanvas.exactInt(max(ry0, ry1)) else { return false }
+        let minX = s.hasClipRect ? max(0, s.clipX0) : 0
+        let minY = s.hasClipRect ? max(0, s.clipY0) : 0
+        let maxX = s.hasClipRect ? min(dst.width, s.clipX1) : dst.width
+        let maxY = s.hasClipRect ? min(dst.height, s.clipY1) : dst.height
+        let cx0 = max(minX, ix0), cy0 = max(minY, iy0)
+        let cx1 = min(maxX, ix1), cy1 = min(maxY, iy1)
+        if cx0 >= cx1 || cy0 >= cy1 { return true }
+
+        let route: ImmediateMetalSession
+        if dst.id == engine.mainCanvasId {
+            guard let attached = session(engine),
+                  attached.discover(dst, sampling: false, limit: limit) else { return false }
+            route = attached
+        } else {
+            // Only clear offscreen canvases on Metal when already resident and writable so
+            // clearRect alone does not eagerly allocate GPU textures for CPU-only sprites.
+            guard let existing = engine.resident, existing.isWritableResident(dst.id) else { return false }
+            route = existing
+        }
+        guard route.clearBackingRect(dst, cx0, cy0, cx1 - cx0, cy1 - cy0) else { return false }
+        peakBytes = max(peakBytes, route.gpu.liveTextureBytes)
+        record(.clearRect, accepted: true)
+        return true
+    }
+
     func residualSolidDraw(_ engine: CouchCanvasEngine, _ canvas: CouchBitmapCanvas,
                            _ shape: MetalRasterSource.Shape) -> Bool {
         let s = canvas.state
-        guard options.residualSolidDraws, !s.singular, !s.clipped || s.hasClipRect,
+        guard options.residualSolidDraws, !s.singular, !s.clipped || (options.clippedDraws && s.hasClipRect),
               s.composite == .sourceOver, s.filter == nil, !s.shadowActive else { return false }
         switch shape {
         case .stroke:
@@ -810,9 +852,10 @@ final class CanvasMetalDiscovery {
         case .fill, .label:
             return false
         }
-        guard let route = attach(engine, canvas, nil, shape.draw, fullSource: false),
+        guard let route = session(engine), route.discover(canvas, sampling: false, limit: limit),
               route.mask(shape, on: canvas, opaqueSolid: true, translucent: options.fastFills && shape.draw == .stroke)
         else { return false }
+        peakBytes = max(peakBytes, route.gpu.liveTextureBytes)
         record(shape.draw, accepted: true)
         return true
     }
@@ -852,9 +895,13 @@ final class CanvasMetalDiscovery {
             return false
         }
         if additiveGeometry(engine, canvas, shape) { return true }
+        if case .stroke = shape {
+            if residualSolidDraw(engine, canvas, .stroke) { return true }
+            return fail(.cpuOperation)
+        }
         let solidFill = options.fastFills && shape.draw == .fill
             && canvas.id == engine.mainCanvasId && s.composite == .sourceOver && s.fillPaint == nil
-            && !s.smooth && !s.clipped && !s.hasClipRect && !s.shadowActive && s.filter == nil
+            && !s.smooth && (!s.clipped || (options.clippedDraws && s.hasClipRect)) && !s.shadowActive && s.filter == nil
         guard solidFill else { return fail(.cpuOperation) }
         if s.singular || !s.simpleCtm { return fail(.transform) }
         if !(0...1).contains(s.alpha) { return fail(.alpha) }

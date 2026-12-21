@@ -2169,12 +2169,22 @@ final class CouchCanvasBridgeValidationTests: XCTestCase {
         XCTAssertTrue(outerAfterReplay, "drawList replay on active Metal canvas must preserve outer filter/shadow getters")
 
         let afterReplay = metalEngine.metalCanvasTelemetry()
+        // Supported commands inside the drawList (fillRect, extreme stroke, clamped fillText, clamped strokeText)
+        // replay natively on Metal, while strokeRect records a single intentional CPU fallback.
+        XCTAssertEqual(afterReplay.routedTotal, beforeReplay.routedTotal + 4,
+                       "supported commands inside extreme drawList must route natively on Metal")
+        XCTAssertEqual(afterReplay.routedFillRects, beforeReplay.routedFillRects + 1)
+        XCTAssertEqual(metalEngine.discovery?.routed[.stroke], 1)
+        XCTAssertEqual(metalEngine.discovery?.routed[.fillText], 1)
+        XCTAssertEqual(metalEngine.discovery?.routed[.strokeText], 1)
         XCTAssertEqual(afterReplay.fallbackTotal, beforeReplay.fallbackTotal + 1,
-                       "drawList replay on active Metal canvas must record intentional CPU fallback")
+                       "only strokeRect inside extreme drawList must record intentional CPU fallback")
         XCTAssertEqual(afterReplay.terminalCPUTotal, beforeReplay.terminalCPUTotal + 1,
-                       "drawList replay on active Metal canvas must execute on CPU")
-        XCTAssertEqual(metalEngine.discovery?.fallback[.drawList], 1)
-        XCTAssertEqual(metalEngine.discovery?.terminalCPU[.drawList], 1)
+                       "only strokeRect inside extreme drawList must execute on CPU")
+        XCTAssertEqual(metalEngine.discovery?.fallback[.strokeRect], 1)
+        XCTAssertEqual(metalEngine.discovery?.terminalCPU[.strokeRect], 1)
+        XCTAssertNil(metalEngine.discovery?.fallback[.drawList])
+        XCTAssertNil(metalEngine.discovery?.terminalCPU[.drawList])
 
         metalCtx.evaluateScript("""
         (function () {

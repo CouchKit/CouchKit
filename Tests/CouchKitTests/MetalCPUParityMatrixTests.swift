@@ -472,10 +472,83 @@ final class MetalCPUParityMatrixTests: XCTestCase {
             ),
             ParityScene(
                 name: "drawListReplay",
+                width: 192,
+                height: 112,
+                maxChannelError: 0,
+                minRoutedFillRects: 5,
+                minRoutedDrawImages: 2,
+                expectsPureMetalZeroReadback: true,
+                expectsIntentionalFallback: false,
+                verifyPixels: { rgba, w, _, name in
+                    let bg = Self.rgbaPixel(rgba, width: w, x: 2, y: 2)
+                    XCTAssertEqual(bg, [10, 18, 31, 255], "[\(name)] background pixel")
+                    // Unclipped first replay at (8, 8): HUD bar fill, clearRect notch, sprite, triangle fill, text.
+                    XCTAssertEqual(Self.rgbaPixel(rgba, width: w, x: 14, y: 14), [30, 41, 59, 255], "[\(name)] HUD panel fillRect")
+                    XCTAssertEqual(Self.rgbaPixel(rgba, width: w, x: 162, y: 14), [0, 0, 0, 0], "[\(name)] clearRect notch inside drawList")
+                    XCTAssertEqual(Self.rgbaPixel(rgba, width: w, x: 24, y: 20), [244, 63, 94, 255], "[\(name)] sprite inside drawList")
+                    XCTAssertEqual(Self.rgbaPixel(rgba, width: w, x: 52, y: 24), [34, 197, 94, 255], "[\(name)] solid path fill inside drawList")
+                    let textHits = Self.countDistinctPixels(rgba, width: w, x0: 66, y0: 10, x1: 152, y1: 38, differingFrom: [30, 41, 59, 255])
+                    XCTAssertGreaterThan(textHits, 30, "[\(name)] HUD fillText/strokeText inside drawList must paint pixels")
+                    // Second replay under outer translate(10, 44) + outer rect clip [12..140, 48..96]:
+                    // inside clip paints, outside right edge of clip stays background.
+                    XCTAssertEqual(Self.rgbaPixel(rgba, width: w, x: 24, y: 58), [30, 41, 59, 255], "[\(name)] clipped replay inside clip")
+                    XCTAssertEqual(Self.rgbaPixel(rgba, width: w, x: 160, y: 60), bg, "[\(name)] clipped replay outside clip must stay bg")
+                },
+                script: """
+                    const badge = document.createElement('canvas');
+                    badge.width = 12; badge.height = 12;
+                    const bgCtx = badge.getContext('2d');
+                    bgCtx.fillStyle = '#f43f5e';
+                    bgCtx.fillRect(0, 0, 12, 12);
+
+                    g.fillStyle = '#0a121f';
+                    g.fillRect(0, 0, 192, 112);
+
+                    g.beginDrawList();
+                    g.fillStyle = '#1e293b';
+                    g.fillRect(0, 0, 168, 34);
+                    g.clearRect(148, 2, 14, 12);
+                    g.drawImage(badge, 10, 8);
+                    g.fillStyle = '#22c55e';
+                    g.beginPath();
+                    g.moveTo(36, 26); g.lineTo(44, 8); g.lineTo(52, 26); g.closePath();
+                    g.fill();
+                    g.strokeStyle = '#38bdf8';
+                    g.lineWidth = 2;
+                    g.beginPath();
+                    g.moveTo(32, 30); g.lineTo(140, 30);
+                    g.stroke();
+                    g.fillStyle = '#f8fafc';
+                    g.font = '700 14px sans-serif';
+                    g.textAlign = 'left';
+                    g.textBaseline = 'middle';
+                    g.fillText('HUD', 62, 16);
+                    g.strokeStyle = '#facc15';
+                    g.lineWidth = 1;
+                    g.strokeText('99', 106, 16);
+                    const hud = g.endDrawList();
+
+                    g.drawList(hud, 8, 8);
+
+                    g.save();
+                    g.beginPath();
+                    g.rect(12, 48, 128, 48);
+                    g.clip();
+                    g.translate(10, 44);
+                    g.drawList(hud, 4, 8);
+                    g.restore();
+
+                    hud.dispose();
+                    g.fillStyle = '#38bdf8';
+                    g.fillRect(8, 98, 24, 10);
+                """
+            ),
+            ParityScene(
+                name: "drawListReplayMixedFallback",
                 width: 128,
                 height: 96,
                 maxChannelError: 0,
-                minRoutedFillRects: 2,
+                minRoutedFillRects: 5,
                 minRoutedDrawImages: 0,
                 expectsPureMetalZeroReadback: false,
                 expectsIntentionalFallback: true,

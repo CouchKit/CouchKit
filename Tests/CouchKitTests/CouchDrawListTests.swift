@@ -2,6 +2,7 @@ import XCTest
 import CoreGraphics
 import IOSurface
 import JavaScriptCore
+import Metal
 @testable import CouchKit
 
 final class CouchDrawListTests: XCTestCase {
@@ -1804,5 +1805,394 @@ final class CouchDrawListTests: XCTestCase {
         })()
         """).toString()
         XCTAssertEqual(res, "false|false|false|2|false|2|false|1")
+    }
+
+    // MARK: - Resident Metal Draw-List Replay
+
+    private func makeMetalParityHosts() throws -> (
+        device: MTLDevice,
+        cpuEngine: CouchCanvasEngine, cpuJS: JSContext,
+        metalEngine: CouchCanvasEngine, metalJS: JSContext
+    ) {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal device available")
+        }
+        let shim = try XCTUnwrap(CouchKitResources.loadBundledShim())
+
+        let cpuEngine = CouchCanvasEngine(prefersIOSurface: false)
+        let cpuJS = try XCTUnwrap(JSContext())
+        cpuJS.exceptionHandler = { _, exc in XCTFail("CPU JS exception: \(exc?.toString() ?? "unknown")") }
+        cpuEngine.install(into: cpuJS)
+        cpuJS.evaluateScript(shim)
+
+        let metalEngine = CouchCanvasEngine(prefersIOSurface: false)
+        try metalEngine.enableMetalCanvas(device: device, config: .enabledDefault)
+        let metalJS = try XCTUnwrap(JSContext())
+        metalJS.exceptionHandler = { _, exc in XCTFail("Metal JS exception: \(exc?.toString() ?? "unknown")") }
+        metalEngine.install(into: metalJS)
+        metalJS.evaluateScript(shim)
+
+        return (device, cpuEngine, cpuJS, metalEngine, metalJS)
+    }
+
+    private func assertMetalMatchesCPU(
+        device: MTLDevice,
+        cpuEngine: CouchCanvasEngine,
+        metalEngine: CouchCanvasEngine,
+        width: Int,
+        height: Int,
+        maxChannelError: Int = 0,
+        _ note: String = "",
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) throws {
+        let desc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .bgra8Unorm, width: width, height: height, mipmapped: false
+        )
+        desc.storageMode = .shared
+        desc.usage = .renderTarget
+        let target = try XCTUnwrap(device.makeTexture(descriptor: desc), file: file, line: line)
+        let route = try XCTUnwrap(metalEngine.resident, "Expected active resident Metal session \(note)", file: file, line: line)
+        XCTAssertTrue(try metalEngine.encodeResidentMetal(into: target), "encodeResidentMetal failed \(note)", file: file, line: line)
+        try route.gpu.drain()
+
+        var bgra = [UInt8](repeating: 0, count: width * height * 4)
+        target.getBytes(&bgra, bytesPerRow: width * 4, from: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0)
+        let main = try XCTUnwrap(cpuEngine.canvas(for: cpuEngine.mainCanvasId), file: file, line: line)
+        let rgba: [UInt8] = main.withReadPixels32 { ptr in
+            Array(UnsafeRawBufferPointer(start: ptr!, count: main.width * main.height * 4))
+        }
+        XCTAssertEqual(bgra.count, rgba.count, file: file, line: line)
+        var maxErr = 0
+        var worst = -1
+        for i in stride(from: 0, to: min(bgra.count, rgba.count), by: 4) {
+            let err = max(
+                abs(Int(bgra[i]) - Int(rgba[i + 2])),
+                abs(Int(bgra[i + 1]) - Int(rgba[i + 1])),
+                abs(Int(bgra[i + 2]) - Int(rgba[i])),
+                abs(Int(bgra[i + 3]) - Int(rgba[i + 3]))
+            )
+            if err > maxErr {
+                maxErr = err
+                worst = i / 4
+            }
+        }
+        XCTAssertLessThanOrEqual(
+            maxErr, maxChannelError,
+            "Metal-vs-CPU max channel error \(maxErr) > \(maxChannelError) at pixel #\(worst) \(note)",
+            file: file, line: line
+        )
+    }
+
+    func testMetalPureGPUDrawListZeroReadbackWithOffsetTransformAndClip() throws {
+        let (device, cpuEngine, cpuJS, metalEngine, metalJS) = try makeMetalParityHosts()
+        let w = 224, h = 144
+
+        let script = """
+        CouchKit.canvas.width = \(w);
+        CouchKit.canvas.height = \(h);
+        const g = CouchKit.canvas.getContext('2d');
+        g.imageSmoothingEnabled = false;
+
+        // GPU-painted offscreen sprite (resident cached texture).
+        const icon = document.createElement('canvas');
+        icon.width = 16; icon.height = 16;
+        const ig = icon.getContext('2d');
+        ig.fillStyle = '#38bdf8'; ig.fillRect(0, 0, 8, 8);
+        ig.fillStyle = '#f43f5e'; ig.fillRect(8, 0, 8, 8);
+        ig.fillStyle = '#22c55e'; ig.fillRect(0, 8, 8, 8);
+        ig.fillStyle = '#facc15'; ig.fillRect(8, 8, 8, 8);
+
+        // Background
+        g.fillStyle = '#0f172a';
+        g.fillRect(0, 0, \(w), \(h));
+
+        // Record a pure-GPU HUD draw list covering every GPU-supported draw primitive.
+        g.beginDrawList();
+        g.fillStyle = '#1e293b';
+        g.fillRect(0, 0, 180, 40);
+        g.clearRect(148, 2, 16, 8);
+        g.drawImage(icon, 8, 12);
+        g.drawImage(icon, 0, 0, 16, 16, 30, 12, 16, 16);
+        g.fillStyle = '#22c55e';
+        g.beginPath();
+        g.moveTo(54, 30); g.lineTo(64, 10); g.lineTo(74, 30); g.closePath();
+        g.fill();
+        g.strokeStyle = '#38bdf8';
+        g.lineWidth = 2;
+        g.beginPath();
+        g.moveTo(52, 35); g.lineTo(170, 35);
+        g.stroke();
+        g.fillStyle = '#f8fafc';
+        g.font = '700 14px sans-serif';
+        g.textAlign = 'left';
+        g.textBaseline = 'middle';
+        g.fillText('P1 0420', 80, 18);
+        g.strokeStyle = '#fde047';
+        g.lineWidth = 1;
+        g.strokeText('OK', 142, 18);
+        const hud = g.endDrawList();
+
+        // 1. Offset replay
+        g.drawList(hud, 12, 10);
+
+        // 2. Outer clip + outer translate + outer globalAlpha + offset replay
+        g.save();
+        g.beginPath();
+        g.rect(16, 60, 160, 64);
+        g.clip();
+        g.translate(8, 56);
+        g.globalAlpha = 0.8;
+        g.drawList(hud, 12, 8);
+        g.restore();
+
+        hud.dispose();
+        """
+
+        cpuJS.evaluateScript(script)
+        metalJS.evaluateScript(script)
+
+        XCTAssertTrue(metalEngine.isMetalCanvasActive)
+        XCTAssertFalse(metalEngine.metalDegraded)
+        let t = metalEngine.metalCanvasTelemetry()
+        XCTAssertEqual(t.residentReadbacks, 0, "Pure GPU HUD drawList must incur zero GPU->CPU readbacks")
+        XCTAssertEqual(t.fallbackTotal, 0, "Pure GPU HUD drawList must incur zero CPU fallbacks")
+        XCTAssertGreaterThan(t.routedTotal, 0)
+        XCTAssertGreaterThanOrEqual(metalEngine.discovery?.routed[.fillRect, default: 0] ?? 0, 3)
+        XCTAssertGreaterThanOrEqual(metalEngine.discovery?.routed[.clearRect, default: 0] ?? 0, 2)
+        XCTAssertGreaterThanOrEqual(metalEngine.discovery?.routed[.drawImage, default: 0] ?? 0, 4)
+        XCTAssertGreaterThanOrEqual(metalEngine.discovery?.routed[.fill, default: 0] ?? 0, 2)
+        XCTAssertGreaterThanOrEqual(metalEngine.discovery?.routed[.stroke, default: 0] ?? 0, 2)
+        XCTAssertGreaterThanOrEqual(metalEngine.discovery?.routed[.fillText, default: 0] ?? 0, 2)
+        XCTAssertGreaterThanOrEqual(metalEngine.discovery?.routed[.strokeText, default: 0] ?? 0, 2)
+
+        try assertMetalMatchesCPU(device: device, cpuEngine: cpuEngine, metalEngine: metalEngine, width: w, height: h, maxChannelError: 0, "pure GPU HUD drawList")
+    }
+
+    func testMetalMixedFallbackDrawListPreservesOrderingAndOuterState() throws {
+        let (device, cpuEngine, cpuJS, metalEngine, metalJS) = try makeMetalParityHosts()
+        let w = 192, h = 128
+
+        let script = """
+        CouchKit.canvas.width = \(w);
+        CouchKit.canvas.height = \(h);
+        const g = CouchKit.canvas.getContext('2d');
+        g.imageSmoothingEnabled = false;
+
+        g.fillStyle = '#0b1020';
+        g.fillRect(0, 0, \(w), \(h));
+
+        // Record mixed list: GPU fillRect + GPU fillText -> CPU strokeRect -> CPU antialiased fill -> GPU trailing fillRect.
+        g.beginDrawList();
+        g.fillStyle = '#1e293b';
+        g.fillRect(0, 0, 120, 48);
+        g.fillStyle = '#f8fafc';
+        g.font = '700 14px sans-serif';
+        g.textAlign = 'left';
+        g.textBaseline = 'top';
+        g.fillText('MIX', 8, 6);
+        g.strokeStyle = '#fbbf24';
+        g.lineWidth = 2;
+        g.strokeRect(4, 4, 112, 40);
+        g.save();
+        g.imageSmoothingEnabled = true;
+        g.fillStyle = '#22c55e';
+        g.beginPath();
+        g.arc(70, 24, 12, 0, Math.PI * 2);
+        g.fill();
+        g.restore();
+        g.fillStyle = '#38bdf8';
+        g.fillRect(92, 12, 18, 24);
+        const mixed = g.endDrawList();
+
+        // Establish rich outer state: clip, transform, gradient fillStyle, shadow, filter, and pending path.
+        const grad = g.createLinearGradient(0, 0, 160, 0);
+        grad.addColorStop(0, '#f43f5e');
+        grad.addColorStop(1, '#3b82f6');
+        g.save();
+        g.beginPath();
+        g.rect(8, 8, 176, 112);
+        g.clip();
+        g.translate(16, 12);
+        g.fillStyle = grad;
+        g.shadowColor = 'rgba(0, 0, 0, 0.5)';
+        g.shadowBlur = 4;
+        g.shadowOffsetX = 3;
+        g.shadowOffsetY = 3;
+        g.filter = 'brightness(1.1)';
+        g.beginPath();
+        g.rect(0, 60, 120, 32); // Outer pending path must survive mixed Metal/CPU replay!
+
+        g.drawList(mixed, 4, 2);
+
+        // Fill the preserved outer path with preserved outer gradient + shadow + filter + transform + clip.
+        g.fill();
+        g.restore();
+
+        // Trailing GPU fill after restore.
+        g.fillStyle = '#a3e635';
+        g.fillRect(156, 92, 24, 24);
+        mixed.dispose();
+        """
+
+        cpuJS.evaluateScript(script)
+        metalJS.evaluateScript(script)
+
+        XCTAssertTrue(metalEngine.isMetalCanvasActive)
+        XCTAssertFalse(metalEngine.metalDegraded)
+        let t = metalEngine.metalCanvasTelemetry()
+        XCTAssertGreaterThanOrEqual(t.routedFillRects, 4, "Background + leading/trailing list fillRects + post-restore fillRect must route on Metal")
+        XCTAssertGreaterThanOrEqual(metalEngine.discovery?.routed[.fillText, default: 0] ?? 0, 1)
+        XCTAssertGreaterThan(t.fallbackTotal, 0, "Mixed list must exercise CPU fallback for strokeRect and antialiased fill")
+        XCTAssertNil(metalEngine.discovery?.fallback[.drawList], "drawList must route per-command, not reject wholesale")
+
+        try assertMetalMatchesCPU(device: device, cpuEngine: cpuEngine, metalEngine: metalEngine, width: w, height: h, maxChannelError: 0, "mixed fallback drawList + outer state preservation")
+    }
+
+    func testMetalDrawListUnbalancedStacksClearRectAndSetTransformWithOffset() throws {
+        let (device, cpuEngine, cpuJS, metalEngine, metalJS) = try makeMetalParityHosts()
+        let w = 160, h = 120
+
+        let phase1 = """
+        (() => {
+          CouchKit.canvas.width = \(w);
+          CouchKit.canvas.height = \(h);
+          const g = CouchKit.canvas.getContext('2d');
+          globalThis.__g = g;
+          g.imageSmoothingEnabled = false;
+
+          g.fillStyle = '#111827';
+          g.fillRect(0, 0, \(w), \(h));
+
+          // List A: unbalanced save() + setTransform/resetTransform + partial clearRect.
+          g.beginDrawList();
+          g.save();
+          g.fillStyle = '#ef4444';
+          g.fillRect(0, 0, 40, 30);
+          g.clearRect(8, 8, 12, 12);
+          g.save();
+          g.translate(500, 500);
+          g.resetTransform(); // must reset to replayBaseCtm (caller CTM + dx/dy), NOT identity!
+          g.fillStyle = '#22c55e';
+          g.fillRect(44, 4, 20, 20);
+          g.setTransform(2, 0, 0, 2, 70, 4);
+          g.fillStyle = '#3b82f6';
+          g.fillRect(0, 0, 10, 10);
+          globalThis.__listA = g.endDrawList();
+
+          // List B: unbalanced restore() attempting to pop caller's save + transform.
+          g.beginDrawList();
+          g.restore();
+          g.restore();
+          g.restore();
+          g.fillStyle = '#eab308';
+          g.fillRect(0, 40, 24, 16);
+          globalThis.__listB = g.endDrawList();
+
+          // Caller save + transform + outer path
+          g.save();
+          g.translate(10, 12);
+          g.beginPath();
+          g.rect(100, 50, 20, 20);
+
+          g.drawList(globalThis.__listA, 6, 4);
+          g.drawList(globalThis.__listB, 6, 4);
+
+          // Caller path + transform must remain intact after both unbalanced lists.
+          g.fillStyle = '#ec4899';
+          g.fill();
+          g.restore();
+        })();
+        """
+
+        cpuJS.evaluateScript(phase1)
+        metalJS.evaluateScript(phase1)
+
+        // Verify caller-path preservation + unbalanced list pixels BEFORE clearing the canvas.
+        try assertMetalMatchesCPU(
+            device: device, cpuEngine: cpuEngine, metalEngine: metalEngine,
+            width: w, height: h, maxChannelError: 0,
+            "caller path preservation before clearRect"
+        )
+
+        let phase2 = """
+        (() => {
+          const g = globalThis.__g;
+          // Full-canvas clearRect inside a drawList followed by a fresh GPU fillRect.
+          g.beginDrawList();
+          g.clearRect(0, 0, \(w), \(h));
+          g.fillStyle = '#14b8a6';
+          g.fillRect(10, 10, 30, 20);
+          const resetList = g.endDrawList();
+
+          // Replay A + B again on top of the cleared result to keep all pixels observable in final frame.
+          g.drawList(resetList, 0, 0);
+          g.save();
+          g.translate(10, 12);
+          g.drawList(globalThis.__listA, 6, 4);
+          g.drawList(globalThis.__listB, 6, 4);
+          g.restore();
+
+          globalThis.__listA.dispose();
+          globalThis.__listB.dispose();
+          resetList.dispose();
+        })();
+        """
+
+        cpuJS.evaluateScript(phase2)
+        metalJS.evaluateScript(phase2)
+
+        XCTAssertTrue(metalEngine.isMetalCanvasActive)
+        XCTAssertFalse(metalEngine.metalDegraded)
+        let t = metalEngine.metalCanvasTelemetry()
+        XCTAssertEqual(t.residentReadbacks, 0, "Unbalanced stack / clearRect / setTransform drawList replay must have zero readbacks")
+        XCTAssertEqual(t.fallbackTotal, 0, "All commands in unbalanced stack / clearRect / setTransform drawList must route on Metal")
+        XCTAssertGreaterThan(t.routedTotal, 0)
+        XCTAssertGreaterThanOrEqual(metalEngine.discovery?.routed[.clearRect, default: 0] ?? 0, 3)
+
+        try assertMetalMatchesCPU(device: device, cpuEngine: cpuEngine, metalEngine: metalEngine, width: w, height: h, maxChannelError: 0, "unbalanced stacks + clearRect + setTransform drawList")
+    }
+
+    func testMetalDrawListExceedingMaxPendingFlushesBatchWithoutReadback() throws {
+        let (device, cpuEngine, cpuJS, metalEngine, metalJS) = try makeMetalParityHosts()
+        let w = 160, h = 120
+        let count = 4200
+
+        let script = """
+        CouchKit.canvas.width = \(w);
+        CouchKit.canvas.height = \(h);
+        const g = CouchKit.canvas.getContext('2d');
+        g.imageSmoothingEnabled = false;
+
+        g.beginDrawList();
+        const palette = ['#ef4444', '#22c55e', '#3b82f6', '#eab308', '#ec4899', '#14b8a6', '#f97316', '#a855f7'];
+        for (let i = 0; i < \(count); i++) {
+            if ((i & 15) === 0) g.fillStyle = palette[(i >> 4) & 7];
+            const x = (i * 7) % (\(w) - 8);
+            const y = ((i * 11) >> 2) % (\(h) - 8);
+            g.fillRect(x, y, 8, 8);
+        }
+        const bigList = g.endDrawList();
+
+        g.drawList(bigList, 0, 0);
+        bigList.dispose();
+        """
+
+        cpuJS.evaluateScript(script)
+        metalJS.evaluateScript(script)
+
+        try assertMetalMatchesCPU(
+            device: device, cpuEngine: cpuEngine, metalEngine: metalEngine,
+            width: w, height: h, maxChannelError: 0,
+            "4200-op drawList crossing 4096 pending-op batch limit"
+        )
+
+        XCTAssertTrue(metalEngine.isMetalCanvasActive)
+        XCTAssertFalse(metalEngine.metalDegraded)
+        let t = metalEngine.metalCanvasTelemetry()
+        XCTAssertEqual(t.residentReadbacks, 0, "Replaying > 4096 drawList fillRects must flush GPU batch without CPU readback")
+        XCTAssertEqual(t.fallbackTotal, 0, "All 4200 drawList fillRects must stay on Metal")
+        XCTAssertEqual(t.routedTotal, count, "Expected all 4200 fillRects routed on Metal")
+        XCTAssertGreaterThanOrEqual(t.submittedBatches, 2, "Expected at least 2 GPU batch submissions across 4096 pending-op boundary")
     }
 }

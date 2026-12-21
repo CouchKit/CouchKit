@@ -975,11 +975,24 @@ final class ImmediateMetalSession {
         else { retiredBackings[shape]!.fold(backing.counters) }
     }
 
-    private func writableBacking(_ id: Int) -> Backing? {
-        guard failure == nil, pending.count < 4096, let backing = backings[id],
+    private static let maxPending = 4096
+
+    /// Ensures room for `needed` ops in the current GPU batch, flushing earlier queued GPU work
+    /// (without CPU readback) if appending would exceed `maxPending`.
+    private func ensurePendingCapacity(_ needed: Int = 1) -> Bool {
+        guard failure == nil, needed > 0, needed <= Self.maxPending else { return false }
+        if pending.count + needed > Self.maxPending {
+            do { try flush() } catch { return false }
+        }
+        return failure == nil && pending.count + needed <= Self.maxPending
+    }
+
+    private func writableBacking(_ id: Int, flushIfFull: Bool = true) -> Backing? {
+        guard failure == nil, let backing = backings[id],
               backing.generation == backing.canvas.generation else { return nil }
         let canvas = backing.canvas
         if backing.deferred || (isCached(id) && canvas.width == main.width && canvas.height == main.height) { return nil }
+        if flushIfFull, !ensurePendingCapacity(1) { return nil }
         return backing
     }
 
@@ -1077,10 +1090,11 @@ final class ImmediateMetalSession {
 
     func raster(_ shape: MetalRasterSource.Shape, on canvas: CouchBitmapCanvas) -> Bool {
         let s = canvas.state
-        guard failure == nil, pending.count < 4096, canvas === main || canvas === source,
+        guard failure == nil, canvas === main || canvas === source,
               canvas.recorder == nil, !s.singular, !s.clipped || s.hasClipRect,
               !s.shadowActive, s.filter == nil, s.composite == .sourceOver, (0...1).contains(s.alpha),
               (shape.draw == .stroke ? s.strokePaint == nil : s.fillPaint == nil),
+              ensurePendingCapacity(1),
               canvas.width * canvas.height * 4 <= 8 * 1024 * 1024 - rasterBytes else { return false }
         gpu.noteRaster()
         guard let r = gpu.measureAssist(.raster, {
@@ -1210,7 +1224,7 @@ final class ImmediateMetalSession {
               canvas.recorder == nil, !s.singular, !s.clipped, s.shadowActive, s.filter == nil,
               s.composite == .sourceOver, (0...1).contains(s.alpha), shape.isPath,
               shape.draw == .stroke ? s.strokePaint == nil : s.fillPaint == nil,
-              pending.count < 4094,
+              ensurePendingCapacity(2),
               canvas.width * canvas.height * 4 <= 8 * 1024 * 1024 - rasterBytes else { return false }
         let keys = shadowCoverageKeys(shape, canvas, roundingTies: roundingTies)
         guard let shadow = Self.reuse(&shadowLayers, keys.layer, gpu, .shadowLayer, size: {
@@ -1438,7 +1452,7 @@ final class ImmediateMetalSession {
 
     private func mappedLighter(_ dst: CouchBitmapCanvas, _ src: CouchBitmapCanvas,
                                _ rect: CGRect, _ discovery: CanvasMetalDiscovery) -> Bool {
-        guard pending.count < 4096, let alpha = MetalLighter2x.byteAlpha(dst.state.alpha),
+        guard ensurePendingCapacity(1), let alpha = MetalLighter2x.byteAlpha(dst.state.alpha),
               let key = MetalLighterMap.Key(dst, src, rect),
               discovery.admitLighter(src, self), hasTexture(src.id) else { return false }
         let map: MetalSpriteGeometry
@@ -1507,7 +1521,7 @@ final class ImmediateMetalSession {
             let ix0 = max(clipX0, loEdge(devX0)), iy0 = max(clipY0, loEdge(devY0))
             let ix1 = min(clipX1, hiEdge(devX1)), iy1 = min(clipY1, hiEdge(devY1))
             if ix0 >= ix1 || iy0 >= iy1 || s.alpha == 0 { return .empty }
-            if pending.count < 4096 {
+            if ensurePendingCapacity(1) {
                 if !hasTexture(src.id) && options.fastCacheAdmission && src.width * src.height * 4 <= (2 << 20) {
                     let active = textureBudget?.admissionLimit() ?? limit
                     let usage = writableUsage
@@ -1570,7 +1584,7 @@ final class ImmediateMetalSession {
         typealias Verdict = (accepted: Bool, why: CanvasMetalDiscovery.Rejection?)
         func refuse(_ why: CanvasMetalDiscovery.Rejection) -> Verdict { (false, why) }
         let s = dst.state, t = s.ctm
-        guard failure == nil, pending.count < 4096, dst === main, destination(dst.id, allowingClip: true) === dst,
+        guard failure == nil, dst === main, destination(dst.id, allowingClip: true) === dst,
               dst.recorder == nil else { return refuse(.destination) }
         guard !s.shadowActive else { return refuse(.shadow) }
         guard s.alpha == 1 else { return refuse(.alpha) }
@@ -1612,7 +1626,7 @@ final class ImmediateMetalSession {
         typealias Verdict = (accepted: Bool, why: CanvasMetalDiscovery.Rejection?)
         func refuse(_ why: CanvasMetalDiscovery.Rejection) -> Verdict { (false, why) }
         let s = dst.state
-        guard failure == nil, pending.count < 4096, dst === main, let backing = writableBacking(dst.id),
+        guard failure == nil, dst === main, let backing = writableBacking(dst.id),
               backing.canvas === dst, dst.recorder == nil, !s.singular else { return refuse(.destination) }
         guard !s.shadowActive else { return refuse(.shadow) }
         guard (0...1).contains(s.alpha) else { return refuse(.alpha) }
@@ -1689,11 +1703,23 @@ final class ImmediateMetalSession {
         return true
     }
 
+    func isWritableResident(_ id: Int) -> Bool {
+        writableBacking(id, flushIfFull: false) != nil
+    }
+
     func fillBackingRect(
         _ canvas: CouchBitmapCanvas, _ x: Int, _ y: Int, _ w: Int, _ h: Int, color: SIMD4<UInt8>
     ) -> Bool {
         guard destination(canvas.id) === canvas, let backing = backings[canvas.id] else { return false }
         return append(.fill(backing.target, x, y, w, h, color, blend: .over), to: canvas)
+    }
+
+    func clearBackingRect(
+        _ canvas: CouchBitmapCanvas, _ x: Int, _ y: Int, _ w: Int, _ h: Int
+    ) -> Bool {
+        guard let backing = writableBacking(canvas.id), backing.canvas === canvas,
+              canvas.recorder == nil else { return false }
+        return append(.fill(backing.target, x, y, w, h, SIMD4(0, 0, 0, 255), blend: .destinationOut), to: canvas)
     }
 
     struct FillState {
@@ -1754,7 +1780,7 @@ final class ImmediateMetalSession {
         var cachedPaint: SIMD4<UInt8>? = nil
         var rVal = s.fillR, gVal = s.fillG, bVal = s.fillB, aVal = s.fillA, alphaVal = s.alpha
         var directColor = SIMD4(UInt8(rVal), UInt8(gVal), UInt8(bVal), UInt8((Double(aVal) * alphaVal).rounded()))
-        while offset + 3 <= length, pending.count < 4096, words[offset + 1] == targetId {
+        while offset + 3 <= length, pending.count < Self.maxPending, words[offset + 1] == targetId {
             let op = words[offset]
             if op == fillOp {
                 guard offset + 6 <= length else { break }
@@ -1859,7 +1885,7 @@ final class ImmediateMetalSession {
               let backing = writableBacking(canvas.id), backing.canvas === canvas,
               backing.slot == .destination else { return 0 }
         var offset = 0, wrote = false
-        while offset + 6 <= length, pending.count < 4096, words[offset] == opcode,
+        while offset + 6 <= length, pending.count < Self.maxPending, words[offset] == opcode,
               words[offset+1] == Double(canvas.id) {
             let a = words + offset + 2
             guard let coverage = state.coverage(canvas, a[0], a[1], a[2], a[3]) else { break }
@@ -1975,7 +2001,7 @@ final class ImmediateMetalSession {
            srcBacking.counters.cpuVersion >= srcBacking.counters.gpuVersion,
            map.crop.x == 0, map.crop.y == 0,
            map.crop.width == srcBacking.canvas.width, map.crop.height == srcBacking.canvas.height,
-           let hole = srcBacking.interiorZeroHole(), pending.count + 4 <= 4096 {
+           let hole = srcBacking.interiorZeroHole(), pending.count + 4 <= Self.maxPending {
             let xp = map.x.pixels, yp = map.y.pixels
             var dx0 = xp.upperBound, dx1 = xp.lowerBound
             for p in xp {
@@ -2058,7 +2084,6 @@ final class ImmediateMetalSession {
 
     func image(_ id: Int, _ src: Int, _ sx: Double, _ sy: Double, _ sw: Double, _ sh: Double,
                _ dx: Double, _ dy: Double, _ dw: Double, _ dh: Double) -> Bool {
-        guard pending.count < 4096 else { return false }
         guard id != src, let canvas = destination(id, clipRect: options.clippedDraws, allowingClip: options.lighterRoutes)
         else { return false }
         let s = canvas.state
@@ -2229,7 +2254,7 @@ final class ImmediateMetalSession {
         // Quartz can round antialiased rectangle edges differently when it blends directly onto the destination.
         guard !s.smooth || MetalBackingRect.Placement(s.ctm, rect.minX, rect.minY, rect.width, rect.height) != nil
         else { return false }
-        guard dst === main, pending.count < 4096, destination(dst.id, allowingClip: true) === dst,
+        guard dst === main, destination(dst.id, allowingClip: true) === dst,
               dst.width * dst.height * 4 <= 8 * 1024 * 1024 - rasterBytes,
               let result = gpu.measureAssist(.reflectionFill, counted: { $0 != nil }, {
                   MetalRasterSource.clippedFill(dst, rect, scratch: reflectionScratch)
@@ -2251,7 +2276,7 @@ final class ImmediateMetalSession {
         }
         reflectionFailure = nil
         guard dst === main, destination(dst.id, allowingClip: true) === dst else { return reject(.destination) }
-        guard pending.count < 4096 else { return reject(.queue) }
+        guard pending.count < Self.maxPending else { return reject(.queue) }
         guard dst.width * dst.height * 4 <= 8 * 1024 * 1024 - rasterBytes else { return reject(.rasterBudget) }
         if observingSource, !hasCurrentCPUPixels(src.id) {
             do { try observe(src.id) } catch { return reject(.observe) }
@@ -2304,7 +2329,7 @@ final class ImmediateMetalSession {
                 return false
             }
             let total = bands.reduce(0) { $0 + $1.indexBytes }, limit = gpu.mappedLimits.queuedBytes
-            guard total <= limit, pending.count + bands.count <= 4096 else {
+            guard total <= limit, bands.count <= Self.maxPending else {
                 reflectionPlanFailure = total > limit ? "indexBudget" : "queue"
                 nativeReflections.refuse(.budget)
                 movingReflections.noteRefusal(.budget)
@@ -2317,7 +2342,7 @@ final class ImmediateMetalSession {
                 movingReflections.noteRefusal(.source)
                 return false
             }
-            if pendingMapped + total > limit {
+            if pendingMapped + total > limit || pending.count + bands.count > Self.maxPending {
                 do { try flush() } catch { reflectionPlanFailure = "flush"; return false }
             }
             // Acquire a single window before queuing any band. A failed admission must leave the entire draw untouched.
@@ -2369,13 +2394,16 @@ final class ImmediateMetalSession {
             nativeReflections.noteEmptyDraw()
             return true
         case .draw(let bands):
-            guard pending.count + bands.count <= 4096 else {
+            guard bands.count <= Self.maxPending else {
                 nativeReflections.refuse(.budget)
                 return false
             }
             guard let paint = nativeReflections.paintPlan(s) else {
                 nativeReflections.refuse(.paint)
                 return false
+            }
+            if pending.count + bands.count > Self.maxPending {
+                do { try flush() } catch { return false }
             }
             if let color = paint.op {
                 for band in bands {

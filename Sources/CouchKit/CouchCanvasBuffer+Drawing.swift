@@ -27,15 +27,21 @@ extension CouchBitmapCanvas {
         let extend: CGGradientDrawingOptions = [.drawsBeforeStartLocation, .drawsAfterEndLocation]
         switch paint {
         case let .linear(gradient, start, end):
-            if start == end { return }
+            guard Self.isCGCoord(Double(start.x)), Self.isCGCoord(Double(start.y)),
+                  Self.isCGCoord(Double(end.x)), Self.isCGCoord(Double(end.y)),
+                  start != end else { return }
             c.drawLinearGradient(gradient, start: start, end: end, options: extend)
         case let .radial(gradient, startCenter, startRadius, endCenter, endRadius):
-            if startCenter == endCenter && startRadius == endRadius { return }
+            guard Self.isCGCoord(Double(startCenter.x)), Self.isCGCoord(Double(startCenter.y)),
+                  Self.isCGCoord(Double(endCenter.x)), Self.isCGCoord(Double(endCenter.y)),
+                  Self.isCGCoord(Double(startRadius)), Self.isCGCoord(Double(endRadius)),
+                  startRadius >= 0, endRadius >= 0,
+                  !(startCenter == endCenter && startRadius == endRadius) else { return }
             c.drawRadialGradient(gradient, startCenter: startCenter, startRadius: startRadius,
                                  endCenter: endCenter, endRadius: endRadius, options: extend)
         case let .pattern(pattern):
             let w = CGFloat(pattern.image.width), h = CGFloat(pattern.image.height)
-            guard w > 0, h > 0 else { return }
+            guard w > 0, h > 0, Self.isCGTransformSafe(pattern.transform) else { return }
             c.saveGState()
             c.interpolationQuality = state.smooth ? .low : .none
             // Pattern-local transform (CanvasPattern.setTransform) is concatenated with the context CTM in user
@@ -123,7 +129,7 @@ extension CouchBitmapCanvas {
     // MARK: Path & Rect Drawing
 
     func fillCurrentPath(rule: CGPathFillRule) {
-        guard let c = ctx, !state.singular, !c.isPathEmpty else { return }
+        guard let c = ctx, state.canUseCGTransform, !c.isPathEmpty else { return }
         if let filter = state.filter {
             drawFiltered(filter, bounds: deviceBounds(c.boundingBoxOfPath, outset: 1)) { fillCurrentPath(rule: rule) }
             return
@@ -142,7 +148,7 @@ extension CouchBitmapCanvas {
     }
 
     func strokeCurrentPath() {
-        guard let c = ctx, !state.singular, !c.isPathEmpty else { return }
+        guard let c = ctx, state.canUseCGTransform, !c.isPathEmpty else { return }
         if let filter = state.filter {
             drawFiltered(filter, bounds: deviceBounds(c.boundingBoxOfPath, outset: strokeOutset)) { strokeCurrentPath() }
             return
@@ -161,10 +167,13 @@ extension CouchBitmapCanvas {
     }
 
     func fillRectSlow(x: Double, y: Double, w: Double, h: Double) {
-        guard let c = ctx, !state.singular, w != 0, h != 0, w.isFinite, h.isFinite else { return }
-        let rect = CGRect(x: x, y: y, width: w, height: h)
+        guard let c = ctx, state.canUseCGTransform, w != 0, h != 0,
+              let rect = clippedCGRect(x: x, y: y, w: w, h: h, includeEffects: true) else { return }
         if let filter = state.filter {
-            drawFiltered(filter, bounds: deviceBounds(rect, outset: 1)) { fillRectSlow(x: x, y: y, w: w, h: h) }
+            drawFiltered(filter, bounds: deviceBounds(rect, outset: 1)) {
+                fillRectSlow(x: Double(rect.origin.x), y: Double(rect.origin.y),
+                             w: Double(rect.width), h: Double(rect.height))
+            }
             return
         }
         syncCGPaintIfNeeded()
@@ -182,39 +191,61 @@ extension CouchBitmapCanvas {
     }
 
     func strokeRect(x: Double, y: Double, w: Double, h: Double) {
-        guard let c = ctx, !state.singular, w.isFinite, h.isFinite, w != 0 || h != 0 else { return }
+        guard let c = ctx, state.canUseCGTransform, w != 0 || h != 0,
+              x.isFinite, y.isFinite, w.isFinite, h.isFinite else { return }
+        if w == 0 || h == 0 {
+            let x1 = x + w, y1 = y + h
+            guard x1.isFinite, y1.isFinite,
+                  let (p0, p1) = clippedLineSegment(from: CGPoint(x: x, y: y), to: CGPoint(x: x1, y: y1)) else { return }
+            let bounds = CGRect(x: min(p0.x, p1.x), y: min(p0.y, p1.y),
+                                width: abs(p1.x - p0.x), height: abs(p1.y - p0.y))
+            if let filter = state.filter {
+                drawFiltered(filter, bounds: deviceBounds(bounds, outset: strokeOutset)) {
+                    strokeRect(x: Double(p0.x), y: Double(p0.y), w: Double(p1.x - p0.x), h: Double(p1.y - p0.y))
+                }
+                return
+            }
+            syncCGPaintIfNeeded()
+            ensureBackSynced()
+            let saved = c.isPathEmpty ? nil : c.path
+            c.beginPath()
+            c.move(to: p0)
+            c.addLine(to: p1)
+            scopedPaint(c) { paintStrokeConsumingPath(c) }
+            restorePath(c, saved)
+            markDirty(device: deviceBounds(bounds, outset: strokeOutset))
+            return
+        }
+        guard let rect = clippedCGRect(x: x, y: y, w: w, h: h, includeEffects: true, userPad: Double(strokeOutset)) else { return }
         if let filter = state.filter {
-            drawFiltered(filter, bounds: deviceBounds(CGRect(x: x, y: y, width: w, height: h), outset: strokeOutset)) {
-                strokeRect(x: x, y: y, w: w, h: h)
+            drawFiltered(filter, bounds: deviceBounds(rect, outset: strokeOutset)) {
+                strokeRect(x: Double(rect.origin.x), y: Double(rect.origin.y),
+                           w: Double(rect.width), h: Double(rect.height))
             }
             return
         }
         syncCGPaintIfNeeded()
         ensureBackSynced()
         let saved = c.isPathEmpty ? nil : c.path
-        if w != 0 && h != 0 && state.strokePaint == nil && !state.composite.isUnbounded {
-            withBoundedDash(c, estimate: { $0.count(length: 2 * CGFloat(abs(w) + abs(h)).nextUp) }) {
-                c.stroke(CGRect(x: x, y: y, width: w, height: h))
+        if state.strokePaint == nil && !state.composite.isUnbounded {
+            withBoundedDash(c, estimate: { $0.count(length: 2 * (abs(rect.width) + abs(rect.height)).nextUp) }) {
+                c.stroke(rect)
             }
             restorePath(c, saved)
-            markDirty(device: deviceBounds(CGRect(x: x, y: y, width: w, height: h), outset: strokeOutset))
+            markDirty(device: deviceBounds(rect, outset: strokeOutset))
             return
         }
         c.beginPath()
-        if w == 0 || h == 0 {
-            c.move(to: CGPoint(x: x, y: y))
-            c.addLine(to: CGPoint(x: x + w, y: y + h))
-        } else {
-            c.addRect(CGRect(x: x, y: y, width: w, height: h))
-        }
+        c.addRect(rect)
         scopedPaint(c) { paintStrokeConsumingPath(c) }
         restorePath(c, saved)
-        markDirty(device: deviceBounds(CGRect(x: x, y: y, width: w, height: h), outset: strokeOutset))
+        markDirty(device: deviceBounds(rect, outset: strokeOutset))
     }
 
     // clearRect ignores globalAlpha, compositing, and shadows, but honors the clip and transform.
     func clearRectSlow(x: Double, y: Double, w: Double, h: Double) {
-        guard let c = ctx, !state.singular else { return }
+        guard let c = ctx, state.canUseCGTransform, w != 0, h != 0,
+              let rect = clippedCGRect(x: x, y: y, w: w, h: h, includeEffects: false) else { return }
         syncCGPaintIfNeeded()
         ensureBackSynced()
         let saved = c.isPathEmpty ? nil : c.path
@@ -222,10 +253,10 @@ extension CouchBitmapCanvas {
         c.setShadow(offset: .zero, blur: 0, color: nil)
         c.setAlpha(1)
         c.setBlendMode(.normal)
-        c.clear(CGRect(x: x, y: y, width: w, height: h))
+        c.clear(rect)
         c.restoreGState()
         restorePath(c, saved)
-        noteDamage(deviceBounds(CGRect(x: x, y: y, width: w, height: h), outset: 1))
+        noteDamage(deviceBounds(rect, outset: 1))
         presentationChanged()
     }
 
@@ -422,7 +453,7 @@ extension CouchBitmapCanvas {
     }
 
     func drawText(_ text: String, x: Double, y: Double, maxWidth: Double, isStroke: Bool) {
-        guard !text.isEmpty, x.isFinite, y.isFinite, !state.singular, let c = ctx else { return }
+        guard !text.isEmpty, Self.isCGCoord(x), Self.isCGCoord(y), state.canUseCGTransform, let c = ctx else { return }
         let timed = CouchHUDDiagnostics.enabled && state.filter == nil
         let started = timed ? mach_absolute_time() : 0
         defer {
@@ -442,6 +473,7 @@ extension CouchBitmapCanvas {
         var leading: CGFloat = 0
         let lineWidthPx = CGFloat(CTLineGetTypographicBounds(line, &ascent, &descent, &leading))
         let squeeze: CGFloat = (maxWidth > 0 && Double(lineWidthPx) > maxWidth) ? CGFloat(maxWidth) / lineWidthPx : 1
+        guard squeeze.isFinite, squeeze >= 1e-6 else { return }
 
         var alignOffset: CGFloat = 0
         switch state.textAlign {
@@ -457,6 +489,7 @@ extension CouchBitmapCanvas {
         case 3: drawY -= descent
         default: break
         }
+        guard Self.isCGCoord(Double(drawY)) else { return }
 
         let placement = CGAffineTransform(translationX: CGFloat(x), y: drawY)
             .scaledBy(x: squeeze, y: -1)

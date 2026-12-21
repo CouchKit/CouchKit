@@ -303,7 +303,7 @@ final class CanvasMetalDiscovery {
             return attach(engine, dst, src, draw, fullSource: false)
         }
         let t = state.ctm
-        if state.singular || (src == nil && (t.b != 0 || t.c != 0 || t.a <= 0 || t.d <= 0)) { return fail(.transform) }
+        if !state.canUseCGTransform || (src == nil && (t.b != 0 || t.c != 0 || t.a <= 0 || t.d <= 0)) { return fail(.transform) }
         if state.clipped || state.hasClipRect {
             guard options.clippedDraws, state.clipped, state.hasClipRect else { return fail(.clip) }
         }
@@ -407,7 +407,7 @@ final class CanvasMetalDiscovery {
                         _ sx: Double, _ sy: Double, _ sw: Double, _ sh: Double,
                         _ dx: Double, _ dy: Double, _ dw: Double, _ dh: Double) -> Bool? {
         guard let route = engine.resident, src !== dst, src.id != engine.mainCanvasId,
-              dst.state.allowsDirectPixelDraw, !dst.state.singular, (0...1).contains(dst.state.alpha),
+              dst.state.allowsDirectPixelDraw, dst.state.canUseCGTransform, (0...1).contains(dst.state.alpha),
               dst.state.clipped == dst.state.hasClipRect, !dst.state.clipped || options.clippedDraws else { return nil }
         let alpha = UInt8((255 * dst.state.alpha).rounded())
         let accepted = route.residentSprite(dst, src, sx, sy, sw, sh, dx, dy, dw, dh, alpha: alpha) {
@@ -447,7 +447,7 @@ final class CanvasMetalDiscovery {
         let s = dst.state
         guard s.clipped, s.hasClipRect, options.clippedDraws, !options.frostedClippedDraws,
               options.residualSolidDraws, dst.id == engine.mainCanvasId, engine.resident != nil,
-              !s.singular, !s.shadowActive, s.filter == nil, s.fillPaint == nil,
+              s.canUseCGTransform, !s.shadowActive, s.filter == nil, s.fillPaint == nil,
               s.composite == .sourceOver, s.alpha == 1, s.fillA == 255,
               x.isFinite, y.isFinite, w.isFinite, h.isFinite, w > 0, h > 0 else { return false }
         let t = s.ctm
@@ -493,7 +493,7 @@ final class CanvasMetalDiscovery {
         }
 
         let state = dst.state
-        guard !state.singular, !state.shadowActive, (0...1).contains(state.alpha),
+        guard state.canUseCGTransform, !state.shadowActive, (0...1).contains(state.alpha),
               state.fillPaint == nil, state.filter == nil,
               let blend = ResidentMetalCanvas.Blend(state.composite),
               let coverage = ImmediateMetalSession.FillState.coverage(state.ctm, state.deviceClip, dst, x, y, w, h)
@@ -569,7 +569,7 @@ final class CanvasMetalDiscovery {
         let s = dst.state
         guard options.reflections, dst.id == engine.mainCanvasId, s.clipped, !s.hasClipRect,
               s.reflectionClip != nil, s.fillPaint == nil, s.filter == nil, !s.shadowActive,
-              s.composite == .sourceOver, !s.singular,
+              s.composite == .sourceOver, s.canUseCGTransform,
               x.isFinite, y.isFinite, w.isFinite, h.isFinite, w > 0, h > 0,
               let route = session(engine), route.discover(dst, sampling: false, limit: limit) else { return false }
         let rect = CGRect(x: x, y: y, width: w, height: h)
@@ -591,7 +591,7 @@ final class CanvasMetalDiscovery {
     ) -> Bool {
         let s = dst.state
         guard options.fastCacheAdmission, s.allowsDirectPixelDraw, s.fillPaint == nil,
-              !s.singular, !s.clipped, !s.hasClipRect, dst.pixels32 != nil,
+              s.canUseCGTransform, !s.clipped, !s.hasClipRect, dst.pixels32 != nil,
               (0...1).contains(s.alpha), w > 0, h > 0,
               let x0 = CouchBitmapCanvas.exactInt(s.tx + x * s.sx),
               let y0 = CouchBitmapCanvas.exactInt(s.ty + y * s.sy),
@@ -628,7 +628,7 @@ final class CanvasMetalDiscovery {
         _ dx: Double, _ dy: Double, _ dw: Double, _ dh: Double
     ) -> Bool {
         let s = dst.state
-        guard dst !== src, !s.singular, (0...1).contains(s.alpha) else { return false }
+        guard dst !== src, s.canUseCGTransform, (0...1).contains(s.alpha) else { return false }
         if s.clipped || s.hasClipRect {
             guard options.fastCacheAdmission, s.deviceClip != nil, !s.smooth, s.allowsDirectPixelDraw,
                   Self.validImageCrop(src, sx, sy, sw, sh),
@@ -686,7 +686,7 @@ final class CanvasMetalDiscovery {
                           _ sx: Double, _ sy: Double, _ sw: Double, _ sh: Double,
                           _ dx: Double, _ dy: Double, _ dw: Double, _ dh: Double) -> Bool {
         let s = dst.state
-        guard options.clippedDraws, s.deviceClip != nil, !s.simpleCtm, !s.singular, !s.smooth,
+        guard options.clippedDraws, s.deviceClip != nil, !s.simpleCtm, s.canUseCGTransform, !s.smooth,
               s.composite == .sourceOver, s.alpha == 1, !s.shadowActive, s.filter == nil,
               src !== dst, src.id != engine.mainCanvasId, dw > 0, dh > 0,
               [dx, dy, dw, dh].allSatisfy({ abs($0) <= 16384 }),
@@ -715,7 +715,7 @@ final class CanvasMetalDiscovery {
               state.composite == .sourceOver, state.filter == nil, !state.shadowActive,
               sample.width > 0, sample.height > 0, rect.width > 0, rect.height > 0 else { return false }
 
-        guard dst.id == engine.mainCanvasId, !state.singular, (0...1).contains(state.alpha),
+        guard dst.id == engine.mainCanvasId, state.canUseCGTransform, (0...1).contains(state.alpha),
               let context = dst.ctx else { return false }
         let bounds = rect.applying(context.ctm)
         if [bounds.minX, bounds.maxX, bounds.minY, bounds.maxY].allSatisfy({ $0.isFinite }),
@@ -765,7 +765,7 @@ final class CanvasMetalDiscovery {
     /// Lifts a covered path clip for one GPU attempt. Call the result before any CPU fallback runs.
     func suspendCoveredClip(_ dst: CouchBitmapCanvas, _ x: Double, _ y: Double, _ w: Double, _ h: Double) -> () -> Void {
         guard options.clippedDraws, dst.state.clipped, !dst.state.hasClipRect, let hull = dst.state.convexClip,
-              !dst.state.singular else { return {} }
+              dst.state.canUseCGTransform else { return {} }
         let t = dst.state.ctm
         let a = Double(t.a), b = Double(t.b), c = Double(t.c), d = Double(t.d)
         let tx = Double(t.tx), ty = Double(t.ty)
@@ -791,7 +791,7 @@ final class CanvasMetalDiscovery {
                    _ x: Double, _ y: Double, _ w: Double, _ h: Double) -> Bool {
         guard x.isFinite, y.isFinite, w.isFinite, h.isFinite else { return false }
         let s = dst.state
-        if s.singular || w == 0 || h == 0 { return true }
+        if !s.canUseCGTransform || w == 0 || h == 0 { return true }
         guard s.simpleCtm else { return false }
         if s.clipped || s.hasClipRect {
             guard options.clippedDraws, s.clipped, s.hasClipRect else { return false }
@@ -832,7 +832,7 @@ final class CanvasMetalDiscovery {
     func residualSolidDraw(_ engine: CouchCanvasEngine, _ canvas: CouchBitmapCanvas,
                            _ shape: MetalRasterSource.Shape) -> Bool {
         let s = canvas.state
-        guard options.residualSolidDraws, !s.singular, !s.clipped || (options.clippedDraws && s.hasClipRect),
+        guard options.residualSolidDraws, s.canUseCGTransform, !s.clipped || (options.clippedDraws && s.hasClipRect),
               s.composite == .sourceOver, s.filter == nil, !s.shadowActive else { return false }
         switch shape {
         case .stroke:
@@ -864,7 +864,7 @@ final class CanvasMetalDiscovery {
     func additiveGeometry(_ engine: CouchCanvasEngine, _ canvas: CouchBitmapCanvas,
                           _ shape: MetalRasterSource.Shape) -> Bool {
         let s = canvas.state
-        guard options.lighterRoutes, s.composite == .lighter, !s.smooth, s.simpleCtm, !s.singular,
+        guard options.lighterRoutes, s.composite == .lighter, !s.smooth, s.simpleCtm, s.canUseCGTransform,
               !s.shadowActive, s.filter == nil, s.fillPaint == nil,
               (0...1).contains(s.alpha) else { return false }
         switch shape {
@@ -901,7 +901,7 @@ final class CanvasMetalDiscovery {
             && canvas.id == engine.mainCanvasId && s.composite == .sourceOver && s.fillPaint == nil
             && !s.smooth && (!s.clipped || (options.clippedDraws && s.hasClipRect)) && !s.shadowActive && s.filter == nil
         guard solidFill else { return fail(.cpuOperation) }
-        if s.singular || !s.simpleCtm { return fail(.transform) }
+        if !s.canUseCGTransform || !s.simpleCtm { return fail(.transform) }
         if !(0...1).contains(s.alpha) { return fail(.alpha) }
         guard let route = attach(engine, canvas, nil, shape.draw, fullSource: false) else { return false }
         let accepted = route.mask(shape, on: canvas, binaryCoverage: true)
@@ -919,7 +919,7 @@ final class CanvasMetalDiscovery {
         guard options.textMasks else { return fail(.cpuOperation) }
         let s = canvas.state
         // Exact no-op guard matching CouchBitmapCanvas.drawText (checked before filter/composite).
-        if text.isEmpty || !x.isFinite || !y.isFinite || s.singular {
+        if text.isEmpty || !x.isFinite || !y.isFinite || !s.canUseCGTransform {
             return true
         }
         if s.shadowActive { return fail(.shadow) }

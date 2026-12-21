@@ -786,9 +786,28 @@ public final class CouchCanvasEngine {
     static func drawImageSlow(dst: CouchBitmapCanvas, src: CouchBitmapCanvas, baseImg: CGImage,
                               sx: Double, sy: Double, sw: Double, sh: Double,
                               dx: Double, dy: Double, dw: Double, dh: Double) {
-        guard let c = dst.ctx else { return }
+        guard let c = dst.ctx, dst.state.canUseCGTransform,
+              sx.isFinite, sy.isFinite, sw.isFinite, sh.isFinite,
+              dx.isFinite, dy.isFinite, dw.isFinite, dh.isFinite else { return }
         var cSx = sx, cSy = sy, cSw = sw, cSh = sh
         var cDx = dx, cDy = dy, cDw = dw, cDh = dh
+        // Clip oversized source rects proportionally to [0, src.width] x [0, src.height] before destination pre-clip.
+        if cSw > 0 && cSh > 0 && (!CouchBitmapCanvas.isCGCoord(cSx) || !CouchBitmapCanvas.isCGCoord(cSy)
+                                  || !CouchBitmapCanvas.isCGCoord(cSw) || !CouchBitmapCanvas.isCGCoord(cSh)) {
+            let sXEnd = cSx + cSw, sYEnd = cSy + cSh
+            let sX0 = max(cSx, 0.0), sY0 = max(cSy, 0.0)
+            let sX1 = min(sXEnd, Double(src.width)), sY1 = min(sYEnd, Double(src.height))
+            guard sX0 < sX1, sY0 < sY1, sXEnd.isFinite, sYEnd.isFinite else { return }
+            let u0 = (sX0 - cSx) / cSw, u1 = (sX1 - cSx) / cSw
+            let v0 = (sY0 - cSy) / cSh, v1 = (sY1 - cSy) / cSh
+            cDx += u0 * cDw
+            cDy += v0 * cDh
+            cDw *= (u1 - u0)
+            cDh *= (v1 - v0)
+            cSx = sX0; cSy = sY0; cSw = sX1 - sX0; cSh = sY1 - sY0
+            guard cSw > 0, cSh > 0, cDx.isFinite, cDy.isFinite, cDw.isFinite, cDh.isFinite,
+                  cDw != 0, cDh != 0 else { return }
+        }
         // Pre-clip scaled drawImage source rect against visible destination canvas bounds to avoid off-screen
         // resampling. Skipped with shadows, whose offset can bring clipped-away source pixels into view.
         if dst.state.simpleCtm && !dst.state.shadowActive && dst.state.sx > 0 && dst.state.sy > 0 && cDw > 0 && cDh > 0 {
@@ -806,14 +825,17 @@ public final class CouchCanvasEngine {
                 // Fully clipped; unbounded composites still clear the clip region.
                 if !dst.state.composite.isUnbounded { return }
             } else if visX0 > devX0 || visY0 > devY0 || visX1 < devX1 || visY1 < devY1 {
-                let u0 = (visX0 - devX0) / (devX1 - devX0)
-                let u1 = (visX1 - devX0) / (devX1 - devX0)
-                let v0 = (visY0 - devY0) / (devY1 - devY0)
-                let v1 = (visY1 - devY0) / (devY1 - devY0)
-                cSx = sx + u0 * sw
-                cSy = sy + v0 * sh
-                cSw = (u1 - u0) * sw
-                cSh = (v1 - v0) * sh
+                let spanX = devX1 - devX0, spanY = devY1 - devY0
+                guard spanX.isFinite, spanY.isFinite, spanX > 0, spanY > 0 else { return }
+                let u0 = (visX0 - devX0) / spanX
+                let u1 = (visX1 - devX0) / spanX
+                let v0 = (visY0 - devY0) / spanY
+                let v1 = (visY1 - devY0) / spanY
+                let origSx = cSx, origSy = cSy, origSw = cSw, origSh = cSh
+                cSx = origSx + u0 * origSw
+                cSy = origSy + v0 * origSh
+                cSw = (u1 - u0) * origSw
+                cSh = (v1 - v0) * origSh
                 cDx = (visX0 - dst.state.tx) / dst.state.sx
                 cDy = (visY0 - dst.state.ty) / dst.state.sy
                 cDw = (visX1 - visX0) / dst.state.sx
@@ -821,6 +843,45 @@ public final class CouchCanvasEngine {
                 guard cSw > 0, cSh > 0, cDw > 0, cDh > 0 else { return }
             }
         }
+        // General user-space destination clip when the fast simple-CTM pre-clip did not run (e.g. shadows,
+        // rotation, mirroring, or negative dw/dh) and destination coordinates still exceed safe CG bounds.
+        if !CouchBitmapCanvas.isCGCoord(cDx) || !CouchBitmapCanvas.isCGCoord(cDy)
+            || !CouchBitmapCanvas.isCGCoord(cDw) || !CouchBitmapCanvas.isCGCoord(cDh)
+            || !CouchBitmapCanvas.isCGCoord(cDx + cDw) || !CouchBitmapCanvas.isCGCoord(cDy + cDh) {
+            let dXEnd = cDx + cDw, dYEnd = cDy + cDh
+            guard cSw > 0, cSh > 0, cDw != 0, cDh != 0,
+                  dXEnd.isFinite, dYEnd.isFinite,
+                  let box = dst.safeUserSpaceBox(devicePad: dst.effectiveDevicePad) else { return }
+            let dMinX = min(cDx, dXEnd), dMaxX = max(cDx, dXEnd)
+            let dMinY = min(cDy, dYEnd), dMaxY = max(cDy, dYEnd)
+            let spanX = dMaxX - dMinX, spanY = dMaxY - dMinY
+            let visX0 = max(dMinX, box.minX), visX1 = min(dMaxX, box.maxX)
+            let visY0 = max(dMinY, box.minY), visY1 = min(dMaxY, box.maxY)
+            guard spanX.isFinite, spanY.isFinite, spanX > 0, spanY > 0,
+                  visX0 < visX1, visY0 < visY1 else { return }
+            let u0 = (visX0 - dMinX) / spanX
+            let u1 = (visX1 - dMinX) / spanX
+            let v0 = (visY0 - dMinY) / spanY
+            let v1 = (visY1 - dMinY) / spanY
+            guard u0.isFinite, u1.isFinite, v0.isFinite, v1.isFinite,
+                  u1 > u0, v1 > v0 else { return }
+            let origSx = cSx, origSy = cSy, origSw = cSw, origSh = cSh
+            cSx = origSx + u0 * origSw
+            cSy = origSy + v0 * origSh
+            cSw = (u1 - u0) * origSw
+            cSh = (v1 - v0) * origSh
+            cDx = visX0
+            cDy = visY0
+            cDw = visX1 - visX0
+            cDh = visY1 - visY0
+            guard cSw > 0, cSh > 0, cDw > 0, cDh > 0,
+                  cSx.isFinite, cSy.isFinite, cSw.isFinite, cSh.isFinite else { return }
+        }
+        guard CouchBitmapCanvas.isCGCoord(cSx), CouchBitmapCanvas.isCGCoord(cSy),
+              CouchBitmapCanvas.isCGCoord(cSw), CouchBitmapCanvas.isCGCoord(cSh),
+              CouchBitmapCanvas.isCGCoord(cDx), CouchBitmapCanvas.isCGCoord(cDy),
+              CouchBitmapCanvas.isCGCoord(cDw), CouchBitmapCanvas.isCGCoord(cDh),
+              CouchBitmapCanvas.isCGCoord(cDx + cDw), CouchBitmapCanvas.isCGCoord(cDy + cDh) else { return }
         dst.syncCGPaintIfNeeded()
         dst.ensureBackSynced()
         let img: CGImage

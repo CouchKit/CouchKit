@@ -77,7 +77,7 @@ extension CouchCanvasEngine {
         }
         if self.resident != nil {
             let s = cv.state
-            let full = !s.clipped && !s.hasClipRect && !s.singular && s.simpleCtm && s.sx > 0 && s.sy > 0
+            let full = !s.clipped && !s.hasClipRect && s.canUseCGTransform && s.simpleCtm && s.sx > 0 && s.sy > 0
                 && w > 0 && h > 0
                 && s.tx + x * s.sx <= 0 && s.ty + y * s.sy <= 0
                 && s.tx + (x + w) * s.sx >= Double(cv.width) && s.ty + (y + h) * s.sy >= Double(cv.height)

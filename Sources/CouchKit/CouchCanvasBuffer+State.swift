@@ -157,15 +157,29 @@ extension CouchBitmapCanvas {
         }
     }
 
+    /// Returns the clamped dash pattern passed to CoreGraphics (empty when undashed or non-positive/overflowing),
+    /// while leaving `state.lineDash` intact for Canvas2D getters and `save()`/`restore()`.
+    func effectiveLineDash() -> [CGFloat] {
+        guard !state.lineDash.isEmpty else { return [] }
+        let limit = CGFloat(Self.maxCGCoordinate)
+        let lengths = state.lineDash.contains(where: { $0 > limit })
+            ? state.lineDash.map { min($0, limit) }
+            : state.lineDash
+        let total = lengths.reduce(CGFloat(0), +)
+        let fTotal = Float(total)
+        guard total.isFinite, total > 0, fTotal.isFinite, fTotal > 0 else { return [] }
+        return lengths
+    }
+
     func withBoundedDash(_ c: CGContext, path: CGPath? = nil, estimate: ((DashBound) -> CGFloat)? = nil, _ stroke: () -> Void) {
-        guard !state.lineDash.isEmpty else { return stroke() }
+        let lengths = effectiveLineDash()
+        guard !lengths.isEmpty else { return stroke() }
         let bound: DashBound
-        if let cachedDash, cachedDash.segments == state.lineDash {
+        if let cachedDash, cachedDash.segments == lengths {
             bound = cachedDash.bound
         } else {
-            guard state.lineDash.contains(where: { $0 > 0 }) else { return stroke() }
-            bound = DashBound(state.lineDash)
-            cachedDash = (state.lineDash, bound)
+            bound = DashBound(lengths)
+            cachedDash = (lengths, bound)
         }
         let count = estimate?(bound) ?? bound.count(path: path ?? c.path)
         if count <= maxDashCount { return stroke() }
@@ -175,15 +189,17 @@ extension CouchBitmapCanvas {
     }
 
     func applyLineDash(_ c: CGContext) {
-        let total = state.lineDash.reduce(CGFloat(0), +)
-        if !total.isFinite || total <= 0 {
+        let lengths = effectiveLineDash()
+        guard !lengths.isEmpty else {
             c.setLineDash(phase: 0, lengths: [])
-        } else {
-            // CoreGraphics steps through the pattern to reach the phase, so reduce it to within one period first
-            // (fmod is exact; offsets already inside the period are unchanged).
-            let offset = CGFloat(state.lineDashOffset)
-            c.setLineDash(phase: abs(offset) < total ? offset : fmod(offset, total), lengths: state.lineDash)
+            return
         }
+        let total = lengths.reduce(CGFloat(0), +)
+        // CoreGraphics steps through the pattern to reach the phase, so reduce it to within one period first
+        // (fmod is exact; offsets already inside the period are unchanged).
+        let offset = CGFloat(state.lineDashOffset)
+        let phase = abs(offset) < total ? offset : fmod(offset, total)
+        c.setLineDash(phase: phase.isFinite ? phase : 0, lengths: lengths)
     }
 
     // Canvas shadow offsets are in canvas pixels and ignore the CTM; CoreGraphics shadow offsets are in the
@@ -209,47 +225,58 @@ extension CouchBitmapCanvas {
         return CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: 0, ty: CGFloat(height))
     }
 
-    func setUserTransform(_ m: CGAffineTransform) {
-        guard m.a.isFinite, m.b.isFinite, m.c.isFinite, m.d.isFinite, m.tx.isFinite, m.ty.isFinite else { return }
-        state.setCtm(m)
-        guard !state.singular, let c = ctx else { return }
-        let desired = m.concatenating(cgBaseTransform)
+    func syncCGTransformToState() {
+        guard state.canUseCGTransform, let c = ctx else { return }
+        let desired = state.ctm.concatenating(cgBaseTransform)
         let current = c.ctm
         if current == desired { return }
         c.concatenate(desired.concatenating(current.inverted()))
     }
 
+    func setUserTransform(_ m: CGAffineTransform) {
+        guard m.a.isFinite, m.b.isFinite, m.c.isFinite, m.d.isFinite, m.tx.isFinite, m.ty.isFinite else { return }
+        state.setCtm(m)
+        syncCGTransformToState()
+    }
+
     func concatUserTransform(_ t: CGAffineTransform) {
         guard t.a.isFinite, t.b.isFinite, t.c.isFinite, t.d.isFinite, t.tx.isFinite, t.ty.isFinite else { return }
-        let wasSingular = state.singular
+        let wasDeferred = !state.canUseCGTransform
         state.setCtm(t.concatenating(state.ctm))
-        if !wasSingular && !state.singular { ctx?.concatenate(t) }
+        if state.canUseCGTransform {
+            if wasDeferred { syncCGTransformToState() } else { ctx?.concatenate(t) }
+        }
     }
 
     func translate(x: Double, y: Double) {
         guard x.isFinite, y.isFinite else { return }
+        let wasDeferred = !state.canUseCGTransform
         var m = state.ctm
         m.tx = m.a * CGFloat(x) + m.c * CGFloat(y) + m.tx
         m.ty = m.b * CGFloat(x) + m.d * CGFloat(y) + m.ty
         state.setCtm(m)
-        if !state.singular { ctx?.translateBy(x: CGFloat(x), y: CGFloat(y)) }
+        if state.canUseCGTransform {
+            if wasDeferred { syncCGTransformToState() } else { ctx?.translateBy(x: CGFloat(x), y: CGFloat(y)) }
+        }
     }
 
     func scale(x: Double, y: Double) {
         guard x.isFinite, y.isFinite else { return }
-        let wasSingular = state.singular
+        let wasDeferred = !state.canUseCGTransform
         var m = state.ctm
         m.a *= CGFloat(x)
         m.b *= CGFloat(x)
         m.c *= CGFloat(y)
         m.d *= CGFloat(y)
         state.setCtm(m)
-        if !wasSingular && !state.singular { ctx?.scaleBy(x: CGFloat(x), y: CGFloat(y)) }
+        if state.canUseCGTransform {
+            if wasDeferred { syncCGTransformToState() } else { ctx?.scaleBy(x: CGFloat(x), y: CGFloat(y)) }
+        }
     }
 
     func rotate(_ angle: Double) {
         guard angle.isFinite, angle != 0 else { return }
-        let wasSingular = state.singular
+        let wasDeferred = !state.canUseCGTransform
         let cs = CGFloat(cos(angle)), sn = CGFloat(sin(angle))
         var m = state.ctm
         let a = m.a, b = m.b, cc = m.c, d = m.d
@@ -258,7 +285,9 @@ extension CouchBitmapCanvas {
         m.c = cc * cs - a * sn
         m.d = d * cs - b * sn
         state.setCtm(m)
-        if !wasSingular && !state.singular { ctx?.rotate(by: CGFloat(angle)) }
+        if state.canUseCGTransform {
+            if wasDeferred { syncCGTransformToState() } else { ctx?.rotate(by: CGFloat(angle)) }
+        }
     }
 
     // MARK: Solid paint & stroke state setters

@@ -242,6 +242,7 @@ final class CouchCanvasBridgeValidationTests: XCTestCase {
     // MARK: Number arguments elsewhere
 
     func testScalarArgumentsRejectNonFiniteValues() {
+        let started = Date()
         for v in Self.hostile {
             // Inside save/restore: reset() does not undo a clip or a CTM made imprecise by huge finite values.
             js("""
@@ -274,6 +275,7 @@ final class CouchCanvasBridgeValidationTests: XCTestCase {
             """)
             assertBridgeWorks("(value \(v))")
         }
+        XCTAssertLessThan(Date().timeIntervalSince(started), 10, "hostile scalar arguments finish promptly")
     }
 
     func testNumberListArgumentsRejectNonNumbers() {
@@ -514,6 +516,7 @@ final class CouchCanvasBridgeValidationTests: XCTestCase {
         }
         let started = Date()
         for iteration in 0..<2_000 {
+            let iterStart = CFAbsoluteTimeGetCurrent()
             // A path batch mixing valid records with malformed ones.
             let q = try XCTUnwrap(JSObjectGetTypedArrayBytesPtr(ctx.jsGlobalContextRef, batchObj, nil))
                 .assumingMemoryBound(to: Double.self)
@@ -569,6 +572,11 @@ final class CouchCanvasBridgeValidationTests: XCTestCase {
             if iteration % 250 == 249 {
                 js("__CK_C_RESET(\(id)); __CK_C_RESIZE(\(offscreen), 16, 16)")
                 assertBridgeWorks("(fuzz iteration \(iteration))")
+            }
+            let iterDt = CFAbsoluteTimeGetCurrent() - iterStart
+            if iterDt > 1.0 {
+                fputs(String(format: "[fuzz-slow] iter=%d case=%d dt=%.3fs\n", iteration, iteration % 6, iterDt), stderr)
+                fflush(stderr)
             }
         }
         XCTAssertLessThan(Date().timeIntervalSince(started), 10, "fuzz run stays fast")
@@ -822,30 +830,97 @@ final class CouchCanvasBridgeValidationTests: XCTestCase {
             XCTFail("Unexpected JS exception: \(String(describing: ex))")
         }
 
+        XCTAssertEqual(CanvasFilter.maxBlurSigma, 128.0)
+        XCTAssertEqual(CouchBitmapCanvas.maxShadowBlur, 128.0)
+        XCTAssertEqual(CouchBitmapCanvas.maxShadowOffset, 2_048.0)
+
         let hugeFilter = try XCTUnwrap(CanvasFilter(encoded: [0, 1e300, 0, 1e300]))
         XCTAssertTrue(hugeFilter.spread.isFinite)
-        XCTAssertEqual(hugeFilter.spread, CGFloat(CanvasFilter.maxBlurSigma * 2 * 3))
+        XCTAssertEqual(hugeFilter.stages.count, 1, "cumulative blur sigma caps chained blurs at maxBlurSigma")
+        XCTAssertEqual(hugeFilter.spread, CGFloat(CanvasFilter.maxBlurSigma * 3))
         XCTAssertLessThanOrEqual(Double(hugeFilter.spread), Double(CouchBitmapCanvas.maxDimension))
-        for stage in hugeFilter.stages {
-            if case let .blur(sigma) = stage {
-                XCTAssertEqual(sigma, CanvasFilter.maxBlurSigma)
-            } else {
-                XCTFail("expected blur stage")
-            }
+        if case let .blur(sigma) = hugeFilter.stages[0] {
+            XCTAssertEqual(sigma, CanvasFilter.maxBlurSigma)
+        } else {
+            XCTFail("expected blur stage")
         }
 
-        // Chain enough blur(1e300) stages (12 * 512 * 3 = 18432 > 16384) to exercise the maxDimension spread cap.
+        // Partial saturation across two blurs preserves exact cumulative budget.
+        let partialFilter = try XCTUnwrap(CanvasFilter(encoded: [0, 100, 0, 100]))
+        XCTAssertEqual(partialFilter.stages.count, 2)
+        XCTAssertEqual(partialFilter.spread, CGFloat(CanvasFilter.maxBlurSigma * 3))
+        if case let .blur(s0) = partialFilter.stages[0], case let .blur(s1) = partialFilter.stages[1] {
+            XCTAssertEqual(s0, 100.0)
+            XCTAssertEqual(s1, CanvasFilter.maxBlurSigma - 100.0)
+        } else {
+            XCTFail("expected two blur stages")
+        }
+
+        // Chain 12 blur(1e300) stages: cumulative budget stops after one maxBlurSigma stage.
         let saturatedEncoded = Array(repeating: [0.0, 1e300], count: 12).flatMap { $0 }
         let saturatedFilter = try XCTUnwrap(CanvasFilter(encoded: saturatedEncoded))
-        XCTAssertEqual(saturatedFilter.stages.count, 12)
-        XCTAssertEqual(saturatedFilter.spread, CGFloat(CouchBitmapCanvas.maxDimension))
-        for stage in saturatedFilter.stages {
-            if case let .blur(sigma) = stage {
-                XCTAssertEqual(sigma, CanvasFilter.maxBlurSigma)
-            } else {
-                XCTFail("expected blur stage")
-            }
+        XCTAssertEqual(saturatedFilter.stages.count, 1)
+        XCTAssertEqual(saturatedFilter.spread, CGFloat(CanvasFilter.maxBlurSigma * 3))
+        if case let .blur(sigma) = saturatedFilter.stages[0] {
+            XCTAssertEqual(sigma, CanvasFilter.maxBlurSigma)
+        } else {
+            XCTFail("expected blur stage")
         }
+
+        // Chain many small blurs: blur stage count is capped at maxBlurStages.
+        let manySmallEncoded = Array(repeating: [0.0, 1.0], count: CanvasFilter.maxBlurStages + 4).flatMap { $0 }
+        let manySmallFilter = try XCTUnwrap(CanvasFilter(encoded: manySmallEncoded))
+        XCTAssertEqual(manySmallFilter.stages.count, CanvasFilter.maxBlurStages)
+        XCTAssertEqual(manySmallFilter.spread, CGFloat(Double(CanvasFilter.maxBlurStages) * 3))
+
+        // Invalid stage after a saturated blur still rejects the whole chain.
+        XCTAssertNil(CanvasFilter(encoded: [0, 1e300, 0, -1]))
+
+        // Negative radial gradient radii are rejected rather than passed to CoreGraphics.
+        js("""
+        __CK_C_RESET(\(id));
+        __CK_C_SET_FILL(\(id), 0, 255, 0, 255);
+        __CK_C_SET_PAINT_GRADIENT(\(id), false, 1, [0, 0, -5, 8, 8, 8], [0, 255, 0, 0, 255]);
+        __CK_C_SET_PAINT_GRADIENT(\(id), false, 1, [0, 0, 0, 8, 8, -1e300], [0, 255, 0, 0, 255]);
+        __CK_C_FILL_RECT(\(id), 0, 0, 8, 8);
+        """)
+        XCTAssertEqual(pixel(4, 4), [0, 255, 0, 255], "negative radial gradient radii must be ignored")
+
+        // Deferred CTM sync recovery: start from non-identity (1, 2), apply a huge invertible translate (1e8, 0),
+        // recover to a different safe translate (3, 3), and verify CoreGraphics path fill + getTransform().
+        js("""
+        __CK_C_RESET(\(id));
+        __CK_C_TRANSLATE(\(id), 1, 2);
+        __CK_C_TRANSLATE(\(id), 1e8, 0);
+        __CK_C_SET_FILL(\(id), 255, 0, 0, 255);
+        __CK_C_FILL_RECT(\(id), 0, 0, 8, 8);
+        __CK_C_TRANSLATE(\(id), -1e8 + 2, 1);
+        __CK_C_SET_FILL(\(id), 0, 255, 0, 255);
+        __CK_C_BEGIN_PATH(\(id));
+        __CK_C_MOVE_TO(\(id), 0, 0);
+        __CK_C_LINE_TO(\(id), 3, 0);
+        __CK_C_LINE_TO(\(id), 3, 3);
+        __CK_C_LINE_TO(\(id), 0, 3);
+        __CK_C_CLOSE_PATH(\(id));
+        __CK_C_FILL(\(id), 0);
+        """)
+        let recoveredMatrix = (js("__CK_C_GET_TRANSFORM(\(id))").toArray() as? [NSNumber])?.map(\.doubleValue) ?? []
+        XCTAssertEqual(recoveredMatrix, [1, 0, 0, 1, 3, 3], "getTransform must reflect recovered CTM (3, 3)")
+        XCTAssertEqual(pixel(3, 3), [0, 255, 0, 255], "polygon path fill must land at recovered CTM origin (3, 3)")
+        XCTAssertEqual(pixel(5, 5), [0, 255, 0, 255], "polygon path fill must cover interior (5, 5)")
+        XCTAssertEqual(pixel(1, 2), [0, 0, 0, 0], "deferred draw and stale (1, 2) CTM must not paint (1, 2)")
+        XCTAssertEqual(pixel(2, 3), [0, 0, 0, 0], "pixel left of recovered polygon must remain clear")
+        XCTAssertEqual(pixel(3, 2), [0, 0, 0, 0], "pixel above recovered polygon must remain clear")
+        XCTAssertEqual(pixel(6, 6), [0, 0, 0, 0], "pixel outside recovered polygon must remain clear")
+
+        // Extreme arcTo coordinates and huge radii never stall or poison the path.
+        js("""
+        __CK_C_RESET(\(id));
+        __CK_C_BEGIN_PATH(\(id));
+        __CK_C_MOVE_TO(\(id), 0, 0);
+        __CK_C_ARC_TO(\(id), 1e300, 0, 0, 1e300, 1e300);
+        __CK_C_STROKE(\(id));
+        """)
 
         let saturatedJS = Array(repeating: "0, 1e300", count: 12).joined(separator: ", ")
         let started = Date()
@@ -862,6 +937,349 @@ final class CouchCanvasBridgeValidationTests: XCTestCase {
         """)
         XCTAssertLessThan(Date().timeIntervalSince(started), 2, "clamped blur filter and shadow blur finish promptly")
         assertBridgeWorks("(after extreme blur)")
+    }
+
+    func testClampedDashEstimatorMatchesQuartzOnLongScaledPath() throws {
+        ctx.exceptionHandler = { _, ex in
+            XCTFail("Unexpected JS exception: \(String(describing: ex))")
+        }
+        let cv = try XCTUnwrap(engine.canvas(for: id))
+        let started = Date()
+        // Build an 8px device path, then scale(1e-13, 1) so the user-space path length is 8e13.
+        // With raw lineDash [1, 1e300], Quartz clamps segments to [1, maxCGCoordinate] (period 1e7 + 1),
+        // which would generate ~8,000,000 dashes unless withBoundedDash estimates with the same clamped segments.
+        js("""
+        __CK_C_RESET(\(id));
+        __CK_C_SET_STROKE(\(id), 255, 255, 255, 255);
+        __CK_C_SET_LW(\(id), 2);
+        __CK_C_BEGIN_PATH(\(id));
+        __CK_C_MOVE_TO(\(id), 0, 4);
+        __CK_C_LINE_TO(\(id), 8, 4);
+        __CK_C_SCALE(\(id), 1e-13, 1);
+        __CK_C_SET_DASH(\(id), [1, 1e300], 0);
+        __CK_C_SAVE(\(id));
+        __CK_C_STROKE(\(id));
+        __CK_C_RESTORE(\(id));
+        """)
+        XCTAssertLessThan(Date().timeIntervalSince(started), 1, "clamped [1, 1e300] dash on scaled path must stay bounded")
+        XCTAssertEqual(cv.state.lineDash, [1, CGFloat(1e300)], "raw state.lineDash must remain intact for getters and save/restore")
+        XCTAssertEqual(cv.effectiveLineDash(), [1, CGFloat(CouchBitmapCanvas.maxCGCoordinate)])
+        XCTAssertGreaterThan(
+            CouchBitmapCanvas.DashBound(cv.effectiveLineDash()).count(length: 8e13),
+            cv.maxDashCount,
+            "estimator must exceed maxDashCount on the clamped effective dash pattern"
+        )
+        for x in 0..<8 {
+            XCTAssertEqual(pixel(x, 4), [255, 255, 255, 255], "bounded fallback must stroke solid at (\(x), 4)")
+        }
+        assertBridgeWorks("(after clamped dash estimator check)")
+    }
+
+    func testLargeInvertibleTransformPreservesExistingClip() throws {
+        ctx.exceptionHandler = { _, ex in
+            XCTFail("Unexpected JS exception: \(String(describing: ex))")
+        }
+        let cv = try XCTUnwrap(engine.canvas(for: id))
+        // Build a rect path (2, 2, 4, 4), apply a huge invertible translate (1e8, 0), clip against the existing
+        // device-space path, cancel with translate(-1e8, 0), and draw a full-canvas polygon via CoreGraphics.
+        js("""
+        __CK_C_RESET(\(id));
+        __CK_C_BEGIN_PATH(\(id));
+        __CK_C_RECT(\(id), 2, 2, 4, 4);
+        __CK_C_TRANSLATE(\(id), 1e8, 0);
+        """)
+        XCTAssertFalse(cv.state.singular, "translate(1e8, 0) is invertible and must not be marked singular")
+        XCTAssertTrue(cv.state.cgTransformDeferred, "translate(1e8, 0) must defer Quartz CTM sync")
+
+        js("""
+        __CK_C_CLIP(\(id), 0);
+        __CK_C_TRANSLATE(\(id), -1e8, 0);
+        __CK_C_SET_FILL(\(id), 0, 255, 0, 255);
+        __CK_C_BEGIN_PATH(\(id));
+        __CK_C_MOVE_TO(\(id), 0, 0);
+        __CK_C_LINE_TO(\(id), 8, 0);
+        __CK_C_LINE_TO(\(id), 8, 8);
+        __CK_C_LINE_TO(\(id), 0, 8);
+        __CK_C_CLOSE_PATH(\(id));
+        __CK_C_FILL(\(id), 0);
+        """)
+        XCTAssertFalse(cv.state.cgTransformDeferred, "cancelling translate(1e8, 0) must clear deferred flag")
+        for y in 2..<6 {
+            for x in 2..<6 {
+                XCTAssertEqual(pixel(x, y), [0, 255, 0, 255], "pixel (\(x), \(y)) inside preserved clip must be painted")
+            }
+        }
+        for (x, y) in [(0, 0), (1, 4), (6, 4), (4, 1), (4, 6), (7, 7)] {
+            XCTAssertEqual(pixel(x, y), [0, 0, 0, 0], "pixel (\(x), \(y)) outside preserved clip must stay clear")
+        }
+
+        // True mathematical singularity (det == 0) still installs an empty clip, and save/restore preserves deferred state.
+        js("""
+        __CK_C_RESET(\(id));
+        __CK_C_TRANSLATE(\(id), 1, 1);
+        __CK_C_SAVE(\(id));
+        __CK_C_TRANSLATE(\(id), 1e8, 0);
+        __CK_C_SAVE(\(id));
+        __CK_C_SET_TRANSFORM(\(id), 1, 0, 0, 1, 0, 0);
+        __CK_C_RESTORE(\(id));
+        """)
+        XCTAssertTrue(cv.state.cgTransformDeferred, "restore() must preserve cgTransformDeferred")
+        js("""
+        __CK_C_RESTORE(\(id));
+        __CK_C_BEGIN_PATH(\(id));
+        __CK_C_RECT(\(id), 0, 0, 8, 8);
+        __CK_C_SCALE(\(id), 0, 1);
+        """)
+        XCTAssertTrue(cv.state.singular, "scale(0, 1) must be marked mathematically singular")
+        js("""
+        __CK_C_CLIP(\(id), 0);
+        __CK_C_SET_TRANSFORM(\(id), 1, 0, 0, 1, 0, 0);
+        __CK_C_SET_FILL(\(id), 255, 0, 0, 255);
+        __CK_C_FILL_RECT(\(id), 0, 0, 8, 8);
+        """)
+        XCTAssertEqual(pixel(4, 4), [0, 0, 0, 0], "clip under truly singular CTM must remain empty")
+        assertBridgeWorks("(after deferred CTM clip check)")
+    }
+
+    func testViewportCrossingLargeGeometryClipsInsteadOfDropping() throws {
+        ctx.exceptionHandler = { _, ex in
+            XCTFail("Unexpected JS exception: \(String(describing: ex))")
+        }
+
+        // 1. lineTo(1e8, 4) from (0, 4) paints visible horizontal pixels across (0..7, 4).
+        js("""
+        __CK_C_RESET(\(id));
+        __CK_C_SET_STROKE(\(id), 255, 255, 255, 255);
+        __CK_C_SET_LW(\(id), 2);
+        __CK_C_BEGIN_PATH(\(id));
+        __CK_C_MOVE_TO(\(id), 0, 4);
+        __CK_C_LINE_TO(\(id), 1e8, 4);
+        __CK_C_STROKE(\(id));
+        """)
+        for x in 0..<8 {
+            XCTAssertEqual(pixel(x, 4), [255, 255, 255, 255], "lineTo(1e8, 4) must paint (\(x), 4)")
+        }
+        XCTAssertEqual(pixel(4, 0), [0, 0, 0, 0], "pixels away from line must stay clear")
+
+        // 2. fillRect(0, 0, 1e8, 8) fills pixels across the 8x8 canvas.
+        js("""
+        __CK_C_RESET(\(id));
+        __CK_C_SET_FILL(\(id), 0, 255, 0, 255);
+        __CK_C_FILL_RECT(\(id), 0, 0, 1e8, 8);
+        """)
+        for (x, y) in [(0, 0), (4, 4), (7, 7)] {
+            XCTAssertEqual(pixel(x, y), [0, 255, 0, 255], "fillRect(0, 0, 1e8, 8) must fill (\(x), \(y))")
+        }
+
+        // 3. clearRect(0, 0, 1e8, 8) clears existing pixels across the 8x8 canvas.
+        js("__CK_C_CLEAR_RECT(\(id), 0, 0, 1e8, 8)")
+        for (x, y) in [(0, 0), (4, 4), (7, 7)] {
+            XCTAssertEqual(pixel(x, y), [0, 0, 0, 0], "clearRect(0, 0, 1e8, 8) must clear (\(x), \(y))")
+        }
+
+        // 4. strokeRect(0, 0, 1e8, 8) strokes visible edges without inventing a false right edge inside the canvas.
+        js("""
+        __CK_C_RESET(\(id));
+        __CK_C_SET_STROKE(\(id), 255, 0, 0, 255);
+        __CK_C_SET_LW(\(id), 2);
+        __CK_C_STROKE_RECT(\(id), 0, 0, 1e8, 8);
+        """)
+        XCTAssertEqual(pixel(4, 0), [255, 0, 0, 255], "strokeRect top edge must be visible")
+        XCTAssertEqual(pixel(4, 7), [255, 0, 0, 255], "strokeRect bottom edge must be visible")
+        XCTAssertEqual(pixel(0, 4), [255, 0, 0, 255], "strokeRect left edge must be visible")
+        XCTAssertEqual(pixel(7, 4), [0, 0, 0, 0], "strokeRect right edge at 1e8 must stay offscreen")
+
+        // 5. drawImage with huge pre-clippable destination rect still draws the visible portion.
+        let srcId = makeCanvas(4, 4)
+        js("""
+        __CK_C_RESET(\(srcId));
+        __CK_C_SET_FILL(\(srcId), 0, 0, 255, 255);
+        __CK_C_FILL_RECT(\(srcId), 0, 0, 4, 4);
+        __CK_C_RESET(\(id));
+        __CK_C_DRAW_IMG(\(id), \(srcId), 0, 0, 4, 4, 0, 0, 1e8, 8);
+        """)
+        for (x, y) in [(0, 0), (4, 4), (7, 7)] {
+            XCTAssertEqual(pixel(x, y), [0, 0, 255, 255], "pre-clipped drawImage(..., 0, 0, 1e8, 8) must paint (\(x), \(y))")
+        }
+
+        assertBridgeWorks("(after viewport-crossing large geometry)")
+    }
+
+    func testClippedMoveToAndLineToPreserveLogicalPathPositionAndSlope() throws {
+        ctx.exceptionHandler = { _, ex in
+            XCTFail("Unexpected JS exception: \(String(describing: ex))")
+        }
+
+        // 1. Out-of-range moveTo(-1e8, 4) followed by in-range lineTo(4, 4) must keep the visible segment.
+        js("""
+        __CK_C_RESET(\(id));
+        __CK_C_SET_STROKE(\(id), 255, 255, 255, 255);
+        __CK_C_SET_LW(\(id), 2);
+        __CK_C_BEGIN_PATH(\(id));
+        __CK_C_MOVE_TO(\(id), -1e8, 4);
+        __CK_C_LINE_TO(\(id), 4, 4);
+        __CK_C_STROKE(\(id));
+        """)
+        for x in 0..<4 {
+            XCTAssertEqual(pixel(x, 4), [255, 255, 255, 255], "moveTo(-1e8, 4); lineTo(4, 4) must paint (\(x), 4)")
+        }
+        XCTAssertEqual(pixel(7, 4), [0, 0, 0, 0], "pixels past x=4 must stay clear")
+
+        // 2. Return segment from clipped endpoint (1e8, 2) -> (0, 6) must use the true logical point
+        // rather than a clipped stub, so pixel (2, 6) stays on row y=6 without bogus steep slope distortion.
+        js("""
+        __CK_C_RESET(\(id));
+        __CK_C_SET_STROKE(\(id), 255, 255, 255, 255);
+        __CK_C_SET_LW(\(id), 2);
+        __CK_C_BEGIN_PATH(\(id));
+        __CK_C_MOVE_TO(\(id), 0, 2);
+        __CK_C_LINE_TO(\(id), 1e8, 2);
+        __CK_C_LINE_TO(\(id), 0, 6);
+        """)
+        let cv = try XCTUnwrap(engine.canvas(for: id))
+        var movePoints: [CGPoint] = []
+        cv.ctx?.path?.applyWithBlock { elem in
+            if elem.pointee.type == .moveToPoint {
+                movePoints.append(elem.pointee.points[0])
+            }
+        }
+        // The return subpath starts at the right edge of safeUserSpaceBox with y ≈ 6 (true slope from 1e8,2 -> 0,6),
+        // not y = 2 from a clipped stub.
+        XCTAssertEqual(movePoints.count, 2, "clipped return segment starts at true re-entry point")
+        if movePoints.count == 2 {
+            XCTAssertGreaterThan(Double(movePoints[1].x), 8.0, "re-entry point is on the right side of the safe box")
+            XCTAssertEqual(Double(movePoints[1].y), 6.0, accuracy: 1e-3, "re-entry y must follow true slope from (1e8, 2) to (0, 6)")
+        }
+        js("__CK_C_STROKE(\(id))")
+        XCTAssertEqual(pixel(2, 6), [255, 255, 255, 255], "return segment from (1e8, 2) to (0, 6) must hit (2, 6)")
+        XCTAssertEqual(pixel(6, 6), [255, 255, 255, 255], "return segment from (1e8, 2) to (0, 6) must hit (6, 6)")
+        XCTAssertEqual(pixel(2, 4), [0, 0, 0, 0], "midpoint row y=4 must stay clear between y=2 and y=6")
+
+        // 3. Near-horizontal line with subnormal dy (0, 0) -> (1e8, 1e-310) must not be dropped by q / p overflow.
+        js("""
+        __CK_C_RESET(\(id));
+        __CK_C_SET_STROKE(\(id), 255, 255, 255, 255);
+        __CK_C_SET_LW(\(id), 2);
+        __CK_C_BEGIN_PATH(\(id));
+        __CK_C_MOVE_TO(\(id), 0, 0);
+        __CK_C_LINE_TO(\(id), 1e8, 1e-310);
+        __CK_C_STROKE(\(id));
+        """)
+        for x in 0..<8 {
+            XCTAssertEqual(pixel(x, 0), [255, 255, 255, 255], "near-horizontal subnormal line must paint (\(x), 0)")
+        }
+        XCTAssertEqual(pixel(4, 4), [0, 0, 0, 0], "pixels away from y=0 must stay clear")
+
+        // 4. Clipped subpath closePath() after re-entering the safe box must close to original logicalSubpathStart (0, 2),
+        // not the synthetic re-entry move(to:) point.
+        js("""
+        __CK_C_RESET(\(id));
+        __CK_C_SET_STROKE(\(id), 255, 255, 255, 255);
+        __CK_C_SET_LW(\(id), 2);
+        __CK_C_BEGIN_PATH(\(id));
+        __CK_C_MOVE_TO(\(id), 0, 2);
+        __CK_C_LINE_TO(\(id), 1e8, 2);
+        __CK_C_LINE_TO(\(id), 0, 6);
+        __CK_C_CLOSE_PATH(\(id));
+        __CK_C_STROKE(\(id));
+        """)
+        for y in [3, 4, 5] {
+            XCTAssertEqual(pixel(0, y), [255, 255, 255, 255], "clipped closePath() must paint vertical closing edge at (0, \(y))")
+        }
+        XCTAssertEqual(pixel(4, 4), [0, 0, 0, 0], "clipped closePath() must not draw bogus diagonal across interior")
+
+        assertBridgeWorks("(after logical path position and subnormal Liang-Barsky checks)")
+    }
+
+    func testDrawImageClipsOversizedDestinationUnderShadowRotationAndMirroring() throws {
+        ctx.exceptionHandler = { _, ex in
+            XCTFail("Unexpected JS exception: \(String(describing: ex))")
+        }
+
+        let srcId = makeCanvas(4, 4)
+        js("""
+        __CK_C_RESET(\(srcId));
+        __CK_C_SET_FILL(\(srcId), 0, 0, 255, 255);
+        __CK_C_FILL_RECT(\(srcId), 0, 0, 4, 4);
+        """)
+
+        // (a) Active shadow: simple-CTM pre-clip is skipped, general user-space clip must still render.
+        js("""
+        __CK_C_RESET(\(id));
+        __CK_C_SET_SHADOW(\(id), 2, 2, 2, 0, 0, 0, 128);
+        __CK_C_DRAW_IMG(\(id), \(srcId), 0, 0, 4, 4, 0, 0, 1e8, 8);
+        """)
+        for (x, y) in [(0, 0), (4, 4), (7, 7)] {
+            XCTAssertEqual(pixel(x, y), [0, 0, 255, 255], "shadowed drawImage(..., 0, 0, 1e8, 8) must paint (\(x), \(y))")
+        }
+
+        // (b) Rotation: small angle and 90-degree rotation.
+        js("""
+        __CK_C_RESET(\(id));
+        __CK_C_ROTATE(\(id), 0.05);
+        __CK_C_DRAW_IMG(\(id), \(srcId), 0, 0, 4, 4, 0, 0, 1e8, 8);
+        """)
+        XCTAssertEqual(pixel(4, 4), [0, 0, 255, 255], "rotated (0.05 rad) drawImage(..., 0, 0, 1e8, 8) must paint (4, 4)")
+
+        js("""
+        __CK_C_RESET(\(id));
+        __CK_C_TRANSLATE(\(id), 8, 0);
+        __CK_C_ROTATE(\(id), Math.PI / 2);
+        __CK_C_DRAW_IMG(\(id), \(srcId), 0, 0, 4, 4, 0, 0, 1e8, 8);
+        """)
+        XCTAssertEqual(pixel(4, 4), [0, 0, 255, 255], "rotated (90 deg) drawImage(..., 0, 0, 1e8, 8) must paint (4, 4)")
+
+        // (c) Horizontal mirroring: scale(-1, 1); translate(-8, 0).
+        js("""
+        __CK_C_RESET(\(id));
+        __CK_C_SCALE(\(id), -1, 1);
+        __CK_C_TRANSLATE(\(id), -8, 0);
+        __CK_C_DRAW_IMG(\(id), \(srcId), 0, 0, 4, 4, 0, 0, 1e8, 8);
+        """)
+        for (x, y) in [(0, 0), (4, 4), (7, 7)] {
+            XCTAssertEqual(pixel(x, y), [0, 0, 255, 255], "mirrored drawImage(..., 0, 0, 1e8, 8) must paint (\(x), \(y))")
+        }
+
+        // (d) Negative dw / dh with oversized destination and extreme 1e300 safety.
+        js("""
+        __CK_C_RESET(\(id));
+        __CK_C_DRAW_IMG(\(id), \(srcId), 0, 0, 4, 4, 8, 0, -1e8, 8);
+        """)
+        for (x, y) in [(0, 0), (4, 4), (7, 7)] {
+            XCTAssertEqual(pixel(x, y), [0, 0, 255, 255], "negative-dw drawImage(..., 8, 0, -1e8, 8) must paint (\(x), \(y))")
+        }
+
+        js("""
+        __CK_C_RESET(\(id));
+        __CK_C_DRAW_IMG(\(id), \(srcId), 0, 0, 4, 4, 0, 8, 8, -1e8);
+        """)
+        for (x, y) in [(0, 0), (4, 4), (7, 7)] {
+            XCTAssertEqual(pixel(x, y), [0, 0, 255, 255], "negative-dh drawImage(..., 0, 8, 8, -1e8) must paint (\(x), \(y))")
+        }
+
+        let started = Date()
+        js("""
+        __CK_C_RESET(\(id));
+        __CK_C_SET_SHADOW(\(id), 2, 2, 2, 0, 0, 0, 128);
+        __CK_C_ROTATE(\(id), 0.1);
+        __CK_C_DRAW_IMG(\(id), \(srcId), 0, 0, 4, 4, 0, 0, 1e300, 8);
+        """)
+        XCTAssertLessThan(Date().timeIntervalSince(started), 2, "extreme 1e300 drawImage under shadow+rotation must finish promptly")
+        XCTAssertEqual(pixel(4, 4), [0, 0, 255, 255], "clipped 1e300 drawImage from origin paints visible blue texel at (4, 4)")
+
+        let startedCollapsed = Date()
+        js("""
+        __CK_C_RESET(\(id));
+        __CK_C_SET_SHADOW(\(id), 2, 2, 2, 0, 0, 0, 128);
+        __CK_C_ROTATE(\(id), 0.1);
+        __CK_C_DRAW_IMG(\(id), \(srcId), 0, 0, 4, 4, -1e300, 0, 2e300, 8);
+        """)
+        XCTAssertLessThan(Date().timeIntervalSince(startedCollapsed), 2, "extreme -1e300..1e300 drawImage under shadow+rotation must finish promptly")
+        for (x, y) in [(0, 0), (4, 4), (7, 7)] {
+            XCTAssertEqual(pixel(x, y), [0, 0, 0, 0], "collapsed -1e300..1e300 drawImage must leave (\(x), \(y)) unchanged")
+        }
+
+        assertBridgeWorks("(after drawImage shadow/rotation/mirroring clipping checks)")
     }
 
     // MARK: Offscreen canvas and pattern caps

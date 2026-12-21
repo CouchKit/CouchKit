@@ -77,6 +77,7 @@ extension CouchCanvasEngine {
             c.resetClip()
             cv.state = CouchBitmapCanvas.GState()
             cv.pathStash.removeAll(keepingCapacity: true)
+            cv.clearLogicalPathState()
             cv.hasPendingRect = false
             cv.pendingRectInvalid = false
             c.beginPath()

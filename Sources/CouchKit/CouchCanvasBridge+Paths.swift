@@ -212,14 +212,22 @@ extension CouchCanvasEngine {
         }
 
         let isPointInPathFn: @convention(block) (Int, Double, Double, Int) -> Bool = { [weak self] id, x, y, rule in
-            guard let cv = self?.stateCanvas(for: id), cv.recorder == nil, let c = cv.ctx, x.isFinite, y.isFinite, !c.isPathEmpty else { return false }
-            return c.pathContains(userPoint(cv, c, x, y), mode: rule == 1 ? .eoFill : .fill)
+            guard let cv = self?.stateCanvas(for: id), cv.recorder == nil, !cv.state.singular,
+                  let c = cv.ctx, CouchBitmapCanvas.isCGCoord(x), CouchBitmapCanvas.isCGCoord(y),
+                  !c.isPathEmpty else { return false }
+            let pt = userPoint(cv, c, x, y)
+            guard CouchBitmapCanvas.isCGCoord(Double(pt.x)), CouchBitmapCanvas.isCGCoord(Double(pt.y)) else { return false }
+            return c.pathContains(pt, mode: rule == 1 ? .eoFill : .fill)
         }
         jsCtx.setObject(isPointInPathFn, forKeyedSubscript: "__CK_C_IS_POINT_IN_PATH" as NSString)
 
         let isPointInStrokeFn: @convention(block) (Int, Double, Double) -> Bool = { [weak self] id, x, y in
-            guard let cv = self?.stateCanvas(for: id), cv.recorder == nil, let c = cv.ctx, x.isFinite, y.isFinite, !c.isPathEmpty else { return false }
-            return c.pathContains(userPoint(cv, c, x, y), mode: .stroke)
+            guard let cv = self?.stateCanvas(for: id), cv.recorder == nil, cv.state.canUseCGTransform,
+                  let c = cv.ctx, CouchBitmapCanvas.isCGCoord(x), CouchBitmapCanvas.isCGCoord(y),
+                  !c.isPathEmpty else { return false }
+            let pt = userPoint(cv, c, x, y)
+            guard CouchBitmapCanvas.isCGCoord(Double(pt.x)), CouchBitmapCanvas.isCGCoord(Double(pt.y)) else { return false }
+            return c.pathContains(pt, mode: .stroke)
         }
         jsCtx.setObject(isPointInStrokeFn, forKeyedSubscript: "__CK_C_IS_POINT_IN_STROKE" as NSString)
 

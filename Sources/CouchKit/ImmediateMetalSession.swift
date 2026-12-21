@@ -1007,7 +1007,7 @@ final class ImmediateMetalSession {
     private func destination(_ id: Int, clipRect: Bool = false, allowingClip: Bool = false) -> CouchBitmapCanvas? {
         guard let canvas = writableBacking(id)?.canvas else { return nil }
         let s = canvas.state
-        guard canvas.recorder == nil, !s.singular,
+        guard canvas.recorder == nil, s.canUseCGTransform,
               allowingClip || (clipRect ? (s.clipped == s.hasClipRect) : (!s.clipped && !s.hasClipRect)),
               !s.shadowActive, (0...1).contains(s.alpha) else { return nil }
         return canvas
@@ -1099,7 +1099,7 @@ final class ImmediateMetalSession {
     func raster(_ shape: MetalRasterSource.Shape, on canvas: CouchBitmapCanvas) -> Bool {
         let s = canvas.state
         guard failure == nil, canvas === main || canvas === source,
-              canvas.recorder == nil, !s.singular, !s.clipped || s.hasClipRect,
+              canvas.recorder == nil, s.canUseCGTransform, !s.clipped || s.hasClipRect,
               !s.shadowActive, s.filter == nil, s.composite == .sourceOver, (0...1).contains(s.alpha),
               (shape.draw == .stroke ? s.strokePaint == nil : s.fillPaint == nil),
               ensurePendingCapacity(1),
@@ -1116,7 +1116,7 @@ final class ImmediateMetalSession {
               translucent: Bool = false, binaryCoverage: Bool = false) -> Bool {
         let s = canvas.state
         guard let backing = writableBacking(canvas.id), backing.canvas === canvas,
-              canvas.recorder == nil, !s.singular, !s.clipped || s.hasClipRect,
+              canvas.recorder == nil, s.canUseCGTransform, !s.clipped || s.hasClipRect,
               !s.shadowActive, s.filter == nil, s.composite == .sourceOver, (0...1).contains(s.alpha),
               shape.isPath || opaqueSolid, shape.draw == .stroke ? s.strokePaint == nil : s.fillPaint == nil,
               canvas.width * canvas.height * 4 <= 8 * 1024 * 1024 - rasterBytes else { return false }
@@ -1211,7 +1211,7 @@ final class ImmediateMetalSession {
     func gradientStroke(on canvas: CouchBitmapCanvas) -> Bool {
         let s = canvas.state
         guard let backing = writableBacking(canvas.id), backing.canvas === canvas,
-              canvas.recorder == nil, !s.singular, !s.clipped || s.hasClipRect,
+              canvas.recorder == nil, s.canUseCGTransform, !s.clipped || s.hasClipRect,
               !s.shadowActive, s.filter == nil, s.composite == .sourceOver, (0...1).contains(s.alpha),
               s.strokePaint?.isGradient == true,
               canvas.width * canvas.height * 4 <= 8 * 1024 * 1024 - rasterBytes else { return false }
@@ -1229,7 +1229,7 @@ final class ImmediateMetalSession {
     func shadowedMask(_ shape: MetalRasterSource.Shape, on canvas: CouchBitmapCanvas, roundingTies: Bool = false) -> Bool {
         let s = canvas.state
         guard let backing = writableBacking(canvas.id), backing.canvas === canvas,
-              canvas.recorder == nil, !s.singular, !s.clipped, s.shadowActive, s.filter == nil,
+              canvas.recorder == nil, s.canUseCGTransform, !s.clipped, s.shadowActive, s.filter == nil,
               s.composite == .sourceOver, (0...1).contains(s.alpha), shape.isPath,
               shape.draw == .stroke ? s.strokePaint == nil : s.fillPaint == nil,
               ensurePendingCapacity(2),
@@ -1333,7 +1333,7 @@ final class ImmediateMetalSession {
         guard let backing = writableBacking(canvas.id), backing.canvas === canvas, canvas.recorder == nil,
               let destSize = gpu.size(of: backing.target),
               destSize.width == canvas.width, destSize.height == canvas.height,
-              !s.singular, !s.shadowActive, s.filter == nil, (0...1).contains(s.alpha),
+              s.canUseCGTransform, !s.shadowActive, s.filter == nil, (0...1).contains(s.alpha),
               isStroke ? (s.strokePaint == nil) : (s.fillPaint == nil),
               MetalTextMask.Paint.Mode(s.composite) != nil else { return .boundsOrCapacity }
         let convexClip = (s.clipped && !s.hasClipRect) ? s.convexClip : nil
@@ -1635,7 +1635,7 @@ final class ImmediateMetalSession {
         func refuse(_ why: CanvasMetalDiscovery.Rejection) -> Verdict { (false, why) }
         let s = dst.state
         guard failure == nil, dst === main, let backing = writableBacking(dst.id),
-              backing.canvas === dst, dst.recorder == nil, !s.singular else { return refuse(.destination) }
+              backing.canvas === dst, dst.recorder == nil, s.canUseCGTransform else { return refuse(.destination) }
         guard !s.shadowActive else { return refuse(.shadow) }
         guard (0...1).contains(s.alpha) else { return refuse(.alpha) }
         guard s.composite == .sourceOver else { return refuse(.blend) }
@@ -1673,7 +1673,7 @@ final class ImmediateMetalSession {
 
     func residualFillRect(_ canvas: CouchBitmapCanvas, _ rect: CGRect) -> Bool {
         let s = canvas.state
-        guard !s.smooth, !s.singular, !s.shadowActive, s.filter == nil, s.fillPaint == nil,
+        guard !s.smooth, s.canUseCGTransform, !s.shadowActive, s.filter == nil, s.fillPaint == nil,
               s.composite == .sourceOver, (0...1).contains(s.alpha),
               let backing = writableBacking(canvas.id), backing.canvas === canvas, !hasCurrentCPUPixels(canvas.id),
               let context = canvas.ctx else { return false }
@@ -1773,7 +1773,7 @@ final class ImmediateMetalSession {
         let isCached = backing.slot == .cached(canvas.id) && !backing.deferred
         guard isMain || isCached else { return (0, 0, 0) }
         let s = canvas.state
-        guard !s.singular, !s.shadowActive, s.filter == nil, s.fillPaint == nil,
+        guard s.canUseCGTransform, !s.shadowActive, s.filter == nil, s.fillPaint == nil,
               s.composite == .sourceOver, !s.smooth, s.clipped == s.hasClipRect,
               (0...1).contains(s.alpha) else { return (0, 0, 0) }
         let t = s.ctm

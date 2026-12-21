@@ -169,7 +169,7 @@ struct MetalLighter2x {
         guard s.composite == .lighter, let sample, sample == (0, 0, dw, dh),
               dw == Double(src.width), dh == Double(src.height), src !== dst,
               !s.smooth, !s.clipped, !s.hasClipRect, !s.shadowActive, s.filter == nil,
-              s.simpleCtm, !s.singular, s.sx == 2, s.sy == 2, s.tx == 0, s.ty == 0,
+              s.simpleCtm, s.canUseCGTransform, s.sx == 2, s.sy == 2, s.tx == 0, s.ty == 0,
               dst.width % 2 == 0, dst.height % 2 == 0,
               dst.ctx?.ctm == CGAffineTransform(a: 2, b: 0, c: 0, d: -2, tx: 0, ty: CGFloat(dst.height)),
               let u = CouchBitmapCanvas.exactInt(dx), let v = CouchBitmapCanvas.exactInt(dy),

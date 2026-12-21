@@ -139,15 +139,23 @@ final class CouchBitmapCanvas {
         var clipY0: Int = 0
         var clipX1: Int = 0
         var clipY1: Int = 0
-        // User-space CTM (canvas top-left pixel space). A singular CTM is tracked here but never pushed to
-        // CoreGraphics, which cannot recover from one; drawing and path building are skipped while singular.
+        // User-space CTM (canvas top-left pixel space). `singular` tracks mathematical singularity (det == 0 or
+        // non-finite) per Canvas2D spec; `cgTransformDeferred` tracks invertible transforms whose components or
+        // float32 determinant exceed safe CoreGraphics range, deferring CGContext CTM updates until a later
+        // transform or restore returns to safe range.
         var ctm: CGAffineTransform = .identity
         var singular: Bool = false
-        var simpleCtm: Bool = true // true iff CTM is pure translate + non-zero scale (including H/V mirror)
+        var cgTransformDeferred: Bool = false
+        var simpleCtm: Bool = true // true iff CTM is safe, pure translate + non-zero scale (including H/V mirror)
         var tx: Double = 0.0
         var ty: Double = 0.0
         var sx: Double = 1.0
         var sy: Double = 1.0
+
+        @inline(__always)
+        var canUseCGTransform: Bool {
+            return !singular && !cgTransformDeferred
+        }
         var fontFamily: String = "sans-serif"
         var fontSize: Double = 16.0
         var fontWeight: Int = 400
@@ -167,13 +175,13 @@ final class CouchBitmapCanvas {
 
         mutating func setCtm(_ m: CGAffineTransform) {
             ctm = m
-            let det = Double(m.a) * Double(m.d) - Double(m.b) * Double(m.c)
-            singular = !(det != 0 && det.isFinite && m.tx.isFinite && m.ty.isFinite)
+            singular = CouchBitmapCanvas.isTransformSingular(m)
+            cgTransformDeferred = !singular && !CouchBitmapCanvas.isCGTransformSafe(m)
             tx = Double(m.tx)
             ty = Double(m.ty)
             sx = Double(m.a)
             sy = Double(m.d)
-            simpleCtm = !singular && m.b == 0 && m.c == 0
+            simpleCtm = canUseCGTransform && m.b == 0 && m.c == 0
         }
     }
 
@@ -201,7 +209,13 @@ final class CouchBitmapCanvas {
     var pendingRectInvalid: Bool = false
     // Current paths parked while a Path2D is replayed for fill(path) / stroke(path) / clip(path).
     var pathStash: [(path: CGPath?, hasPendingRect: Bool, pendingRectInvalid: Bool,
-                     clip: (Int, Int, Int, Int))] = []
+                     clip: (Int, Int, Int, Int),
+                     logicalPathPoint: CGPoint?, logicalSubpathStart: CGPoint?,
+                     logicalPointClipped: Bool, logicalSubpathDetached: Bool)] = []
+    var logicalPathPoint: CGPoint?
+    var logicalSubpathStart: CGPoint?
+    var logicalPointClipped: Bool = false
+    var logicalSubpathDetached: Bool = false
     var pendingClipX0: Int = 0
     var pendingClipY0: Int = 0
     var pendingClipX1: Int = 0
@@ -282,6 +296,7 @@ final class CouchBitmapCanvas {
         state = GState()
         stateStack.removeAll(keepingCapacity: true)
         pathStash.removeAll(keepingCapacity: false)
+        clearLogicalPathState()
         hasPendingRect = false
         pendingRectInvalid = false
         recorder = nil
@@ -301,9 +316,184 @@ final class CouchBitmapCanvas {
     /// Upper bound on rendered letter spacing magnitude (px) passed to CoreText kerning.
     static let maxLetterSpacing = Double(maxDimension)
     /// Upper bound on rendered shadow offset magnitude (px) passed to CoreGraphics so extreme finite offsets cannot stall Quartz.
-    static let maxShadowOffset = Double(maxDimension)
+    static let maxShadowOffset = 2_048.0
     /// Upper bound on CoreGraphics shadow blur radius (px) so hostile blur values stay fast and finite.
-    static let maxShadowBlur = 512.0
+    static let maxShadowBlur = 128.0
+    /// Upper bound on coordinate, dimension, radius, and transform magnitudes handed to CoreGraphics so float32
+    /// narrowing inside Quartz curve flattening, shading, and rasterization cannot overflow or stall.
+    static let maxCGCoordinate = 1e7
+
+    @inline(__always)
+    static func isCGCoord(_ v: Double) -> Bool {
+        v.isFinite && abs(v) <= maxCGCoordinate
+    }
+
+    @inline(__always)
+    static func isTransformSingular(_ m: CGAffineTransform) -> Bool {
+        let a = Double(m.a), b = Double(m.b), c = Double(m.c), d = Double(m.d)
+        let tx = Double(m.tx), ty = Double(m.ty)
+        guard a.isFinite, b.isFinite, c.isFinite, d.isFinite, tx.isFinite, ty.isFinite else { return true }
+        let det = a * d - b * c
+        return det == 0 || !det.isFinite
+    }
+
+    @inline(__always)
+    static func isCGTransformSafe(_ m: CGAffineTransform) -> Bool {
+        guard !isTransformSingular(m) else { return false }
+        let a = Double(m.a), b = Double(m.b), c = Double(m.c), d = Double(m.d)
+        let tx = Double(m.tx), ty = Double(m.ty)
+        let det = a * d - b * c
+        let fDet = Float(det)
+        return fDet != 0 && fDet.isFinite
+            && abs(a) <= maxCGCoordinate && abs(b) <= maxCGCoordinate
+            && abs(c) <= maxCGCoordinate && abs(d) <= maxCGCoordinate
+            && abs(tx) <= maxCGCoordinate && abs(ty) <= maxCGCoordinate
+    }
+
+    var effectiveDevicePad: Double {
+        var pad = 64.0
+        if state.shadowActive {
+            pad += max(abs(Self.clampedShadowOffset(state.shadowOffsetX)),
+                       abs(Self.clampedShadowOffset(state.shadowOffsetY)))
+                + Self.clampedShadowBlur(state.shadowBlur) * 3.0 + 4.0
+        }
+        if let filter = state.filter {
+            pad += Double(filter.spread) + 4.0
+        }
+        return pad
+    }
+
+    /// Returns a user-space bounding box covering the visible canvas (padded in device and user space)
+    /// and clamped to CoreGraphics' safe coordinate range so large viewport-crossing geometry can be
+    /// clipped instead of dropped.
+    func safeUserSpaceBox(devicePad: Double = 64.0, userPad: Double = 0.0) -> (minX: Double, minY: Double, maxX: Double, maxY: Double)? {
+        guard state.canUseCGTransform, width > 0, height > 0 else { return nil }
+        let inv = state.ctm.inverted()
+        let ia = Double(inv.a), ib = Double(inv.b), ic = Double(inv.c), id = Double(inv.d)
+        let itx = Double(inv.tx), ity = Double(inv.ty)
+        guard ia.isFinite, ib.isFinite, ic.isFinite, id.isFinite, itx.isFinite, ity.isFinite else { return nil }
+        let dMinX = -devicePad, dMinY = -devicePad
+        let dMaxX = Double(width) + devicePad, dMaxY = Double(height) + devicePad
+        let corners = [(dMinX, dMinY), (dMaxX, dMinY), (dMaxX, dMaxY), (dMinX, dMaxY)]
+        var uMinX = Double.infinity, uMinY = Double.infinity
+        var uMaxX = -Double.infinity, uMaxY = -Double.infinity
+        for (cx, cy) in corners {
+            let ux = ia * cx + ic * cy + itx
+            let uy = ib * cx + id * cy + ity
+            guard ux.isFinite, uy.isFinite else { return nil }
+            if ux < uMinX { uMinX = ux }
+            if ux > uMaxX { uMaxX = ux }
+            if uy < uMinY { uMinY = uy }
+            if uy > uMaxY { uMaxY = uy }
+        }
+        uMinX -= userPad
+        uMinY -= userPad
+        uMaxX += userPad
+        uMaxY += userPad
+        let halfW = Double(width) * 0.5, halfH = Double(height) * 0.5
+        let centerX = ia * halfW + ic * halfH + itx
+        let centerY = ib * halfW + id * halfH + ity
+        let limit = Self.maxCGCoordinate
+        var loX = max(-limit, min(limit, uMinX))
+        var hiX = max(-limit, min(limit, uMaxX))
+        var loY = max(-limit, min(limit, uMinY))
+        var hiY = max(-limit, min(limit, uMaxY))
+        if hiX - loX > limit {
+            let cX = centerX.isFinite ? max(-limit * 0.5, min(limit * 0.5, centerX)) : 0.0
+            loX = max(loX, cX - limit * 0.5)
+            hiX = min(hiX, loX + limit)
+            if hiX - loX > limit { loX = hiX - limit }
+        }
+        if hiY - loY > limit {
+            let cY = centerY.isFinite ? max(-limit * 0.5, min(limit * 0.5, centerY)) : 0.0
+            loY = max(loY, cY - limit * 0.5)
+            hiY = min(hiY, loY + limit)
+            if hiY - loY > limit { loY = hiY - limit }
+        }
+        guard loX < hiX, loY < hiY else { return nil }
+        return (loX, loY, hiX, hiY)
+    }
+
+    func clippedCGRect(
+        x: Double, y: Double, w: Double, h: Double,
+        includeEffects: Bool, userPad: Double = 0.0, allowEmpty: Bool = false
+    ) -> CGRect? {
+        guard x.isFinite, y.isFinite, w.isFinite, h.isFinite else { return nil }
+        if !allowEmpty && (w == 0 || h == 0) { return nil }
+        let xEnd = x + w, yEnd = y + h
+        if Self.isCGCoord(x), Self.isCGCoord(y), Self.isCGCoord(w), Self.isCGCoord(h),
+           Self.isCGCoord(xEnd), Self.isCGCoord(yEnd) {
+            return CGRect(x: x, y: y, width: w, height: h)
+        }
+        guard let box = safeUserSpaceBox(devicePad: includeEffects ? effectiveDevicePad : 64.0,
+                                         userPad: userPad.rounded(.up)) else { return nil }
+        let rx0 = min(x, xEnd), rx1 = max(x, xEnd)
+        let ry0 = min(y, yEnd), ry1 = max(y, yEnd)
+        let cx0 = max(rx0, box.minX), cx1 = min(rx1, box.maxX)
+        let cy0 = max(ry0, box.minY), cy1 = min(ry1, box.maxY)
+        if allowEmpty {
+            guard cx0 <= cx1, cy0 <= cy1 else { return nil }
+            if (w != 0 && cx0 == cx1) || (h != 0 && cy0 == cy1) { return nil }
+        } else {
+            guard cx0 < cx1, cy0 < cy1 else { return nil }
+        }
+        let cw = cx1 - cx0, ch = cy1 - cy0
+        guard Self.isCGCoord(cx0), Self.isCGCoord(cy0), Self.isCGCoord(cw), Self.isCGCoord(ch) else { return nil }
+        return CGRect(x: cx0, y: cy0, width: cw, height: ch)
+    }
+
+    func clippedLineSegment(from p0: CGPoint, to p1: CGPoint) -> (start: CGPoint, end: CGPoint)? {
+        let x0 = Double(p0.x), y0 = Double(p0.y)
+        let x1 = Double(p1.x), y1 = Double(p1.y)
+        guard x0.isFinite, y0.isFinite, x1.isFinite, y1.isFinite else { return nil }
+        if Self.isCGCoord(x0), Self.isCGCoord(y0), Self.isCGCoord(x1), Self.isCGCoord(y1) {
+            return (p0, p1)
+        }
+        guard let box = safeUserSpaceBox(devicePad: effectiveDevicePad,
+                                         userPad: Double(strokeOutset).rounded(.up)) else { return nil }
+        let rawDx = x1 - x0
+        let rawDy = y1 - y0
+        let scaled = !rawDx.isFinite || !rawDy.isFinite || abs(x0) > 1e300 || abs(y0) > 1e300
+        let dx = scaled ? (x1 * 0.5 - x0 * 0.5) : rawDx
+        let dy = scaled ? (y1 * 0.5 - y0 * 0.5) : rawDy
+        guard dx.isFinite, dy.isFinite else { return nil }
+        let qLeft = scaled ? (x0 * 0.5 - box.minX * 0.5) : (x0 - box.minX)
+        let qRight = scaled ? (box.maxX * 0.5 - x0 * 0.5) : (box.maxX - x0)
+        let qTop = scaled ? (y0 * 0.5 - box.minY * 0.5) : (y0 - box.minY)
+        let qBottom = scaled ? (box.maxY * 0.5 - y0 * 0.5) : (box.maxY - y0)
+        var t0 = 0.0
+        var t1 = 1.0
+        func clip(_ p: Double, _ q: Double) -> Bool {
+            if p == 0 { return q >= 0 }
+            let r = q / p
+            if !r.isFinite {
+                if r.isNaN { return false }
+                return p < 0 ? (r < 0) : (r > 0)
+            }
+            if p < 0 {
+                if r > t1 { return false }
+                if r > t0 { t0 = r }
+            } else {
+                if r < t0 { return false }
+                if r < t1 { t1 = r }
+            }
+            return true
+        }
+        guard clip(-dx, qLeft), clip(dx, qRight), clip(-dy, qTop), clip(dy, qBottom), t0 <= t1 else {
+            return nil
+        }
+        let eval: (Double, Double, Double, Double) -> Double = { a, b, d, t in
+            if t <= 0 { return a }
+            if t >= 1 { return b }
+            return scaled ? ((a + t * d) + t * d) : (a + t * d)
+        }
+        let sx = max(box.minX, min(box.maxX, eval(x0, x1, dx, t0)))
+        let sy = max(box.minY, min(box.maxY, eval(y0, y1, dy, t0)))
+        let ex = max(box.minX, min(box.maxX, eval(x0, x1, dx, t1)))
+        let ey = max(box.minY, min(box.maxY, eval(y0, y1, dy, t1)))
+        guard Self.isCGCoord(sx), Self.isCGCoord(sy), Self.isCGCoord(ex), Self.isCGCoord(ey) else { return nil }
+        return (CGPoint(x: sx, y: sy), CGPoint(x: ex, y: ey))
+    }
 
     @inline(__always)
     static func clampedFontSize(_ size: Double) -> Double {

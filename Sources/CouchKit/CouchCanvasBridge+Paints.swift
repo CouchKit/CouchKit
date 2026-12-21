@@ -17,7 +17,9 @@ extension CouchCanvasEngine {
             guard let cv = self?.canvas(for: id), cv.recorder == nil,
                   let params = CouchJSNumberList.read(paramsVal),
                   let stops = CouchJSNumberList.read(stopsVal),
-                  params.count >= 10, params.prefix(10).allSatisfy({ $0.isFinite }) else { return }
+                  params.count >= 10, params.prefix(10).allSatisfy({ $0.isFinite }),
+                  stops.allSatisfy({ $0.isFinite }),
+                  params[6] >= 0, params[9] >= 0 else { return }
             let saved = cv.state.fillPaint
             cv.state.fillPaint = .radial(gradient: Self.makeGradient(stops: stops),
                                          startCenter: CGPoint(x: params[4], y: params[5]), startRadius: CGFloat(params[6]),
@@ -31,7 +33,9 @@ extension CouchCanvasEngine {
             [weak self] id, x0, y0, r0, x1, y1, r1, stopsVal in
             guard let cv = self?.canvas(for: id), cv.recorder == nil,
                   let stops = CouchJSNumberList.read(stopsVal),
-                  [x0, y0, r0, x1, y1, r1].allSatisfy({ $0.isFinite }) else { return }
+                  [x0, y0, r0, x1, y1, r1].allSatisfy({ $0.isFinite }),
+                  stops.allSatisfy({ $0.isFinite }),
+                  r0 >= 0, r1 >= 0 else { return }
             let saved = cv.state.fillPaint
             cv.state.fillPaint = .radial(gradient: Self.makeGradient(stops: stops),
                                          startCenter: CGPoint(x: x0, y: y0), startRadius: CGFloat(r0),
@@ -45,7 +49,8 @@ extension CouchCanvasEngine {
             [weak self] id, x, y, w, h, x0, y0, x1, y1, stopsVal in
             guard let cv = self?.canvas(for: id), cv.recorder == nil,
                   let stops = CouchJSNumberList.read(stopsVal),
-                  [x, y, w, h, x0, y0, x1, y1].allSatisfy({ $0.isFinite }) else { return }
+                  [x, y, w, h, x0, y0, x1, y1].allSatisfy({ $0.isFinite }),
+                  stops.allSatisfy({ $0.isFinite }) else { return }
             let saved = cv.state.fillPaint
             cv.state.fillPaint = .linear(gradient: Self.makeGradient(stops: stops),
                                          start: CGPoint(x: x0, y: y0), end: CGPoint(x: x1, y: y1))
@@ -58,7 +63,8 @@ extension CouchCanvasEngine {
             [weak self] id, x0, y0, x1, y1, stopsVal in
             guard let cv = self?.canvas(for: id), cv.recorder == nil,
                   let stops = CouchJSNumberList.read(stopsVal),
-                  [x0, y0, x1, y1].allSatisfy({ $0.isFinite }) else { return }
+                  [x0, y0, x1, y1].allSatisfy({ $0.isFinite }),
+                  stops.allSatisfy({ $0.isFinite }) else { return }
             let saved = cv.state.fillPaint
             cv.state.fillPaint = .linear(gradient: Self.makeGradient(stops: stops),
                                          start: CGPoint(x: x0, y: y0), end: CGPoint(x: x1, y: y1))
@@ -74,11 +80,12 @@ extension CouchCanvasEngine {
             [weak self] id, isStroke, kind, paramsVal, stopsVal in
             guard let cv = self?.stateCanvas(for: id), cv.recorder == nil,
                   let params = CouchJSNumberList.read(paramsVal),
-                  let stops = CouchJSNumberList.read(stopsVal), params.allSatisfy({ $0.isFinite }) else { return }
+                  let stops = CouchJSNumberList.read(stopsVal),
+                  params.allSatisfy({ $0.isFinite }), stops.allSatisfy({ $0.isFinite }) else { return }
             let gradient = Self.makeGradient(stops: stops)
             let paint: CanvasPaint
             if kind == 1 {
-                guard params.count >= 6 else { return }
+                guard params.count >= 6, params[2] >= 0, params[5] >= 0 else { return }
                 paint = .radial(gradient: gradient,
                                 startCenter: CGPoint(x: params[0], y: params[1]), startRadius: CGFloat(params[2]),
                                 endCenter: CGPoint(x: params[3], y: params[4]), endRadius: CGFloat(params[5]))

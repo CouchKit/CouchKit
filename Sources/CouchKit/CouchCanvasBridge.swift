@@ -14,6 +14,9 @@ extension CouchBitmapCanvas {
         // CoreGraphics does not store allowsAntialiasing in the GState stack, and lazy paint sync may have
         // skipped pushing fill/alpha/composite before save(); mark dirty so the next CPU draw re-syncs.
         ctx?.restoreGState()
+        if state.canUseCGTransform {
+            syncCGTransformToState()
+        }
         cgPaintDirty = true
     }
 

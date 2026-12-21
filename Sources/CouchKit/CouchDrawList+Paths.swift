@@ -8,71 +8,188 @@ extension CouchBitmapCanvas {
     func pathContextForMutation() -> CGContext? {
         hasPendingRect = false
         pendingRectInvalid = true
-        return state.singular ? nil : ctx
+        return state.canUseCGTransform ? ctx : nil
+    }
+
+    @inline(__always)
+    func clearLogicalPathState() {
+        logicalPathPoint = nil
+        logicalSubpathStart = nil
+        logicalPointClipped = false
+        logicalSubpathDetached = false
+    }
+
+    @inline(__always)
+    private func syncLogicalPathPoint(from c: CGContext, resetSubpathStart: Bool = false) {
+        if c.isPathEmpty {
+            logicalPathPoint = nil
+            logicalSubpathStart = nil
+            logicalSubpathDetached = false
+        } else {
+            let p = c.currentPointOfPath
+            logicalPathPoint = p
+            if resetSubpathStart || logicalSubpathStart == nil {
+                logicalSubpathStart = p
+                logicalSubpathDetached = false
+            }
+        }
+        logicalPointClipped = false
     }
 
     func pathBegin() {
         hasPendingRect = false
         pendingRectInvalid = false
+        clearLogicalPathState()
         ctx?.beginPath()
     }
 
     func pathMoveTo(x: Double, y: Double) {
         guard x.isFinite, y.isFinite, let c = pathContextForMutation() else { return }
-        c.move(to: CGPoint(x: x, y: y))
+        let p = CGPoint(x: x, y: y)
+        if Self.isCGCoord(x), Self.isCGCoord(y) {
+            c.move(to: p)
+            logicalPathPoint = p
+            logicalSubpathStart = p
+            logicalPointClipped = false
+            logicalSubpathDetached = false
+        } else {
+            logicalPathPoint = p
+            logicalSubpathStart = p
+            logicalPointClipped = true
+            logicalSubpathDetached = true
+        }
     }
 
     func pathLineTo(x: Double, y: Double) {
         guard x.isFinite, y.isFinite, let c = pathContextForMutation() else { return }
-        if c.isPathEmpty {
-            c.move(to: CGPoint(x: x, y: y))
+        guard let p0 = logicalPathPoint else {
+            pathMoveTo(x: x, y: y)
+            return
+        }
+        let p1 = CGPoint(x: x, y: y)
+        if !logicalPointClipped,
+           Self.isCGCoord(Double(p0.x)), Self.isCGCoord(Double(p0.y)),
+           Self.isCGCoord(x), Self.isCGCoord(y) {
+            if c.isPathEmpty {
+                c.move(to: p1)
+            } else {
+                c.addLine(to: p1)
+            }
+            logicalPathPoint = p1
+            return
+        }
+        if let (clippedStart, clippedEnd) = clippedLineSegment(from: p0, to: p1) {
+            if logicalPointClipped || c.isPathEmpty || c.currentPointOfPath != clippedStart {
+                c.move(to: clippedStart)
+                logicalSubpathDetached = true
+            }
+            c.addLine(to: clippedEnd)
+            logicalPathPoint = p1
+            logicalPointClipped = !Self.isCGCoord(x) || !Self.isCGCoord(y) || clippedEnd != p1
         } else {
-            c.addLine(to: CGPoint(x: x, y: y))
+            logicalPathPoint = p1
+            logicalPointClipped = true
+            logicalSubpathDetached = true
         }
     }
 
     func pathClose() {
-        guard let c = ctx, !c.isPathEmpty else { return }
+        guard let c = ctx else { return }
+        if (logicalPointClipped || logicalSubpathDetached),
+           let p0 = logicalPathPoint, let start = logicalSubpathStart {
+            if state.canUseCGTransform,
+               let (clippedStart, clippedEnd) = clippedLineSegment(from: p0, to: start) {
+                if c.isPathEmpty || c.currentPointOfPath != clippedStart {
+                    c.move(to: clippedStart)
+                }
+                c.addLine(to: clippedEnd)
+            }
+            if !logicalSubpathDetached && !c.isPathEmpty {
+                c.closePath()
+            }
+            logicalPathPoint = start
+            let startInRange = Self.isCGCoord(Double(start.x)) && Self.isCGCoord(Double(start.y))
+            logicalPointClipped = !startInRange || c.isPathEmpty || c.currentPointOfPath != start
+            logicalSubpathDetached = logicalSubpathDetached || !startInRange
+            return
+        }
+        guard !c.isPathEmpty else { return }
         c.closePath()
+        if let start = logicalSubpathStart {
+            logicalPathPoint = start
+        }
+        logicalPointClipped = false
+        logicalSubpathDetached = false
     }
 
     func pathQuadTo(cpx: Double, cpy: Double, x: Double, y: Double) {
-        guard cpx.isFinite, cpy.isFinite, x.isFinite, y.isFinite, let c = pathContextForMutation() else { return }
-        if c.isPathEmpty { c.move(to: CGPoint(x: cpx, y: cpy)) }
-        c.addQuadCurve(to: CGPoint(x: x, y: y), control: CGPoint(x: cpx, y: cpy))
+        guard Self.isCGCoord(cpx), Self.isCGCoord(cpy), Self.isCGCoord(x), Self.isCGCoord(y),
+              let c = pathContextForMutation() else { return }
+        if c.isPathEmpty {
+            let start = CGPoint(x: cpx, y: cpy)
+            c.move(to: start)
+            logicalSubpathStart = start
+        }
+        let end = CGPoint(x: x, y: y)
+        c.addQuadCurve(to: end, control: CGPoint(x: cpx, y: cpy))
+        logicalPathPoint = end
+        logicalPointClipped = false
     }
 
     func pathBezierTo(c1x: Double, c1y: Double, c2x: Double, c2y: Double, x: Double, y: Double) {
-        guard c1x.isFinite, c1y.isFinite, c2x.isFinite, c2y.isFinite, x.isFinite, y.isFinite,
+        guard Self.isCGCoord(c1x), Self.isCGCoord(c1y), Self.isCGCoord(c2x), Self.isCGCoord(c2y),
+              Self.isCGCoord(x), Self.isCGCoord(y),
               let c = pathContextForMutation() else { return }
-        if c.isPathEmpty { c.move(to: CGPoint(x: c1x, y: c1y)) }
-        c.addCurve(to: CGPoint(x: x, y: y), control1: CGPoint(x: c1x, y: c1y), control2: CGPoint(x: c2x, y: c2y))
+        if c.isPathEmpty {
+            let start = CGPoint(x: c1x, y: c1y)
+            c.move(to: start)
+            logicalSubpathStart = start
+        }
+        let end = CGPoint(x: x, y: y)
+        c.addCurve(to: end, control1: CGPoint(x: c1x, y: c1y), control2: CGPoint(x: c2x, y: c2y))
+        logicalPathPoint = end
+        logicalPointClipped = false
     }
 
     func pathArcTo(x1: Double, y1: Double, x2: Double, y2: Double, r: Double) {
-        guard x1.isFinite, y1.isFinite, x2.isFinite, y2.isFinite, r.isFinite, r >= 0,
+        guard Self.isCGCoord(x1), Self.isCGCoord(y1), Self.isCGCoord(x2), Self.isCGCoord(y2),
+              Self.isCGCoord(r), r >= 0,
               let c = pathContextForMutation() else { return }
         if c.isPathEmpty {
-            c.move(to: CGPoint(x: x1, y: y1))
+            let p1 = CGPoint(x: x1, y: y1)
+            c.move(to: p1)
+            logicalPathPoint = p1
+            logicalSubpathStart = p1
+            logicalPointClipped = false
             return
         }
         let p0 = c.currentPointOfPath
         let p1 = CGPoint(x: x1, y: y1), p2 = CGPoint(x: x2, y: y2)
         let cross = (p1.x - p0.x) * (p2.y - p1.y) - (p1.y - p0.y) * (p2.x - p1.x)
-        if p0 == p1 || p1 == p2 || r == 0 || cross == 0 {
+        if p0 == p1 || p1 == p2 || r == 0 || !cross.isFinite || cross == 0 {
             c.addLine(to: p1)
         } else {
             c.addArc(tangent1End: p1, tangent2End: p2, radius: CGFloat(r))
         }
+        syncLogicalPathPoint(from: c)
     }
 
     func pathRect(x: Double, y: Double, w: Double, h: Double) {
         guard x.isFinite, y.isFinite, w.isFinite, h.isFinite else { return }
+        guard state.canUseCGTransform,
+              let rect = clippedCGRect(x: x, y: y, w: w, h: h, includeEffects: true,
+                                       userPad: Double(strokeOutset), allowEmpty: true) else {
+            hasPendingRect = false
+            pendingRectInvalid = true
+            return
+        }
+        let rx = Double(rect.origin.x), ry = Double(rect.origin.y)
+        let rw = Double(rect.width), rh = Double(rect.height)
         if !pendingRectInvalid && !hasPendingRect && state.simpleCtm {
-            let rx0 = state.tx + x * state.sx
-            let ry0 = state.ty + y * state.sy
-            let rx1 = state.tx + (x + w) * state.sx
-            let ry1 = state.ty + (y + h) * state.sy
+            let rx0 = state.tx + rx * state.sx
+            let ry0 = state.ty + ry * state.sy
+            let rx1 = state.tx + (rx + rw) * state.sx
+            let ry1 = state.ty + (ry + rh) * state.sy
             if let ix0 = Self.exactInt(min(rx0, rx1)),
                let iy0 = Self.exactInt(min(ry0, ry1)),
                let ix1 = Self.exactInt(max(rx0, rx1)),
@@ -89,8 +206,10 @@ extension CouchBitmapCanvas {
             hasPendingRect = false
             pendingRectInvalid = true
         }
-        if state.singular { return }
-        ctx?.addRect(CGRect(x: x, y: y, width: w, height: h))
+        if let c = ctx {
+            c.addRect(rect)
+            syncLogicalPathPoint(from: c, resetSubpathStart: true)
+        }
     }
 
     /// Reduces any finite angle to `[0, 2π)` while preserving exact `sin`/`cos` phase across the entire
@@ -162,14 +281,16 @@ extension CouchBitmapCanvas {
     }
 
     func pathArc(cx: Double, cy: Double, r: Double, sa: Double, ea: Double, ccw: Bool) {
-        guard cx.isFinite, cy.isFinite, r.isFinite, sa.isFinite, ea.isFinite, r >= 0,
+        guard Self.isCGCoord(cx), Self.isCGCoord(cy), Self.isCGCoord(r), sa.isFinite, ea.isFinite, r >= 0,
               let c = pathContextForMutation() else { return }
         let (s, e) = Self.normalizeArcAngles(start: sa, end: ea, ccw: ccw)
         c.addArc(center: CGPoint(x: cx, y: cy), radius: CGFloat(r), startAngle: s, endAngle: e, clockwise: ccw)
+        syncLogicalPathPoint(from: c)
     }
 
     func pathEllipse(cx: Double, cy: Double, rx: Double, ry: Double, rot: Double, sa: Double, ea: Double, ccw: Bool) {
-        guard cx.isFinite, cy.isFinite, rx.isFinite, ry.isFinite, rot.isFinite, sa.isFinite, ea.isFinite,
+        guard Self.isCGCoord(cx), Self.isCGCoord(cy), Self.isCGCoord(rx), Self.isCGCoord(ry),
+              rot.isFinite, sa.isFinite, ea.isFinite,
               rx >= 0, ry >= 0, let c = pathContextForMutation() else { return }
         let tau = Double.pi * 2
         let fullSweep = ccw ? (sa - ea >= tau) : (ea - sa >= tau)
@@ -181,7 +302,7 @@ extension CouchBitmapCanvas {
             let rotShift = CGFloat(rNorm)
             c.addArc(center: CGPoint(x: cx, y: cy), radius: CGFloat(rx),
                      startAngle: s + rotShift, endAngle: e + rotShift, clockwise: ccw)
-        } else if rx > 0 && ry > 0 {
+        } else if rx >= 1e-6 && ry >= 1e-6 {
             c.saveGState()
             c.translateBy(x: CGFloat(cx), y: CGFloat(cy))
             c.rotate(by: CGFloat(rNorm))
@@ -199,40 +320,60 @@ extension CouchBitmapCanvas {
                 if i == 0 && c.isPathEmpty { c.move(to: p) } else { c.addLine(to: p) }
             }
         }
+        syncLogicalPathPoint(from: c)
     }
 
     func pathRoundRect(x: Double, y: Double, w: Double, h: Double, radius: Double) {
-        guard x.isFinite, y.isFinite, w.isFinite, h.isFinite, radius.isFinite, let c = pathContextForMutation() else { return }
-        let rr = max(0.0, min(radius, min(abs(w), abs(h)) * 0.5))
-        let rect = CGRect(x: x, y: y, width: w, height: h)
-        let path = CGPath(roundedRect: rect, cornerWidth: CGFloat(rr), cornerHeight: CGFloat(rr), transform: nil)
-        c.addPath(path)
+        guard Self.isCGCoord(x), Self.isCGCoord(y), Self.isCGCoord(w), Self.isCGCoord(h),
+              radius.isFinite, let c = pathContextForMutation() else { return }
+        let rect = CGRect(x: x, y: y, width: w, height: h).standardized
+        let rr = max(0.0, min(radius, min(Double(rect.width), Double(rect.height)) * 0.5))
+        if rect.width == 0 || rect.height == 0 || rr == 0 {
+            c.addRect(rect)
+        } else {
+            let path = CGPath(roundedRect: rect, cornerWidth: CGFloat(rr), cornerHeight: CGFloat(rr), transform: nil)
+            c.addPath(path)
+        }
+        syncLogicalPathPoint(from: c, resetSubpathStart: true)
     }
 
     func pathRoundRect4(x x0: Double, y y0: Double, w w0: Double, h h0: Double, tl tl0: Double, tr tr0: Double, br br0: Double, bl bl0: Double) {
-        guard x0.isFinite, y0.isFinite, w0.isFinite, h0.isFinite,
+        guard Self.isCGCoord(x0), Self.isCGCoord(y0), Self.isCGCoord(w0), Self.isCGCoord(h0),
               tl0.isFinite, tr0.isFinite, br0.isFinite, bl0.isFinite, let c = pathContextForMutation() else { return }
         var x = x0, y = y0, w = w0, h = h0
         var tl = max(0, tl0), tr = max(0, tr0), br = max(0, br0), bl = max(0, bl0)
         if w < 0 { x += w; w = -w; swap(&tl, &tr); swap(&bl, &br) }
         if h < 0 { y += h; h = -h; swap(&tl, &bl); swap(&tr, &br) }
-        var scale = 1.0
-        if tl + tr > 0 { scale = min(scale, w / (tl + tr)) }
-        if bl + br > 0 { scale = min(scale, w / (bl + br)) }
-        if tl + bl > 0 { scale = min(scale, h / (tl + bl)) }
-        if tr + br > 0 { scale = min(scale, h / (tr + br)) }
-        if scale < 1 { tl *= scale; tr *= scale; br *= scale; bl *= scale }
+        let maxR = max(tl, max(tr, max(br, bl)))
+        if maxR > 1e150 {
+            let inv = 1.0 / maxR
+            tl *= inv; tr *= inv; br *= inv; bl *= inv
+            var scale = maxR
+            if tl + tr > 0 { scale = min(scale, w / (tl + tr)) }
+            if bl + br > 0 { scale = min(scale, w / (bl + br)) }
+            if tl + bl > 0 { scale = min(scale, h / (tl + bl)) }
+            if tr + br > 0 { scale = min(scale, h / (tr + br)) }
+            tl *= scale; tr *= scale; br *= scale; bl *= scale
+        } else if maxR > 0 {
+            var scale = 1.0
+            if tl + tr > 0 { scale = min(scale, w / (tl + tr)) }
+            if bl + br > 0 { scale = min(scale, w / (bl + br)) }
+            if tl + bl > 0 { scale = min(scale, h / (tl + bl)) }
+            if tr + br > 0 { scale = min(scale, h / (tr + br)) }
+            if scale < 1 { tl *= scale; tr *= scale; br *= scale; bl *= scale }
+        }
         c.move(to: CGPoint(x: x + tl, y: y))
         c.addLine(to: CGPoint(x: x + w - tr, y: y))
-        if tr > 0 { c.addArc(tangent1End: CGPoint(x: x + w, y: y), tangent2End: CGPoint(x: x + w, y: y + tr), radius: CGFloat(tr)) }
+        if tr >= 1e-6 { c.addArc(tangent1End: CGPoint(x: x + w, y: y), tangent2End: CGPoint(x: x + w, y: y + tr), radius: CGFloat(tr)) }
         c.addLine(to: CGPoint(x: x + w, y: y + h - br))
-        if br > 0 { c.addArc(tangent1End: CGPoint(x: x + w, y: y + h), tangent2End: CGPoint(x: x + w - br, y: y + h), radius: CGFloat(br)) }
+        if br >= 1e-6 { c.addArc(tangent1End: CGPoint(x: x + w, y: y + h), tangent2End: CGPoint(x: x + w - br, y: y + h), radius: CGFloat(br)) }
         c.addLine(to: CGPoint(x: x + bl, y: y + h))
-        if bl > 0 { c.addArc(tangent1End: CGPoint(x: x, y: y + h), tangent2End: CGPoint(x: x, y: y + h - bl), radius: CGFloat(bl)) }
+        if bl >= 1e-6 { c.addArc(tangent1End: CGPoint(x: x, y: y + h), tangent2End: CGPoint(x: x, y: y + h - bl), radius: CGFloat(bl)) }
         c.addLine(to: CGPoint(x: x, y: y + tl))
-        if tl > 0 { c.addArc(tangent1End: CGPoint(x: x, y: y), tangent2End: CGPoint(x: x + tl, y: y), radius: CGFloat(tl)) }
+        if tl >= 1e-6 { c.addArc(tangent1End: CGPoint(x: x, y: y), tangent2End: CGPoint(x: x + tl, y: y), radius: CGFloat(tl)) }
         c.closePath()
         c.move(to: CGPoint(x: x0, y: y0))
+        syncLogicalPathPoint(from: c, resetSubpathStart: true)
     }
 
     func replayCompactPathBatch(_ words: [Double]) {
@@ -297,10 +438,12 @@ extension CouchBitmapCanvas {
     func stashCurrentPath() {
         guard let c = ctx else { return }
         pathStash.append((c.isPathEmpty ? nil : c.path, hasPendingRect, pendingRectInvalid,
-                          (pendingClipX0, pendingClipY0, pendingClipX1, pendingClipY1)))
+                          (pendingClipX0, pendingClipY0, pendingClipX1, pendingClipY1),
+                          logicalPathPoint, logicalSubpathStart, logicalPointClipped, logicalSubpathDetached))
         c.beginPath()
         hasPendingRect = false
         pendingRectInvalid = false
+        clearLogicalPathState()
     }
 
     func unstashCurrentPath(floor: Int = 0) {
@@ -310,5 +453,9 @@ extension CouchBitmapCanvas {
         hasPendingRect = entry.hasPendingRect
         pendingRectInvalid = entry.pendingRectInvalid
         (pendingClipX0, pendingClipY0, pendingClipX1, pendingClipY1) = entry.clip
+        logicalPathPoint = entry.logicalPathPoint
+        logicalSubpathStart = entry.logicalSubpathStart
+        logicalPointClipped = entry.logicalPointClipped
+        logicalSubpathDetached = entry.logicalSubpathDetached
     }
 }

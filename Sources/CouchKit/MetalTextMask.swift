@@ -270,6 +270,16 @@ extension CouchBitmapCanvas {
         )
     }
 
+    fileprivate static func ctFont(in run: CTRun) -> CTFont? {
+        let attrs = CTRunGetAttributes(run)
+        guard let raw = CFDictionaryGetValue(attrs, Unmanaged.passUnretained(kCTFontAttributeName).toOpaque()) else {
+            return nil
+        }
+        let cfObj = Unmanaged<CFTypeRef>.fromOpaque(raw).takeUnretainedValue()
+        guard CFGetTypeID(cfObj) == CTFontGetTypeID() else { return nil }
+        return Unmanaged<CTFont>.fromOpaque(raw).takeUnretainedValue()
+    }
+
     func buildTextMask(
         _ text: String, x: Double, y: Double, maxWidth: Double,
         isStroke: Bool = false, allowPartialOverlap: Bool = false,
@@ -278,7 +288,7 @@ extension CouchBitmapCanvas {
     ) -> MetalTextMask.Outcome {
         typealias Limit = MetalTextMask.Limit
         let s = state
-        guard !text.isEmpty, x.isFinite, y.isFinite, !s.singular else { return .empty(draws: 0) }
+        guard !text.isEmpty, x.isFinite, y.isFinite, s.canUseCGTransform else { return .empty(draws: 0) }
         guard let mode = MetalTextMask.Paint.Mode(s.composite) else { return .rejected(.blend, draws: 0) }
         let paintA = isStroke ? s.strokeA : s.fillA
         guard paintA > 0, s.alpha > 0 else { return .empty(draws: 0) }
@@ -291,7 +301,7 @@ extension CouchBitmapCanvas {
         }
         var layoutState = s
         layoutState.setCtm(effectiveCTM)
-        guard !layoutState.singular,
+        guard layoutState.canUseCGTransform,
               let layout = textLayout(text, x, y, maxWidth, layoutState, isStroke: isStroke) else {
             return .rejected(.textInk, draws: 0)
         }
@@ -314,12 +324,11 @@ extension CouchBitmapCanvas {
         // Runs, glyphs and their padded device boxes. Colour glyphs (SBIX/COLR/CBDT/SVG emoji) have no scalar coverage.
         struct Glyph { let run: Int, index: Int, box: CGRect }
         var glyphs: [Glyph] = []
-        for (runIndex, run) in (CTLineGetGlyphRuns(layout.line) as! [CTRun]).enumerated() {
+        guard let lineRuns = CTLineGetGlyphRuns(layout.line) as? [CTRun] else { return .rejected(.textGlyphs, draws: 0) }
+        for (runIndex, run) in lineRuns.enumerated() {
             let count = CTRunGetGlyphCount(run)
             guard count > 0 else { continue }
-            let attrs = CTRunGetAttributes(run) as NSDictionary
-            guard let object = attrs[kCTFontAttributeName as String] else { return .rejected(.textGlyphs, draws: 0) }
-            let font = object as! CTFont
+            guard let font = Self.ctFont(in: run) else { return .rejected(.textGlyphs, draws: 0) }
             guard !CTFontGetSymbolicTraits(font).contains(.traitColorGlyphs) else { return .rejected(.textGlyphs, draws: 0) }
             var ids = [CGGlyph](repeating: 0, count: count), at = [CGPoint](repeating: .zero, count: count)
             CTRunGetGlyphs(run, CFRange(), &ids)
@@ -381,8 +390,9 @@ extension CouchBitmapCanvas {
             c.concatenate(layout.placement)
             c.setTextDrawingMode(isStroke ? .stroke : .fill)
             if let glyph {
-                let runs = CTLineGetGlyphRuns(line) as! [CTRun]
-                CTRunDraw(runs[glyph.run], c, CFRange(location: glyph.index, length: 1))
+                if let runs = CTLineGetGlyphRuns(line) as? [CTRun], glyph.run < runs.count {
+                    CTRunDraw(runs[glyph.run], c, CFRange(location: glyph.index, length: 1))
+                }
             } else {
                 CTLineDraw(line, c)
             }
@@ -790,8 +800,8 @@ struct MetalTextVerticalAnchor {
         let text = "hsl(0123456789)"
         let line = CouchCanvasEngine.makeTextLine(text, state: canvas.state, isStroke: false)
         guard let runs = CTLineGetGlyphRuns(line) as? [CTRun], runs.count == 1,
-              let font = (CTRunGetAttributes(runs[0]) as NSDictionary)[kCTFontAttributeName as String],
-              CTFontCopyPostScriptName(font as! CTFont) as String == "Menlo-Bold" else { return (false, 0) }
+              let font = CouchBitmapCanvas.ctFont(in: runs[0]),
+              CTFontCopyPostScriptName(font) as String == "Menlo-Bold" else { return (false, 0) }
         var draws = 0
         func pixels(at y: Double) -> [UInt8] {
             memset(bytes, 0, width * height * 4)

@@ -10,7 +10,7 @@ extension CouchBitmapCanvas {
     private func canSwapSafely(_ c: CGContext) -> Bool {
         return stateStack.isEmpty &&
             !state.clipped &&
-            !state.singular
+            state.canUseCGTransform
     }
 
     // Games commonly end a frame with a scale transform and a leftover path (canvas keeps the path after

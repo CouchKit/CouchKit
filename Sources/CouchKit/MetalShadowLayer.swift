@@ -73,7 +73,8 @@ struct MetalShadowLayer {
         let (tx0, ty0, tx1, ty1) = (Int(target.minX), Int(target.minY), Int(target.maxX), Int(target.maxY))
         let shift = max(0, Int(bounds.maxX) - tx0 + 1)
         let sw = tx1 + shift
-        guard sw * h * 4 <= maxScratchBytes else { return nil }
+        guard sw * h * 4 <= maxScratchBytes,
+              abs(offsetX + Double(shift)) <= CouchBitmapCanvas.maxShadowOffset else { return nil }
 
         let scratch = CouchBitmapCanvas(id: -1)
         scratch.resize(w: sw, h: h)

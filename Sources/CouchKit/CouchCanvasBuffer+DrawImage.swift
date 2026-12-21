@@ -16,7 +16,7 @@ extension CouchBitmapCanvas {
         dh: Double
     ) {
         if drawImageFast(src: src, sx: sx, sy: sy, sw: sw, sh: sh, dx: dx, dy: dy, dw: dw, dh: dh) { return }
-        guard ctx != nil, !state.singular,
+        guard ctx != nil, state.canUseCGTransform,
               let baseImg = src.snapshotImage(),
               sw > 0, sh > 0, dw != 0, dh != 0 else { return }
         if let filter = state.filter {
@@ -34,7 +34,7 @@ extension CouchBitmapCanvas {
 
     private func drawLighter2x(src: CouchBitmapCanvas, dx: Double, dy: Double) -> Bool {
         guard !state.smooth, !state.clipped, !state.hasClipRect, !state.shadowActive,
-              state.filter == nil, state.simpleCtm, !state.singular, state.sx == 2, state.sy == 2,
+              state.filter == nil, state.simpleCtm, state.canUseCGTransform, state.sx == 2, state.sy == 2,
               state.tx == 0, state.ty == 0, id != src.id, let dst = pixels32,
               let x = Self.exactInt(dx), let y = Self.exactInt(dy),
               width % 2 == 0, height % 2 == 0,

@@ -26,7 +26,7 @@ enum MetalFractionalSprite {
                          _ dx: Double, _ dy: Double, _ dw: Double, _ dh: Double,
                          sample: (Double, Double, Double, Double)) -> Outcome {
         let s = dst.state
-        guard s.smooth, s.composite == .sourceOver, s.filter == nil, !s.shadowActive, !s.singular, s.simpleCtm,
+        guard s.smooth, s.composite == .sourceOver, s.filter == nil, !s.shadowActive, s.canUseCGTransform, s.simpleCtm,
               s.sx == 1, s.sy == 1, !s.clipped || s.hasClipRect, (0...1).contains(s.alpha),
               dst !== src, dw > 0, dh > 0,
               let u = Int(exactly: sample.0), let v = Int(exactly: sample.1),

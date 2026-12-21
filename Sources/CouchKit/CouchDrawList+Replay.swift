@@ -68,6 +68,10 @@ extension CouchCanvasEngine {
         let savedHasPendingRect = dst.hasPendingRect
         let savedPendingRectInvalid = dst.pendingRectInvalid
         let savedPendingClip = (dst.pendingClipX0, dst.pendingClipY0, dst.pendingClipX1, dst.pendingClipY1)
+        let savedLogicalPathPoint = dst.logicalPathPoint
+        let savedLogicalSubpathStart = dst.logicalSubpathStart
+        let savedLogicalPointClipped = dst.logicalPointClipped
+        let savedLogicalSubpathDetached = dst.logicalSubpathDetached
         let stackFloor = dst.stateStack.count
         let pathStashFloor = dst.pathStash.count
 
@@ -92,6 +96,10 @@ extension CouchCanvasEngine {
             dst.hasPendingRect = savedHasPendingRect
             dst.pendingRectInvalid = savedPendingRectInvalid
             (dst.pendingClipX0, dst.pendingClipY0, dst.pendingClipX1, dst.pendingClipY1) = savedPendingClip
+            dst.logicalPathPoint = savedLogicalPathPoint
+            dst.logicalSubpathStart = savedLogicalSubpathStart
+            dst.logicalPointClipped = savedLogicalPointClipped
+            dst.logicalSubpathDetached = savedLogicalSubpathDetached
         }
 
         // Isolate path and strip v1-excluded outer paint/shadow/filter state for the replay scope while
@@ -99,6 +107,7 @@ extension CouchCanvasEngine {
         c.beginPath()
         dst.hasPendingRect = false
         dst.pendingRectInvalid = false
+        dst.clearLogicalPathState()
         if dst.state.fillPaint != nil { dst.state.fillPaint = nil }
         if dst.state.strokePaint != nil { dst.state.strokePaint = nil }
         if dst.state.filter != nil { dst.state.filter = nil }

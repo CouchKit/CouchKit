@@ -11,8 +11,14 @@ final class CanvasFilter {
         case colorMatrix(r: CIVector, g: CIVector, b: CIVector, a: CIVector, bias: CIVector)
     }
 
-    /// Upper bound on Gaussian blur radius (px) so hostile values cannot overflow spread or stall software CI.
-    static let maxBlurSigma = 512.0
+    /// Upper bound on Gaussian blur radius (px) — both per-stage and cumulative across chained blurs —
+    /// so hostile values cannot overflow spread or stall software CoreImage.
+    static let maxBlurSigma = 128.0
+    /// Upper bound on distinct blur stages retained in a single filter chain.
+    static let maxBlurStages = 8
+    /// Upper bound on brightness/contrast/saturate factors so 8-bit sRGB saturation stays identical without
+    /// overflowing CoreImage's internal float32 vectors to Infinity/NaN.
+    static let maxColorFactor = 65_536.0
 
     let stages: [Stage]
     // Pixels a filtered draw can spread beyond the shape's own bounds (3 sigma of all blurs combined).
@@ -21,13 +27,23 @@ final class CanvasFilter {
     init?(encoded: [Double]) {
         var stages: [Stage] = []
         var sigmaSum = 0.0
+        var blurStageCount = 0
         var i = 0
         while i + 1 < encoded.count {
             let amount = encoded[i + 1]
             guard amount.isFinite, let opcode = CouchBitmapCanvas.exactInt(encoded[i]),
                   let stage = Self.stage(opcode: opcode, amount: amount) else { return nil }
-            if case let .blur(sigma) = stage { sigmaSum += sigma }
-            stages.append(stage)
+            if case let .blur(sigma) = stage {
+                let remaining = Self.maxBlurSigma - sigmaSum
+                if remaining > 0 && blurStageCount < Self.maxBlurStages {
+                    let effective = min(sigma, remaining)
+                    sigmaSum += effective
+                    blurStageCount += 1
+                    stages.append(.blur(sigma: effective))
+                }
+            } else {
+                stages.append(stage)
+            }
             i += 2
         }
         guard !stages.isEmpty else { return nil }
@@ -38,8 +54,13 @@ final class CanvasFilter {
     private static func stage(opcode: Int, amount v: Double) -> Stage? {
         switch opcode {
         case 0: return v > 0 ? .blur(sigma: min(v, Self.maxBlurSigma)) : nil
-        case 1: return v >= 0 ? linear(slope: v, intercept: 0) : nil
-        case 2: return v >= 0 ? linear(slope: v, intercept: 0.5 - 0.5 * v) : nil
+        case 1:
+            guard v >= 0 else { return nil }
+            return linear(slope: min(v, Self.maxColorFactor), intercept: 0)
+        case 2:
+            guard v >= 0 else { return nil }
+            let f = min(v, Self.maxColorFactor)
+            return linear(slope: f, intercept: 0.5 - 0.5 * f)
         case 3:
             let s = 1 - min(1, max(0, v))
             return matrix([0.2126 + 0.7874 * s, 0.7152 - 0.7152 * s, 0.0722 - 0.0722 * s,
@@ -47,9 +68,10 @@ final class CanvasFilter {
                            0.2126 - 0.2126 * s, 0.7152 - 0.7152 * s, 0.0722 + 0.9278 * s])
         case 4:
             guard v >= 0 else { return nil }
-            return matrix([0.213 + 0.787 * v, 0.715 - 0.715 * v, 0.072 - 0.072 * v,
-                           0.213 - 0.213 * v, 0.715 + 0.285 * v, 0.072 - 0.072 * v,
-                           0.213 - 0.213 * v, 0.715 - 0.715 * v, 0.072 + 0.928 * v])
+            let f = min(v, Self.maxColorFactor)
+            return matrix([0.213 + 0.787 * f, 0.715 - 0.715 * f, 0.072 - 0.072 * f,
+                           0.213 - 0.213 * f, 0.715 + 0.285 * f, 0.072 - 0.072 * f,
+                           0.213 - 0.213 * f, 0.715 - 0.715 * f, 0.072 + 0.928 * f])
         case 5:
             let s = 1 - min(1, max(0, v))
             return matrix([0.393 + 0.607 * s, 0.769 - 0.769 * s, 0.189 - 0.189 * s,
@@ -135,7 +157,10 @@ extension CouchBitmapCanvas {
             let clip = state.hasClipRect
                 ? CGRect(x: state.clipX0, y: state.clipY0, width: state.clipX1 - state.clipX0, height: state.clipY1 - state.clipY0)
                 : main.boundingBoxOfClipPath.applying(state.ctm)
-            r = r.intersection(clip.insetBy(dx: -spread, dy: -spread))
+            if !clip.isNull, !clip.isInfinite,
+               clip.minX.isFinite, clip.minY.isFinite, clip.maxX.isFinite, clip.maxY.isFinite {
+                r = r.intersection(clip.insetBy(dx: -spread, dy: -spread))
+            }
         }
         if r.isNull || r.isEmpty { return nil }
         r = r.integral.intersection(CGRect(x: 0, y: 0, width: width, height: height))
@@ -146,7 +171,7 @@ extension CouchBitmapCanvas {
     // scratch context, with no globalAlpha, compositing, shadow or clip; the filter runs on that image; the result
     // is composited onto the canvas with the real globalAlpha, composite operation, shadow and clip.
     func drawFiltered(_ filter: CanvasFilter, bounds: CGRect?, _ draw: () -> Void) {
-        guard let main = ctx, !state.singular,
+        guard let main = ctx, state.canUseCGTransform,
               let region = filterRegion(main, bounds: bounds, spread: filter.spread),
               let scratch = filterScratchContext(), let scratchBytes = scratch.data else { return }
         syncCGPaintIfNeeded()

@@ -124,8 +124,9 @@ extension CouchCanvasEngine {
             let lr = (lightRGB >> 16) & 0xFF
             let lg = (lightRGB >> 8) & 0xFF
             let lb = lightRGB & 0xFF
-            guard let cv = self.canvas(for: id), cv.recorder == nil, let c = cv.ctx,
-                  !text.isEmpty, x.isFinite, y.isFinite, size.isFinite, size > 0,
+            guard let cv = self.canvas(for: id), cv.recorder == nil, cv.state.canUseCGTransform, let c = cv.ctx,
+                  !text.isEmpty, CouchBitmapCanvas.isCGCoord(x), CouchBitmapCanvas.isCGCoord(y),
+                  CouchBitmapCanvas.isCGCoord(size), size > 0,
                   let data = text.data(using: .utf8) else { return false }
             let cacheSize = Int(exactly: size.rounded())
             let cgImg: CGImage

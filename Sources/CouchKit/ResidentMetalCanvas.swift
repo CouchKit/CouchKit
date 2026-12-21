@@ -480,6 +480,7 @@ final class ResidentMetalCanvas {
   }
   private let ledger = Ledger()
   private let queue: MTLCommandQueue
+  private let pipelineArchive: MetalPipelineArchive
   private let snapshotPipeline: MTLComputePipelineState
   private let context: CIContext
   private let spriteLibrary: MTLLibrary
@@ -492,6 +493,7 @@ final class ResidentMetalCanvas {
   private var textState: MTLRenderPipelineState?
   private let exactOver, solidExactOver: MTLRenderPipelineState?
   var canBlendExactly: Bool { exactOver != nil }
+  var pipelineArchiveStats: MetalPipelineArchive.Stats { pipelineArchive.stats }
   private let over, lighter, destinationOut, masked, upload: MTLRenderPipelineState
   private let solidOver, solidLighter, solidDestOut: MTLRenderPipelineState
   private let unmappedOver, unmappedLighter, unmappedDestOut: MTLRenderPipelineState
@@ -527,8 +529,10 @@ final class ResidentMetalCanvas {
     let descriptor = MTLRenderPipelineDescriptor()
     descriptor.vertexFunction = vertexFunction
     descriptor.fragmentFunction = fragmentFunction
-    descriptor.colorAttachments[0].pixelFormat = .rgba8Unorm
-    return try queue.device.makeRenderPipelineState(descriptor: descriptor)
+    descriptor.colorAttachments[0]?.pixelFormat = .rgba8Unorm
+    let state = try pipelineArchive.makeRenderPipelineState(descriptor: descriptor)
+    pipelineArchive.persistIfNeeded()
+    return state
   }
 
   private func paintedMaskedPipeline() throws -> MTLRenderPipelineState {
@@ -796,11 +800,25 @@ final class ResidentMetalCanvas {
   var metrics: Metrics { ledger.update { $0 } }
 
   init(device: MTLDevice, width: Int, height: Int, sprite: [UInt8]? = nil, w: Int = 0, h: Int = 0,
-       onDemandSnapshot: Bool = false, options: MetalRendererOptions = .minimal) throws {
+       onDemandSnapshot: Bool = false, options: MetalRendererOptions = .minimal,
+       pipelineCacheDirectory: URL? = nil) throws {
     self.options = options
     self.onDemandSnapshot = onDemandSnapshot
     guard let queue = device.makeCommandQueue() else { throw Failure.unavailable }
     self.queue = queue
+    let archive = MetalPipelineArchive(
+      device: device,
+      scope: "canvas",
+      descriptorTags: [
+        "color=\(MTLPixelFormat.rgba8Unorm.rawValue)",
+        "mask=\(MTLPixelFormat.r8Unorm.rawValue)",
+        "uint=\(MTLPixelFormat.rgba8Uint.rawValue)",
+        "apple2=\(device.supportsFamily(.apple2) ? 1 : 0)",
+      ],
+      shaderSources: [spriteShader, maskShader, shadowShader],
+      cacheDirectory: pipelineCacheDirectory ?? MetalPipelineArchive.defaultCacheDirectory
+    )
+    self.pipelineArchive = archive
     context = CIContext(
       mtlCommandQueue: queue,
       options: [
@@ -809,42 +827,58 @@ final class ResidentMetalCanvas {
     let library = try device.makeLibrary(source: spriteShader, options: nil)
     spriteLibrary = library
     guard let snapshot = library.makeFunction(name: "snapshotRGBA") else { throw Failure.unavailable }
-    snapshotPipeline = try device.makeComputePipelineState(function: snapshot)
+    let snapshotDescriptor = MTLComputePipelineDescriptor()
+    snapshotDescriptor.computeFunction = snapshot
+    snapshotPipeline = try archive.makeComputePipelineState(descriptor: snapshotDescriptor)
     func pipeline(_ dst: MTLBlendFactor, source: MTLBlendFactor = .one, fragment: String = "spriteFragment") throws -> MTLRenderPipelineState {
+      guard let vertexFunction = library.makeFunction(name: "spriteVertex"),
+            let fragmentFunction = library.makeFunction(name: fragment)
+      else { throw Failure.unavailable }
       let p = MTLRenderPipelineDescriptor()
-      p.vertexFunction = library.makeFunction(name: "spriteVertex")
-      p.fragmentFunction = library.makeFunction(name: fragment)
-      let c = p.colorAttachments[0]!
-      c.pixelFormat = .rgba8Unorm
-      c.isBlendingEnabled = true
-      c.sourceRGBBlendFactor = source
-      c.sourceAlphaBlendFactor = source
-      c.destinationRGBBlendFactor = dst
-      c.destinationAlphaBlendFactor = dst
-      return try device.makeRenderPipelineState(descriptor: p)
+      p.vertexFunction = vertexFunction
+      p.fragmentFunction = fragmentFunction
+      if let c = p.colorAttachments[0] {
+        c.pixelFormat = .rgba8Unorm
+        c.isBlendingEnabled = true
+        c.sourceRGBBlendFactor = source
+        c.sourceAlphaBlendFactor = source
+        c.destinationRGBBlendFactor = dst
+        c.destinationAlphaBlendFactor = dst
+      }
+      return try archive.makeRenderPipelineState(descriptor: p)
     }
     let maskLibrary = try device.makeLibrary(source: maskShader, options: nil)
     self.maskLibrary = maskLibrary
+    guard let maskVertex = maskLibrary.makeFunction(name: "maskVertex"),
+          let maskFragment = maskLibrary.makeFunction(name: "maskFragment")
+    else { throw Failure.unavailable }
     let m = MTLRenderPipelineDescriptor()
-    m.vertexFunction = maskLibrary.makeFunction(name: "maskVertex")
-    m.fragmentFunction = maskLibrary.makeFunction(name: "maskFragment")
-    m.colorAttachments[0]!.pixelFormat = .rgba8Unorm
-    masked = try device.makeRenderPipelineState(descriptor: m)
+    m.vertexFunction = maskVertex
+    m.fragmentFunction = maskFragment
+    m.colorAttachments[0]?.pixelFormat = .rgba8Unorm
+    masked = try archive.makeRenderPipelineState(descriptor: m)
     if options.exactBlending && device.supportsFamily(.apple2) {
+      guard let spriteVertex = library.makeFunction(name: "spriteVertex"),
+            let exactOverFragment = library.makeFunction(name: "exactOverFragment")
+      else { throw Failure.unavailable }
       let p = MTLRenderPipelineDescriptor()
-      p.vertexFunction = library.makeFunction(name: "spriteVertex")
-      p.fragmentFunction = library.makeFunction(name: "exactOverFragment")
-      p.colorAttachments[0]!.pixelFormat = .rgba8Unorm
-      exactOver = try device.makeRenderPipelineState(descriptor: p)
+      p.vertexFunction = spriteVertex
+      p.fragmentFunction = exactOverFragment
+      p.colorAttachments[0]?.pixelFormat = .rgba8Unorm
+      exactOver = try archive.makeRenderPipelineState(descriptor: p)
     } else { exactOver = nil }
     func opaquePipeline(_ fragment: String) throws -> MTLRenderPipelineState {
+      guard let vertexFunction = library.makeFunction(name: "spriteVertex"),
+            let fragmentFunction = library.makeFunction(name: fragment)
+      else { throw Failure.unavailable }
       let p = MTLRenderPipelineDescriptor()
-      p.vertexFunction = library.makeFunction(name: "spriteVertex")
-      p.fragmentFunction = library.makeFunction(name: fragment)
-      let c = p.colorAttachments[0]!
-      c.pixelFormat = .rgba8Unorm
-      c.isBlendingEnabled = false
-      return try device.makeRenderPipelineState(descriptor: p)
+      p.vertexFunction = vertexFunction
+      p.fragmentFunction = fragmentFunction
+      if let c = p.colorAttachments[0] {
+        c.pixelFormat = .rgba8Unorm
+        c.isBlendingEnabled = false
+      }
+      return try archive.makeRenderPipelineState(descriptor: p)
     }
     opaqueSolid = try opaquePipeline("solidFragment")
     opaqueUnmapped = try opaquePipeline("unmappedFragment")
@@ -856,11 +890,14 @@ final class ResidentMetalCanvas {
     solidLighter = try pipeline(.one, fragment: "solidFragment")
     solidDestOut = try pipeline(.oneMinusSourceAlpha, source: .zero, fragment: "solidFragment")
     if device.supportsFamily(.apple2) {
+      guard let spriteVertex = library.makeFunction(name: "spriteVertex"),
+            let solidExactOverFragment = library.makeFunction(name: "solidExactOverFragment")
+      else { throw Failure.unavailable }
       let seo = MTLRenderPipelineDescriptor()
-      seo.vertexFunction = library.makeFunction(name: "spriteVertex")
-      seo.fragmentFunction = library.makeFunction(name: "solidExactOverFragment")
-      seo.colorAttachments[0]!.pixelFormat = .rgba8Unorm
-      solidExactOver = try device.makeRenderPipelineState(descriptor: seo)
+      seo.vertexFunction = spriteVertex
+      seo.fragmentFunction = solidExactOverFragment
+      seo.colorAttachments[0]?.pixelFormat = .rgba8Unorm
+      solidExactOver = try archive.makeRenderPipelineState(descriptor: seo)
     } else {
       solidExactOver = nil
     }
@@ -868,13 +905,18 @@ final class ResidentMetalCanvas {
     unmappedLighter = try pipeline(.one, fragment: "unmappedFragment")
     unmappedDestOut = try pipeline(.oneMinusSourceAlpha, source: .zero, fragment: "unmappedFragment")
 
+    guard let uploadVertex = library.makeFunction(name: "uploadVertex"),
+          let uploadFragment = library.makeFunction(name: "uploadFragment")
+    else { throw Failure.unavailable }
     let uploadDescriptor = MTLRenderPipelineDescriptor()
-    uploadDescriptor.vertexFunction = library.makeFunction(name: "uploadVertex")
-    uploadDescriptor.fragmentFunction = library.makeFunction(name: "uploadFragment")
-    uploadDescriptor.colorAttachments[0].pixelFormat = .rgba8Unorm
-    upload = try device.makeRenderPipelineState(descriptor: uploadDescriptor)
-    surfaces = try Surfaces(device, width, height)
-    setTextureBytes(surfaces!.bytes)
+    uploadDescriptor.vertexFunction = uploadVertex
+    uploadDescriptor.fragmentFunction = uploadFragment
+    uploadDescriptor.colorAttachments[0]?.pixelFormat = .rgba8Unorm
+    upload = try archive.makeRenderPipelineState(descriptor: uploadDescriptor)
+    archive.persistIfNeeded()
+    let initialSurfaces = try Surfaces(device, width, height)
+    surfaces = initialSurfaces
+    setTextureBytes(initialSurfaces.bytes)
     if let sprite { try replaceSprite(sprite, w, h) }
   }
 

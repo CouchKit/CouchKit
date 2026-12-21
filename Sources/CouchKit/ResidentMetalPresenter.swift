@@ -1,52 +1,75 @@
+import Foundation
 import Metal
 import QuartzCore
+
+private let presenterShader = """
+  #include <metal_stdlib>
+  using namespace metal;
+  struct Vertex { float4 position [[position]]; float2 uv; };
+  vertex Vertex screenVertex(uint id [[vertex_id]]) {
+    float2 uv = float2(id & 1, id >> 1);
+    return {float4(uv * float2(2,-2) + float2(-1,1), 0, 1), uv};
+  }
+  fragment float4 screenFragmentNearest(Vertex in [[stage_in]], texture2d<float> image [[texture(0)]]) {
+    constexpr sampler s(filter::nearest, address::clamp_to_edge);
+    return image.sample(s, in.uv);
+  }
+  fragment float4 screenFragmentLinear(Vertex in [[stage_in]], texture2d<float> image [[texture(0)]]) {
+    constexpr sampler s(filter::linear, address::clamp_to_edge);
+    return image.sample(s, in.uv);
+  }
+  """
 
 /// Serial producer. The host configures a BGRA8 layer and updates drawableSize in backing pixels.
 /// Supply submit([], present: ...) to redisplay current history after a miss or a layout change.
 final class ResidentMetalPresenter {
+  private let pipelineArchive: MetalPipelineArchive
   private let nearestPipeline: MTLRenderPipelineState
   private let linearPipeline: MTLRenderPipelineState
   private let compositeBackground: Bool
 
   var device: MTLDevice { nearestPipeline.device }
+  var pipelineArchiveStats: MetalPipelineArchive.Stats { pipelineArchive.stats }
 
-  init(device: MTLDevice, compositeBackground: Bool = false) throws {
+  init(
+    device: MTLDevice,
+    compositeBackground: Bool = false,
+    pipelineCacheDirectory: URL? = nil
+  ) throws {
     self.compositeBackground = compositeBackground
-    let library = try device.makeLibrary(
-      source: """
-        #include <metal_stdlib>
-        using namespace metal;
-        struct Vertex { float4 position [[position]]; float2 uv; };
-        vertex Vertex screenVertex(uint id [[vertex_id]]) {
-          float2 uv = float2(id & 1, id >> 1);
-          return {float4(uv * float2(2,-2) + float2(-1,1), 0, 1), uv};
-        }
-        fragment float4 screenFragmentNearest(Vertex in [[stage_in]], texture2d<float> image [[texture(0)]]) {
-          constexpr sampler s(filter::nearest, address::clamp_to_edge);
-          return image.sample(s, in.uv);
-        }
-        fragment float4 screenFragmentLinear(Vertex in [[stage_in]], texture2d<float> image [[texture(0)]]) {
-          constexpr sampler s(filter::linear, address::clamp_to_edge);
-          return image.sample(s, in.uv);
-        }
-        """, options: nil)
+    let archive = MetalPipelineArchive(
+      device: device,
+      scope: "presenter",
+      descriptorTags: [
+        "color=\(MTLPixelFormat.bgra8Unorm.rawValue)",
+      ],
+      shaderSources: [presenterShader],
+      cacheDirectory: pipelineCacheDirectory ?? MetalPipelineArchive.defaultPresenterCacheDirectory
+    )
+    self.pipelineArchive = archive
+    let library = try device.makeLibrary(source: presenterShader, options: nil)
     func makePipeline(fragment: String) throws -> MTLRenderPipelineState {
+      guard let vertexFunction = library.makeFunction(name: "screenVertex"),
+            let fragmentFunction = library.makeFunction(name: fragment)
+      else { throw ResidentMetalCanvas.Failure.unavailable }
       let descriptor = MTLRenderPipelineDescriptor()
-      descriptor.vertexFunction = library.makeFunction(name: "screenVertex")
-      descriptor.fragmentFunction = library.makeFunction(name: fragment)
-      let attachment = descriptor.colorAttachments[0]!
-      attachment.pixelFormat = .bgra8Unorm
-      if compositeBackground {
-        attachment.isBlendingEnabled = true
-        attachment.sourceRGBBlendFactor = .one
-        attachment.sourceAlphaBlendFactor = .one
-        attachment.destinationRGBBlendFactor = .oneMinusSourceAlpha
-        attachment.destinationAlphaBlendFactor = .oneMinusSourceAlpha
+      descriptor.vertexFunction = vertexFunction
+      descriptor.fragmentFunction = fragmentFunction
+      if let attachment = descriptor.colorAttachments[0] {
+        attachment.pixelFormat = .bgra8Unorm
+        if compositeBackground {
+          attachment.isBlendingEnabled = true
+          attachment.sourceRGBBlendFactor = .one
+          attachment.sourceAlphaBlendFactor = .one
+          attachment.destinationRGBBlendFactor = .oneMinusSourceAlpha
+          attachment.destinationAlphaBlendFactor = .oneMinusSourceAlpha
+        }
       }
-      return try device.makeRenderPipelineState(descriptor: descriptor)
+      return try archive.makeRenderPipelineState(descriptor: descriptor)
     }
     nearestPipeline = try makePipeline(fragment: "screenFragmentNearest")
     linearPipeline = try makePipeline(fragment: "screenFragmentLinear")
+    archive.persistIfNeeded()
   }
 
   /// Borrow a drawable only for this submission. A nil acquisition drops display work alone.

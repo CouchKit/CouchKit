@@ -408,11 +408,19 @@ final class ImmediateMetalSession {
     let movingReflections = MovingReflections()
     private var demand = CanvasTextureBudget.Demand()
 
-    init(device: MTLDevice, main: CouchBitmapCanvas, limit: Int, options: MetalRendererOptions = .standard) throws {
+    init(device: MTLDevice, main: CouchBitmapCanvas, limit: Int,
+         options: MetalRendererOptions = .standard,
+         pipelineCacheDirectory: URL? = nil) throws {
         guard main.bytes != nil, (1...4096).contains(main.width), (1...4096).contains(main.height),
               main.width * main.height * 16 <= limit else { throw GPU.Failure.unsupported }
         self.options = options
-        gpu = try GPU(device: device, width: main.width, height: main.height, options: options)
+        gpu = try GPU(
+            device: device,
+            width: main.width,
+            height: main.height,
+            options: options,
+            pipelineCacheDirectory: pipelineCacheDirectory
+        )
         guard gpu.liveTextureBytes <= limit else { throw GPU.Failure.unsupported }
         self.main = main
         self.limit = limit

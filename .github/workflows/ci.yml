@@ -41,6 +41,8 @@ jobs:
           node --check scripts/sync-web-play.mjs
           node scripts/sync-web-play.mjs --check
           node --check Examples/Tsumiki/game.js
+          node --check Examples/ThreeFog3D/src/quality.js
+          node --test Examples/ThreeFog3D/test/quality.test.mjs
           node --jitless Tests/Bench/canvas-hotpath.mjs --check
           node Tests/Bench/game-sample.test.mjs
 

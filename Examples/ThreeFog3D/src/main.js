@@ -307,7 +307,7 @@ function start(gl) {
     const line = (s, color) => { if (color) hud.fillStyle = color; hud.fillText(s, x, (y += lh)); hud.fillStyle = '#c9d1d9'; };
     const q = governor.level, target = governor.history[governor.history.length - 1].fps;
     line('quality ' + q.name + (governor.adaptive ? ' (auto)' : ' (pinned)') + '  ' + target + ' fps target  fog ' + fogSteps + ' steps · ' + N + '³  scale ' + (host ? host.renderScale : 1) + ' (' + bufferW + '×' + bufferH + ')', '#f0e6d2');
-    line((host ? host.model : '?') + '  GPU tier ' + tier + (governor.history.length > 1 ? '  stepped down: ' + governor.history.slice(1).map((h) => h.level).join(' → ') : ''));
+    line((host ? host.model : '?') + '  GPU tier ' + tier + (governor.history.length > 1 ? '  history: ' + governor.history.slice(1).map((h) => h.level).join(' → ') : ''));
     line('fps ' + fps.toFixed(1) + '  p95 ' + p95.toFixed(1) + ' ms  render cpu ' + renderMs.toFixed(1) + ' ms', fps >= target * 0.92 ? '#7ee787' : fps >= target * 0.75 ? '#e3b341' : '#ff7b72');
     line('getShaderPrecisionFormat  three: ' + renderer.capabilities.precision);
     for (const shader of ['VERTEX', 'FRAGMENT']) {

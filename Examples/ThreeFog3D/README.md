@@ -32,7 +32,7 @@ The demo picks a quality level for each device and shows it in the overlay (`qua
 | `hd-30` | 30 fps | 16 |
 
 - **Starting level:** the Apple TV HD (A8, `AppleTV5,x`) starts at `hd-60`. Newer models start at `full`.
-- **Stepping down:** after a 3 s warmup, the demo drops one level whenever more than 3% of frames miss their deadline in two 2-second windows in a row. If 60 fps is still out of reach, it settles at a steady 30 fps with `CouchKit.setFrameRate(30)`. The overlay and perf report show the rate the host actually applied. On a host without `setFrameRate` (an older CouchKit), the governor stops at `hd-60-lite` instead of going below 60 fps. It never steps back up, so it doesn't oscillate.
+- **Adaptive governor:** after a 3 s warmup, the governor ignores isolated stalls and brief `<= 200 ms` bursts, and steps down one level whenever sustained misses exceed 3% across two consecutive 2-second windows. Auto mode stays at or above 60 fps (`hd-60-lite` is the auto floor; `hd-30` is manual-only). After holding `< 0.5%` misses for 10 s, it probes back up one level with exponential backoff (up to 160 s) and a 60 s oscillation cooldown so it never thrashes. The overlay and perf report show the rate the host actually applied.
 - **Render scale:** set at launch from the model, 0.6 on the HD and 0.75 elsewhere.
-- **Pinning:** `-tf_quality <level>` pins a level. Fixed frames always use `full`; perf runs (`-tf_seconds`) and soaks hold their starting level.
+- **Pinning:** `-tf_quality <level>` disables the governor and pins a level (including sub-60 levels such as `hd-30` via `CouchKit.setFrameRate(30)`). Fixed frames always use `full`; perf runs (`-tf_seconds`) and soaks hold their starting level.
 

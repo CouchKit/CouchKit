@@ -32,6 +32,7 @@ final class MetalPipelineArchive: @unchecked Sendable {
 
   struct Stats: Sendable, Equatable {
     let cacheKey: String
+    let binaryArchivesSupported: Bool
     let archiveURL: URL?
     let computeArchiveURL: URL?
     let pointerURL: URL?
@@ -313,6 +314,7 @@ final class MetalPipelineArchive: @unchecked Sendable {
   typealias MergeAddFilter = @Sendable (_ attemptIndex: Int) -> Bool
 
   private let device: MTLDevice
+  private let binaryArchivesSupported: Bool
   // Metal's binary archive serialization (`MTLBinaryArchive.serialize(to:)`) is not safe to invoke
   // concurrently across instances in the same process; serialize all archive I/O and mutations here.
   private static let archiveLock = NSLock()
@@ -320,6 +322,19 @@ final class MetalPipelineArchive: @unchecked Sendable {
   private let safeScope: String
   private let cacheKey: String
   private let lockURL: URL?
+
+  /// Returns whether `device` supports `MTLBinaryArchive` runtime pipeline caching.
+  ///
+  /// Apple's Metal Feature Set Tables require Apple GPU Family 3 (A9+) or Mac GPU Family 2.
+  /// Older GPUs such as Apple TV HD (A8, `.apple2`) expose `MTLBinaryArchive` at the API level
+  /// but permanently deadlock inside `addRenderPipelineFunctions(descriptor:)`.
+  static func supportsBinaryArchives(on device: MTLDevice) -> Bool {
+    supportsBinaryArchives(supportsFamily: device.supportsFamily)
+  }
+
+  static func supportsBinaryArchives(supportsFamily: (MTLGPUFamily) -> Bool) -> Bool {
+    supportsFamily(.apple3) || supportsFamily(.mac2)
+  }
 
   private var renderLane: Lane
   private var computeLane: Lane
@@ -370,10 +385,14 @@ final class MetalPipelineArchive: @unchecked Sendable {
     scope: String,
     descriptorTags: [String],
     shaderSources: [String],
-    cacheDirectory: URL?
+    cacheDirectory: URL?,
+    binaryArchivesSupported: Bool? = nil
   ) {
     self.device = device
-    self.cacheDirectory = cacheDirectory
+    let isSupported = binaryArchivesSupported ?? Self.supportsBinaryArchives(on: device)
+    self.binaryArchivesSupported = isSupported
+    let effectiveDirectory = isSupported ? cacheDirectory : nil
+    self.cacheDirectory = effectiveDirectory
     let sanitizedScope = Self.sanitizeScope(scope)
     self.safeScope = sanitizedScope
     let key = Self.computeCacheKey(
@@ -384,7 +403,7 @@ final class MetalPipelineArchive: @unchecked Sendable {
     )
     self.cacheKey = key
 
-    if let directory = cacheDirectory {
+    if let directory = effectiveDirectory {
       let lockFileURL = directory.appendingPathComponent(
         Self.lockFilename(safeScope: sanitizedScope),
         isDirectory: false
@@ -413,6 +432,7 @@ final class MetalPipelineArchive: @unchecked Sendable {
     Self.withArchiveLock {
       Stats(
         cacheKey: cacheKey,
+        binaryArchivesSupported: binaryArchivesSupported,
         archiveURL: renderLane.activeGenerationURL,
         computeArchiveURL: computeLane.initialized ? computeLane.activeGenerationURL : nil,
         pointerURL: renderLane.pointerURL,
@@ -430,7 +450,11 @@ final class MetalPipelineArchive: @unchecked Sendable {
   }
 
   func makeRenderPipelineState(descriptor: MTLRenderPipelineDescriptor) throws -> MTLRenderPipelineState {
-    try Self.withArchiveLock {
+    guard binaryArchivesSupported else {
+      descriptor.binaryArchives = nil
+      return try device.makeRenderPipelineState(descriptor: descriptor)
+    }
+    return try Self.withArchiveLock {
       renderLane.ensureOpen(device: device, in: cacheDirectory, lockURL: lockURL)
       guard let archive = renderLane.archive else {
         return try device.makeRenderPipelineState(descriptor: descriptor)
@@ -468,7 +492,11 @@ final class MetalPipelineArchive: @unchecked Sendable {
   }
 
   func makeComputePipelineState(descriptor: MTLComputePipelineDescriptor) throws -> MTLComputePipelineState {
-    try Self.withArchiveLock {
+    guard binaryArchivesSupported else {
+      descriptor.binaryArchives = nil
+      return try device.makeComputePipelineState(descriptor: descriptor, options: [], reflection: nil)
+    }
+    return try Self.withArchiveLock {
       computeLane.ensureOpen(device: device, in: cacheDirectory, lockURL: lockURL)
       guard let archive = computeLane.archive else {
         return try device.makeComputePipelineState(descriptor: descriptor, options: [], reflection: nil)
@@ -531,7 +559,8 @@ final class MetalPipelineArchive: @unchecked Sendable {
   /// Never throws; any I/O or serialization failure fails open cleanly.
   @discardableResult
   func persistIfNeeded() -> Bool {
-    Self.withArchiveLock {
+    guard binaryArchivesSupported else { return false }
+    return Self.withArchiveLock {
       guard let directory = cacheDirectory, let lockURL else { return false }
       let needsRender = renderLane.dirty
       let needsCompute = computeLane.dirty

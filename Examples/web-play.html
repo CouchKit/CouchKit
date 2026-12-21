@@ -2940,23 +2940,20 @@
       }
     }
 
-    // `raw` decodes without colorspace conversion (WebGL's UNPACK_COLORSPACE_CONVERSION_WEBGL = NONE); `needsRaw` on
-    // the result says whether that differs from the converted pixels.
-    function loadImageFromDataUrl(dataUrl, raw) {
-      if (!dataUrl || typeof dataUrl !== 'string') return null;
+    function loadImageCached(cacheKey, raw, decode) {
+      if (!cacheKey || typeof cacheKey !== 'string') return null;
       const gen = typeof bridge.__CK_C_GEN === 'function' ? bridge.__CK_C_GEN() : 0;
       if (gen !== imageCacheGen) {
         clearImageCache();
         imageCacheGen = gen;
       }
-      const key = raw ? '\u0000raw:' + dataUrl : dataUrl;
+      const key = raw ? '\u0000raw:' + cacheKey : cacheKey;
       if (imageCache[key]) {
         const idx = imageCacheOrder.indexOf(key);
         if (idx >= 0) { imageCacheOrder.splice(idx, 1); imageCacheOrder.push(key); }
         return imageCache[key].image;
       }
-      if (typeof bridge.__CK_C_LOAD_IMAGE !== 'function') return null;
-      const meta = bridge.__CK_C_LOAD_IMAGE(dataUrl, !!raw);
+      const meta = decode();
       if (!meta || meta.length < 3 || !meta[0]) return null;
       // All aliases read the same revocable ID, even if the public image is frozen.
       const entry = { id: meta[0], elements: new Map() };
@@ -2988,8 +2985,27 @@
       return entry.image;
     }
 
+    // `raw` decodes without colorspace conversion (WebGL's UNPACK_COLORSPACE_CONVERSION_WEBGL = NONE); `needsRaw` on
+    // the result says whether that differs from the converted pixels.
+    function loadImageFromDataUrl(dataUrl, raw) {
+      if (!dataUrl || typeof dataUrl !== 'string') return null;
+      return loadImageCached(dataUrl, raw, () => {
+        if (typeof bridge.__CK_C_LOAD_IMAGE !== 'function') return null;
+        return bridge.__CK_C_LOAD_IMAGE(dataUrl, !!raw);
+      });
+    }
+
+    function loadImageFromBytes(cacheKey, bytes, raw) {
+      if (!cacheKey || typeof cacheKey !== 'string' || !bytes) return null;
+      return loadImageCached(cacheKey, raw, () => {
+        if (typeof bridge.__CK_C_LOAD_IMAGE_BYTES !== 'function') return null;
+        return bridge.__CK_C_LOAD_IMAGE_BYTES(bytes, !!raw);
+      });
+    }
+
     return { bridge, sources, Canvas2DShim, CanvasElementShim, CanvasGradientShim, CanvasPatternShim,
       Path2DShim, DOMMatrixReadOnlyShim, DOMMatrixShim, drawPadBadge, drawQR, loadFont, loadImageFromDataUrl,
+      loadImageFromBytes,
       CommandBuffer, visitPathRuns, flushPaths: pqFlush, drawBatching, bindBitmapSource, bindElementSource, linkElementSource,
       domError, MAX_ACTIVE_RECORDINGS, MAX_LIVE_DRAW_LISTS, MAX_DRAW_LIST_COMMANDS, MAX_DRAW_LIST_PATH_WORDS };
   }

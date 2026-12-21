@@ -67,8 +67,7 @@ function buildGLB(THREE) {
     bufferViews: views,
     buffers: [{ byteLength: offset }],
   };
-  // JSON.stringify of this object is ASCII; TextEncoder isn't available on every host (tvOS JavaScriptCore).
-  const text = Uint8Array.from(JSON.stringify(json), (c) => c.charCodeAt(0));
+  const text = new TextEncoder().encode(JSON.stringify(json));
   const jsonLen = (text.length + 3) & ~3;
   const glb = new Uint8Array(12 + 8 + jsonLen + 8 + offset);
   const dv = new DataView(glb.buffer);

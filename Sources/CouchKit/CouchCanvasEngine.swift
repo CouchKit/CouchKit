@@ -129,6 +129,8 @@ public final class CouchCanvasEngine {
     private var windowStartSurfaceWaitTicks: UInt64 = 0
     /// Default maximum number of active offscreen canvases allowed concurrently per engine.
     public static let defaultMaxOffscreenCanvases = 256
+    /// Maximum encoded image byte payload accepted by `loadImageFromData` / `__CK_C_LOAD_IMAGE_BYTES` (64 MiB).
+    static let maxEncodedImageBytes = 64 << 20
     /// Default maximum number of active `CanvasPattern` snapshots allowed concurrently per engine.
     public static let defaultMaxPatterns = 256
     /// Maximum active offscreen canvases permitted concurrently on this engine.
@@ -861,26 +863,42 @@ public final class CouchCanvasEngine {
     /// instead (no conversion), for WebGL's `UNPACK_COLORSPACE_CONVERSION_WEBGL = NONE`. `needsRaw` is 1 when the
     /// two differ (an RGB image tagged with a non-sRGB profile), so callers decode the raw variant only then.
     func loadImageFromDataURL(_ dataUrl: String, raw: Bool = false) -> [Int] {
-        guard !dataUrl.isEmpty, canAllocateOffscreenCanvas() else { return [] }
+        guard !dataUrl.isEmpty,
+              canAllocateOffscreenCanvas(),
+              dataUrl.utf8.count <= Self.maxEncodedImageBytes * 2 else { return [] }
         let rawB64: String
         if let range = dataUrl.range(of: ";base64,") {
             rawB64 = String(dataUrl[range.upperBound...])
         } else {
             rawB64 = dataUrl
         }
-        guard let imgData = Data(base64Encoded: rawB64, options: .ignoreUnknownCharacters),
-              let src = CGImageSourceCreateWithData(imgData as CFData, nil),
-              let cgImg = CGImageSourceCreateImageAtIndex(src, 0, nil) else { return [] }
+        guard let imgData = Data(base64Encoded: rawB64, options: .ignoreUnknownCharacters) else { return [] }
+        return loadImageFromData(imgData, raw: raw, maxDimension: 512)
+    }
+
+    /// Decodes encoded image bytes (PNG, JPEG, HEIC, …) into a new offscreen canvas: `[id, width, height, needsRaw]`,
+    /// or `[]`. `maxDimension` bounds the longest edge (default 512 for `data:` URLs; up to `CouchBitmapCanvas.maxDimension`
+    /// for binary `Blob` / `blob:` URL decodes).
+    func loadImageFromData(_ imgData: Data, raw: Bool = false, maxDimension: Int = 512) -> [Int] {
+        guard !imgData.isEmpty,
+              imgData.count <= Self.maxEncodedImageBytes,
+              canAllocateOffscreenCanvas(),
+              let src = CGImageSourceCreateWithData(imgData as CFData, nil) else { return [] }
+        // Preflight header dimensions before decoding pixels so tiny compressed image bombs never allocate huge bitmaps.
+        guard let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+              let propW = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
+              let propH = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue,
+              CouchBitmapCanvas.bufferByteCount(width: propW, height: propH) != nil else { return [] }
+        guard let cgImg = CGImageSourceCreateImageAtIndex(src, 0, nil) else { return [] }
         let srcW = cgImg.width
         let srcH = cgImg.height
         // Decoding draws the full-size image, so refuse one larger than a canvas buffer may be.
-        guard srcW > 0, srcH > 0,
-              case let (pixels, overflow) = srcW.multipliedReportingOverflow(by: srcH), !overflow,
-              pixels <= CouchBitmapCanvas.maxBufferBytes / 4 else { return [] }
-        let maxDim = 512
-        let scale = min(1.0, Double(maxDim) / Double(max(srcW, srcH)))
+        guard CouchBitmapCanvas.bufferByteCount(width: srcW, height: srcH) != nil else { return [] }
+        let limit = max(1, min(maxDimension, CouchBitmapCanvas.maxDimension))
+        let scale = min(1.0, Double(limit) / Double(max(srcW, srcH)))
         let dstW = max(1, Int((Double(srcW) * scale).rounded()))
         let dstH = max(1, Int((Double(srcH) * scale).rounded()))
+        guard CouchBitmapCanvas.bufferByteCount(width: dstW, height: dstH) != nil else { return [] }
 
         guard let id = allocateOffscreenCanvasId() else { return [] }
         let cv = CouchBitmapCanvas(id: id, doubleBuffered: false)

@@ -1,4 +1,5 @@
 """Synthetic DeviceTest runs. No hardware, signing, network or timing assertions."""
+import copy
 import json
 import math
 import os
@@ -9,6 +10,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest import mock
 
 import evidence
 import report
@@ -46,18 +48,21 @@ class Evidence(unittest.TestCase):
         save(self.run_dir / "host.json", {"ok": True, "sanitizers": {"ok": True},
                                           "leaks": [{"ok": True, "package": name} for name in ("CouchKit", "CouchKit3D")]})
 
-    def device(self, model, tier="merge", missing=None, lost=False, mutate=None):
+    def device(self, model, tier="merge", missing=None, lost=False, mutate=None, manifest=MANIFEST):
         d = self.run_dir / model
         d.mkdir(exist_ok=True)
         save(d / "device.json", {"model": model, "name": "Test", "os": "18"})
         rows = []
-        for scene in MANIFEST["golden"]:
+        for idx, scene in enumerate(manifest["golden"]):
             name = scene["name"]
             raw = {"scene": name, "run": "fixture", "ok": True}
             row = {"scene": name, "device": model, "verdict": "pass", "metrics": {"psnr": 60, "badPct": 0}}
             if "expect" in scene:
                 raw = {"error": "no report"} if lost else dict(raw, ok=False, error="ReferenceError: Can't find variable: TextDecoder")
                 row.update(verdict="xfail", metrics=None, note=raw["error"] + " · known: " + evidence.blocker(scene, model))
+            elif lost and idx == 0:
+                raw = {"error": "no report"}
+                row.update(verdict="fail", metrics=None, note="no report")
             save(d / (name + ".json"), raw)
             rows.append(row)
 
@@ -98,7 +103,7 @@ class Evidence(unittest.TestCase):
             mutate(d, rows)
         args = SimpleNamespace(tier=tier, head=HEAD, base=BASE if tier == "merge" else None, require_pad_load=True,
                                clean=True, builds={"head": build(HEAD), "base": build(BASE)})
-        return report.build_tv(self.run_dir, model, args, MANIFEST, rows)
+        return report.build_tv(self.run_dir, model, args, manifest, rows)
 
     def check(self, script, *args, body="", ok=False, paths=None):
         env = dict(os.environ, PR_HEAD=HEAD)
@@ -117,7 +122,7 @@ class Evidence(unittest.TestCase):
         self.check("check-pr-body.py", body=body, ok=True)
         self.check("check-pr-body.py", body="Device tests: not applicable — prose change only", paths=b"Sources/README.md\0", ok=True)
         for bad in (body.replace(HEAD, BASE), body.replace("**PASS**", "**FAIL**", 1),
-                    body.replace("ReferenceError: Can't find variable: TextDecoder", "no report"),
+                    body.replace("**PASS** PSNR 60 dB, 0% off", "**XFAIL** PSNR — dB, —% off · no report", 1),
                     body.split("| gate |")[0] + "| gate | Test |\n|---|---|"):
             self.check("check-pr-body.py", body=bad)
 
@@ -171,14 +176,22 @@ class Evidence(unittest.TestCase):
         self.check("report.py", "merge", a, b, *flags)
 
     def test_xfail_requires_issue_and_signature(self):
+        xfail_manifest = copy.deepcopy(MANIFEST)
+        scene = next(s for s in xfail_manifest["golden"] if s["name"] == "gltf-textured")
+        scene["expect"] = {"tvos": {"status": "fail", "blockedBy": "#27: fixture xfail"}}
+
         def change(d, rows):
             path = d / "gltf-textured.json"
             row = next(row for row in rows if row["scene"] == "gltf-textured")
             save(path, dict(json.loads(path.read_text()), error=reason))
             row["note"] = reason + " · known: " + issue
-        for reason, issue in (("fatal: unrelated crash", "#27"), ("ReferenceError: Can't find variable: TextDecoder", "#999")):
-            with self.subTest(reason=reason, issue=issue):
-                self.assertFalse(self.device("AppleTV5,3", mutate=change)["ok"])
+
+        with mock.patch.object(evidence, "MANIFEST", xfail_manifest):
+            self.assertTrue(self.device("AppleTV5,3", manifest=xfail_manifest)["ok"])
+            self.assertFalse(self.device("AppleTV5,3", lost=True, manifest=xfail_manifest)["ok"])
+            for reason, issue in (("fatal: unrelated crash", "#27"), ("ReferenceError: Can't find variable: TextDecoder", "#999")):
+                with self.subTest(reason=reason, issue=issue):
+                    self.assertFalse(self.device("AppleTV5,3", mutate=change, manifest=xfail_manifest)["ok"])
 
     def test_run_metadata(self):
         def change(d, rows):
@@ -212,9 +225,8 @@ class Evidence(unittest.TestCase):
 
     def test_empty_and_mislabelled_pr_cells(self):
         body = report.section([self.device("AppleTV5,3", "smoke")], None)
-        for bad in (body.replace("#27", "#999"),
-                    body.replace("Can't find variable: TextDecoder", "crash"),
-                    body.replace("**PASS** PSNR 60 dB, 0% off", "**XFAIL** crash · known: #27", 1),
+        for bad in (body.replace("**PASS** PSNR 60 dB, 0% off", "**XFAIL** crash · known: #27", 1),
+                    body.replace("**PASS** PSNR 60 dB, 0% off", "**XFAIL** PSNR — dB, —% off · ReferenceError: Can't find variable: TextDecoder · known: #999", 1),
                     re.sub(r"\*\*PASS\*\* [^|]+", "**PASS** no measurements ", body),
                     body.replace("p95 17 ms (budget 18.5), 0 dropped/min", "p95 — ms")):
             self.assertNotEqual(body, bad)
@@ -242,7 +254,7 @@ class Evidence(unittest.TestCase):
                        lambda b: b["perf"]["ab"]["fog3d"]["base"].update(runs=[]),
                        lambda b: b["perf"]["ab"]["fog3d"]["head"].setdefault("runs", [{}])[0].update(seconds=1),
                        lambda b: b["perf"]["padLoad"].update(stats=[]),
-                       lambda b: next(g for g in b["gates"] if g["status"] == "xfail").update(detail="crash · known: #999")):
+                       lambda b: next(g for g in b["gates"] if g["gate"].startswith("golden ")).update(status="xfail", detail="crash · known: #999")):
             b = self.device("AppleTV5,3")
             damage(b)
             with self.subTest(line=damage.__code__.co_firstlineno):

@@ -651,6 +651,62 @@ final class CouchGLTextureSourceNativeTests: XCTestCase {
                        + "\"webgl2Only\":[1280],\"ok565\":[],\"float\":[1280],\"halfOES\":[1280]}")
     }
 
+    /// Embedded PNGs loaded from `blob:` URLs via both `HTMLImageElement` (`createElementNS`) and `createImageBitmap(blob)`
+    /// upload exact texels to WebGL 2, including Display P3 raw colorspace preservation after `URL.revokeObjectURL`.
+    func testBlobImageAndBlobImageBitmapUploadTexelsOnWebGL2() throws {
+        try makeGL(.webgl2)
+        let srgbURL = try couchPNGDataURL(width: 2, height: 2, pixels: quad, space: XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB)))
+        let p3Px: [UInt8] = [200, 60, 30, 255]
+        let p3URL = try couchPNGDataURL(width: 1, height: 1, pixels: p3Px, space: XCTUnwrap(CGColorSpace(name: CGColorSpace.displayP3)))
+        js("""
+        var blobResult = null;
+        (async function () {
+          drainErrors();
+          const srgbBlob = await (await fetch('\(srgbURL)')).blob();
+          const p3Blob = await (await fetch('\(p3URL)')).blob();
+          const srgbObjUrl = URL.createObjectURL(srgbBlob);
+          const p3ObjUrl = URL.createObjectURL(p3Blob);
+
+          const img = document.createElementNS('http://www.w3.org/1999/xhtml', 'img');
+          img.src = srgbObjUrl;
+          const p3Img = document.createElementNS('http://www.w3.org/1999/xhtml', 'img');
+          p3Img.src = p3ObjUrl;
+          const bmp = await createImageBitmap(srgbBlob, { premultiplyAlpha: 'none', colorSpaceConversion: 'none' });
+          const p3Bmp = await createImageBitmap(p3Blob, { premultiplyAlpha: 'none', colorSpaceConversion: 'none' });
+
+          URL.revokeObjectURL(srgbObjUrl);
+          URL.revokeObjectURL(p3ObjUrl);
+
+          const tImg = newTexture();
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
+          const imgPx = texels(tImg, 2, 2);
+
+          const tBmp = newTexture();
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, bmp);
+          const bmpPx = texels(tBmp, 2, 2);
+
+          gl.pixelStorei(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL, gl.NONE);
+          const tP3Img = newTexture();
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, p3Img);
+          const p3ImgPx = texels(tP3Img, 1, 1);
+
+          const tP3Bmp = newTexture();
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, p3Bmp);
+          const p3BmpPx = texels(tP3Bmp, 1, 1);
+
+          bmp.close();
+          p3Bmp.close();
+          blobResult = { imgPx, bmpPx, p3ImgPx, p3BmpPx, err: errors() };
+        })();
+        """)
+        let result = json("return blobResult;")
+        XCTAssertTrue(result.contains("\"imgPx\":\(quadJSON)"), result)
+        XCTAssertTrue(result.contains("\"bmpPx\":\(quadJSON)"), result)
+        XCTAssertTrue(result.contains("\"p3ImgPx\":[200,60,30,255]"), result)
+        XCTAssertTrue(result.contains("\"p3BmpPx\":[200,60,30,255]"), result)
+        XCTAssertTrue(result.contains("\"err\":[]"), result)
+    }
+
     // MARK: - Three.js
 
     /// A TextureLoader-textured mesh renders the texture's colors. Needs a Three.js IIFE bundle (global `THREE` with

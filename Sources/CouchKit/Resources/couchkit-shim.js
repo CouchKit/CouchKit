@@ -2795,23 +2795,20 @@
       }
     }
 
-    // `raw` decodes without colorspace conversion (WebGL's UNPACK_COLORSPACE_CONVERSION_WEBGL = NONE); `needsRaw` on
-    // the result says whether that differs from the converted pixels.
-    function loadImageFromDataUrl(dataUrl, raw) {
-      if (!dataUrl || typeof dataUrl !== 'string') return null;
+    function loadImageCached(cacheKey, raw, decode) {
+      if (!cacheKey || typeof cacheKey !== 'string') return null;
       const gen = typeof bridge.__CK_C_GEN === 'function' ? bridge.__CK_C_GEN() : 0;
       if (gen !== imageCacheGen) {
         clearImageCache();
         imageCacheGen = gen;
       }
-      const key = raw ? '\u0000raw:' + dataUrl : dataUrl;
+      const key = raw ? '\u0000raw:' + cacheKey : cacheKey;
       if (imageCache[key]) {
         const idx = imageCacheOrder.indexOf(key);
         if (idx >= 0) { imageCacheOrder.splice(idx, 1); imageCacheOrder.push(key); }
         return imageCache[key].image;
       }
-      if (typeof bridge.__CK_C_LOAD_IMAGE !== 'function') return null;
-      const meta = bridge.__CK_C_LOAD_IMAGE(dataUrl, !!raw);
+      const meta = decode();
       if (!meta || meta.length < 3 || !meta[0]) return null;
       // All aliases read the same revocable ID, even if the public image is frozen.
       const entry = { id: meta[0], elements: new Map() };
@@ -2843,8 +2840,27 @@
       return entry.image;
     }
 
+    // `raw` decodes without colorspace conversion (WebGL's UNPACK_COLORSPACE_CONVERSION_WEBGL = NONE); `needsRaw` on
+    // the result says whether that differs from the converted pixels.
+    function loadImageFromDataUrl(dataUrl, raw) {
+      if (!dataUrl || typeof dataUrl !== 'string') return null;
+      return loadImageCached(dataUrl, raw, () => {
+        if (typeof bridge.__CK_C_LOAD_IMAGE !== 'function') return null;
+        return bridge.__CK_C_LOAD_IMAGE(dataUrl, !!raw);
+      });
+    }
+
+    function loadImageFromBytes(cacheKey, bytes, raw) {
+      if (!cacheKey || typeof cacheKey !== 'string' || !bytes) return null;
+      return loadImageCached(cacheKey, raw, () => {
+        if (typeof bridge.__CK_C_LOAD_IMAGE_BYTES !== 'function') return null;
+        return bridge.__CK_C_LOAD_IMAGE_BYTES(bytes, !!raw);
+      });
+    }
+
     return { bridge, sources, Canvas2DShim, CanvasElementShim, CanvasGradientShim, CanvasPatternShim,
       Path2DShim, DOMMatrixReadOnlyShim, DOMMatrixShim, drawPadBadge, drawQR, loadFont, loadImageFromDataUrl,
+      loadImageFromBytes,
       CommandBuffer, visitPathRuns, flushPaths: pqFlush, drawBatching, bindBitmapSource, bindElementSource, linkElementSource,
       domError, MAX_ACTIVE_RECORDINGS, MAX_LIVE_DRAW_LISTS, MAX_DRAW_LIST_COMMANDS, MAX_DRAW_LIST_PATH_WORDS };
   }
@@ -2852,6 +2868,7 @@
 
   const { bridge, sources, Canvas2DShim, CanvasElementShim, CanvasGradientShim, CanvasPatternShim,
     Path2DShim, DOMMatrixReadOnlyShim, DOMMatrixShim, drawPadBadge, drawQR, loadFont, loadImageFromDataUrl,
+    loadImageFromBytes,
     bindBitmapSource, bindElementSource, linkElementSource, domError, flushPaths, drawBatching } = createCanvasRuntime(global, global, Float64Array);
   // Direct canvas bridge calls outside the context must observe the same pending queue.
   Object.assign(global, bridge);
@@ -2861,6 +2878,804 @@
   if (typeof global.CanvasGradient === 'undefined') global.CanvasGradient = CanvasGradientShim;
   if (typeof global.CanvasPattern === 'undefined') global.CanvasPattern = CanvasPatternShim;
   if (typeof global.CanvasRenderingContext2D === 'undefined') global.CanvasRenderingContext2D = Canvas2DShim;
+
+  // ---- TextDecoder / TextEncoder (WHATWG UTF-8) ----
+  const UTF8_LABELS = Object.create(null);
+  ['utf-8', 'utf8', 'unicode-1-1-utf-8', 'unicode11utf8', 'unicode20utf8', 'x-unicode20utf8'].forEach((l) => {
+    UTF8_LABELS[l] = true;
+  });
+
+  function toUint8View(input, fnName) {
+    if (input === undefined) return new Uint8Array(0);
+    if (input instanceof ArrayBuffer) return new Uint8Array(input);
+    if (typeof SharedArrayBuffer !== 'undefined' && input instanceof SharedArrayBuffer) return new Uint8Array(input);
+    if (ArrayBuffer.isView(input)) return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+    throw new TypeError(fnName + ': input must be an ArrayBuffer or ArrayBufferView');
+  }
+
+  class TextDecoderShim {
+    constructor(label, options) {
+      const raw = label === undefined ? 'utf-8' : String(label);
+      const norm = raw.replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, '').toLowerCase();
+      if (!UTF8_LABELS[norm]) {
+        throw new RangeError("TextDecoder: unsupported encoding '" + raw + "'");
+      }
+      if (options !== undefined && options !== null && typeof options !== 'object') {
+        throw new TypeError('TextDecoder: options must be an object');
+      }
+      this._fatal = !!(options && options.fatal);
+      this._ignoreBOM = !!(options && options.ignoreBOM);
+      this._resetState();
+    }
+    _resetState() {
+      this._codePoint = 0;
+      this._bytesSeen = 0;
+      this._bytesNeeded = 0;
+      this._lowerBoundary = 0x80;
+      this._upperBoundary = 0xBF;
+      this._bomSeen = false;
+    }
+    get encoding() { return 'utf-8'; }
+    get fatal() { return this._fatal; }
+    get ignoreBOM() { return this._ignoreBOM; }
+    decode(input, options) {
+      if (options !== undefined && options !== null && typeof options !== 'object') {
+        throw new TypeError('TextDecoder.decode: options must be an object');
+      }
+      const stream = !!(options && options.stream);
+      const bytes = toUint8View(input, 'TextDecoder.decode');
+      const fatal = this._fatal;
+      const ignoreBOM = this._ignoreBOM;
+      let out = '';
+      const chunk = [];
+      const flush = () => {
+        if (chunk.length > 0) {
+          out += String.fromCharCode.apply(null, chunk);
+          chunk.length = 0;
+        }
+      };
+      const emit = (cp) => {
+        if (!this._bomSeen) {
+          this._bomSeen = true;
+          if (!ignoreBOM && cp === 0xFEFF) return;
+        }
+        if (cp <= 0xFFFF) {
+          chunk.push(cp);
+        } else {
+          const adj = cp - 0x10000;
+          chunk.push(0xD800 + (adj >> 10), 0xDC00 + (adj & 0x3FF));
+        }
+        if (chunk.length >= 4096) flush();
+      };
+      const failOrReplace = () => {
+        if (fatal) {
+          this._resetState();
+          throw new TypeError('The encoded data was not valid for encoding utf-8');
+        }
+        emit(0xFFFD);
+      };
+
+      const len = bytes.length;
+      for (let i = 0; i < len; i++) {
+        const b = bytes[i];
+        if (this._bytesNeeded === 0) {
+          if (b <= 0x7F) {
+            emit(b);
+          } else if (b >= 0xC2 && b <= 0xDF) {
+            this._bytesNeeded = 1;
+            this._codePoint = b & 0x1F;
+          } else if (b >= 0xE0 && b <= 0xEF) {
+            if (b === 0xE0) this._lowerBoundary = 0xA0;
+            else if (b === 0xED) this._upperBoundary = 0x9F;
+            this._bytesNeeded = 2;
+            this._codePoint = b & 0x0F;
+          } else if (b >= 0xF0 && b <= 0xF4) {
+            if (b === 0xF0) this._lowerBoundary = 0x90;
+            else if (b === 0xF4) this._upperBoundary = 0x8F;
+            this._bytesNeeded = 3;
+            this._codePoint = b & 0x07;
+          } else {
+            failOrReplace();
+          }
+        } else if (b < this._lowerBoundary || b > this._upperBoundary) {
+          this._codePoint = 0;
+          this._bytesNeeded = 0;
+          this._bytesSeen = 0;
+          this._lowerBoundary = 0x80;
+          this._upperBoundary = 0xBF;
+          i--;
+          failOrReplace();
+        } else {
+          this._lowerBoundary = 0x80;
+          this._upperBoundary = 0xBF;
+          this._codePoint = (this._codePoint << 6) | (b & 0x3F);
+          this._bytesSeen++;
+          if (this._bytesSeen === this._bytesNeeded) {
+            const cp = this._codePoint;
+            this._codePoint = 0;
+            this._bytesNeeded = 0;
+            this._bytesSeen = 0;
+            emit(cp);
+          }
+        }
+      }
+
+      if (!stream) {
+        const incomplete = this._bytesNeeded !== 0;
+        this._resetState();
+        if (incomplete) {
+          if (fatal) throw new TypeError('The encoded data was not valid for encoding utf-8');
+          chunk.push(0xFFFD);
+        }
+      }
+      flush();
+      return out;
+    }
+  }
+
+  class TextEncoderShim {
+    get encoding() { return 'utf-8'; }
+    encode(input) {
+      const s = input === undefined ? '' : String(input);
+      const len = s.length;
+      const out = new Uint8Array(len * 3);
+      let pos = 0;
+      for (let i = 0; i < len; i++) {
+        let cp = s.charCodeAt(i);
+        if (cp <= 0x7F) {
+          out[pos++] = cp;
+        } else if (cp <= 0x7FF) {
+          out[pos++] = 0xC0 | (cp >> 6);
+          out[pos++] = 0x80 | (cp & 0x3F);
+        } else if (cp >= 0xD800 && cp <= 0xDBFF) {
+          if (i + 1 < len) {
+            const lo = s.charCodeAt(i + 1);
+            if (lo >= 0xDC00 && lo <= 0xDFFF) {
+              i++;
+              cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+              out[pos++] = 0xF0 | (cp >> 18);
+              out[pos++] = 0x80 | ((cp >> 12) & 0x3F);
+              out[pos++] = 0x80 | ((cp >> 6) & 0x3F);
+              out[pos++] = 0x80 | (cp & 0x3F);
+              continue;
+            }
+          }
+          out[pos++] = 0xEF; out[pos++] = 0xBF; out[pos++] = 0xBD;
+        } else if (cp >= 0xDC00 && cp <= 0xDFFF) {
+          out[pos++] = 0xEF; out[pos++] = 0xBF; out[pos++] = 0xBD;
+        } else {
+          out[pos++] = 0xE0 | (cp >> 12);
+          out[pos++] = 0x80 | ((cp >> 6) & 0x3F);
+          out[pos++] = 0x80 | (cp & 0x3F);
+        }
+      }
+      return out.subarray(0, pos).slice();
+    }
+    encodeInto(source, destination) {
+      if (!(destination instanceof Uint8Array)) {
+        throw new TypeError('TextEncoder.encodeInto: destination must be a Uint8Array');
+      }
+      const s = source === undefined ? '' : String(source);
+      const len = s.length;
+      const cap = destination.length;
+      let read = 0;
+      let written = 0;
+      for (let i = 0; i < len; i++) {
+        let cp = s.charCodeAt(i);
+        let units = 1;
+        if (cp >= 0xD800 && cp <= 0xDBFF) {
+          if (i + 1 < len) {
+            const lo = s.charCodeAt(i + 1);
+            if (lo >= 0xDC00 && lo <= 0xDFFF) {
+              cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+              units = 2;
+            } else {
+              cp = 0xFFFD;
+            }
+          } else {
+            cp = 0xFFFD;
+          }
+        } else if (cp >= 0xDC00 && cp <= 0xDFFF) {
+          cp = 0xFFFD;
+        }
+        const need = cp <= 0x7F ? 1 : cp <= 0x7FF ? 2 : cp <= 0xFFFF ? 3 : 4;
+        if (written + need > cap) break;
+        if (need === 1) {
+          destination[written++] = cp;
+        } else if (need === 2) {
+          destination[written++] = 0xC0 | (cp >> 6);
+          destination[written++] = 0x80 | (cp & 0x3F);
+        } else if (need === 3) {
+          destination[written++] = 0xE0 | (cp >> 12);
+          destination[written++] = 0x80 | ((cp >> 6) & 0x3F);
+          destination[written++] = 0x80 | (cp & 0x3F);
+        } else {
+          destination[written++] = 0xF0 | (cp >> 18);
+          destination[written++] = 0x80 | ((cp >> 12) & 0x3F);
+          destination[written++] = 0x80 | ((cp >> 6) & 0x3F);
+          destination[written++] = 0x80 | (cp & 0x3F);
+        }
+        read += units;
+        if (units === 2) i++;
+      }
+      return { read, written };
+    }
+  }
+  if (typeof global.TextDecoder === 'undefined') global.TextDecoder = TextDecoderShim;
+  if (typeof global.TextEncoder === 'undefined') global.TextEncoder = TextEncoderShim;
+
+  // ---- AbortController / AbortSignal ----
+  const ABORT_SIGNAL_TOKEN = Object.freeze({});
+  const abortSignalState = new WeakMap();
+  function requireSignal(self, fnName) {
+    const st = abortSignalState.get(self);
+    if (!st) throw new TypeError(fnName + ': Illegal invocation');
+    return st;
+  }
+  function defaultAbortReason() {
+    return domError('AbortError', 'The operation was aborted.');
+  }
+  function triggerAbort(signal, reason) {
+    const st = abortSignalState.get(signal);
+    if (!st || st.aborted) return;
+    st.aborted = true;
+    st.reason = reason !== undefined ? reason : defaultAbortReason();
+    const ev = {
+      type: 'abort',
+      target: signal,
+      currentTarget: signal,
+      defaultPrevented: false,
+      preventDefault() {},
+    };
+    signal.dispatchEvent(ev);
+  }
+
+  class AbortSignalShim {
+    constructor(token) {
+      if (token !== ABORT_SIGNAL_TOKEN) throw new TypeError('Illegal constructor');
+      abortSignalState.set(this, {
+        aborted: false,
+        reason: undefined,
+        onabort: null,
+        listeners: Object.create(null),
+      });
+    }
+    get aborted() { return requireSignal(this, 'AbortSignal.aborted').aborted; }
+    get reason() { return requireSignal(this, 'AbortSignal.reason').reason; }
+    get onabort() { return requireSignal(this, 'AbortSignal.onabort').onabort; }
+    set onabort(fn) {
+      const st = requireSignal(this, 'AbortSignal.onabort');
+      st.onabort = typeof fn === 'function' ? fn : null;
+    }
+    throwIfAborted() {
+      const st = requireSignal(this, 'AbortSignal.throwIfAborted');
+      if (st.aborted) throw st.reason;
+    }
+    addEventListener(type, listener, options) {
+      const st = requireSignal(this, 'AbortSignal.addEventListener');
+      if (listener == null || (typeof listener !== 'function' && typeof listener !== 'object')) return;
+      const key = String(type);
+      const opts = typeof options === 'object' && options !== null ? options : null;
+      const once = !!(opts && opts.once);
+      const optSignal = opts ? opts.signal : undefined;
+      if (optSignal !== undefined) {
+        if (!abortSignalState.has(optSignal)) {
+          throw new TypeError('AbortSignal.addEventListener: options.signal must be an AbortSignal');
+        }
+        if (optSignal.aborted) return;
+      }
+      const bucket = st.listeners[key] || (st.listeners[key] = []);
+      for (let i = 0; i < bucket.length; i++) {
+        if (bucket[i].listener === listener) return;
+      }
+      const entry = { listener, once, removed: false, signal: optSignal || null, onSignalAbort: null };
+      bucket.push(entry);
+      if (optSignal) {
+        const onSignalAbort = () => this.removeEventListener(key, listener);
+        entry.onSignalAbort = onSignalAbort;
+        optSignal.addEventListener('abort', onSignalAbort, { once: true });
+      }
+    }
+    removeEventListener(type, listener) {
+      const st = requireSignal(this, 'AbortSignal.removeEventListener');
+      const bucket = st.listeners[String(type)];
+      if (!bucket) return;
+      for (let i = 0; i < bucket.length; i++) {
+        if (bucket[i].listener === listener) {
+          const entry = bucket[i];
+          entry.removed = true;
+          bucket.splice(i, 1);
+          if (entry.signal && entry.onSignalAbort) {
+            const sig = entry.signal;
+            const fn = entry.onSignalAbort;
+            entry.signal = null;
+            entry.onSignalAbort = null;
+            sig.removeEventListener('abort', fn);
+          }
+          return;
+        }
+      }
+    }
+    dispatchEvent(event) {
+      const st = requireSignal(this, 'AbortSignal.dispatchEvent');
+      if (!event || typeof event.type !== 'string') {
+        throw new TypeError('AbortSignal.dispatchEvent: event must have a string type');
+      }
+      if (event.type === 'abort' && typeof st.onabort === 'function') {
+        try { st.onabort.call(this, event); } catch (_) {}
+      }
+      const bucket = st.listeners[event.type];
+      if (bucket && bucket.length > 0) {
+        const snapshot = bucket.slice();
+        for (let i = 0; i < snapshot.length; i++) {
+          const entry = snapshot[i];
+          if (entry.removed) continue;
+          if (entry.once) this.removeEventListener(event.type, entry.listener);
+          try {
+            if (typeof entry.listener === 'function') {
+              entry.listener.call(this, event);
+            } else if (typeof entry.listener.handleEvent === 'function') {
+              entry.listener.handleEvent(event);
+            }
+          } catch (_) {}
+        }
+      }
+      return !event.defaultPrevented;
+    }
+    static abort(reason) {
+      const s = new AbortSignalShim(ABORT_SIGNAL_TOKEN);
+      const st = abortSignalState.get(s);
+      st.aborted = true;
+      st.reason = reason !== undefined ? reason : defaultAbortReason();
+      return s;
+    }
+    static any(signals) {
+      if (signals == null || typeof signals[Symbol.iterator] !== 'function') {
+        throw new TypeError('AbortSignal.any: argument must be iterable');
+      }
+      const list = [];
+      for (const s of signals) {
+        if (!abortSignalState.has(s)) {
+          throw new TypeError('AbortSignal.any: every element must be an AbortSignal');
+        }
+        list.push(s);
+      }
+      for (let i = 0; i < list.length; i++) {
+        if (list[i].aborted) return AbortSignalShim.abort(list[i].reason);
+      }
+      const composite = new AbortSignalShim(ABORT_SIGNAL_TOKEN);
+      const cleanups = [];
+      const onSourceAbort = (src) => {
+        for (let i = 0; i < cleanups.length; i++) cleanups[i]();
+        cleanups.length = 0;
+        triggerAbort(composite, src.reason);
+      };
+      for (let i = 0; i < list.length; i++) {
+        const src = list[i];
+        const handler = () => onSourceAbort(src);
+        src.addEventListener('abort', handler, { once: true });
+        cleanups.push(() => src.removeEventListener('abort', handler));
+      }
+      return composite;
+    }
+  }
+
+  class AbortControllerShim {
+    constructor() {
+      this._signal = new AbortSignalShim(ABORT_SIGNAL_TOKEN);
+    }
+    get signal() { return this._signal; }
+    abort(reason) {
+      triggerAbort(this._signal, arguments.length > 0 ? reason : undefined);
+    }
+  }
+  if (typeof global.AbortSignal === 'undefined') global.AbortSignal = AbortSignalShim;
+  if (typeof global.AbortController === 'undefined') global.AbortController = AbortControllerShim;
+
+  // ---- Blob, URL.createObjectURL / URL.revokeObjectURL & Local fetch (blob: / data:) ----
+  const blobData = new WeakMap();
+  const textEncoderInternal = new TextEncoderShim();
+  const textDecoderInternal = new TextDecoderShim();
+
+  function normalizeBlobType(raw) {
+    if (raw === undefined || raw === null) return '';
+    const s = String(raw);
+    for (let i = 0; i < s.length; i++) {
+      const c = s.charCodeAt(i);
+      if (c < 0x20 || c > 0x7E) return '';
+    }
+    return s.toLowerCase();
+  }
+
+  function requireBlob(self, fnName) {
+    const rec = blobData.get(self);
+    if (!rec) throw new TypeError(fnName + ': Illegal invocation');
+    return rec;
+  }
+
+  class BlobShim {
+    constructor(blobParts, options) {
+      if (options !== undefined && options !== null && typeof options !== 'object') {
+        throw new TypeError('Blob: options must be an object');
+      }
+      const endings = options && options.endings !== undefined ? String(options.endings) : 'transparent';
+      if (endings !== 'transparent' && endings !== 'native') {
+        throw new TypeError("Blob: invalid endings '" + endings + "'");
+      }
+      const type = options && options.type !== undefined ? normalizeBlobType(options.type) : '';
+      const chunks = [];
+      let total = 0;
+      if (blobParts !== undefined) {
+        if (blobParts === null || typeof blobParts[Symbol.iterator] !== 'function') {
+          throw new TypeError('Blob: blobParts must be iterable');
+        }
+        for (const part of blobParts) {
+          let bytes;
+          const existing = part && typeof part === 'object' ? blobData.get(part) : null;
+          if (existing) {
+            bytes = existing.bytes;
+          } else if (part instanceof ArrayBuffer) {
+            bytes = new Uint8Array(part).slice();
+          } else if (typeof SharedArrayBuffer !== 'undefined' && part instanceof SharedArrayBuffer) {
+            bytes = new Uint8Array(part).slice();
+          } else if (ArrayBuffer.isView(part)) {
+            bytes = new Uint8Array(part.buffer, part.byteOffset, part.byteLength).slice();
+          } else {
+            let s = String(part);
+            if (endings === 'native') s = s.replace(/\r\n|\r/g, '\n');
+            bytes = textEncoderInternal.encode(s);
+          }
+          if (bytes.byteLength > 0) {
+            chunks.push(bytes);
+            total += bytes.byteLength;
+          }
+        }
+      }
+      const merged = new Uint8Array(total);
+      let off = 0;
+      for (let i = 0; i < chunks.length; i++) {
+        merged.set(chunks[i], off);
+        off += chunks[i].byteLength;
+      }
+      blobData.set(this, { bytes: merged, type });
+    }
+    get size() { return requireBlob(this, 'Blob.size').bytes.byteLength; }
+    get type() { return requireBlob(this, 'Blob.type').type; }
+    slice(start, end, contentType) {
+      const rec = requireBlob(this, 'Blob.slice');
+      const size = rec.bytes.byteLength;
+      const toRel = (v, dflt) => {
+        if (v === undefined) return dflt;
+        const n = Math.trunc(Number(v)) || 0;
+        return n < 0 ? Math.max(size + n, 0) : Math.min(n, size);
+      };
+      const s = toRel(start, 0);
+      const e = toRel(end, size);
+      const sliced = e > s ? rec.bytes.slice(s, e) : new Uint8Array(0);
+      const next = Object.create(BlobShim.prototype);
+      blobData.set(next, { bytes: sliced, type: contentType === undefined ? '' : normalizeBlobType(contentType) });
+      return next;
+    }
+    arrayBuffer() {
+      const rec = requireBlob(this, 'Blob.arrayBuffer');
+      return Promise.resolve(rec.bytes.slice().buffer);
+    }
+    bytes() {
+      const rec = requireBlob(this, 'Blob.bytes');
+      return Promise.resolve(rec.bytes.slice());
+    }
+    text() {
+      const rec = requireBlob(this, 'Blob.text');
+      return Promise.resolve(textDecoderInternal.decode(rec.bytes));
+    }
+  }
+  if (typeof global.Blob === 'undefined') global.Blob = BlobShim;
+
+  const MAX_OBJECT_URLS = 256;
+  const objectUrls = new Map();
+  let nextObjectUrlId = 1;
+
+  function createObjectURL(obj) {
+    if (!blobData.has(obj)) {
+      throw new TypeError('URL.createObjectURL: argument must be a Blob');
+    }
+    const url = 'blob:couchkit/' + (nextObjectUrlId++);
+    objectUrls.set(url, obj);
+    while (objectUrls.size > MAX_OBJECT_URLS) {
+      const oldest = objectUrls.keys().next().value;
+      objectUrls.delete(oldest);
+    }
+    return url;
+  }
+
+  function revokeObjectURL(url) {
+    objectUrls.delete(String(url));
+  }
+
+  class URLShim {
+    constructor(input, base) {
+      let s = String(input);
+      if (base !== undefined) {
+        const b = base instanceof URLShim ? base : new URLShim(base);
+        if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(s)) {
+          if (s.indexOf('//') === 0) {
+            s = b.protocol + s;
+          } else if (s.indexOf('/') === 0) {
+            s = b.origin + s;
+          } else {
+            const basePath = b.pathname;
+            const slash = basePath.lastIndexOf('/');
+            const dir = slash >= 0 ? basePath.slice(0, slash + 1) : '/';
+            const segs = (dir + s).split('/');
+            const resolved = [];
+            for (let i = 0; i < segs.length; i++) {
+              const seg = segs[i];
+              if (seg === '.' || (seg === '' && i > 0 && i < segs.length - 1)) continue;
+              if (seg === '..') { if (resolved.length > 1) resolved.pop(); }
+              else resolved.push(seg);
+            }
+            s = (b.origin !== 'null' ? b.origin : b.protocol) + (resolved.join('/') || '/');
+          }
+        }
+      }
+      const schemeMatch = /^([a-zA-Z][a-zA-Z0-9+.-]*):(.*)$/s.exec(s);
+      if (!schemeMatch) throw new TypeError("Invalid URL: '" + s + "'");
+      const protocol = schemeMatch[1].toLowerCase() + ':';
+      let rest = schemeMatch[2];
+      let hash = '';
+      const hashIdx = rest.indexOf('#');
+      if (hashIdx >= 0) { hash = rest.slice(hashIdx); rest = rest.slice(0, hashIdx); }
+      let search = '';
+      const queryIdx = rest.indexOf('?');
+      if (queryIdx >= 0) { search = rest.slice(queryIdx); rest = rest.slice(0, queryIdx); }
+      let hostname = '', port = '', host = '', pathname = rest, origin = 'null';
+      if (rest.indexOf('//') === 0) {
+        const afterSlash = rest.slice(2);
+        const pathIdx = afterSlash.indexOf('/');
+        const authority = pathIdx >= 0 ? afterSlash.slice(0, pathIdx) : afterSlash;
+        pathname = pathIdx >= 0 ? afterSlash.slice(pathIdx) : '/';
+        const atIdx = authority.lastIndexOf('@');
+        const hostPort = atIdx >= 0 ? authority.slice(atIdx + 1) : authority;
+        const hpMatch = /^(\[[0-9a-fA-F:]+\]|[^:\[\]]*)(?::(\d*))?$/.exec(hostPort);
+        if (!hpMatch) throw new TypeError("Invalid URL: '" + s + "'");
+        hostname = hpMatch[1].toLowerCase();
+        port = hpMatch[2] || '';
+        host = port ? hostname + ':' + port : hostname;
+        if (protocol === 'http:' || protocol === 'https:' || protocol === 'ws:' || protocol === 'wss:') {
+          origin = protocol + '//' + host;
+        }
+        this.href = protocol + '//' + authority + pathname + search + hash;
+      } else {
+        this.href = protocol + pathname + search + hash;
+      }
+      this.protocol = protocol;
+      this.origin = origin;
+      this.host = host;
+      this.hostname = hostname;
+      this.port = port;
+      this.pathname = pathname;
+      this.search = search;
+      this.hash = hash;
+    }
+    toString() { return this.href; }
+    toJSON() { return this.href; }
+  }
+  if (typeof global.URL !== 'function') {
+    global.URL = URLShim;
+  }
+  if (typeof global.URL.createObjectURL !== 'function') {
+    global.URL.createObjectURL = createObjectURL;
+  }
+  if (typeof global.URL.revokeObjectURL !== 'function') {
+    global.URL.revokeObjectURL = revokeObjectURL;
+  }
+
+  const B64_ALPHA = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  function encodeBase64Bytes(bytes) {
+    if (typeof global.btoa === 'function') {
+      let bin = '';
+      for (let i = 0; i < bytes.length; i += 4096) {
+        bin += String.fromCharCode.apply(null, bytes.subarray(i, Math.min(bytes.length, i + 4096)));
+      }
+      return global.btoa(bin);
+    }
+    let out = '';
+    for (let i = 0; i < bytes.length; i += 3) {
+      const a = bytes[i];
+      const b = i + 1 < bytes.length ? bytes[i + 1] : 0;
+      const c = i + 2 < bytes.length ? bytes[i + 2] : 0;
+      const n = (a << 16) | (b << 8) | c;
+      out += B64_ALPHA[(n >> 18) & 63] + B64_ALPHA[(n >> 12) & 63] +
+        (i + 1 < bytes.length ? B64_ALPHA[(n >> 6) & 63] : '=') +
+        (i + 2 < bytes.length ? B64_ALPHA[n & 63] : '=');
+    }
+    return out;
+  }
+
+  function decodeBase64ToBytes(str) {
+    const clean = str.replace(/[\t\n\f\r ]+/g, '');
+    if (typeof global.atob === 'function') {
+      const bin = global.atob(clean);
+      const out = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+      return out;
+    }
+    const stripped = clean.replace(/=+$/, '');
+    if (stripped.length % 4 === 1) throw new TypeError('Invalid base64 data');
+    const padded = stripped + '==='.slice(0, (4 - (stripped.length % 4)) % 4);
+    const len = padded.length;
+    const pad = padded.endsWith('==') ? 2 : padded.endsWith('=') ? 1 : 0;
+    const out = new Uint8Array((len * 3) / 4 - pad);
+    let pos = 0;
+    for (let i = 0; i < len; i += 4) {
+      const a = B64_ALPHA.indexOf(padded[i]);
+      const b = B64_ALPHA.indexOf(padded[i + 1]);
+      const c = padded[i + 2] === '=' ? 0 : B64_ALPHA.indexOf(padded[i + 2]);
+      const d = padded[i + 3] === '=' ? 0 : B64_ALPHA.indexOf(padded[i + 3]);
+      if (a < 0 || b < 0 || c < 0 || d < 0) throw new TypeError('Invalid base64 data');
+      const n = (a << 18) | (b << 12) | (c << 6) | d;
+      out[pos++] = (n >> 16) & 255;
+      if (padded[i + 2] !== '=') out[pos++] = (n >> 8) & 255;
+      if (padded[i + 3] !== '=') out[pos++] = n & 255;
+    }
+    return out;
+  }
+
+  function bytesToDataUrl(bytes, mime) {
+    return 'data:' + (mime || 'application/octet-stream') + ';base64,' + encodeBase64Bytes(bytes);
+  }
+
+  function loadImageFromBlob(cacheKey, blob, raw) {
+    const rec = blobData.get(blob);
+    if (!rec || rec.bytes.byteLength === 0) return null;
+    if (typeof bridge.__CK_C_LOAD_IMAGE_BYTES === 'function') {
+      return loadImageFromBytes(cacheKey, rec.bytes, raw);
+    }
+    return loadImageFromDataUrl(bytesToDataUrl(rec.bytes, rec.type), raw);
+  }
+
+  function hexDigitValue(b) {
+    if (b >= 0x30 && b <= 0x39) return b - 0x30;
+    if (b >= 0x41 && b <= 0x46) return b - 0x37;
+    if (b >= 0x61 && b <= 0x66) return b - 0x57;
+    return -1;
+  }
+
+  function percentDecodeStringToBytes(str) {
+    const utf8 = textEncoderInternal.encode(str);
+    const out = new Uint8Array(utf8.length);
+    let pos = 0;
+    for (let i = 0; i < utf8.length; i++) {
+      if (utf8[i] === 0x25 && i + 2 < utf8.length) {
+        const hi = hexDigitValue(utf8[i + 1]);
+        const lo = hexDigitValue(utf8[i + 2]);
+        if (hi >= 0 && lo >= 0) {
+          out[pos++] = (hi << 4) | lo;
+          i += 2;
+          continue;
+        }
+      }
+      out[pos++] = utf8[i];
+    }
+    return pos === out.length ? out : out.subarray(0, pos);
+  }
+
+  function decodeDataUrlToBlob(url) {
+    const comma = url.indexOf(',');
+    if (comma < 0) throw new TypeError('Failed to fetch: malformed data URL');
+    const meta = url.slice(5, comma);
+    const body = url.slice(comma + 1);
+    const isBase64 = /;base64$/i.test(meta);
+    const mediaRaw = isBase64 ? meta.slice(0, -7) : meta;
+    const semi = mediaRaw.indexOf(';');
+    const mime = (semi >= 0 ? mediaRaw.slice(0, semi) : mediaRaw).trim() || 'text/plain';
+    let bytes = percentDecodeStringToBytes(body);
+    if (isBase64) {
+      let ascii = '';
+      for (let i = 0; i < bytes.length; i += 4096) {
+        ascii += String.fromCharCode.apply(null, bytes.subarray(i, Math.min(bytes.length, i + 4096)));
+      }
+      bytes = decodeBase64ToBytes(ascii);
+    }
+    return new BlobShim([bytes], { type: mime });
+  }
+
+  function signalAbortReason(signal) {
+    return signal.reason !== undefined ? signal.reason : defaultAbortReason();
+  }
+
+  function makeFetchResponse(url, blob, signal) {
+    const contentType = blob.type || 'application/octet-stream';
+    const headers = {
+      get(name) { return String(name).toLowerCase() === 'content-type' ? contentType : null; },
+      has(name) { return String(name).toLowerCase() === 'content-type'; },
+    };
+    const res = {
+      ok: true,
+      status: 200,
+      statusText: 'OK',
+      type: 'basic',
+      url,
+      headers,
+      bodyUsed: false,
+      blob() {
+        return readBody(() => blob);
+      },
+      arrayBuffer() {
+        return readBody(() => blob.arrayBuffer());
+      },
+      bytes() {
+        return readBody(() => blob.bytes());
+      },
+      text() {
+        return readBody(() => blob.text());
+      },
+      json() {
+        return readBody(() => blob.text().then((txt) => {
+          if (signal && signal.aborted) throw signalAbortReason(signal);
+          return JSON.parse(txt);
+        }));
+      },
+      clone() {
+        if (res.bodyUsed) {
+          throw new TypeError("Failed to execute 'clone' on 'Response': Response body is already used");
+        }
+        return makeFetchResponse(url, blob, signal);
+      },
+    };
+    function readBody(fn) {
+      if (res.bodyUsed) {
+        return Promise.reject(new TypeError('Body has already been consumed'));
+      }
+      res.bodyUsed = true;
+      if (signal && signal.aborted) {
+        return Promise.reject(signalAbortReason(signal));
+      }
+      return Promise.resolve().then(() => {
+        if (signal && signal.aborted) throw signalAbortReason(signal);
+        return fn();
+      }).then((val) => {
+        if (signal && signal.aborted) throw signalAbortReason(signal);
+        return val;
+      }, (err) => {
+        if (signal && signal.aborted) throw signalAbortReason(signal);
+        throw err;
+      });
+    }
+    return res;
+  }
+
+  // Local fetch for in-memory `blob:` and `data:` URLs (used by Three.js's ImageBitmapLoader).
+  // Network URLs reject: the TV runtime does not perform outbound HTTP requests.
+  function localFetch(input, init) {
+    const signal = init && typeof init === 'object' ? init.signal : undefined;
+    if (signal && signal.aborted) {
+      return Promise.reject(signalAbortReason(signal));
+    }
+    let url;
+    if (input && typeof input === 'object' && typeof input.url === 'string') url = input.url;
+    else url = String(input);
+    let blob = null;
+    let err = null;
+    if (url.indexOf('blob:') === 0) {
+      blob = objectUrls.get(url) || null;
+      if (!blob) err = new TypeError('Failed to fetch: unknown or revoked blob URL');
+    } else if (url.indexOf('data:') === 0) {
+      try {
+        blob = decodeDataUrlToBlob(url);
+      } catch (e) {
+        err = e;
+      }
+    } else {
+      err = new TypeError('fetch: only blob: and data: URLs are supported on the TV runtime');
+    }
+    return Promise.resolve().then(() => {
+      if (signal && signal.aborted) throw signalAbortReason(signal);
+      if (err) throw err;
+      return makeFetchResponse(url, blob, signal);
+    });
+  }
+  if (typeof global.fetch === 'undefined') global.fetch = localFetch;
 
   // ---- HTMLImageElement (`new Image()`) ----
   // Browser-shaped Image: assigning `src` loads the backing bitmap through CouchKit.loadImage (which handles
@@ -2885,6 +3700,7 @@
       this.onload = null;
       this.onerror = null;
       this._image = null;
+      this._blob = null;
       this.__needsRaw = false;
       this._listeners = { load: [], error: [] };
       imageElements.add(this);
@@ -2895,7 +3711,9 @@
     // Looked up in the image cache on every call (not kept here): the cache may have evicted and freed it.
     __rawImgId() {
       if (!this.__imgId || !this.__needsRaw) return this.__imgId;
-      const raw = loadImageFromDataUrl(this._src, true);
+      const raw = this._blob
+        ? loadImageFromBlob(this._src, this._blob, true)
+        : loadImageFromDataUrl(this._src, true);
       const same = raw && raw._id && raw.width === this.naturalWidth && raw.height === this.naturalHeight;
       return same ? raw._id : this.__imgId;
     }
@@ -2916,8 +3734,9 @@
       try { if (typeof handler === 'function') handler.call(this, ev); } catch (_) {}
       const bucket = this._listeners[type];
       if (!bucket) return;
-      for (let i = 0; i < bucket.length; i++) {
-        try { bucket[i].call(this, ev); } catch (_) {}
+      const snapshot = bucket.slice();
+      for (let i = 0; i < snapshot.length; i++) {
+        try { snapshot[i].call(this, ev); } catch (_) {}
       }
     }
     get __imgId() { return this._image ? this._image._id : 0; }
@@ -2926,6 +3745,7 @@
       if (!imageElements.has(this)) throw new TypeError('Illegal invocation');
       const value = v == null ? '' : String(v);
       this._src = value;
+      this._blob = null;
       this.__needsRaw = false;
       sources.delete(this);
       // An empty src resets the image, as browsers do; neither event fires.
@@ -2937,9 +3757,22 @@
         this.complete = false;
         return;
       }
-      const img = value.indexOf('data:') === 0 ? loadImageFromDataUrl(value) : CouchKit.loadImage(value);
+      let img = null;
+      let loadedBlob = null;
+      if (value.indexOf('blob:') === 0) {
+        const blob = objectUrls.get(value);
+        if (blob) {
+          img = loadImageFromBlob(value, blob, false);
+          if (img && img._id) loadedBlob = blob;
+        }
+      } else if (value.indexOf('data:') === 0) {
+        img = loadImageFromDataUrl(value);
+      } else {
+        img = CouchKit.loadImage(value);
+      }
       if (img && img._id) {
         this._image = img;
+        this._blob = loadedBlob;
         this.__needsRaw = !!img.needsRaw;
         const token = sources.get(img);
         const dims = imageDims.get(this);
@@ -3004,6 +3837,7 @@
   // UNPACK_FLIP_Y / PREMULTIPLY_ALPHA / COLORSPACE_CONVERSION for it, as the WebGL spec says.
   const IMAGE_BITMAP_KEY = {};
   const MAX_BITMAP_SIDE = 16384;
+  const MAX_BITMAP_BYTES = 256 * 1024 * 1024;
   // Each bitmap keeps its pixel canvas for its whole life, closed or not, so its source slot is never reused.
   const bitmapCanvases = new WeakMap();
   class ImageBitmapShim {
@@ -3041,29 +3875,59 @@
       return { id: rawColors ? image.__rawImgId() : image.__imgId, width: image.naturalWidth, height: image.naturalHeight };
     }
     if (image instanceof CanvasElementShim) return { id: image._id, width: image.width, height: image.height };
+    if (blobData.has(image)) {
+      const rec = blobData.get(image);
+      if (!rec || rec.bytes.byteLength === 0) {
+        throw domError('InvalidStateError', 'createImageBitmap: the Blob could not be decoded');
+      }
+      let meta = null;
+      if (typeof bridge.__CK_C_LOAD_IMAGE_BYTES === 'function') {
+        meta = bridge.__CK_C_LOAD_IMAGE_BYTES(rec.bytes, !!rawColors);
+      } else if (typeof bridge.__CK_C_LOAD_IMAGE === 'function') {
+        meta = bridge.__CK_C_LOAD_IMAGE(bytesToDataUrl(rec.bytes, rec.type), !!rawColors);
+      }
+      if (!meta || meta.length < 3 || !meta[0]) {
+        throw domError('InvalidStateError', 'createImageBitmap: the Blob could not be decoded');
+      }
+      return { id: meta[0], width: meta[1] | 0, height: meta[2] | 0, temporary: true };
+    }
     if (image && typeof image === 'object' && (image.data instanceof Uint8ClampedArray || image.data instanceof Uint8Array) &&
         Number.isInteger(image.width) && Number.isInteger(image.height) && image.width >= 0 && image.height >= 0) {
       if (image.data.byteLength < image.width * image.height * 4) throw new TypeError('createImageBitmap: ImageData data is too short');
       if (image.width === 0 || image.height === 0) return { id: 0, width: 0, height: 0 };
+      if (image.width > MAX_BITMAP_SIDE || image.height > MAX_BITMAP_SIDE || image.width * image.height * 4 > MAX_BITMAP_BYTES) {
+        throw domError('InvalidStateError', 'createImageBitmap: ImageData exceeds the maximum supported dimensions');
+      }
       const c = new CanvasElementShim(false);
       if (!c._id) throw domError('InvalidStateError', 'createImageBitmap: offscreen canvas limit reached');
       try {
         c.width = image.width;
         c.height = image.height;
+        if (!c._id || !(c.width > 0 && c.height > 0)) {
+          throw domError('InvalidStateError', 'createImageBitmap: offscreen canvas limit reached');
+        }
+        if (typeof bridge.__CK_C_SIZE === 'function') {
+          const actual = bridge.__CK_C_SIZE(c._id);
+          if (!actual || actual[0] !== image.width || actual[1] !== image.height) {
+            throw domError('InvalidStateError', 'createImageBitmap: failed to allocate canvas backing store');
+          }
+        }
         c.getContext('2d').putImageData(image, 0, 0);
       } catch (e) {
-        if (c._id) global.__CK_C_RESIZE(c._id, 0, 0);
+        c.width = 0;
+        c.height = 0;
         throw e;
       }
       return { id: c._id, width: c.width, height: c.height, temporary: true };
     }
-    throw new TypeError('createImageBitmap: the source is not an image, canvas, ImageBitmap or ImageData');
+    throw new TypeError('createImageBitmap: the source is not an image, canvas, Blob, ImageBitmap or ImageData');
   }
 
   // Note: bitmaps live in CouchKit canvases, which store premultiplied pixels, so a `premultiplyAlpha: 'none'`
   // bitmap made from ImageData loses the colour of fully transparent pixels.
   function createImageBitmap(image, sx, sy, sw, sh, options) {
     let src = null;
+    let out = null;
     try {
       const cropped = arguments.length >= 5;
       if (!cropped) options = sx;
@@ -3080,7 +3944,7 @@
         if (h < 0) { y += h; h = -h; }
       }
       // resizeWidth / resizeHeight are [EnforceRange] unsigned longs: non-finite or out of range is a TypeError,
-      // 0 an InvalidStateError. Sides past MAX_BITMAP_SIDE cannot be allocated.
+      // 0 an InvalidStateError. Sides past MAX_BITMAP_SIDE or buffers past MAX_BITMAP_BYTES cannot be allocated.
       const enforce = (v) => {
         if (v === undefined) return undefined;
         const n = +v;
@@ -3096,14 +3960,22 @@
       if (!cropped) { w = src.width; h = src.height; }
       const outW = rw !== undefined ? rw : rh !== undefined ? Math.max(1, Math.ceil(w * rh / h)) : w;
       const outH = rh !== undefined ? rh : rw !== undefined ? Math.max(1, Math.ceil(h * rw / w)) : h;
-      if (outW > MAX_BITMAP_SIDE || outH > MAX_BITMAP_SIDE) {
-        throw domError('InvalidStateError', 'createImageBitmap: the bitmap would be larger than ' + MAX_BITMAP_SIDE + ' pixels on a side');
+      if (outW > MAX_BITMAP_SIDE || outH > MAX_BITMAP_SIDE || outW * outH * 4 > MAX_BITMAP_BYTES) {
+        throw domError('InvalidStateError', 'createImageBitmap: the bitmap exceeds the maximum supported dimensions');
       }
-      const out = new CanvasElementShim(false);
+      out = new CanvasElementShim(false);
       if (!out._id) throw domError('InvalidStateError', 'createImageBitmap: offscreen canvas limit reached');
       out.width = outW;
       out.height = outH;
-      if (!out._id) throw domError('InvalidStateError', 'createImageBitmap: offscreen canvas limit reached');
+      if (!out._id || !(out.width > 0 && out.height > 0)) {
+        throw domError('InvalidStateError', 'createImageBitmap: offscreen canvas limit reached');
+      }
+      if (typeof bridge.__CK_C_SIZE === 'function') {
+        const actual = bridge.__CK_C_SIZE(out._id);
+        if (!actual || actual[0] !== outW || actual[1] !== outH) {
+          throw domError('InvalidStateError', 'createImageBitmap: failed to allocate bitmap backing store');
+        }
+      }
       // Only the part of the crop rectangle inside the source is drawn; the rest stays transparent black.
       const ix0 = Math.max(x, 0), iy0 = Math.max(y, 0);
       const ix1 = Math.min(x + w, src.width), iy1 = Math.min(y + h, src.height);
@@ -3114,8 +3986,14 @@
         global.__CK_C_DRAW_IMG(out._id, src.id, ix0, iy0, ix1 - ix0, iy1 - iy0,
           (ix0 - x) * kx, (iy0 - y) * ky, (ix1 - ix0) * kx, (iy1 - iy0) * ky);
       }
-      return Promise.resolve(new ImageBitmapShim(IMAGE_BITMAP_KEY, out, opts.premultiplyAlpha === 'premultiply'));
+      const bmp = new ImageBitmapShim(IMAGE_BITMAP_KEY, out, opts.premultiplyAlpha === 'premultiply');
+      out = null;
+      return Promise.resolve(bmp);
     } catch (e) {
+      if (out) {
+        out.width = 0;
+        out.height = 0;
+      }
       return Promise.reject(e);
     } finally {
       if (src && src.temporary) global.__CK_C_RESIZE(src.id, 0, 0);
@@ -3370,6 +4248,7 @@
 
   // ---- Minimal Document / Window ----
   global.window = global;
+  if (typeof global.self === 'undefined') global.self = global;
   global.innerWidth = mainCanvas.width;
   global.innerHeight = mainCanvas.height;
   global.addEventListener = addEventListener;

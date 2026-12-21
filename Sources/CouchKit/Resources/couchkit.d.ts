@@ -1,6 +1,14 @@
 // TypeScript declarations for the CouchKit JavaScriptCore runtime (couchkit-shim.js).
 // Use from plain JS with `// @ts-check` and `/// <reference path="couchkit.d.ts" />`,
 // or list this file in `jsconfig.json` / `tsconfig.json` "include".
+//
+// Standard DOM/Web globals provided by couchkit-shim.js on JavaScriptCore (typed via `lib="dom"`):
+// `window`, `self`, `document` (`createElement`, `createElementNS`, `getElementById`, `querySelector`),
+// `requestAnimationFrame`, `cancelAnimationFrame`, `performance.now`, `localStorage`, `navigator.getGamepads`,
+// `HTMLImageElement` / `Image` (`data:` and `blob:` URLs), `ImageBitmap` / `createImageBitmap` (including `Blob`),
+// `Path2D`, `DOMMatrix`, `DOMMatrixReadOnly`, `TextDecoder` / `TextEncoder` (UTF-8),
+// `AbortController` / `AbortSignal` (`abort`, `any`, `throwIfAborted`), `Blob` (`slice`, `arrayBuffer`, `bytes`, `text`),
+// `URL` (`createObjectURL`, `revokeObjectURL`), and local `fetch` (`blob:` and `data:` URLs only; network URLs reject).
 
 /// <reference lib="dom" />
 

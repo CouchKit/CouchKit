@@ -136,6 +136,12 @@ extension CouchCanvasEngine {
         }
         jsCtx.setObject(genFn, forKeyedSubscript: "__CK_C_GEN" as NSString)
 
+        let sizeFn: @convention(block) (Int) -> [Int] = { [weak self] id in
+            guard let cv = self?.stateCanvas(for: id) else { return [0, 0] }
+            return [cv.width, cv.height]
+        }
+        jsCtx.setObject(sizeFn, forKeyedSubscript: "__CK_C_SIZE" as NSString)
+
         CouchFastFunction.define(jsCtx, "__CK_C_RESIZE") { [weak self] args in
             guard let id = args.int(0), let w = args.int(1), let h = args.int(2) else { return }
             guard let self = self else { return }
@@ -1330,6 +1336,33 @@ extension CouchCanvasEngine {
             self?.loadImageFromDataURL(dataUrl, raw: raw) ?? []
         }
         jsCtx.setObject(loadImageFn, forKeyedSubscript: "__CK_C_LOAD_IMAGE" as NSString)
+
+        // (bytes, raw): decodes PNG/JPEG/HEIC bytes from a TypedArray or ArrayBuffer without base64 overhead.
+        let loadImageBytesFn: @convention(block) (JSValue, Bool) -> [Int] = { [weak self, weak jsCtx] arrVal, raw in
+            guard let self, let ctxRef = jsCtx?.jsGlobalContextRef,
+                  self.canAllocateOffscreenCanvas() else { return [] }
+            if let src = CouchTypedArrayBytes(ctxRef, arrVal.jsValueRef) {
+                guard src.byteCount > 0, src.byteCount <= CouchCanvasEngine.maxEncodedImageBytes else { return [] }
+                return self.loadImageFromData(
+                    Data(bytes: src.base, count: src.byteCount),
+                    raw: raw,
+                    maxDimension: CouchBitmapCanvas.maxDimension
+                )
+            }
+            if JSValueGetTypedArrayType(ctxRef, arrVal.jsValueRef, nil) == kJSTypedArrayTypeArrayBuffer,
+               let obj = JSValueToObject(ctxRef, arrVal.jsValueRef, nil) {
+                let len = JSObjectGetArrayBufferByteLength(ctxRef, obj, nil)
+                guard len > 0, len <= CouchCanvasEngine.maxEncodedImageBytes,
+                      let ptr = JSObjectGetArrayBufferBytesPtr(ctxRef, obj, nil) else { return [] }
+                return self.loadImageFromData(
+                    Data(bytes: ptr, count: len),
+                    raw: raw,
+                    maxDimension: CouchBitmapCanvas.maxDimension
+                )
+            }
+            return []
+        }
+        jsCtx.setObject(loadImageBytesFn, forKeyedSubscript: "__CK_C_LOAD_IMAGE_BYTES" as NSString)
     }
 
     // MARK: Pixels (putImageData / getImageData)

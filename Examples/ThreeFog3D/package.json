@@ -4,7 +4,7 @@
   "type": "module",
   "scripts": {
     "build": "esbuild src/main.js --bundle --format=iife --target=safari15 --minify --outfile=build/threefog3d.js",
-    "build:check": "esbuild src/ubo-check.js src/rt-check.js src/shader-check.js src/compressed-check.js src/ext-check.js --bundle --format=iife --target=safari15 --outdir=build"
+    "build:check": "esbuild src/ubo-check.js src/rt-check.js src/shader-check.js src/compressed-check.js src/ext-check.js src/gltf-check.js --bundle --format=iife --target=safari15 --outdir=build"
   },
   "devDependencies": {
     "esbuild": "0.28.2",

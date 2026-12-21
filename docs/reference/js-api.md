@@ -11,7 +11,7 @@ Signatures and defaults below are taken from those files.
 
 | Area | Members |
 |---|---|
-| [Environment (TV)](#environment-tv) | `document`, `window` (`1280×720`), `requestAnimationFrame`, `localStorage`, `new Image()`, `Path2D`, `DOMMatrix`, [events](#events) |
+| [Environment (TV)](#environment-tv) | `document`, `window` / `self` (`1280×720`), `requestAnimationFrame`, `localStorage`, `new Image()`, `createImageBitmap`, `TextDecoder` / `TextEncoder`, `AbortController` / `AbortSignal`, `Blob`, `URL.createObjectURL`, local `fetch`, `Path2D`, `DOMMatrix`, [events](#events) |
 | [Gamepads](#gamepads) | `navigator.getGamepads()` (`family`, `style`, `remote`, `isMicroGamepad`, 4 axes, 17 buttons), `CouchControllerFamily` |
 | [Canvas & Typography](#couchkit-canvas) | [`CouchKit.canvas`](#couchkit-canvas), CoreText weights/families, [`loadFont`](#loadfont-path), [draw lists](#draw-lists) (`beginDrawList`, `endDrawList`, `drawList`, `CouchDrawList`) |
 | [Pad server](#pad-server) | [`configure`](#configure-config), [`config`](#config), [`padUrl`](#padurl), [`setPadLayout`](#setpadlayout-spec), [`setPadHTML`](#setpadhtml-html), [`sendToPad`](#sendtopad-slot-payload), [`padOccupant`](#padoccupant-slot), [`onPadMessage`](#onpadmessage-cb), [seat events](#seat-occupancy) |
@@ -35,19 +35,24 @@ The shim provides only what canvas games need:
 | `document.querySelector(sel)` | Returns the main canvas for `'canvas'`, `'#game'`, `'#canvas'` |
 | `document.createElement('canvas')` | Offscreen canvas. `'img'` returns an `HTMLImageElement`; any other tag returns a stub `{ style: {} }`. `document.createElementNS(ns, tag)` does the same. |
 | `document.body.appendChild` | No-op |
-| `window` | Alias of the global object. `innerWidth` = 1280, `innerHeight` = 720. |
+| `window` / `self` | Aliases of the global object (`globalThis`). `innerWidth` = 1280, `innerHeight` = 720. |
 | `requestAnimationFrame(cb)` / `cancelAnimationFrame(id)` | Callbacks run once per host tick with `nowMs` |
 | `performance.now()` | Milliseconds since host start |
 | `console.log` / `warn` / `error` | Routed to `NSLog` (tvOS) or stdout (preview) |
 | `localStorage.getItem` / `setItem` / `removeItem` | Persistent, see below. No `clear`, `key`, or `length`. |
 | `navigator.getGamepads()` | Returns `maxSeats` entries (`Gamepad` or `null`, default 4, up to 16) |
-| `new Image()` / `HTMLImageElement` | Decodes base64 `data:` URLs (max 512 px edge) via `CouchKit.loadImage`; fires `onload`/`onerror` on a microtask |
-| `createImageBitmap(source, [sx, sy, sw, sh], options?)` / `ImageBitmap` | Copies an image, canvas, `ImageData`, or another `ImageBitmap` (optionally a sub-rectangle) into a new bitmap. Resolves synchronously, so the `Promise` settles on the next microtask. Supports `imageOrientation: 'flipY'`, `premultiplyAlpha`, `colorSpaceConversion: 'none'`, `resizeWidth`, `resizeHeight`; `close()` frees it. Drawable with `ctx.drawImage`, and a texture source in [CouchKit3D](/guide/3d#textures-from-images-and-canvases). |
+| `TextDecoder` / `TextEncoder` | WHATWG UTF-8 encoding/decoding (`fatal`, `ignoreBOM`, `stream: true`, `ArrayBuffer` / `ArrayBufferView` subarrays, and `encodeInto`) |
+| `AbortController` / `AbortSignal` | `new AbortController()`, `.signal`, `.abort(reason?)`, `.aborted`, `.reason`, `.onabort`, `addEventListener`/`removeEventListener` (`once`, `signal`), `.throwIfAborted()`, `AbortSignal.abort(reason?)`, `AbortSignal.any(signals)` |
+| `Blob` | In-memory binary container supporting `ArrayBuffer`, `ArrayBufferView`, `Blob`, and strings; `.size`, `.type`, `.slice()`, `.arrayBuffer()`, `.bytes()`, `.text()` |
+| `URL` / `URL.createObjectURL` / `URL.revokeObjectURL` | URL parser plus a bounded revocable `blob:` object URL registry (preserving any host `URL` constructor) |
+| `fetch(url, init?)` | Local in-memory `blob:` and `data:` URLs only (honors `init.signal`; returns a `Response` with `.blob()`, `.arrayBuffer()`, `.bytes()`, `.text()`, `.json()`). Network URLs reject with a `TypeError`. |
+| `new Image()` / `HTMLImageElement` | Decodes base64 `data:` URLs (max 512 px edge) via `CouchKit.loadImage` and `blob:` object URLs natively (up to 16,384 px); fires `onload`/`onerror` on a microtask |
+| `createImageBitmap(source, [sx, sy, sw, sh], options?)` / `ImageBitmap` | Decodes a `Blob` or copies an image, canvas, `ImageData`, or another `ImageBitmap` (optionally a sub-rectangle) into a new bitmap. Resolves synchronously, so the `Promise` settles on the next microtask. Supports `imageOrientation: 'flipY'`, `premultiplyAlpha`, `colorSpaceConversion: 'none'`, `resizeWidth`, `resizeHeight`; `close()` frees it. Drawable with `ctx.drawImage`, and a texture source in [CouchKit3D](/guide/3d#textures-from-images-and-canvases). |
 | `DOMMatrix` / `Path2D` | 2D matrix math and reusable/SVG paths on `window` |
 | `addEventListener` / `removeEventListener` | On `window` or `document`; both share one registry |
 
 ::: warning Not a web view on the TV
-Not provided on the TV runtime: HTML/CSS DOM layout (`document.body.appendChild` is a no-op), `fetch` / `XMLHttpRequest`, client `WebSocket`, `setTimeout` / `setInterval` (drive timing from `requestAnimationFrame(nowMs)`), and browser `AudioContext` (use `CouchKit.playTone` / `playNoise` / `playFoley` / `playSound` / `playMusic`). Connected **phones** run in a real mobile browser and have standard browser APIs.
+Not provided on the TV runtime: HTML/CSS DOM layout (`document.body.appendChild` is a no-op), outbound network `fetch` / `XMLHttpRequest` (`fetch` handles in-memory `blob:` and `data:` URLs only), client `WebSocket`, `setTimeout` / `setInterval` (drive timing from `requestAnimationFrame(nowMs)`), and browser `AudioContext` (use `CouchKit.playTone` / `playNoise` / `playFoley` / `playSound` / `playMusic`). Connected **phones** run in a real mobile browser and have standard browser APIs.
 :::
 
 **`localStorage` on tvOS** is backed by `UserDefaults` under `CouchCanvasConfig.localStoragePrefix` (default `tv_`). With `useCloudStorage: true`, writes are mirrored to iCloud key-value storage under `cloudStoragePrefix` (default `icloud_`), and reads prefer the cloud value. `couchkit-preview` and `couchkit-harness` keep storage in memory.

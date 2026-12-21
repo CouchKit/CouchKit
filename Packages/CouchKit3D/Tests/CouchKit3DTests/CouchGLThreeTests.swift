@@ -2,6 +2,7 @@ import XCTest
 import JavaScriptCore
 #if canImport(UIKit) && canImport(CanvasNative)
 import UIKit
+import CouchKit
 @testable import CouchKit3D
 
 /// Three.js r187 on the shim: a `UniformsGroup` ShaderMaterial (uniform buffers) renders, and
@@ -155,6 +156,60 @@ final class CouchGLThreeTests: XCTestCase {
         XCTAssertEqual(json["sawLost"] as? Bool, true, got)
         XCTAssertEqual(json["sawRestored"] as? Bool, true, got)
         XCTAssertEqual(json["restored"] as? Bool, true, got)
+    }
+
+    /// Examples/ThreeFog3D/src/gltf-check.js: stock Three.js `GLTFLoader.parse` on a minimal embedded-PNG `.glb`
+    /// with the real CouchKit shim and canvas engine (ZERO polyfills), exercising both the default
+    /// `ImageBitmapLoader` path (`fetch(blobUrl)` -> `createImageBitmap(blob)`) and the `ImageLoader` /
+    /// `TextureLoader` fallback (`createElementNS('...','img')` + `blob:` URL).
+    func testGLTFLoaderParsesAndRendersEmbeddedPNG() throws {
+        let url = Self.buildDir.appendingPathComponent("gltf-check.js")
+        let source = try? String(contentsOf: url, encoding: .utf8)
+        try XCTSkipIf(source == nil, "Run `npm ci && npm run build:check` in Examples/ThreeFog3D to build \(url.path)")
+        let surface = Couch3DSurface(config: Couch3DSurfaceConfig(version: .webgl2, antialias: false))
+        let host = UIView(frame: CGRect(x: 0, y: 0, width: 64, height: 64))
+        surface.mount(in: host)
+        let ctx = JSContext()!
+        var exceptions: [String] = []
+        ctx.exceptionHandler = { _, exc in exceptions.append(exc?.toString() ?? "unknown") }
+        let engine = CouchCanvasEngine(prefersIOSurface: false)
+        engine.install(into: ctx)
+        ctx.evaluateScript(try XCTUnwrap(CouchKitResources.loadBundledShim()))
+        surface.install(into: ctx)
+        try XCTSkipIf(surface.activeVersion != .webgl2, "CanvasNative could not create a WebGL2 context here")
+
+        ctx.evaluateScript("var checkResult = null;")
+        ctx.evaluateScript(source)
+        ctx.evaluateScript("runThreeGLTFCheck(gl, function (r) { checkResult = JSON.stringify(r); });")
+        var result: String?
+        for _ in 0..<500 where result == nil {
+            if let r = ctx.evaluateScript("checkResult"), r.isString { result = r.toString() }
+            else { RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.005)) }
+        }
+        XCTAssertEqual(exceptions, [])
+        withExtendedLifetime((surface, host, engine)) {}
+        let got = try XCTUnwrap(result, "runThreeGLTFCheck never settled")
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(got.utf8)) as? [String: Any], got)
+        XCTAssertNil(json["error"], got)
+
+        let corners: [(String, [Int])] = [
+            ("topLeft", [255, 0, 0, 255]),
+            ("topRight", [0, 255, 0, 255]),
+            ("bottomLeft", [0, 0, 255, 255]),
+            ("bottomRight", [255, 255, 0, 255]),
+        ]
+        for (pathKey, wantKind) in [("bitmapPath", "ImageBitmap"), ("imagePath", "HTMLImageElement")] {
+            let section = try XCTUnwrap(json[pathKey] as? [String: Any], "\(pathKey) in \(got)")
+            XCTAssertEqual(section["imageKind"] as? String, wantKind, "\(pathKey) in \(got)")
+            XCTAssertEqual(section["glError"] as? Int, 0, "\(pathKey) in \(got)")
+            for (corner, want) in corners {
+                let px = (section[corner] as? [Int]) ?? []
+                XCTAssertEqual(px.count, 4, "\(pathKey).\(corner) in \(got)")
+                for (value, exp) in zip(px, want) {
+                    XCTAssertEqual(Double(value), Double(exp), accuracy: 2, "\(pathKey).\(corner) in \(got)")
+                }
+            }
+        }
     }
 }
 #endif

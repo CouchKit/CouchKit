@@ -18,12 +18,6 @@
         "psnrMin": 38,
         "badThreshold": 24,
         "maxBadPct": 0.5
-      },
-      "expect": {
-        "tvos": {
-          "status": "fail",
-          "blockedBy": "#27: GLTFLoader needs TextDecoder, AbortController, self, Blob and URL.createObjectURL, which the TV runtime lacks"
-        }
       }
     },
     {

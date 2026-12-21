@@ -22,7 +22,7 @@ scripts/device-test/run-all --device "My TV" --tier merge   # before merge: ~20 
 
 `--device` takes the TV's name or UDID, as `xcrun devicectl list devices` shows them. Separate several TVs with commas; they run in parallel.
 
-When it finishes, it prints `report.md`. The file and each TV's bundle are written under `~/.local/state/couchkit/device-test/<time>/`, or the directory you pass with `--out`. Paste that into the PR's **Device tests** section. The PR template has the section, and a GitHub check checks the full PR head SHA, tier, TV results and gate rows; the check doesn't run anything itself. The template exemption applies when every changed path ends in `.md`. CI checks changed paths against the PR merge base, including both sides of renames. A known failure needs a scene-specific issue and a matching observed error. For example, the glTF exception covers the missing TextDecoder reference in #27. A different crash still fails.
+When it finishes, it prints `report.md`. The file and each TV's bundle are written under `~/.local/state/couchkit/device-test/<time>/`, or the directory you pass with `--out`. Paste that into the PR's **Device tests** section. The PR template has the section, and a GitHub check checks the full PR head SHA, tier, TV results and gate rows; the check doesn't run anything itself. The template exemption applies when every changed path ends in `.md`. CI checks changed paths against the PR merge base, including both sides of renames. A known failure needs a scene-specific issue and a matching observed error. A different crash still fails.
 
 ## The tiers
 

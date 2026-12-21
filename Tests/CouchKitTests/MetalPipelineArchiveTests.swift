@@ -1400,6 +1400,14 @@ final class MetalPipelineArchiveTests: XCTestCase {
 
     // Mac GPU Family 2 (Intel Mac / Apple Paravirtual GPU on macOS CI) -> supported.
     XCTAssertTrue(MetalPipelineArchive.supportsBinaryArchives { $0 == .mac2 })
+
+    // Override is strictly disable-only: passing `true` can never force-enable on unsupported hardware.
+    XCTAssertFalse(MetalPipelineArchive.resolveBinaryArchivesSupport(deviceSupported: false, override: nil))
+    XCTAssertFalse(MetalPipelineArchive.resolveBinaryArchivesSupport(deviceSupported: false, override: false))
+    XCTAssertFalse(MetalPipelineArchive.resolveBinaryArchivesSupport(deviceSupported: false, override: true))
+    XCTAssertTrue(MetalPipelineArchive.resolveBinaryArchivesSupport(deviceSupported: true, override: nil))
+    XCTAssertTrue(MetalPipelineArchive.resolveBinaryArchivesSupport(deviceSupported: true, override: true))
+    XCTAssertFalse(MetalPipelineArchive.resolveBinaryArchivesSupport(deviceSupported: true, override: false))
   }
 
   func testUnsupportedDeviceSkipsBinaryArchiveAndCompilesDirectly() throws {
@@ -1495,9 +1503,13 @@ final class MetalPipelineArchiveTests: XCTestCase {
     let texDesc = MTLTextureDescriptor.texture2DDescriptor(
       pixelFormat: .bgra8Unorm, width: 4, height: 4, mipmapped: false
     )
-    texDesc.usage = [.renderTarget, .shaderRead]
-    texDesc.storageMode = .shared
+    texDesc.usage = [.renderTarget]
+    texDesc.storageMode = .private
     let target = try XCTUnwrap(device.makeTexture(descriptor: texDesc))
+    let readbackBytesPerRow = 4 * 4
+    let readbackBuffer = try XCTUnwrap(
+      device.makeBuffer(length: readbackBytesPerRow * 4, options: .storageModeShared)
+    )
     let outBuffer = try XCTUnwrap(device.makeBuffer(length: 4 * MemoryLayout<UInt32>.stride, options: .storageModeShared))
 
     let cmd = try XCTUnwrap(queue.makeCommandBuffer())
@@ -1511,10 +1523,27 @@ final class MetalPipelineArchiveTests: XCTestCase {
     renderEnc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
     renderEnc.endEncoding()
 
+    let blitEnc = try XCTUnwrap(cmd.makeBlitCommandEncoder())
+    blitEnc.copy(
+      from: target,
+      sourceSlice: 0,
+      sourceLevel: 0,
+      sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
+      sourceSize: MTLSize(width: 4, height: 4, depth: 1),
+      to: readbackBuffer,
+      destinationOffset: 0,
+      destinationBytesPerRow: readbackBytesPerRow,
+      destinationBytesPerImage: readbackBytesPerRow * 4
+    )
+    blitEnc.endEncoding()
+
     let computeEnc = try XCTUnwrap(cmd.makeComputeCommandEncoder())
     computeEnc.setComputePipelineState(computePipeline)
     computeEnc.setBuffer(outBuffer, offset: 0, index: 0)
-    computeEnc.dispatchThreads(MTLSize(width: 4, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 4, height: 1, depth: 1))
+    computeEnc.dispatchThreadgroups(
+      MTLSize(width: 1, height: 1, depth: 1),
+      threadsPerThreadgroup: MTLSize(width: 4, height: 1, depth: 1)
+    )
     computeEnc.endEncoding()
 
     cmd.commit()
@@ -1522,57 +1551,66 @@ final class MetalPipelineArchiveTests: XCTestCase {
     XCTAssertEqual(cmd.status, .completed)
     XCTAssertNil(cmd.error)
 
-    var pixel = [UInt8](repeating: 0, count: 4)
-    target.getBytes(&pixel, bytesPerRow: 4 * 4, from: MTLRegionMake2D(1, 1, 1, 1), mipmapLevel: 0)
+    let readbackPtr = readbackBuffer.contents().bindMemory(to: UInt8.self, capacity: readbackBytesPerRow * 4)
+    let pixelOffset = (1 * 4 + 1) * 4
+    let pixel = [
+      readbackPtr[pixelOffset],
+      readbackPtr[pixelOffset + 1],
+      readbackPtr[pixelOffset + 2],
+      readbackPtr[pixelOffset + 3],
+    ]
     XCTAssertEqual(pixel, [0, 255, 0, 255])
 
     let ptr = outBuffer.contents().bindMemory(to: UInt32.self, capacity: 4)
     XCTAssertEqual([ptr[0], ptr[1], ptr[2], ptr[3]], [42, 43, 44, 45])
 
-    // 2. Pre-seeded valid archive directory: unsupported mode must neither load nor modify files.
-    let seededDir = baseDir.appendingPathComponent("seeded", isDirectory: true)
-    let seeded = MetalPipelineArchive(
-      device: device,
-      scope: "canvas",
-      descriptorTags: ["a8-unsupported-test"],
-      shaderSources: [shaderSource],
-      cacheDirectory: seededDir,
-      binaryArchivesSupported: true
-    )
-    _ = try seeded.makeRenderPipelineState(descriptor: makeRenderDescriptor())
-    _ = try seeded.makeComputePipelineState(descriptor: makeComputeDescriptor())
-    XCTAssertTrue(seeded.persistIfNeeded())
-    XCTAssertTrue(seeded.stats.binaryArchivesSupported)
-    let seededContentsBefore = Set(try FileManager.default.contentsOfDirectory(atPath: seededDir.path))
+    // 2. Pre-seeded valid archive directory (only on devices that support binary archives):
+    // unsupported mode must neither load nor modify files.
+    if MetalPipelineArchive.supportsBinaryArchives(on: device) {
+      let seededDir = baseDir.appendingPathComponent("seeded", isDirectory: true)
+      let seeded = MetalPipelineArchive(
+        device: device,
+        scope: "canvas",
+        descriptorTags: ["a8-unsupported-test"],
+        shaderSources: [shaderSource],
+        cacheDirectory: seededDir,
+        binaryArchivesSupported: true
+      )
+      _ = try seeded.makeRenderPipelineState(descriptor: makeRenderDescriptor())
+      _ = try seeded.makeComputePipelineState(descriptor: makeComputeDescriptor())
+      XCTAssertTrue(seeded.persistIfNeeded())
+      XCTAssertTrue(seeded.stats.binaryArchivesSupported)
+      let seededContentsBefore = Set(try FileManager.default.contentsOfDirectory(atPath: seededDir.path))
 
-    let unsupportedOnSeeded = MetalPipelineArchive(
-      device: device,
-      scope: "canvas",
-      descriptorTags: ["a8-unsupported-test"],
-      shaderSources: [shaderSource],
-      cacheDirectory: seededDir,
-      binaryArchivesSupported: false
-    )
-    _ = try unsupportedOnSeeded.makeRenderPipelineState(descriptor: makeRenderDescriptor())
-    _ = try unsupportedOnSeeded.makeComputePipelineState(descriptor: makeComputeDescriptor())
-    XCTAssertFalse(unsupportedOnSeeded.persistIfNeeded())
-    XCTAssertFalse(unsupportedOnSeeded.stats.binaryArchivesSupported)
-    XCTAssertFalse(unsupportedOnSeeded.stats.loadedFromDisk)
-    XCTAssertEqual(unsupportedOnSeeded.stats.cacheHits, 0)
-    XCTAssertEqual(unsupportedOnSeeded.stats.cacheMisses, 0)
-    XCTAssertEqual(unsupportedOnSeeded.stats.archivedPipelines, 0)
-    XCTAssertEqual(unsupportedOnSeeded.stats.serializeSuccessCount, 0)
-    XCTAssertEqual(unsupportedOnSeeded.stats.serializeFailureCount, 0)
-    XCTAssertEqual(
-      Set(try FileManager.default.contentsOfDirectory(atPath: seededDir.path)),
-      seededContentsBefore
-    )
+      let unsupportedOnSeeded = MetalPipelineArchive(
+        device: device,
+        scope: "canvas",
+        descriptorTags: ["a8-unsupported-test"],
+        shaderSources: [shaderSource],
+        cacheDirectory: seededDir,
+        binaryArchivesSupported: false
+      )
+      _ = try unsupportedOnSeeded.makeRenderPipelineState(descriptor: makeRenderDescriptor())
+      _ = try unsupportedOnSeeded.makeComputePipelineState(descriptor: makeComputeDescriptor())
+      XCTAssertFalse(unsupportedOnSeeded.persistIfNeeded())
+      XCTAssertFalse(unsupportedOnSeeded.stats.binaryArchivesSupported)
+      XCTAssertFalse(unsupportedOnSeeded.stats.loadedFromDisk)
+      XCTAssertEqual(unsupportedOnSeeded.stats.cacheHits, 0)
+      XCTAssertEqual(unsupportedOnSeeded.stats.cacheMisses, 0)
+      XCTAssertEqual(unsupportedOnSeeded.stats.archivedPipelines, 0)
+      XCTAssertEqual(unsupportedOnSeeded.stats.serializeSuccessCount, 0)
+      XCTAssertEqual(unsupportedOnSeeded.stats.serializeFailureCount, 0)
+      XCTAssertEqual(
+        Set(try FileManager.default.contentsOfDirectory(atPath: seededDir.path)),
+        seededContentsBefore
+      )
+    }
 
-    // 3. Pre-existing FIFO at `.current`: unsupported mode must never open or repair it.
+    // 3. Pre-existing FIFO at `.current`: unsupported mode must never open, delete, or replace it.
     let fifoDir = baseDir.appendingPathComponent("fifo", isDirectory: true)
     try FileManager.default.createDirectory(at: fifoDir, withIntermediateDirectories: true)
     let fifoPointerURL = fifoDir.appendingPathComponent(
-      "couchkit-canvas-\(seeded.stats.cacheKey)-render.current",
+      "couchkit-canvas-\(unsupported.stats.cacheKey)-render.current",
       isDirectory: false
     )
     let mkfifoStatus = fifoPointerURL.withUnsafeFileSystemRepresentation { path -> Int32 in
@@ -1593,6 +1631,12 @@ final class MetalPipelineArchiveTests: XCTestCase {
     XCTAssertFalse(unsupportedOnFifo.persistIfNeeded())
     XCTAssertFalse(unsupportedOnFifo.stats.repairedCorruptArchive)
     XCTAssertEqual(unsupportedOnFifo.stats.serializeFailureCount, 0)
-    XCTAssertFalse(isRegularNonSymlink(fifoPointerURL), "Unsupported mode must not replace existing FIFO")
+    let fifoStillIntact: Bool = fifoPointerURL.withUnsafeFileSystemRepresentation { path in
+      guard let path else { return false }
+      var st = stat()
+      guard Darwin.lstat(path, &st) == 0 else { return false }
+      return (st.st_mode & S_IFMT) == S_IFIFO
+    }
+    XCTAssertTrue(fifoStillIntact, "Unsupported mode must leave existing FIFO intact on disk")
   }
 }

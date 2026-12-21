@@ -336,6 +336,15 @@ final class MetalPipelineArchive: @unchecked Sendable {
     supportsFamily(.apple3) || supportsFamily(.mac2)
   }
 
+  /// Resolves final binary-archive enablement. Any explicit override is disable-only so no caller
+  /// or test can force-enable `MTLBinaryArchive` on unsupported hardware (e.g. Apple TV HD A8).
+  static func resolveBinaryArchivesSupport(
+    deviceSupported: Bool,
+    override: Bool? = nil
+  ) -> Bool {
+    deviceSupported && (override ?? true)
+  }
+
   private var renderLane: Lane
   private var computeLane: Lane
   private var cacheHits = 0
@@ -389,7 +398,10 @@ final class MetalPipelineArchive: @unchecked Sendable {
     binaryArchivesSupported: Bool? = nil
   ) {
     self.device = device
-    let isSupported = binaryArchivesSupported ?? Self.supportsBinaryArchives(on: device)
+    let isSupported = Self.resolveBinaryArchivesSupport(
+      deviceSupported: Self.supportsBinaryArchives(on: device),
+      override: binaryArchivesSupported
+    )
     self.binaryArchivesSupported = isSupported
     let effectiveDirectory = isSupported ? cacheDirectory : nil
     self.cacheDirectory = effectiveDirectory

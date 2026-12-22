@@ -4,6 +4,7 @@ import CoreGraphics
 import ImageIO
 import UniformTypeIdentifiers
 import CouchKit
+import CouchKitTypeScript
 
 private struct ProbeSpec: Decodable {
     let name: String
@@ -108,7 +109,7 @@ private func usage() {
     Options:
       --bundle <path>       Path to the CouchKit JS or erasable TS game script (required for runs)
       --check-ts <path>     Statically validate erasable TypeScript and JS syntax without running
-      --strip-ts <path>     Validate and strip TypeScript to JavaScript (for tvOS Xcode build phases)
+      --strip-ts <path>     Validate and strip TypeScript to JavaScript (Xcode targets normally use CouchKitTypeScriptPlugin)
       --print-types [kind]  Print bundled TypeScript declarations: 'tv' (couchkit.d.ts, default) or 'phone' (couchkit-phone.d.ts)
       --out <path>          Output file path for --strip-ts (prints to stdout if omitted)
       --shim <path>         Path to DOM/Canvas shim JS (default: bundled couchkit-shim.js)

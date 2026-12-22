@@ -14,7 +14,7 @@ final class WordsAppDelegate: UIResponder, UIApplicationDelegate {
         pad.httpPort = 7742
 
         let cfg = CouchCanvasConfig(
-            scriptResource: "couchwords",
+            scriptResource: "game",
             logTag: "CouchWords",
             backgroundColor: UIColor(red: 26 / 255, green: 17 / 255, blue: 12 / 255, alpha: 1),
             localStoragePrefix: "words_",

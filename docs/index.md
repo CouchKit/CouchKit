@@ -833,7 +833,7 @@ const onPedalKeyUp = (label, bit) => {
 <div class="ck-how-strip" role="group" aria-label="How CouchKit works">
   <div class="ck-how-card">
     <span class="ck-how-step">1 · Write</span>
-    <h3>One file, no build step</h3>
+    <h3>One file, no bundler</h3>
     <p>Start with a single file and full editor autocomplete — no bundler required. Develop and preview on <strong>macOS 13+ (Xcode 15+)</strong>; add your favorite build tools later if your game grows.</p>
   </div>
   <div class="ck-how-card">

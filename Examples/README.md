@@ -13,6 +13,16 @@ Run commands from the **CouchKit repository root**:
 | **[CouchSudoku](CouchSudoku/README.md)** | `CouchSudoku/game.ts` | No-build TypeScript | Simultaneous co-op multi-cursor 9×9 Sudoku with per-phone numpad & pencil notes | `swift run couchkit-preview Examples/CouchSudoku/game.ts --watch` |
 | **[CouchShowcase](CouchShowcase/README.md)** | `CouchShowcase/game.ts` | No-build TypeScript | 4-page Canvas2D gallery, live controller switcher, audio/foley lab, and 2000-sprite stress test | `swift run couchkit-preview Examples/CouchShowcase/game.ts --watch` |
 
+## Build for Apple TV
+
+`CouchKitTypeScriptPlugin` strips each `game.ts` to `game.js` at build time. Build all the TypeScript examples that way with:
+
+```bash
+swift build --package-path Examples
+```
+
+`AppleTVPlaytest/AppleTVPlaytest.xcodeproj` packages Card Night, CouchWords, CouchShowcase, and Tsumiki as Apple TV apps. For the others, add `game.ts` and the plugin to your own app target ([Quickstart](../docs/guide/quickstart.md#bundle-the-script)).
+
 ## Typecheck & lint all examples
 
 ```bash

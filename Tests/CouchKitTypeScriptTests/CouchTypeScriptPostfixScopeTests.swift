@@ -1,6 +1,6 @@
 import JavaScriptCore
 import XCTest
-@testable import CouchKit
+@testable import CouchKitTypeScript
 
 /// Scope of the no-build stripper's postfix `as` / `satisfies` / `!` support.
 /// Expected values come from TypeScript's own `transpileModule` output. Rejected

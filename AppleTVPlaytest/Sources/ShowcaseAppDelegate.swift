@@ -14,7 +14,7 @@ final class ShowcaseAppDelegate: UIResponder, UIApplicationDelegate {
         pad.httpPort = 7742
 
         let cfg = CouchCanvasConfig(
-            scriptResource: "couchshowcase",
+            scriptResource: "game",
             logTag: "CouchShowcase",
             backgroundColor: UIColor(red: 11 / 255, green: 16 / 255, blue: 27 / 255, alpha: 1),
             localStoragePrefix: "showcase_",

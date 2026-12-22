@@ -54,7 +54,7 @@ swift run -c release couchkit-harness --bundle <game.js|game.ts> [options]
 # Static erasable-TypeScript + JavaScriptCore syntax check (no execution)
 swift run couchkit-harness --check-ts <game.ts> [--json]
 
-# Pre-strip game.ts to game.js during a tvOS Xcode Run Script Build Phase
+# Strip game.ts to game.js by hand (Xcode targets normally use CouchKitTypeScriptPlugin)
 swift run couchkit-harness --strip-ts <game.ts> [--out <game.js>]
 
 # Print bundled TypeScript declarations (tv = couchkit.d.ts, phone = couchkit-phone.d.ts)
@@ -67,7 +67,7 @@ Runs the bundle in a fresh `JSContext` against `CouchCanvasEngine` with a determ
 |---|---|---|
 | `--bundle PATH` | required (for runs) | Game script (`.js` or single-file erasable `.ts`; may also be the first positional argument) |
 | `--check-ts PATH` | — | Statically validate erasable TypeScript + JavaScriptCore syntax and exit `0` / `1` with Xcode-formatted `file:line:col: error:` diagnostics (or `{ file, ok, error? }` with `--json`; exits `2` if the file is missing) |
-| `--strip-ts PATH` | — | Statically validate and emit stripped JavaScript (write to `--out PATH` or stdout); ideal for tvOS build-time pre-stripping |
+| `--strip-ts PATH` | — | Statically validate and emit stripped JavaScript (write to `--out PATH` or stdout), for build steps that cannot use [`CouchKitTypeScriptPlugin`](/guide/quickstart#bundle-the-script) |
 | `--print-types [tv\|phone]` | `tv` | Print bundled TypeScript declarations to stdout: `tv` (`couchkit.d.ts`, aliases `couchkit`, `main`) or `phone` (`couchkit-phone.d.ts`, aliases `pad`, `couchkit-phone`) |
 | `--out PATH` | stdout | Output `.js` path for `--strip-ts` |
 | `--shim PATH` | bundled `couchkit-shim.js` | Custom shim |
@@ -210,8 +210,8 @@ Contributors working in the CouchKit repository can run one verification entrypo
 
 | Mode / Flag | What it runs |
 |---|---|
-| `./scripts/verify` | Parallel core Swift tests (`CouchKitTests`), JS syntax checks (`couchkit-shim.js`, `couchkit-phone.js`, `sync-web-play.mjs`), `web-play.html` sync verification (`node scripts/sync-web-play.mjs --check`), and `npm run check` (TypeScript + ESLint) when `node_modules` is installed. |
-| `./scripts/verify --full` | `npm run check` (required unless `--skip-js`), runtime JS syntax + `web-play.html` sync + `Examples/Tsumiki/game.js` + benchmark self-checks, Python device-test unit tests (`scripts/device-test/test_*.py`), `COUCHKIT_FULL_TESTS=1` across all split Swift test targets (`CouchKitTests`, `CouchKitHarnessTests`, `CouchKitPreviewTests`), `CouchKit3D` Swift tests, a tvOS Release build (`xcodebuild -scheme CouchKit -configuration Release -destination 'generic/platform=tvOS'`), and `git diff --check`. |
+| `./scripts/verify` | Parallel core Swift tests (`CouchKitTests`, `CouchKitTypeScriptTests`), JS syntax checks (`couchkit-shim.js`, `couchkit-phone.js`, `sync-web-play.mjs`), `web-play.html` sync verification (`node scripts/sync-web-play.mjs --check`), and `npm run check` (TypeScript + ESLint) when `node_modules` is installed. |
+| `./scripts/verify --full` | `npm run check` (required unless `--skip-js`), runtime JS syntax + `web-play.html` sync + `Examples/Tsumiki/game.js` + benchmark self-checks, Python device-test unit tests (`scripts/device-test/test_*.py`), `COUCHKIT_FULL_TESTS=1` across all split Swift test targets (`CouchKitTests`, `CouchKitTypeScriptTests`, `CouchKitHarnessTests`, `CouchKitPreviewTests`), `CouchKit3D` Swift tests, the TypeScript examples built through `CouchKitTypeScriptPlugin` (`swift build --package-path Examples`), a tvOS Release build (`xcodebuild -scheme CouchKit -configuration Release -destination 'generic/platform=tvOS'`), and `git diff --check`. |
 | `--skip-js` | Skips standalone JS syntax, benchmark, and TypeScript/ESLint checks. Swift browser-fallback tests in `CouchKitTests` still invoke `node`. |
 | `-h`, `--help` | Print usage and exit. |
 
@@ -219,10 +219,10 @@ Optional environment variables:
 
 | Env var | Purpose |
 |---|---|
-| `COUCHKIT_SCRATCH_PATH` | Custom SwiftPM `--scratch-path` (the `CouchKit3D` package uses `${COUCHKIT_SCRATCH_PATH}-3d`). |
+| `COUCHKIT_SCRATCH_PATH` | Custom SwiftPM `--scratch-path` (the `CouchKit3D` package uses `${COUCHKIT_SCRATCH_PATH}-3d`, and `Examples` uses `${COUCHKIT_SCRATCH_PATH}-examples`). |
 | `COUCHKIT_DERIVED_DATA` | Custom `xcodebuild -derivedDataPath` for the `--full` tvOS Release build. |
 
-CI additionally builds release CLIs (`couchkit-preview`, `couchkit-harness`), runs `--check-ts` on all TypeScript examples, executes `scripts/test-scaffold.sh`, runs headless `couchkit-harness` budget gates, and builds the VitePress docs site.
+CI additionally builds the `CardNight` tvOS app through `CouchKitTypeScriptPlugin` and the release CLIs (`couchkit-preview`, `couchkit-harness`), runs `--check-ts` on all TypeScript examples, executes `scripts/test-scaffold.sh`, runs headless `couchkit-harness` budget gates, and builds the VitePress docs site.
 
 ## Downstream game template
 
@@ -233,7 +233,7 @@ CI additionally builds release CLIs (`couchkit-preview`, `couchkit-harness`), ru
 | `AGENTS.md` | repo root | Release-only deploy rules, pre-deploy gates, snapshot review, worktree isolation |
 | `tsconfig.json` | repo root | Strict TypeScript config (`strict`, `noEmit`, `erasableSyntaxOnly`, `checkJs`) referencing `couchkit.d.ts` |
 | `githooks/pre-push` | `.githooks/pre-push` | Runs `--check-ts` (for `.ts`) or `node --check` (for `.js`) and the harness gate before every push |
-| `deploy-tvos.sh` | `scripts/deploy-tvos.sh` | Validates/pre-strips `.ts` bundles, runs the harness gate, builds Release, installs with `devicectl` |
+| `deploy-tvos.sh` | `scripts/deploy-tvos.sh` | Validates `.ts` bundles, runs the harness gate, builds Release, installs with `devicectl` |
 
 ### Pre-push hook
 
@@ -266,7 +266,6 @@ GAME_BUNDLE=game.ts \
 |---|---|
 | `DEVICE_ID`, `SCHEME`, `PROJECT`, `GAME_BUNDLE` | required (use the hardware UDID from `xcrun xctrace list devices` or Xcode's Devices window so both `xcodebuild` and `devicectl` accept it) |
 | `COUCHKIT_DIR` | `Packages/CouchKit` |
-| `STRIPPED_OUT` | — (when set for a `.ts` bundle, pre-strips to this `.js` path via `--strip-ts` before `xcodebuild`) |
 | `DEVICE_LOCK` | — (when set, the deploy re-runs itself under `$DEVICE_LOCK exec --device $DEVICE_ID --holder <name> -- <script>` unless `$DEVICE_LOCK held --device $DEVICE_ID` says it already holds that Apple TV, so only one deploy uses a given TV at a time; `DEVICE_LOCK_HOLDER` names the holder) |
 | `PROBES_FILE` | — |
 | `DERIVED_DATA` | `/tmp/<SCHEME>-ReleaseDD` |
@@ -275,9 +274,9 @@ GAME_BUNDLE=game.ts \
 
 Steps, each stopping the script on failure (`set -euo pipefail`):
 
-0. For `.ts` / `.mts` / `.cts` bundles: `couchkit-harness --strip-ts "$GAME_BUNDLE" --out "$STRIPPED_OUT"` (when `STRIPPED_OUT` is set) or `couchkit-harness --check-ts "$GAME_BUNDLE"`
+0. For `.ts` / `.mts` / `.cts` bundles: `couchkit-harness --check-ts "$GAME_BUNDLE"`
 1. `couchkit-harness` snapshot and frame-budget gate
-2. `xcodebuild … -configuration Release -destination "id=$DEVICE_ID" build -quiet`
+2. `xcodebuild … -configuration Release -destination "id=$DEVICE_ID" -skipPackagePluginValidation build -quiet`, then a check that a `.ts` game produced a bundled `.js`
 3. `xcrun devicectl device install app --device "$DEVICE_ID" "$DERIVED_DATA/Build/Products/Release-appletvos/$SCHEME.app"`
 
 ### CI example

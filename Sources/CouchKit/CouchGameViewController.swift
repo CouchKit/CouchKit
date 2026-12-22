@@ -454,25 +454,17 @@ public final class CouchGameViewController: GCEventViewController {
         }
         surface?.install(into: jsCtx)
 
-        let gameUrl: URL?
-        let resourceName = config.scriptResource
-        if resourceName.lowercased().hasSuffix(".ts") || resourceName.lowercased().hasSuffix(".js") {
-            let ns = resourceName as NSString
-            gameUrl = Bundle.main.url(forResource: ns.deletingPathExtension, withExtension: ns.pathExtension)
-        } else {
-            gameUrl = Bundle.main.url(forResource: resourceName, withExtension: "js")
-                ?? Bundle.main.url(forResource: resourceName, withExtension: "ts")
-        }
-        if let gameUrl = gameUrl,
-           let rawSrc = try? String(contentsOf: gameUrl, encoding: .utf8) {
+        switch CouchScriptResource.resolve(config.scriptResource, find: { Bundle.main.url(forResource: $0, withExtension: $1) }) {
+        case let .javaScript(url):
             do {
-                let gameSrc = try CouchTypeScriptStripper.prepareScript(source: rawSrc, url: gameUrl)
-                jsCtx.evaluateScript(gameSrc, withSourceURL: gameUrl)
+                jsCtx.evaluateScript(try String(contentsOf: url, encoding: .utf8), withSourceURL: url)
             } catch {
-                NSLog("[%@] ERROR: Failed to strip TypeScript %@: %@", tag, gameUrl.lastPathComponent, error.localizedDescription)
+                NSLog("[%@] ERROR: Failed to read %@: %@", tag, url.lastPathComponent, error.localizedDescription)
             }
-        } else {
-            NSLog("[%@] ERROR: Failed to load %@ (.js or .ts) from bundle", tag, config.scriptResource)
+        case let .unstrippedTypeScript(url):
+            NSLog("[%@] ERROR: %@ was bundled as TypeScript source. Add CouchKitTypeScriptPlugin to the app target's Run Build Tool Plug-ins phase to generate %@.js at build time.", tag, url.lastPathComponent, url.deletingPathExtension().lastPathComponent)
+        case .missing:
+            NSLog("[%@] ERROR: Failed to find %@ (.js) in the app bundle", tag, config.scriptResource)
         }
 
         tickFn = jsCtx.objectForKeyedSubscript("__CK_TICK")

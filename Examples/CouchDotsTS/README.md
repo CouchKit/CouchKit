@@ -1,6 +1,6 @@
 # CouchDotsTS (No-Build TypeScript Starter)
 
-A complete single-file TypeScript couch arena game that runs **directly without a bundler or Node build step**. CouchKit strips erasable TypeScript syntax (`interface`, `type`, annotations, generics, `as const`, `satisfies`) automatically while keeping exact 1:1 line numbers.
+A complete single-file TypeScript couch arena game that runs **directly without a bundler or Node build step**. `couchkit-preview` and `couchkit-harness` strip erasable TypeScript syntax (`interface`, `type`, annotations, generics, `as const`, `satisfies`) as they load it, and `CouchKitTypeScriptPlugin` does the same when you build an Apple TV app. Line numbers stay 1:1.
 
 ## Run on Mac (live reload + real phone QR join)
 
@@ -37,7 +37,7 @@ swift run -c release couchkit-harness --bundle Examples/CouchDotsTS/game.ts \
 
 ## What this example demonstrates
 
-- Zero-build erasable TypeScript (`interface`, `type`, `as const`, `satisfies CouchPadLayoutSpec`, generics)
+- Erasable TypeScript with no bundler (`interface`, `type`, `as const`, `satisfies CouchPadLayoutSpec`, generics)
 - `CouchKit.createLobby` with phase switching (`lobby` → `play`)
 - Per-seat haptics (`CouchKit.haptic('medium', p.slot)`) so only the scoring player's phone buzzes
 - Live selfie/profile avatars via `CouchKit.onPadProfile`

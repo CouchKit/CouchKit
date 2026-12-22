@@ -543,49 +543,31 @@ final class CouchKitHarnessCLITests: XCTestCase {
         XCTAssertEqual(report.probes.map(\.name), ["siri-parity"])
     }
 
-    func testBundleGameScriptRemovesStaleJSOnTSFallback() throws {
+    func testBundleGameScriptFailsWithoutHarnessInsteadOfShippingTypeScript() throws {
         let dir = try makeTempDir()
         let scriptsDir = dir.appendingPathComponent("scripts", isDirectory: true)
-        let fakeBinDir = dir.appendingPathComponent("bin", isDirectory: true)
         let outDir = dir.appendingPathComponent("out", isDirectory: true)
         try FileManager.default.createDirectory(at: scriptsDir, withIntermediateDirectories: true)
-        try FileManager.default.createDirectory(at: fakeBinDir, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
 
         // Copy bundle-game-script.sh into an isolated root with no built couchkit-harness.
-        let srcScript = repoRootURL().appendingPathComponent("scripts/bundle-game-script.sh")
-        let dstScript = scriptsDir.appendingPathComponent("bundle-game-script.sh")
-        try FileManager.default.copyItem(at: srcScript, to: dstScript)
+        let script = scriptsDir.appendingPathComponent("bundle-game-script.sh")
+        try FileManager.default.copyItem(at: repoRootURL().appendingPathComponent("scripts/bundle-game-script.sh"), to: script)
 
-        // Shadow `node` with a stub exiting 42 (Node < 22.6 without stripTypeScriptTypes)
-        // so bundle-game-script.sh deterministically exercises its raw .ts fallback branch.
-        let fakeNode = fakeBinDir.appendingPathComponent("node")
-        try "#!/bin/sh\nexit 42\n".write(to: fakeNode, atomically: true, encoding: .utf8)
-        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeNode.path)
+        let source = dir.appendingPathComponent("game.ts")
+        try "const version: number = 2;\n".write(to: source, atomically: true, encoding: .utf8)
+        let output = outDir.appendingPathComponent("game.js")
+        try "const version = 1; // stale incremental artifact\n".write(to: output, atomically: true, encoding: .utf8)
 
-        let srcTS = dir.appendingPathComponent("game.ts")
-        let expectedTS = "const version: number = 2;\n"
-        try expectedTS.write(to: srcTS, atomically: true, encoding: .utf8)
-
-        let staleJS = outDir.appendingPathComponent("game.js")
-        try "const version = 1; // stale incremental artifact\n".write(
-            to: staleJS, atomically: true, encoding: .utf8
-        )
-        XCTAssertTrue(FileManager.default.fileExists(atPath: staleJS.path))
-
-        let res = try runProcess(
+        let result = try runProcess(
             executableURL: URL(fileURLWithPath: "/bin/bash"),
-            arguments: [dstScript.path, srcTS.path, staleJS.path],
-            environment: ["PATH": "\(fakeBinDir.path):/usr/bin:/bin"]
+            arguments: [script.path, source.path, output.path],
+            environment: ["PATH": "/usr/bin:/bin"]
         )
-        XCTAssertEqual(res.status, 0, "stderr: \(res.stderr)")
-        XCTAssertFalse(
-            FileManager.default.fileExists(atPath: staleJS.path),
-            "Stale game.js must be removed when falling back to raw .ts"
-        )
-        let copiedTS = outDir.appendingPathComponent("game.ts")
-        XCTAssertTrue(FileManager.default.fileExists(atPath: copiedTS.path))
-        XCTAssertEqual(try String(contentsOf: copiedTS, encoding: .utf8), expectedTS)
+        XCTAssertEqual(result.status, 1)
+        XCTAssertTrue(result.stderr.hasPrefix("\(source.path):1:1: error: "), result.stderr)
+        XCTAssertTrue(result.stderr.contains("CouchKitTypeScriptPlugin"), result.stderr)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: outDir.path), [])
     }
 
     func testSetFrameRateUpdatesHarnessStepIntervalAcross30And60And0() throws {

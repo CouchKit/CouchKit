@@ -1,5 +1,5 @@
 import XCTest
-@testable import CouchKit
+@testable import CouchKitTypeScript
 
 /// Casts to every type form in common positions must stay accepted: the
 /// postfix-operator guards may reject a swallowed comparison, never a valid cast.

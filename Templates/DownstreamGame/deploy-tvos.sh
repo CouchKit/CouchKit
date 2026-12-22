@@ -2,11 +2,11 @@
 set -euo pipefail
 
 # Release-only Apple TV deploy template (never Debug -Onone).
-# Supports both plain game.js and no-build erasable TypeScript game.ts.
+# Supports plain game.js and erasable TypeScript game.ts. For game.ts, the app target must run
+# CouchKitTypeScriptPlugin (Build Phases > Run Build Tool Plug-ins), which bundles game.js.
 # Usage:
 #   DEVICE_ID=<apple-tv-udid> SCHEME=<XcodeScheme> PROJECT=<App.xcodeproj> GAME_BUNDLE=<game.ts|game.js> ./deploy-tvos.sh
 # Optional:
-#   STRIPPED_OUT=<path/to/game.js>   Pre-strip game.ts to JS before xcodebuild so tvOS ships zero-overhead JS.
 #   DEVICE_LOCK=<executable>          Run the whole deploy while holding a per-device lock, so two agents or
 #                                     scripts never deploy to the same Apple TV at once. The executable must
 #                                     support `held --device <id>` (exit 0 only when this process already
@@ -15,7 +15,6 @@ set -euo pipefail
 #                                     when the device is unavailable). DEVICE_LOCK_HOLDER names the holder.
 COUCHKIT_DIR="${COUCHKIT_DIR:-Packages/CouchKit}"
 GAME_BUNDLE="${GAME_BUNDLE:?Set GAME_BUNDLE to your game.ts or game.js file}"
-STRIPPED_OUT="${STRIPPED_OUT:-}"
 PROBES_FILE="${PROBES_FILE:-}"
 PROJECT="${PROJECT:?Set PROJECT to your .xcodeproj path}"
 SCHEME="${SCHEME:?Set SCHEME to your tvOS Xcode scheme}"
@@ -37,15 +36,9 @@ SNAPSHOT_DIR="${SNAPSHOT_DIR:-/tmp/tvos-snapshots}"
 
 case "$GAME_BUNDLE" in
   *.ts|*.mts|*.cts)
-    if [ -n "$STRIPPED_OUT" ]; then
-      echo "== 0. Statically validating & pre-stripping $GAME_BUNDLE -> $STRIPPED_OUT"
-      swift run -c release --package-path "$COUCHKIT_DIR" couchkit-harness \
-        --strip-ts "$GAME_BUNDLE" --out "$STRIPPED_OUT"
-    else
-      echo "== 0. Statically validating erasable TypeScript ($GAME_BUNDLE)"
-      swift run -c release --package-path "$COUCHKIT_DIR" couchkit-harness \
-        --check-ts "$GAME_BUNDLE"
-    fi
+    echo "== 0. Statically validating erasable TypeScript ($GAME_BUNDLE)"
+    swift run -c release --package-path "$COUCHKIT_DIR" couchkit-harness \
+      --check-ts "$GAME_BUNDLE"
     ;;
 esac
 
@@ -77,6 +70,7 @@ xcodebuild \
   -destination "id=$DEVICE_ID" \
   -configuration Release \
   -derivedDataPath "$DERIVED_DATA" \
+  -skipPackagePluginValidation \
   build -quiet
 
 APP_PATH="$DERIVED_DATA/Build/Products/Release-appletvos/${SCHEME}.app"
@@ -84,6 +78,14 @@ if [ ! -d "$APP_PATH" ]; then
   echo "deploy-tvos: built app bundle not found at $APP_PATH (check SCHEME='$SCHEME' or product name in $PROJECT)" >&2
   exit 1
 fi
+case "$GAME_BUNDLE" in
+  *.ts|*.mts|*.cts)
+    if ! compgen -G "$APP_PATH/*.js" >/dev/null; then
+      echo "deploy-tvos: no generated .js script in $APP_PATH. Add CouchKitTypeScriptPlugin to the $SCHEME target (Build Phases > Run Build Tool Plug-ins)." >&2
+      exit 1
+    fi
+    ;;
+esac
 echo "== 3. Installing $APP_PATH onto $DEVICE_ID"
 recheck_device_lock
 xcrun devicectl device install app --device "$DEVICE_ID" "$APP_PATH"

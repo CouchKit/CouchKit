@@ -16,18 +16,21 @@ CouchKit is a native Apple TV (tvOS 15+) and macOS (13+) runtime for TypeScript 
   - `CouchPadServer.swift`, `CouchPadTransport.swift`, `CouchPadTelemetry.swift` — LAN HTTP + WebSocket phone controller server (`:7742`)
   - `CouchAudioEngine.swift` — Procedural Web-Audio-style foley, mixed voices, ducking, and music loop
   - `CouchInputManager.swift`, `CouchTVInputSupport.swift` — GameController (Siri Remote, DualSense, Xbox, Switch, MFi) + Wi-Fi pad bridge
-  - `CouchTypeScriptStripper.swift` — Built-in no-build erasable TypeScript stripper (`game.ts`)
+  - `CouchScriptResource.swift` — Finds the bundled JavaScript game script and reports raw `.ts` that was never stripped
   - `Resources/` — Bundled `couchkit-shim.js`, `couchkit-phone.js`, `couchkit.d.ts`, `couchkit-phone.d.ts`
+- `Sources/CouchKitTypeScript/` — Mac-only erasable TypeScript stripper: `CouchTypeScriptStripper` (facade), `Lexer`, `DelimiterMap`, `TypeScanner` + `TypeArgumentCursor` (type grammar), `Eraser` + extensions (statements, declarations, expressions), `Diagnostics`
+- `Sources/CouchKitTypeScriptTool/` + `Plugins/CouchKitTypeScriptPlugin/` — SwiftPM/Xcode build tool plugin that turns a target's `.ts` into bundled `.js`
 - `Sources/CouchKitPreview/` — `couchkit-preview` macOS desktop live-reload previewer (`--watch`)
 - `Sources/CouchKitHarness/` — `couchkit-harness` headless CI runner (`--check-ts`, `--strip-ts`, `--print-types`, `--probes`, `--out-dir`, `--budget-avg`, `--budget-max`, `--json`)
 - `Tests/` — Split SwiftPM test targets declared in `Package.swift`:
   - `CouchKitTests` — fast core runtime, Canvas2D parity, Metal/CPU parity, JS/Swift/`.d.ts` contract, audio, input, and pad server tests
+  - `CouchKitTypeScriptTests` — stripper, build tool, and plugin tests (the plugin runs on this target's `PluginFixtures/`)
   - `CouchKitHarnessTests` — headless CLI integration tests
   - `CouchKitPreviewTests` — previewer tests
   - `Tests/Bench/` — Canvas2D hotpath benchmarks and fixtures
 - `Packages/CouchKit3D/` — Experimental opt-in WebGL 1/2 (`CanvasNative`) layer beneath the 2D HUD (clone-based local package via `path: "../.."`)
 - `Tools/DeviceTest/` + `scripts/device-test/` — Apple TV device test kit: golden frames vs browser reference, perf A/B, memory soak, sanitizers (`docs/guide/testing-on-apple-tv.md`)
-- `Examples/` — Playable examples (`CouchPoker`, `Tsumiki`, `CouchWords`, `CouchSudoku`, `CouchShowcase`, `CouchDotsTS`) + `web-play.html`
+- `Examples/` — Playable examples (`CouchPoker`, `Tsumiki`, `CouchWords`, `CouchSudoku`, `CouchShowcase`, `CouchDotsTS`) + `web-play.html`; `Examples/Package.swift` builds the TypeScript ones through the plugin
 - `Templates/DownstreamGame/` & `skills/` — Game starter templates and portable agent skills (`couchkit-game`, `couchkit-phone-ui`)
 - `scripts/` — `verify` (single verification entrypoint), `sync-web-play.mjs` (`web-play.html` sync/check), `new-game.sh`, `bundle-game-script.sh`, `test-scaffold.sh`
 - `docs/` — VitePress docs site (canonical `https://couchkit.github.io/` built by `CouchKit/couchkit.github.io`; `deploy-docs.yml` dispatches that workflow on `main` pushes touching `docs/**` or `Examples/**` when `DOCS_DISPATCH_TOKEN` is set, with `workflow_dispatch` as a manual fallback for project Pages)
@@ -35,10 +38,10 @@ CouchKit is a native Apple TV (tvOS 15+) and macOS (13+) runtime for TypeScript 
 ## Verification Commands
 
 ```bash
-# Fast inner loop (~8s): parallel CouchKitTests + JS syntax, web-play sync, and TS/ESLint checks
+# Fast inner loop (~8s): parallel CouchKitTests + CouchKitTypeScriptTests + JS syntax, web-play sync, and TS/ESLint checks
 ./scripts/verify
 
-# Full local pre-push suite: COUCHKIT_FULL_TESTS=1 across all 3 split targets + CouchKit3D + tvOS Release + Python tests + diff check
+# Full local pre-push suite: COUCHKIT_FULL_TESTS=1 across all 4 split targets + CouchKit3D + plugin-built Examples + tvOS Release + Python tests + diff check
 ./scripts/verify --full
 
 # Optional custom build/scratch paths (avoid polluting local checkout or system disk):
@@ -74,6 +77,6 @@ Follow [Tests/Bench](Tests/Bench/README.md) for every new or changed rendering A
 2. **Keep `Examples/web-play.html` synced with `couchkit-shim.js`.** Never hand-edit the `// BEGIN CouchKit shared Canvas2D` … `// END CouchKit shared Canvas2D` block in `Examples/web-play.html`; edit `Sources/CouchKit/Resources/couchkit-shim.js` and run `node scripts/sync-web-play.mjs --write`. CI and `./scripts/verify` enforce `--check`.
 3. **Keep JS, Swift, and `.d.ts` contracts 1:1.** `CouchKitContractParityTests` enforces exact parity across `PATH_OPS`, `COMPOSITE_OPS`, `FILTER_OPCODES`, draw-list limits, `__CK_*` bridge hooks, `couchkit.d.ts`, `couchkit-phone.d.ts`, and `CouchKit.perf()` / `padStats()` fields. Update the matching `.d.ts` file, `docs/reference/js-api.md`, and tests for any public API change.
 4. **No DOM or `fetch` on Apple TV.** tvOS has no `WKWebView`. TV scripts draw strictly through the Canvas2D context (`document.getElementById('game').getContext('2d')`) and `CouchKit.*` APIs. Full HTML/CSS runs on connected phones via `CouchKit.setPadLayout()` or `CouchKit.setPadHTML()`.
-5. **Erasable TypeScript only for no-build `game.ts`.** Built-in stripping supports type annotations, `interface`, `type`, generics, `as`, `satisfies`, and `import type`, and intentionally rejects runtime TS syntax (`enum`, `namespace`, parameter properties, decorators) — use `as const` objects or bundle with `esbuild`.
+5. **Erasable TypeScript only for no-build `game.ts`, stripped on the Mac.** `CouchKit` must never depend on `CouchKitTypeScript`; tvOS apps ship the `.js` generated by `CouchKitTypeScriptPlugin`. Stripping supports type annotations, `interface`, `type`, generics, `as`, `satisfies`, and `import type`, and intentionally rejects runtime TS syntax (`enum`, `namespace`, parameter properties, decorators) — use `as const` objects or bundle with `esbuild`.
 6. **Guard every private phone send with `occupant`.** Always pass `{ occupant }` to `CouchKit.sendToPad(slot, payload, { occupant })` for private hands/roles so a newly seated phone never receives a previous player's data.
 7. **Always deploy tvOS with `-configuration Release`, and inspect harness PNGs after visual changes.** Debug (`-Onone`) builds cannot hold 60 fps on CPU fallback paths; render keyframes with `couchkit-harness --out-dir /tmp/...` to verify `1280×720` output visually.

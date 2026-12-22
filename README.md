@@ -35,7 +35,7 @@ Optional environment variables: set `COUCHKIT_SCRATCH_PATH` to point SwiftPM at 
 
 ## Playable Examples
 
-Each 2D example is a single zero-build `game.ts` or `game.js` file that runs unmodified in `couchkit-preview`, `couchkit-harness`, and on Apple TV.
+Each 2D example is a single `game.ts` or `game.js` file, with no bundler, that runs in `couchkit-preview`, `couchkit-harness`, and on Apple TV.
 
 | Example | Highlights | Links |
 |---|---|---|
@@ -44,7 +44,7 @@ Each 2D example is a single zero-build `game.ts` or `game.js` file that runs unm
 | **CouchWords** | Classic 15×15 and scrolling Infinite crossword boards; private drag-and-drop phone racks, built-in dictionary | [Play in browser](https://couchkit.github.io/showcase/couch-words) · [`game.ts`](Examples/CouchWords/game.ts) |
 | **CouchSudoku** | 1–4 player co-op Sudoku with simultaneous phone cursors, pencil notes, and smart hints | [Play in browser](https://couchkit.github.io/showcase/couch-sudoku) · [`game.ts`](Examples/CouchSudoku/game.ts) |
 | **CouchShowcase** | 4-page interactive feature tour & real Apple TV hardware stress lab (Canvas2D, live pad switcher, foley, BunnyMark) | [Play in browser](https://couchkit.github.io/showcase/couch-showcase) · [`game.ts`](Examples/CouchShowcase/game.ts) |
-| **CouchDotsTS** | Compact zero-build erasable TypeScript starter with lobby, joystick + action pad, profiles, and per-seat haptics | [`game.ts`](Examples/CouchDotsTS/game.ts) |
+| **CouchDotsTS** | Compact erasable TypeScript starter (no bundler) with lobby, joystick + action pad, profiles, and per-seat haptics | [`game.ts`](Examples/CouchDotsTS/game.ts) |
 | **CouchLanes** *(prototype)* | Physics prototype with a 19-probe `probes.json` deterministic harness suite | [`game.ts`](Examples/CouchLanes/game.ts) |
 | **ThreeFog3D** *(experimental 3D)* | WebGL 2 + Three.js reference app using `CouchKit3D` with a 2D HUD overlay and its own tvOS Xcode project | [`ThreeFog3D/`](Examples/ThreeFog3D) |
 | **Browser player** | Single-screen browser runner powering the live showcase demos (`?game=CouchPoker`) | [`web-play.html`](Examples/web-play.html) |
@@ -55,7 +55,9 @@ tvOS has no `WKWebView`, so CouchKit provides a native Canvas2D + JavaScriptCore
 
 | Product | Platform | Role |
 |---|---|---|
-| `CouchKit` | tvOS 15+, macOS 13+ | Core zero-dependency runtime: `CouchGameViewController`, `CouchCanvasEngine`, `CouchAudioEngine`, `CouchPadServer`, `CouchInputManager`, `CouchTypeScriptStripper`, bundled shims & `.d.ts` |
+| `CouchKit` | tvOS 15+, macOS 13+ | Core zero-dependency runtime: `CouchGameViewController`, `CouchCanvasEngine`, `CouchAudioEngine`, `CouchPadServer`, `CouchInputManager`, bundled shims & `.d.ts` |
+| `CouchKitTypeScriptPlugin` | Build tool plugin (runs on the Mac) | Strips erasable `game.ts` to `game.js` during Xcode and SwiftPM builds with 1:1 line numbers; no Node.js |
+| `CouchKitTypeScript` | macOS 13+ | `CouchTypeScriptStripper` library behind the plugin and the two CLIs, for custom Mac tooling. Do not link it into a tvOS app |
 | `couchkit-preview` | macOS 13+ | Live-reload desktop window (`--watch`) with real LAN phone controllers |
 | `couchkit-harness` | macOS 13+ | Headless PNG snapshots, `--check-ts` / `--strip-ts` / `--print-types`, and CI frame-budget gate (`--json`) |
 | `CouchKit3D` *(experimental)* | tvOS 15+ (`Packages/CouchKit3D/`) | Experimental opt-in WebGL 1/2 companion package composited beneath the 2D HUD (separate `Package.swift`; core `CouchKit` stays zero-dependency) |
@@ -66,7 +68,7 @@ Add `CouchKit` in your `Package.swift`:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/CouchKit/CouchKit.git", from: "0.5.0"),
+    .package(url: "https://github.com/CouchKit/CouchKit.git", from: "0.6.0"),
 ],
 targets: [
     .target(
@@ -78,7 +80,7 @@ targets: [
 ]
 ```
 
-Or in Xcode: **File → Add Package Dependencies…** and enter `https://github.com/CouchKit/CouchKit.git` (minimum version `0.5.0`, or track `branch: "main"` for unreleased commits).
+Or in Xcode: **File → Add Package Dependencies…** and enter `https://github.com/CouchKit/CouchKit.git` (minimum version `0.6.0`, or track `branch: "main"` for unreleased commits).
 
 > **Experimental 3D (`CouchKit3D`):** `Packages/CouchKit3D` is an experimental opt-in package that depends on core `CouchKit` via `path: "../.."`. To use it, clone this repository and add `Packages/CouchKit3D` as a local Swift package — see [`Packages/CouchKit3D/README.md`](Packages/CouchKit3D/README.md).
 
@@ -90,9 +92,11 @@ import CouchKit
 
 var pad = CouchPadConfig.default
 pad.pageTitle = "My Game"
-let cfg = CouchCanvasConfig(scriptResource: "game", padConfig: pad)   // game.ts or game.js in the app bundle
+let cfg = CouchCanvasConfig(scriptResource: "game", padConfig: pad)   // game.js in the app bundle
 window.rootViewController = CouchGameViewController(config: cfg, audioBridge: CouchAudioEngine())
 ```
+
+Writing `game.ts`? Add it to the app target and add `CouchKitTypeScriptPlugin` under **Build Phases → Run Build Tool Plug-ins**. Each build strips it to `game.js`; the tvOS runtime only evaluates JavaScript. See [Bundle the script](docs/guide/quickstart.md#bundle-the-script).
 
 Always deploy to Apple TV with `-configuration Release`. Metal Canvas2D is the default on tvOS, but Debug (`-Onone`) builds still stall Swift command encoding, JavaScriptCore bridge calls, and CoreGraphics fallbacks well below 60 fps. You can test wirelessly on your own Apple TV with a free Personal Apple Account (see [Apple TV Setup](docs/guide/apple-tv-setup.md)).
 

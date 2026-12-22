@@ -58,6 +58,17 @@ jobs:
       - name: Build CouchKit for tvOS
         run: xcodebuild build -scheme CouchKit -destination 'generic/platform=tvOS' -quiet
 
+      - name: Build TypeScript examples through CouchKitTypeScriptPlugin
+        run: swift build --package-path Examples --quiet
+
+      - name: Build a tvOS app through CouchKitTypeScriptPlugin
+        run: |
+          xcodebuild build -project AppleTVPlaytest/AppleTVPlaytest.xcodeproj -scheme CardNight \
+            -configuration Release -destination 'generic/platform=tvOS' -derivedDataPath "${RUNNER_TEMP:-/tmp}/ck-playtest" \
+            -skipPackagePluginValidation CODE_SIGNING_ALLOWED=NO -quiet
+          app="${RUNNER_TEMP:-/tmp}/ck-playtest/Build/Products/Release-appletvos/CardNight.app"
+          test -s "$app/game.js" && test ! -e "$app/game.ts"
+
       - name: Run CouchKit3D tests
         run: swift test --package-path Packages/CouchKit3D -q
 

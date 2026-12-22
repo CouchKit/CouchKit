@@ -1,6 +1,6 @@
 import XCTest
 import JavaScriptCore
-@testable import CouchKit
+@testable import CouchKitTypeScript
 
 final class CouchTypeScriptStripperTests: XCTestCase {
     private func evalStripped(_ ts: String, file: StaticString = #filePath, line: UInt = #line) throws -> JSValue {

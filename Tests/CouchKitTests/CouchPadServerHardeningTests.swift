@@ -882,7 +882,6 @@ final class CouchPadServerHardeningTests: XCTestCase {
         requireSendable(CouchPadEvent.self)
         requireSendable(CouchPadServer.self)
         requireSendable(CanvasMetrics.self)
-        requireSendable(CouchTypeScriptError.self)
         requireSendable(CouchAudioEngine.self)
         requireSendable(CouchAudioEngine.VoiceBus.self)
         requireSendable(CouchAudioEngine.VoiceOptions.self)

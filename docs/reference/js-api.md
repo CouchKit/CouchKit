@@ -1,6 +1,6 @@
 # JavaScript & TypeScript API
 
-This page covers two runtimes, backed by full TypeScript declarations in `Sources/CouchKit/Resources/couchkit.d.ts` (TV runtime, JSON pad layouts, experimental `CouchKit3D`) and `Sources/CouchKit/Resources/couchkit-phone.d.ts` (phone SDK). Single-file erasable `.ts` scripts run directly with no build step across `couchkit-preview`, `couchkit-harness`, and tvOS; plain `.js` works with `// @ts-check`, and a bundler (`esbuild` / Vite) is optional when you want multi-file modules or non-erasable TS:
+This page covers two runtimes, backed by full TypeScript declarations in `Sources/CouchKit/Resources/couchkit.d.ts` (TV runtime, JSON pad layouts, experimental `CouchKit3D`) and `Sources/CouchKit/Resources/couchkit-phone.d.ts` (phone SDK). Single-file erasable `.ts` scripts run directly in `couchkit-preview` and `couchkit-harness`, and `CouchKitTypeScriptPlugin` strips them to `.js` when you build your tvOS app; plain `.js` works with `// @ts-check`, and a bundler (`esbuild` / Vite) is optional when you want multi-file modules or non-erasable TS:
 
 - **TV side.** `couchkit-shim.js` runs in JavaScriptCore on the host and exposes the typed `CouchKit` global plus a minimal browser environment (`CouchKitAPI`, `CouchPadLayoutSpec`, `CouchLobby`, `CouchGamepad`).
 - **Phone side.** `couchkit-phone.js` is served at `GET /couchkit-phone.js` and exposes `window.CouchPhone` (version `1.1.0`, typed in `couchkit-phone.d.ts`).

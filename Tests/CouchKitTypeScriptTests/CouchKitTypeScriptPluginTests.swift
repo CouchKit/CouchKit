@@ -1,0 +1,115 @@
+import JavaScriptCore
+import XCTest
+import CouchKitTypeScript
+
+/// Covers the build-time path: `CouchKitTypeScriptPlugin` runs on this test target, so its
+/// output for `PluginFixtures/` is already in `Bundle.module`, and `CouchKitTypeScriptTool`
+/// sits next to the test bundle.
+final class CouchKitTypeScriptPluginTests: XCTestCase {
+    private var fixtureURL: URL {
+        URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .appendingPathComponent("PluginFixtures/build-time-game.ts")
+    }
+
+    private var repoRoot: URL {
+        URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    }
+
+    func testPluginBundlesStrippedJavaScriptWithMatchingLines() throws {
+        let generatedURL = try XCTUnwrap(Bundle.module.url(forResource: "build-time-game", withExtension: "js"))
+        let generated = try String(contentsOf: generatedURL, encoding: .utf8)
+        let source = try String(contentsOf: fixtureURL, encoding: .utf8)
+        XCTAssertEqual(generated, try CouchTypeScriptStripper.strip(source))
+        assertSameLineLayout(source, generated)
+
+        let context = try XCTUnwrap(JSContext())
+        context.exceptionHandler = { _, exception in XCTFail(exception?.toString() ?? "unknown JS exception") }
+        context.evaluateScript(generated, withSourceURL: generatedURL)
+        XCTAssertEqual(context.objectForKeyedSubscript("pluginResult").toString(), "play:42")
+        XCTAssertEqual(context.objectForKeyedSubscript("pluginErrorLine").toInt32(), 21)
+    }
+
+    func testPluginSkipsDeclarationsAndDoesNotBundleSource() {
+        XCTAssertNil(Bundle.module.url(forResource: "build-time-game", withExtension: "ts"))
+        XCTAssertNotNil(Bundle.module.url(forResource: "ambient.d", withExtension: "ts"))
+        XCTAssertNil(Bundle.module.url(forResource: "ambient.d", withExtension: "js"))
+        XCTAssertNil(Bundle.module.url(forResource: "ambient", withExtension: "js"))
+    }
+
+    func testToolStripsEveryExampleLineForLine() throws {
+        let examples = repoRoot.appendingPathComponent("Examples")
+        let scripts = try FileManager.default.contentsOfDirectory(at: examples, includingPropertiesForKeys: nil)
+            .map { $0.appendingPathComponent("game.ts") }
+            .filter { FileManager.default.fileExists(atPath: $0.path) }
+        XCTAssertGreaterThanOrEqual(scripts.count, 6)
+        for script in scripts {
+            let output = try temporaryDirectory().appendingPathComponent("nested/game.js")
+            let result = try runTool([script.path, output.path])
+            XCTAssertEqual(result.status, 0, "\(script.path): \(result.stderr)")
+            assertSameLineLayout(
+                try String(contentsOf: script, encoding: .utf8),
+                try String(contentsOf: output, encoding: .utf8),
+                script.path
+            )
+        }
+    }
+
+    func testToolFailsWithClickableDiagnosticAndNoOutput() throws {
+        let directory = try temporaryDirectory()
+        let script = directory.appendingPathComponent("bad.ts")
+        let output = directory.appendingPathComponent("bad.js")
+        try "const ok = 1;\nenum Mode { A }\n".write(to: script, atomically: true, encoding: .utf8)
+        let result = try runTool([script.path, output.path])
+        XCTAssertEqual(result.status, 1)
+        XCTAssertTrue(result.stderr.hasPrefix("\(script.path):2:1: error: "), result.stderr)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: output.path))
+    }
+
+    func testToolReportsUnreadableInputAndUsage() throws {
+        let directory = try temporaryDirectory()
+        let missing = directory.appendingPathComponent("missing.ts").path
+        let unreadable = try runTool([missing, directory.appendingPathComponent("missing.js").path])
+        XCTAssertEqual(unreadable.status, 1)
+        XCTAssertTrue(unreadable.stderr.hasPrefix("\(missing): error: "), unreadable.stderr)
+        XCTAssertEqual(try runTool([]).status, 2)
+    }
+
+    func testPublicErrorTypeIsSendable() {
+        func requireSendable<T: Sendable>(_: T.Type) {}
+        requireSendable(CouchTypeScriptError.self)
+    }
+
+    // MARK: Helpers
+
+    /// Same byte count and the same newline offsets means every line and column still matches.
+    private func assertSameLineLayout(_ source: String, _ output: String, _ message: String = "") {
+        func newlines(_ text: String) -> [Int] {
+            text.utf8.enumerated().filter { $0.element == 0x0A || $0.element == 0x0D }.map(\.offset)
+        }
+        XCTAssertEqual(source.utf8.count, output.utf8.count, message)
+        XCTAssertEqual(newlines(source), newlines(output), message)
+    }
+
+    private func temporaryDirectory() throws -> URL {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("couchkit-ts-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: url) }
+        return url
+    }
+
+    private func runTool(_ arguments: [String]) throws -> (status: Int32, stderr: String) {
+        let process = Process()
+        process.executableURL = Bundle(for: Self.self).bundleURL
+            .deletingLastPathComponent()
+            .appendingPathComponent("CouchKitTypeScriptTool")
+        process.arguments = arguments
+        let stderr = Pipe()
+        process.standardError = stderr
+        try process.run()
+        let data = stderr.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        return (process.terminationStatus, String(decoding: data, as: UTF8.self))
+    }
+}

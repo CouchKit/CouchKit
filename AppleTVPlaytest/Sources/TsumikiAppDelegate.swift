@@ -14,7 +14,7 @@ final class TsumikiAppDelegate: UIResponder, UIApplicationDelegate {
         pad.httpPort = 7742
 
         let cfg = CouchCanvasConfig(
-            scriptResource: "tsumiki",
+            scriptResource: "game",
             logTag: "Tsumiki",
             backgroundColor: UIColor(red: 27 / 255, green: 29 / 255, blue: 46 / 255, alpha: 1),
             localStoragePrefix: "tsumiki_",

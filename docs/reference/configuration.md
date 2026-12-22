@@ -27,7 +27,7 @@ let vc = CouchGameViewController(config: config, audioBridge: CouchAudioEngine()
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `scriptResource` | `String` | `"game-tvos"` | Bundle resource name of the game script. If it ends in `.js` or `.ts`, that exact file is loaded; otherwise the host checks `<name>.js` first and falls back to `<name>.ts` (stripping erasable TypeScript at launch). |
+| `scriptResource` | `String` | `"game-tvos"` | Bundle resource name of the game script. `"game"`, `"game.js"`, and `"game.ts"` all load `game.js`, which [`CouchKitTypeScriptPlugin`](/guide/quickstart#bundle-the-script) generates from `game.ts` at build time. If only raw TypeScript is bundled, the host logs an error and runs no script. |
 | `shimResource` | `String` | `"couchkit-shim"` | Bundle resource name (`.js`) for a custom shim in `Bundle.main`. Falls back to CouchKit's bundled `couchkit-shim.js` when absent. |
 | `logTag` | `String` | `"CouchCanvas"` | Prefix used in `NSLog` output for JS logs, exceptions, frame hitches, Metal setup, and Game Center messages. |
 | `backgroundColor` | `UIColor` | `#05070d` (`r: 5/255, g: 7/255, b: 13/255, a: 1`) | View background and letterbox clear color when no `CouchRenderSurface` is mounted. Ignored on the 2D canvas view when a 3D surface is present (the 2D view becomes transparent). |

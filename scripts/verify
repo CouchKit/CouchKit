@@ -5,12 +5,13 @@
 #   scripts/verify [--full] [--skip-js]
 #
 # Modes:
-#   default    Fast inner loop: core Swift tests (CouchKitTests) + standalone JS
-#              syntax and TypeScript/ESLint checks when node_modules is installed.
+#   default    Fast inner loop: core Swift tests (CouchKitTests, CouchKitTypeScriptTests)
+#              + standalone JS syntax and TypeScript/ESLint checks when node_modules is installed.
 #   --full     Local pre-push suite: standalone JS/TS/bench checks, device-test
 #              unit tests, COUCHKIT_FULL_TESTS=1 across all Swift test targets
-#              (CouchKitTests, CouchKitHarnessTests, CouchKitPreviewTests,
-#              CouchKit3D), tvOS Release build, and git diff --check.
+#              (CouchKitTests, CouchKitTypeScriptTests, CouchKitHarnessTests,
+#              CouchKitPreviewTests, CouchKit3D), Examples built through
+#              CouchKitTypeScriptPlugin, tvOS Release build, and git diff --check.
 #              (CI additionally builds release CLIs, runs --check-ts, scaffold
 #              smoke tests, headless harness budget gates, and VitePress docs.)
 #
@@ -19,7 +20,8 @@
 #              (Swift browser-fallback tests in CouchKitTests still invoke node).
 #
 # Optional environment variables:
-#   COUCHKIT_SCRATCH_PATH  Custom SwiftPM --scratch-path (CouchKit3D uses <path>-3d).
+#   COUCHKIT_SCRATCH_PATH  Custom SwiftPM --scratch-path (CouchKit3D uses <path>-3d,
+#                          Examples uses <path>-examples).
 #   COUCHKIT_DERIVED_DATA  Custom xcodebuild -derivedDataPath for --full tvOS build.
 
 set -euo pipefail
@@ -41,7 +43,7 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     -h|--help)
-      sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *)
@@ -56,9 +58,11 @@ START_EPOCH="$(python3 -c 'import time; print(time.monotonic())')"
 
 SCRATCH_ARGS=()
 SCRATCH_3D_ARGS=()
+SCRATCH_EXAMPLES_ARGS=()
 if [[ -n "${COUCHKIT_SCRATCH_PATH:-}" ]]; then
   SCRATCH_ARGS=(--scratch-path "$COUCHKIT_SCRATCH_PATH")
   SCRATCH_3D_ARGS=(--scratch-path "${COUCHKIT_SCRATCH_PATH}-3d")
+  SCRATCH_EXAMPLES_ARGS=(--scratch-path "${COUCHKIT_SCRATCH_PATH}-examples")
 fi
 
 DERIVED_DATA_ARGS=()
@@ -83,8 +87,8 @@ run_ts_and_lint() {
 }
 
 if [[ "$FULL" == "0" ]]; then
-  step "Core Swift tests (CouchKitTests)"
-  swift test ${SCRATCH_ARGS[@]+"${SCRATCH_ARGS[@]}"} --parallel --filter CouchKitTests --quiet
+  step "Core Swift tests (CouchKitTests, CouchKitTypeScriptTests)"
+  swift test ${SCRATCH_ARGS[@]+"${SCRATCH_ARGS[@]}"} --parallel --filter '^(CouchKitTests|CouchKitTypeScriptTests)\.' --quiet
 
   if [[ "$SKIP_JS" == "0" ]]; then
     step "Runtime JS syntax, web-play sync & TypeScript/ESLint checks"
@@ -126,6 +130,9 @@ swift test ${SCRATCH_ARGS[@]+"${SCRATCH_ARGS[@]}"} --quiet
 
 step "CouchKit3D Swift tests"
 swift test --package-path Packages/CouchKit3D ${SCRATCH_3D_ARGS[@]+"${SCRATCH_3D_ARGS[@]}"} -q
+
+step "Examples through CouchKitTypeScriptPlugin"
+swift build --package-path Examples ${SCRATCH_EXAMPLES_ARGS[@]+"${SCRATCH_EXAMPLES_ARGS[@]}"} --quiet
 
 step "tvOS Release build"
 xcodebuild \

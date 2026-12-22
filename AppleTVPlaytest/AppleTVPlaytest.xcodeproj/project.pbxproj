@@ -19,6 +19,11 @@
 		D10000010000000000000002 /* CouchKit in Frameworks */ = {isa = PBXBuildFile; productRef = D10000090000000000000002 /* CouchKit */; };
 		A10000010000000000000003 /* Assets-Showcase.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A10000020000000000000004 /* Assets-Showcase.xcassets */; };
 		D10000010000000000000003 /* Assets-Tsumiki.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = D10000020000000000000004 /* Assets-Tsumiki.xcassets */; };
+		BB0000010000000000000004 /* game.ts in Resources */ = {isa = PBXBuildFile; fileRef = BB0000020000000000000005 /* CouchWords/game.ts */; };
+		CC0000010000000000000004 /* game.ts in Resources */ = {isa = PBXBuildFile; fileRef = CC0000020000000000000005 /* CouchPoker/game.ts */; };
+		A10000010000000000000004 /* game.ts in Resources */ = {isa = PBXBuildFile; fileRef = A10000020000000000000005 /* CouchShowcase/game.ts */; };
+		BB0000010000000000000005 /* words.txt in Resources */ = {isa = PBXBuildFile; fileRef = BB0000020000000000000006 /* CouchWords/words.txt */; };
+		D10000010000000000000004 /* game.js in Resources */ = {isa = PBXBuildFile; fileRef = D10000020000000000000005 /* Tsumiki/game.js */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -40,6 +45,11 @@
 		D10000020000000000000004 /* Assets-Tsumiki.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = "Assets-Tsumiki.xcassets"; sourceTree = "<group>"; };
 		AA0000020000000000000005 /* Shared.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Shared.xcconfig; sourceTree = "<group>"; };
 		AA0000020000000000000006 /* Local.xcconfig.example */ = {isa = PBXFileReference; lastKnownFileType = text; path = Local.xcconfig.example; sourceTree = "<group>"; };
+		BB0000020000000000000005 /* CouchWords/game.ts */ = {isa = PBXFileReference; lastKnownFileType = text; name = "CouchWords/game.ts"; path = "CouchWords/game.ts"; sourceTree = "<group>"; };
+		CC0000020000000000000005 /* CouchPoker/game.ts */ = {isa = PBXFileReference; lastKnownFileType = text; name = "CouchPoker/game.ts"; path = "CouchPoker/game.ts"; sourceTree = "<group>"; };
+		A10000020000000000000005 /* CouchShowcase/game.ts */ = {isa = PBXFileReference; lastKnownFileType = text; name = "CouchShowcase/game.ts"; path = "CouchShowcase/game.ts"; sourceTree = "<group>"; };
+		BB0000020000000000000006 /* CouchWords/words.txt */ = {isa = PBXFileReference; lastKnownFileType = text; name = "CouchWords/words.txt"; path = "CouchWords/words.txt"; sourceTree = "<group>"; };
+		D10000020000000000000005 /* Tsumiki/game.js */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.javascript; name = "Tsumiki/game.js"; path = "Tsumiki/game.js"; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -83,6 +93,7 @@
 			children = (
 				AA0000040000000000000004 /* Config */,
 				AA0000040000000000000002 /* Sources */,
+				AA0000040000000000000005 /* Examples */,
 				BB0000020000000000000002 /* Info-Words.plist */,
 				CC0000020000000000000002 /* Info-Poker.plist */,
 				A10000020000000000000002 /* Info-Showcase.plist */,
@@ -115,6 +126,19 @@
 			path = Sources;
 			sourceTree = "<group>";
 		};
+		AA0000040000000000000005 /* Examples */ = {
+			isa = PBXGroup;
+			children = (
+				BB0000020000000000000005 /* CouchWords/game.ts */,
+				CC0000020000000000000005 /* CouchPoker/game.ts */,
+				A10000020000000000000005 /* CouchShowcase/game.ts */,
+				BB0000020000000000000006 /* CouchWords/words.txt */,
+				D10000020000000000000005 /* Tsumiki/game.js */,
+			);
+			name = Examples;
+			path = ../Examples;
+			sourceTree = "<group>";
+		};
 		AA0000040000000000000003 /* Products */ = {
 			isa = PBXGroup;
 			children = (
@@ -136,11 +160,11 @@
 				BB0000060000000000000001 /* Sources */,
 				BB0000030000000000000001 /* Frameworks */,
 				BB0000060000000000000002 /* Resources */,
-				BB0000060000000000000003 /* Bundle CouchWords */,
 			);
 			buildRules = (
 			);
 			dependencies = (
+				BB00000B0000000000000001 /* PBXTargetDependency */,
 			);
 			name = CouchWords;
 			packageProductDependencies = (
@@ -157,11 +181,11 @@
 				CC0000060000000000000001 /* Sources */,
 				CC0000030000000000000001 /* Frameworks */,
 				CC0000060000000000000002 /* Resources */,
-				CC0000060000000000000003 /* Bundle CardNight */,
 			);
 			buildRules = (
 			);
 			dependencies = (
+				CC00000B0000000000000001 /* PBXTargetDependency */,
 			);
 			name = CardNight;
 			packageProductDependencies = (
@@ -178,11 +202,11 @@
 				A10000060000000000000001 /* Sources */,
 				A10000030000000000000001 /* Frameworks */,
 				A10000060000000000000002 /* Resources */,
-				A10000060000000000000003 /* Bundle CouchShowcase */,
 			);
 			buildRules = (
 			);
 			dependencies = (
+				A100000B0000000000000001 /* PBXTargetDependency */,
 			);
 			name = CouchShowcase;
 			packageProductDependencies = (
@@ -199,7 +223,6 @@
 				D10000060000000000000001 /* Sources */,
 				D10000030000000000000001 /* Frameworks */,
 				D10000060000000000000002 /* Resources */,
-				D10000060000000000000003 /* Bundle Tsumiki */,
 			);
 			buildRules = (
 			);
@@ -253,6 +276,8 @@
 			buildActionMask = 2147483647;
 			files = (
 				BB0000010000000000000003 /* Assets-Words.xcassets in Resources */,
+				BB0000010000000000000004 /* game.ts in Resources */,
+				BB0000010000000000000005 /* words.txt in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -261,6 +286,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				CC0000010000000000000003 /* Assets-Poker.xcassets in Resources */,
+				CC0000010000000000000004 /* game.ts in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -269,6 +295,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				A10000010000000000000003 /* Assets-Showcase.xcassets in Resources */,
+				A10000010000000000000004 /* game.ts in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -277,89 +304,11 @@
 			buildActionMask = 2147483647;
 			files = (
 				D10000010000000000000003 /* Assets-Tsumiki.xcassets in Resources */,
+				D10000010000000000000004 /* game.js in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXResourcesBuildPhase section */
-
-/* Begin PBXShellScriptBuildPhase section */
-		BB0000060000000000000003 /* Bundle CouchWords */ = {
-			isa = PBXShellScriptBuildPhase;
-			alwaysOutOfDate = 1;
-			buildActionMask = 2147483647;
-			files = (
-			);
-			inputFileListPaths = (
-			);
-			inputPaths = (
-			);
-			name = "Bundle CouchWords";
-			outputFileListPaths = (
-			);
-			outputPaths = (
-			);
-			runOnlyForDeploymentPostprocessing = 0;
-			shellPath = /bin/sh;
-			shellScript = "set -e\nDST=\"${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}\"\nmkdir -p \"$DST\"\n\"${SRCROOT}/../scripts/bundle-game-script.sh\" \"${SRCROOT}/../Examples/CouchWords/game.ts\" \"$DST/couchwords.js\"\ncp -f \"${SRCROOT}/../Examples/CouchWords/words.txt\" \"$DST/words.txt\"\n";
-		};
-		CC0000060000000000000003 /* Bundle CardNight */ = {
-			isa = PBXShellScriptBuildPhase;
-			alwaysOutOfDate = 1;
-			buildActionMask = 2147483647;
-			files = (
-			);
-			inputFileListPaths = (
-			);
-			inputPaths = (
-			);
-			name = "Bundle CardNight";
-			outputFileListPaths = (
-			);
-			outputPaths = (
-			);
-			runOnlyForDeploymentPostprocessing = 0;
-			shellPath = /bin/sh;
-			shellScript = "set -e\nDST=\"${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}\"\nmkdir -p \"$DST\"\n\"${SRCROOT}/../scripts/bundle-game-script.sh\" \"${SRCROOT}/../Examples/CouchPoker/game.ts\" \"$DST/couchpoker.js\"\n";
-		};
-		A10000060000000000000003 /* Bundle CouchShowcase */ = {
-			isa = PBXShellScriptBuildPhase;
-			alwaysOutOfDate = 1;
-			buildActionMask = 2147483647;
-			files = (
-			);
-			inputFileListPaths = (
-			);
-			inputPaths = (
-			);
-			name = "Bundle CouchShowcase";
-			outputFileListPaths = (
-			);
-			outputPaths = (
-			);
-			runOnlyForDeploymentPostprocessing = 0;
-			shellPath = /bin/sh;
-			shellScript = "set -e\nDST=\"${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}\"\nmkdir -p \"$DST\"\n\"${SRCROOT}/../scripts/bundle-game-script.sh\" \"${SRCROOT}/../Examples/CouchShowcase/game.ts\" \"$DST/couchshowcase.js\"\n";
-		};
-		D10000060000000000000003 /* Bundle Tsumiki */ = {
-			isa = PBXShellScriptBuildPhase;
-			alwaysOutOfDate = 1;
-			buildActionMask = 2147483647;
-			files = (
-			);
-			inputFileListPaths = (
-			);
-			inputPaths = (
-			);
-			name = "Bundle Tsumiki";
-			outputFileListPaths = (
-			);
-			outputPaths = (
-			);
-			runOnlyForDeploymentPostprocessing = 0;
-			shellPath = /bin/sh;
-			shellScript = "set -e\nDST=\"${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}\"\nmkdir -p \"$DST\"\n\"${SRCROOT}/../scripts/bundle-game-script.sh\" \"${SRCROOT}/../Examples/Tsumiki/game.js\" \"$DST/tsumiki.js\"\n";
-		};
-/* End PBXShellScriptBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
 		BB0000060000000000000001 /* Sources */ = {
@@ -395,6 +344,21 @@
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		BB00000B0000000000000001 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			productRef = BB0000090000000000000003 /* CouchKitTypeScriptPlugin */;
+		};
+		CC00000B0000000000000001 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			productRef = CC0000090000000000000003 /* CouchKitTypeScriptPlugin */;
+		};
+		A100000B0000000000000001 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			productRef = A10000090000000000000003 /* CouchKitTypeScriptPlugin */;
+		};
+/* End PBXTargetDependency section */
 
 /* Begin XCBuildConfiguration section */
 		AA00000A0000000000000001 /* Debug */ = {
@@ -754,6 +718,21 @@
 			isa = XCSwiftPackageProductDependency;
 			package = AA0000090000000000000001 /* XCLocalSwiftPackageReference ".." */;
 			productName = CouchKit;
+		};
+		BB0000090000000000000003 /* CouchKitTypeScriptPlugin */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = AA0000090000000000000001 /* XCLocalSwiftPackageReference ".." */;
+			productName = "plugin:CouchKitTypeScriptPlugin";
+		};
+		CC0000090000000000000003 /* CouchKitTypeScriptPlugin */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = AA0000090000000000000001 /* XCLocalSwiftPackageReference ".." */;
+			productName = "plugin:CouchKitTypeScriptPlugin";
+		};
+		A10000090000000000000003 /* CouchKitTypeScriptPlugin */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = AA0000090000000000000001 /* XCLocalSwiftPackageReference ".." */;
+			productName = "plugin:CouchKitTypeScriptPlugin";
 		};
 /* End XCSwiftPackageProductDependency section */
 	};

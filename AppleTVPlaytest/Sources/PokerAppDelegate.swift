@@ -14,7 +14,7 @@ final class PokerAppDelegate: UIResponder, UIApplicationDelegate {
         pad.httpPort = 7742
 
         let cfg = CouchCanvasConfig(
-            scriptResource: "couchpoker",
+            scriptResource: "game",
             logTag: "CouchPoker",
             backgroundColor: UIColor(red: 10 / 255, green: 14 / 255, blue: 22 / 255, alpha: 1),
             localStoragePrefix: "poker_",

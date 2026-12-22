@@ -51,7 +51,7 @@ Report vulnerabilities privately using **GitHub Security Advisories**:
 
 Include as much of the following as you can:
 
-- Affected component (`CouchPadServer`, `couchkit-phone.js`, `couchkit-shim.js`, `CouchTypeScriptStripper`, `CouchKit3D`, etc.)
+- Affected component (`CouchPadServer`, `couchkit-phone.js`, `couchkit-shim.js`, `CouchKitTypeScript`, `CouchKitTypeScriptPlugin`, `CouchKit3D`, etc.)
 - Minimal reproduction steps or proof-of-concept payload
 - Impact assessment and suggested remediation, if known
 

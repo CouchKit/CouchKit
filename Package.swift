@@ -12,6 +12,14 @@ let package = Package(
             name: "CouchKit",
             targets: ["CouchKit"]
         ),
+        .plugin(
+            name: "CouchKitTypeScriptPlugin",
+            targets: ["CouchKitTypeScriptPlugin"]
+        ),
+        .library(
+            name: "CouchKitTypeScript",
+            targets: ["CouchKitTypeScript"]
+        ),
         .executable(
             name: "couchkit-preview",
             targets: ["CouchKitPreview"]
@@ -34,20 +42,45 @@ let package = Package(
                 .process("Resources"),
             ]
         ),
+        // Mac host tooling. `CouchKit` must never depend on this target: tvOS apps ship the
+        // JavaScript that `CouchKitTypeScriptPlugin` generates at build time.
+        .target(
+            name: "CouchKitTypeScript",
+            path: "Sources/CouchKitTypeScript"
+        ),
+        .executableTarget(
+            name: "CouchKitTypeScriptTool",
+            dependencies: ["CouchKitTypeScript"],
+            path: "Sources/CouchKitTypeScriptTool"
+        ),
+        .plugin(
+            name: "CouchKitTypeScriptPlugin",
+            capability: .buildTool(),
+            dependencies: ["CouchKitTypeScriptTool"],
+            path: "Plugins/CouchKitTypeScriptPlugin"
+        ),
         .executableTarget(
             name: "CouchKitPreview",
-            dependencies: ["CouchKit"],
+            dependencies: ["CouchKit", "CouchKitTypeScript"],
             path: "Sources/CouchKitPreview"
         ),
         .executableTarget(
             name: "CouchKitHarness",
-            dependencies: ["CouchKit"],
+            dependencies: ["CouchKit", "CouchKitTypeScript"],
             path: "Sources/CouchKitHarness"
         ),
         .testTarget(
             name: "CouchKitTests",
             dependencies: ["CouchKit"],
             path: "Tests/CouchKitTests"
+        ),
+        .testTarget(
+            name: "CouchKitTypeScriptTests",
+            dependencies: ["CouchKitTypeScript", "CouchKitTypeScriptTool"],
+            path: "Tests/CouchKitTypeScriptTests",
+            // Visible to the plugin, which must ignore declaration files.
+            resources: [.copy("PluginFixtures/ambient.d.ts")],
+            plugins: ["CouchKitTypeScriptPlugin"]
         ),
         .testTarget(
             name: "CouchKitHarnessTests",

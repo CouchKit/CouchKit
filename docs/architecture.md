@@ -1,6 +1,6 @@
 # Architecture
 
-CouchKit is a Swift package with three core products (plus the experimental opt-in `CouchKit3D` companion package). At runtime, `JSContext` evaluates your single-file erasable TypeScript (`game.ts`, stripped natively with 1:1 line numbers by `CouchTypeScriptStripper.swift`) or plain JavaScript (`game.js`), with optional `esbuild --bundle --format=iife` bundling for multi-file projects. `couchkit-shim.js` presents browser-shaped APIs (Canvas2D, `requestAnimationFrame`, `localStorage`, `navigator.getGamepads`, plus the `CouchKit` namespace) that bridge into native engines for drawing, audio, input, and the LAN pad server.
+CouchKit is a Swift package with a tvOS/macOS runtime library, a TypeScript build tool plugin, and two Mac command-line tools (plus the experimental opt-in `CouchKit3D` companion package). At runtime, `JSContext` evaluates your single-file game as JavaScript: a plain `game.js`, or the `game.js` that `CouchKitTypeScriptPlugin` strips from erasable `game.ts` at build time with 1:1 line numbers, with optional `esbuild --bundle --format=iife` bundling for multi-file projects. `couchkit-shim.js` presents browser-shaped APIs (Canvas2D, `requestAnimationFrame`, `localStorage`, `navigator.getGamepads`, plus the `CouchKit` namespace) that bridge into native engines for drawing, audio, input, and the LAN pad server.
 
 <svg class="ck-arch" viewBox="0 0 720 356" role="img" aria-label="CouchKit Architecture Diagram" style="width:100%;max-width:720px;height:auto;margin:14px 0 10px;display:block;">
   <defs>
@@ -16,7 +16,7 @@ CouchKit is a Swift package with three core products (plus the experimental opt-
   <rect x="24" y="44" width="672" height="66" rx="10" fill="var(--vp-c-bg)" class="ck-arch-s-blue" stroke-width="1.5" />
   <text x="40" y="67" font-size="12.5" font-weight="700" class="ck-arch-blue">JSContext</text>
   <text x="122" y="67" font-size="12" fill="var(--vp-c-text-2)">couchkit-shim.js · Canvas2D · rAF · localStorage · CouchKit.*</text>
-  <text x="40" y="92" font-size="12" font-weight="600" fill="var(--vp-c-text-1)">game.ts / game.js — single-file script</text>
+  <text x="40" y="92" font-size="12" font-weight="600" fill="var(--vp-c-text-1)">game.js (built from game.ts) — one file</text>
   <text x="366" y="92" font-size="12" fill="var(--vp-c-text-2)">tick ↑   |   canvas · audio · input · pad ↓</text>
 
   <!-- Native Engines Row -->
@@ -129,16 +129,31 @@ See [Swift Configuration](/reference/configuration) for every public Swift confi
 | `CouchPadConfig` / `CouchPadSeatStats` | all | Seat count, HTTP port, default-pad buttons, and per-seat latency/jitter telemetry. |
 | `CouchInputManager` | tvOS | Controller discovery, seat priority, Siri Remote nav, CoreHaptics. |
 | `CouchMicroNavState` / `CouchMicroNavTuning` | all | Pure, testable Siri Remote swipe and ring-press state machine. |
-| `CouchTypeScriptStripper` | all | Zero-dependency erasable TypeScript stripper with 1:1 line/column preservation and static validation. |
 | `CouchKitResources` | all | Bundled shim/phone-SDK URLs and loaders. |
+| `CouchTypeScriptStripper` (`import CouchKitTypeScript`) | macOS | Zero-dependency erasable TypeScript stripper with 1:1 line/column preservation and static validation. |
+
+## TypeScript build path
+
+TypeScript never reaches the Apple TV. The stripper lives in `CouchKitTypeScript`, a separate target that the `CouchKit` runtime does not depend on.
+
+| Where | What strips `game.ts` |
+|---|---|
+| Xcode and SwiftPM builds | `CouchKitTypeScriptPlugin` runs `CouchKitTypeScriptTool` on the Mac and bundles the generated `game.js` |
+| `couchkit-preview` | In process, on launch and on every `--watch` reload |
+| `couchkit-harness` | In process for `--bundle`, `--script`, `--check-ts`, and `--strip-ts` |
+
+Inside the target, `Lexer` produces tokens, `TypeScanner` knows the type grammar, `Eraser` walks statements and expressions and blanks what TypeScript added, and `Diagnostics` formats errors and runs JavaScriptCore's syntax check. Erased bytes become spaces and newlines stay put, so line and column numbers match the source.
 
 ## Repository map
 
 ```
-Package.swift        Products: CouchKit (library), couchkit-preview, couchkit-harness
-Sources/             CouchKit (tvOS/macOS runtime + JS resources), CouchKitPreview, CouchKitHarness
+Package.swift        Products: CouchKit, CouchKitTypeScript, CouchKitTypeScriptPlugin, couchkit-preview, couchkit-harness
+Sources/             CouchKit (tvOS/macOS runtime + JS resources), CouchKitTypeScript (Mac stripper),
+                     CouchKitTypeScriptTool, CouchKitPreview, CouchKitHarness
+Plugins/             CouchKitTypeScriptPlugin (game.ts → game.js at build time)
 Packages/CouchKit3D/ Opt-in WebGL surface package (separate Package.swift, experimental)
-Tests/               Split targets: CouchKitTests, CouchKitHarnessTests, CouchKitPreviewTests, plus Bench/
+Tests/               Split targets: CouchKitTests, CouchKitTypeScriptTests, CouchKitHarnessTests,
+                     CouchKitPreviewTests, plus Bench/
 Examples/            Sample games and prototypes (2D no-build game.ts / game.js plus ThreeFog3D)
 AppleTVPlaytest/     Xcode project: playtest schemes for CardNight, Tsumiki, CouchWords, CouchShowcase
 Templates/           DownstreamGame scaffold (AGENTS, tsconfig, pre-push hook, Release deploy)
@@ -150,7 +165,7 @@ Run `./scripts/verify` for the fast inner loop (`<10s` warm) or `./scripts/verif
 
 ## `Examples/` catalog
 
-Each 2D example is a single no-build `game.ts` or `game.js` file that runs unmodified in `couchkit-preview`, `couchkit-harness`, and `CouchGameViewController`. `ThreeFog3D` is a multi-file 3D reference using `CouchKit3D`.
+Each 2D example is a single no-build `game.ts` or `game.js` file that runs in `couchkit-preview`, `couchkit-harness`, and `CouchGameViewController`. `swift build --package-path Examples` builds the TypeScript ones through `CouchKitTypeScriptPlugin`. `ThreeFog3D` is a multi-file 3D reference using `CouchKit3D`.
 
 | Example | What it demonstrates |
 |---|---|
@@ -159,9 +174,9 @@ Each 2D example is a single no-build `game.ts` or `game.js` file that runs unmod
 | `CouchWords` | Classic 15×15 and scrolling Infinite boards. Private racks with drag-and-drop on phones (`{ occupant }`), `createLobby`, dictionary loaded with `loadText('words.txt')`. |
 | `CouchShowcase` | 4-page interactive feature showcase & real-hardware stress lab: Canvas2D/filter gallery, live `setPadLayout` switcher, foley/audio soundboard, and Sprite BunnyMark + `IOSurface` color bars + Siri Remote counter. |
 | `CouchSudoku` | 1–4 player co-op Sudoku: technique-graded puzzles, pencil notes, smart hints, phone number pads, `createLobby`. |
-| `CouchDotsTS` | Compact zero-build erasable TypeScript starter: orb-collection arena with `createLobby`, joystick + action phone pad, `onPadProfile`, per-seat `CouchKit.haptic`, and strict `erasableSyntaxOnly` typing. |
+| `CouchDotsTS` | Compact erasable TypeScript starter (no bundler): orb-collection arena with `createLobby`, joystick + action phone pad, `onPadProfile`, per-seat `CouchKit.haptic`, and strict `erasableSyntaxOnly` typing. |
 | `CouchLanes` | Physics prototype (`game.ts`) paired with a 19-probe `probes.json` suite for deterministic `couchkit-harness` testing. |
 | `ThreeFog3D` | Experimental 3D WebGL 2 reference (`src/main.js` + `tvos/` Xcode project) rendering Three.js under `CouchKit3D` with a 2D HUD overlay and adaptive quality stepping. |
 | `web-play.html` | Single-screen browser player for the 2D examples (`?game=CouchPoker`). Synthesizes audio via Web Audio, includes `createLobby` and keyboard/gamepad shims, and runs without the LAN pad server. |
 
-`AppleTVPlaytest/` builds standalone example apps on Apple TV hardware: `CardNight`, `Tsumiki`, `CouchWords`, and `CouchShowcase`. Set your signing team in `AppleTVPlaytest/Config/Local.xcconfig` (copy `Local.xcconfig.example`). Other 2D examples run on Apple TV by bundling their `game.ts` (or pre-stripped `game.js`) in your own app ([Quickstart](/guide/quickstart#_5-ship-to-apple-tv-release-only)).
+`AppleTVPlaytest/` builds standalone example apps on Apple TV hardware: `CardNight`, `Tsumiki`, `CouchWords`, and `CouchShowcase`. Set your signing team in `AppleTVPlaytest/Config/Local.xcconfig` (copy `Local.xcconfig.example`). Other 2D examples run on Apple TV by adding their `game.ts` and `CouchKitTypeScriptPlugin` to your own app target ([Quickstart](/guide/quickstart#_5-ship-to-apple-tv-release-only)).

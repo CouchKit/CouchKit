@@ -64,6 +64,7 @@ swift run -c release couchkit-harness \
 
 ## 5. Deploying to Apple TV Hardware
 
+- **Bundling `game.ts`:** add it to the app target's Copy Bundle Resources phase, add `CouchKitTypeScriptPlugin` under Build Phases → Run Build Tool Plug-ins, and set `EXCLUDED_SOURCE_FILE_NAMES = *.ts`. The build bundles `game.js`; tvOS does not run raw `.ts`. Pass `-skipPackagePluginValidation` to `xcodebuild`.
 - **Always build `-configuration Release`**, never Debug (`-Onone` tanks CPU Canvas2D blits).
 - Give every game a unique `PRODUCT_BUNDLE_IDENTIFIER` so installs never overwrite another game's app or `localStorage`.
 - Run `couchkit-harness` before every hardware deploy.

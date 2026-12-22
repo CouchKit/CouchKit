@@ -2,3 +2,6 @@ BUNDLE_ID_PREFIX = io.github.couchkit
 DEVELOPMENT_TEAM =
 
 #include? "Local.xcconfig"
+
+// CouchKitTypeScriptPlugin bundles the generated game.js. Keep the .ts source out of the app.
+EXCLUDED_SOURCE_FILE_NAMES = *.ts

@@ -6,6 +6,7 @@ import ImageIO
 import UniformTypeIdentifiers
 import JavaScriptCore
 import CouchKit
+import CouchKitTypeScript
 
 private func previewLog(_ message: String) {
     print("[couchkit-preview] \(message)")

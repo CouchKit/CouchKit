@@ -37,8 +37,9 @@ The shim provides only what canvas games need:
 | `document.body.appendChild` | No-op |
 | `window` / `self` | Aliases of the global object (`globalThis`). `innerWidth` = 1280, `innerHeight` = 720. |
 | `requestAnimationFrame(cb)` / `cancelAnimationFrame(id)` | Callbacks run once per host tick with `nowMs` |
+| `setTimeout(fn, ms?, ...args)` / `setInterval` / `clearTimeout` / `clearInterval` | Frame precision: due callbacks run at the start of a host tick, before `requestAnimationFrame` callbacks, and an interval runs at most once per tick. Timers pause while the app is in the background. |
 | `performance.now()` | Milliseconds since host start |
-| `console.log` / `warn` / `error` | Routed to `NSLog` (tvOS) or stdout (preview) |
+| `console.log` / `info` / `warn` / `error` | Written to `NSLog` (tvOS) or stdout (preview), and to Safari's Web Inspector when it is attached. `couchkit-harness` discards them. Objects print as JSON, up to 1,000 nested objects per argument. |
 | `localStorage.getItem` / `setItem` / `removeItem` | Persistent, see below. No `clear`, `key`, or `length`. |
 | `navigator.getGamepads()` | Returns `maxSeats` entries (`Gamepad` or `null`, default 4, up to 16) |
 | `TextDecoder` / `TextEncoder` | WHATWG UTF-8 encoding/decoding (`fatal`, `ignoreBOM`, `stream: true`, `ArrayBuffer` / `ArrayBufferView` subarrays, and `encodeInto`) |
@@ -46,13 +47,13 @@ The shim provides only what canvas games need:
 | `Blob` | In-memory binary container supporting `ArrayBuffer`, `ArrayBufferView`, `Blob`, and strings; `.size`, `.type`, `.slice()`, `.arrayBuffer()`, `.bytes()`, `.text()` |
 | `URL` / `URL.createObjectURL` / `URL.revokeObjectURL` | URL parser plus a bounded revocable `blob:` object URL registry (preserving any host `URL` constructor) |
 | `fetch(url, init?)` | Local in-memory `blob:` and `data:` URLs only (honors `init.signal`; returns a `Response` with `.blob()`, `.arrayBuffer()`, `.bytes()`, `.text()`, `.json()`). Network URLs reject with a `TypeError`. |
-| `new Image()` / `HTMLImageElement` | Decodes base64 `data:` URLs (max 512 px edge) via `CouchKit.loadImage` and `blob:` object URLs natively (up to 16,384 px); fires `onload`/`onerror` on a microtask |
+| `new Image()` / `HTMLImageElement` | Decodes base64 `data:` URLs (max 512 px edge; a larger image is downscaled with a warning) via `CouchKit.loadImage` and `blob:` object URLs natively (up to 16,384 px); fires `onload`/`onerror` on a microtask |
 | `createImageBitmap(source, [sx, sy, sw, sh], options?)` / `ImageBitmap` | Decodes a `Blob` or copies an image, canvas, `ImageData`, or another `ImageBitmap` (optionally a sub-rectangle) into a new bitmap. Resolves synchronously, so the `Promise` settles on the next microtask. Supports `imageOrientation: 'flipY'`, `premultiplyAlpha`, `colorSpaceConversion: 'none'`, `resizeWidth`, `resizeHeight`; `close()` frees it. Drawable with `ctx.drawImage`, and a texture source in [CouchKit3D](/guide/3d#textures-from-images-and-canvases). |
 | `DOMMatrix` / `Path2D` | 2D matrix math and reusable/SVG paths on `window` |
 | `addEventListener` / `removeEventListener` | On `window` or `document`; both share one registry |
 
 ::: warning Not a web view on the TV
-Not provided on the TV runtime: HTML/CSS DOM layout (`document.body.appendChild` is a no-op), outbound network `fetch` / `XMLHttpRequest` (`fetch` handles in-memory `blob:` and `data:` URLs only), client `WebSocket`, `setTimeout` / `setInterval` (drive timing from `requestAnimationFrame(nowMs)`), and browser `AudioContext` (use `CouchKit.playTone` / `playNoise` / `playFoley` / `playSound` / `playMusic`). Connected **phones** run in a real mobile browser and have standard browser APIs.
+Not provided on the TV runtime: HTML/CSS DOM layout (`document.body.appendChild` is a no-op), outbound network `fetch` / `XMLHttpRequest` (`fetch` handles in-memory `blob:` and `data:` URLs only), client `WebSocket`, and browser `Audio` / `AudioContext` (use `CouchKit.playTone` / `playNoise` / `playFoley` / `playSound` / `playMusic`). `Audio`, `AudioContext`, `WebSocket`, and `XMLHttpRequest` exist only to throw an error that names the CouchKit replacement, so `if (window.AudioContext)` does not detect support. Connected **phones** run in a real mobile browser and have standard browser APIs.
 :::
 
 **`localStorage` on tvOS** is backed by `UserDefaults` under `CouchCanvasConfig.localStoragePrefix` (default `tv_`). With `useCloudStorage: true`, writes are mirrored to iCloud key-value storage under `cloudStoragePrefix` (default `icloud_`), and reads prefer the cloud value. `couchkit-preview` and `couchkit-harness` keep storage in memory.
@@ -84,7 +85,7 @@ type CouchControllerFamily =
 navigator.getGamepads(): (CouchGamepad | null)[]   // length = CouchPadConfig.maxSeats (default 4, up to 16)
 ```
 
-Each connected entry uses the standard mapping: 4 axes and 17 buttons (`{ pressed, value }`, where `pressed` means `value > 0.5`). Pad objects are reused between calls, so read them each frame instead of keeping references.
+Each connected entry uses the standard mapping: 4 axes and 17 buttons (`{ pressed, value }`, where `pressed` means `value > 0.5`). Pad objects are reused between calls, so read them each frame instead of keeping references. A pad's position in the `navigator.getGamepads()` array is not a player ID, because it changes when someone joins or drops, so key players by `pad.index`.
 
 | Field | Type | Notes |
 |---|---|---|
@@ -549,7 +550,7 @@ Draws a controller button badge centered at `(x, y)`. `r` defaults to `12` (mini
 loadImage(dataUrl: string): CouchImage | null   // { _id, width, height, complete: true }
 ```
 
-Decodes a base64 `data:` URL in any ImageIO format. The cache holds the 64 most recently used URL strings. Eviction invalidates the returned handle and any `Image` using that entry. Load the URL again to get a fresh handle. Keep the returned object intact. Copying its fields does not copy the underlying resource. The longest edge is capped at 512 px. Draw the result with `ctx.drawImage`.
+Decodes a base64 `data:` URL in any ImageIO format. The cache holds the 64 most recently used URL strings. Eviction invalidates the returned handle and any `Image` using that entry. Load the URL again to get a fresh handle. Keep the returned object intact. Copying its fields does not copy the underlying resource. The longest edge is capped at 512 px, and downscaling logs a warning. See [Draw a sprite](/guide/rendering-and-perf#draw-a-sprite) for full-size images. Draw the result with `ctx.drawImage`.
 
 #### `loadText(filename)`
 

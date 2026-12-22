@@ -407,6 +407,37 @@ final class CouchKitPreviewWatchTests: XCTestCase {
         XCTAssertTrue(pngData.starts(with: [0x89, 0x50, 0x4E, 0x47]))
     }
 
+    func testPreviewBinaryPrintsConsoleOutputToStdout() throws {
+        let gameURL = try makeTempDir().appendingPathComponent("game.ts")
+        try """
+        const hero: { x: number; self?: unknown } = { x: 4 };
+        hero.self = hero;
+        console.log('hero', hero);
+        console.error('bad');
+        setTimeout(() => console.info('later'), 50);
+        """.write(to: gameURL, atomically: true, encoding: .utf8)
+
+        let run = try runPreviewBinary([gameURL.path, "--headless", "--frames", "10"])
+        XCTAssertEqual(run.status, 0, run.stderr)
+        XCTAssertTrue(run.stdout.contains(#"[JS] hero {"x":4,"self":"[Circular]"}"# + "\n"), run.stdout)
+        XCTAssertTrue(run.stdout.contains("[JS] ERROR: bad\n"), run.stdout)
+        XCTAssertTrue(run.stdout.contains("[JS] later\n"), run.stdout)
+    }
+
+    func testPreviewShowsFrameLoopExceptionOnScreenUntilReload() throws {
+        let gameURL = try makeTempDir().appendingPathComponent("game.ts")
+        try "requestAnimationFrame(() => {\n  throw new Error('frame');\n});\n".write(to: gameURL, atomically: true, encoding: .utf8)
+        let host = try PreviewHost(scriptPath: gameURL.path, title: "Errors", port: 0, maxSeats: 4, headless: true)
+        XCTAssertFalse(host.canvasEngine.hasDevOverlay)
+        _ = host.tick(nowMs: 0)
+        XCTAssertTrue(host.canvasEngine.hasDevOverlay)
+
+        try "console.log('fixed');\n".write(to: gameURL, atomically: true, encoding: .utf8)
+        XCTAssertTrue(host.reload())
+        _ = host.tick(nowMs: 16)
+        XCTAssertFalse(host.canvasEngine.hasDevOverlay)
+    }
+
     func testPreviewHostSiriModeExposesMetadataMenuExitAndSiriButtonSubset() throws {
         let dir = try makeTempDir()
         let scriptURL = dir.appendingPathComponent("siri.ts")

@@ -5,10 +5,13 @@
 // Standard DOM/Web globals provided by couchkit-shim.js on JavaScriptCore (typed via `lib="dom"`):
 // `window`, `self`, `document` (`createElement`, `createElementNS`, `getElementById`, `querySelector`),
 // `requestAnimationFrame`, `cancelAnimationFrame`, `performance.now`, `localStorage`, `navigator.getGamepads`,
+// `setTimeout`, `setInterval`, `clearTimeout`, `clearInterval` (frame precision), `console`,
 // `HTMLImageElement` / `Image` (`data:` and `blob:` URLs), `ImageBitmap` / `createImageBitmap` (including `Blob`),
 // `Path2D`, `DOMMatrix`, `DOMMatrixReadOnly`, `TextDecoder` / `TextEncoder` (UTF-8),
 // `AbortController` / `AbortSignal` (`abort`, `any`, `throwIfAborted`), `Blob` (`slice`, `arrayBuffer`, `bytes`, `text`),
 // `URL` (`createObjectURL`, `revokeObjectURL`), and local `fetch` (`blob:` and `data:` URLs only; network URLs reject).
+// `Audio`, `AudioContext`, `WebSocket` and `XMLHttpRequest` type-check but throw an error that names the CouchKit
+// replacement.
 
 /// <reference lib="dom" />
 

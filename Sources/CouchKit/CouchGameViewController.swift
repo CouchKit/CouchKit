@@ -69,6 +69,9 @@ public struct CouchCanvasConfig: Sendable {
     public var microNavTuning: CouchMicroNavTuning
     /// Prefer Metal for Canvas2D. Use .disabled to force CPU rendering.
     public var metalCanvas: CouchMetalCanvasConfig
+    /// Covers the game with the message, file and line of an uncaught script exception. Works in Release builds.
+    /// Turn it on while you develop and off in the build you ship.
+    public var showsScriptErrors: Bool
 
     public init(
         scriptResource: String = "game-tvos",
@@ -85,7 +88,8 @@ public struct CouchCanvasConfig: Sendable {
         hapticPresets: [String: [CouchInputManager.HapticStep]] = [:],
         remoteHapticDurationMs: [String: Int] = [:],
         microNavTuning: CouchMicroNavTuning = .default,
-        metalCanvas: CouchMetalCanvasConfig = .enabledDefault
+        metalCanvas: CouchMetalCanvasConfig = .enabledDefault,
+        showsScriptErrors: Bool = false
     ) {
         self.scriptResource = scriptResource
         self.shimResource = shimResource
@@ -102,6 +106,7 @@ public struct CouchCanvasConfig: Sendable {
         self.remoteHapticDurationMs = remoteHapticDurationMs
         self.microNavTuning = microNavTuning
         self.metalCanvas = metalCanvas
+        self.showsScriptErrors = showsScriptErrors
     }
 
     public static let `default` = CouchCanvasConfig()
@@ -268,10 +273,14 @@ public final class CouchGameViewController: GCEventViewController {
 
     private func bootJS() {
         let tag = config.logTag
-        jsCtx.exceptionHandler = { _, exc in
-            if let e = exc {
-                NSLog("[%@ JS Exception] %@", tag, e.toString() ?? "unknown")
-            }
+        let shimUrl = Bundle.main.url(forResource: config.shimResource, withExtension: "js")
+            ?? Bundle.module.url(forResource: "couchkit-shim", withExtension: "js")
+        CouchJSBridge.installExceptionHandler(
+            into: jsCtx,
+            showsOverlay: config.showsScriptErrors,
+            shimName: shimUrl?.lastPathComponent ?? "couchkit-shim.js"
+        ) { error in
+            NSLog("[%@ JS Exception] %@", tag, error.description)
         }
 
         let perfFn: @convention(block) () -> [String: Double] = { [weak self] in
@@ -454,8 +463,6 @@ public final class CouchGameViewController: GCEventViewController {
         CouchJSBridge.installPadSend(into: jsCtx, server: remoteServer)
         CouchJSBridge.routePadEvents(from: remoteServer) { [weak self] in self?.jsCtx }
 
-        let shimUrl = Bundle.main.url(forResource: config.shimResource, withExtension: "js")
-            ?? Bundle.module.url(forResource: "couchkit-shim", withExtension: "js")
         if let shimUrl = shimUrl,
            let shimSrc = try? String(contentsOf: shimUrl, encoding: .utf8) {
             jsCtx.evaluateScript(shimSrc, withSourceURL: shimUrl)
@@ -469,15 +476,22 @@ public final class CouchGameViewController: GCEventViewController {
             do {
                 jsCtx.evaluateScript(try String(contentsOf: url, encoding: .utf8), withSourceURL: url)
             } catch {
-                NSLog("[%@] ERROR: Failed to read %@: %@", tag, url.lastPathComponent, error.localizedDescription)
+                reportLoadFailure("Failed to read \(url.lastPathComponent): \(error.localizedDescription)")
             }
         case let .unstrippedTypeScript(url):
-            NSLog("[%@] ERROR: %@ was bundled as TypeScript source. Add CouchKitTypeScriptPlugin to the target that bundles it to generate %@.js at build time.", tag, url.lastPathComponent, url.deletingPathExtension().lastPathComponent)
+            reportLoadFailure("\(url.lastPathComponent) was bundled as TypeScript source. Add CouchKitTypeScriptPlugin to the target that bundles it to generate \(url.deletingPathExtension().lastPathComponent).js at build time.")
         case .missing:
-            NSLog("[%@] ERROR: Failed to find %@ (.js) in %@", tag, config.scriptResource, scriptBundle.bundleURL.lastPathComponent)
+            reportLoadFailure("Failed to find \(config.scriptResource) (.js) in \(scriptBundle.bundleURL.lastPathComponent)")
         }
 
         tickFn = jsCtx.objectForKeyedSubscript("__CK_TICK")
+    }
+
+    private func reportLoadFailure(_ message: String) {
+        NSLog("[%@] ERROR: %@", config.logTag, message)
+        if config.showsScriptErrors {
+            CouchJSBridge.showScriptError(CouchScriptError(message: message), in: jsCtx)
+        }
     }
 
     private func startLoop() {

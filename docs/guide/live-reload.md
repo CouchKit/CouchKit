@@ -21,7 +21,7 @@ CouchKit Phone Pad URL: http://192.0.2.23:7742/pad
 
 ```
 [couchkit-preview] Reload failed — keeping previous version running.
-  game.js threw during evaluation: SyntaxError: Unexpected token '}'
+  /Users/you/my-game/game.js:42: error: SyntaxError: Unexpected token '}'
 ```
 
 ## What survives a reload
@@ -40,7 +40,7 @@ CouchKit Phone Pad URL: http://192.0.2.23:7742/pad
 Only `game.js` itself is watched. Files read with `CouchKit.loadText` (dictionaries, level data) are re-read on the next reload, so save `game.js` to pick up their changes.
 
 ::: warning Runtime errors after load
-Only exceptions thrown **while the script is being evaluated** cause a rollback. Once the new version is swapped in, an exception inside a `requestAnimationFrame` callback is logged as `[couchkit-preview JS Exception] …` and the new version stays live. Keep an eye on the terminal.
+Only exceptions thrown **while the script is being evaluated** cause a rollback. Once the new version is swapped in, an exception inside a `requestAnimationFrame` callback, timer, or event handler is logged as `[couchkit-preview JS Exception] …` and the new version stays live. The window also shows the message, file, and line until the next reload.
 :::
 
 ## Keep your place while you iterate
@@ -87,10 +87,10 @@ The game also receives `keydown` / `keyup` events with `key` and `code`, so you 
 |---|---|---|
 | Edit and play | `couchkit-preview --watch` | Feel, layout, phone controls, audio |
 | Before every push | `couchkit-harness` (pre-push hook) | JS exceptions, blank frames, failed asserts, frame-budget regressions |
-| Before you call it done | Release build on Apple TV | Real hardware speed, Siri Remote, TV overscan and distance |
+| Before you call it done | Release build on Apple TV | The Metal renderer, real hardware speed, Siri Remote, TV overscan and distance |
 
 ```bash
-# Headless gate: same renderer, deterministic clock, PNG keyframes
+# Headless gate: the preview's CoreGraphics renderer, deterministic clock, PNG keyframes
 swift run -c release couchkit-harness --bundle game.js \
   --out-dir /tmp/snaps --budget-avg 12 --budget-max 45
 ```

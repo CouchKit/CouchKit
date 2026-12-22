@@ -915,7 +915,8 @@ public final class CouchCanvasEngine {
 
     // Decodes a data: URL (or bare base64) into a new offscreen CouchBitmapCanvas, capped at 512 px on its longest
     // side so JS-side Image/Audio decode never explodes the pool. Returns [id, width, height] or an empty array.
-    /// Decodes a base64 data URL into a new offscreen canvas: `[id, width, height, needsRaw]`, or `[]`.
+    /// Decodes a base64 data URL into a new offscreen canvas:
+    /// `[id, width, height, needsRaw, sourceWidth, sourceHeight]`, or `[]`.
     /// The canvas holds the image converted to the canvas colorspace; `raw` draws it in the image's own colorspace
     /// instead (no conversion), for WebGL's `UNPACK_COLORSPACE_CONVERSION_WEBGL = NONE`. `needsRaw` is 1 when the
     /// two differ (an RGB image tagged with a non-sRGB profile), so callers decode the raw variant only then.
@@ -933,8 +934,8 @@ public final class CouchCanvasEngine {
         return loadImageFromData(imgData, raw: raw, maxDimension: 512)
     }
 
-    /// Decodes encoded image bytes (PNG, JPEG, HEIC, …) into a new offscreen canvas: `[id, width, height, needsRaw]`,
-    /// or `[]`. `maxDimension` bounds the longest edge (default 512 for `data:` URLs; up to `CouchBitmapCanvas.maxDimension`
+    /// Decodes encoded image bytes (PNG, JPEG, HEIC, …) into a new offscreen canvas:
+    /// `[id, width, height, needsRaw, sourceWidth, sourceHeight]`, or `[]`. `maxDimension` bounds the longest edge (default 512 for `data:` URLs; up to `CouchBitmapCanvas.maxDimension`
     /// for binary `Blob` / `blob:` URL decodes).
     func loadImageFromData(_ imgData: Data, raw: Bool = false, maxDimension: Int = 512) -> [Int] {
         guard !imgData.isEmpty,
@@ -989,7 +990,7 @@ public final class CouchCanvasEngine {
             freeIds.append(id)
             return []
         }
-        return [id, dstW, dstH, needsRaw ? 1 : 0]
+        return [id, dstW, dstH, needsRaw ? 1 : 0, srcW, srcH]
     }
 
     /// True for an RGB colorspace other than sRGB / device RGB, which drawing into a canvas would convert.

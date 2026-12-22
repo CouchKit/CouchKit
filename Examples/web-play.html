@@ -2985,13 +2985,24 @@
       return entry.image;
     }
 
+    // Native metadata is [id, width, height, needsRaw, sourceWidth, sourceHeight].
+    function warnImageDownscaled(meta) {
+      if (!meta || !(meta[4] > meta[1] || meta[5] > meta[2])) return;
+      if (!host.console || typeof host.console.warn !== 'function') return;
+      host.console.warn('[CouchKit] A ' + meta[4] + 'x' + meta[5] + ' data: image was downscaled to ' + meta[1] + 'x' + meta[2] +
+        ', so drawImage source rectangles measured on the original no longer match. data: images are capped at ' +
+        Math.max(meta[1], meta[2]) + ' px on the longest edge. For full size, use createImageBitmap(blob).');
+    }
+
     // `raw` decodes without colorspace conversion (WebGL's UNPACK_COLORSPACE_CONVERSION_WEBGL = NONE); `needsRaw` on
     // the result says whether that differs from the converted pixels.
     function loadImageFromDataUrl(dataUrl, raw) {
       if (!dataUrl || typeof dataUrl !== 'string') return null;
       return loadImageCached(dataUrl, raw, () => {
         if (typeof bridge.__CK_C_LOAD_IMAGE !== 'function') return null;
-        return bridge.__CK_C_LOAD_IMAGE(dataUrl, !!raw);
+        const meta = bridge.__CK_C_LOAD_IMAGE(dataUrl, !!raw);
+        if (!raw) warnImageDownscaled(meta);
+        return meta;
       });
     }
 

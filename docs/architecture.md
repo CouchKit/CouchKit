@@ -156,7 +156,7 @@ Tests/               Split targets: CouchKitTests, CouchKitTypeScriptTests, Couc
                      CouchKitPreviewTests, plus Bench/
 Examples/            Sample games and prototypes (2D no-build game.ts / game.js plus ThreeFog3D)
 AppleTVPlaytest/     Xcode project: playtest schemes for CardNight, Tsumiki, CouchWords, CouchShowcase
-Templates/           DownstreamGame scaffold (AGENTS, tsconfig, pre-push hook, Release deploy)
+Templates/           DownstreamGame guardrails (AGENTS, tsconfig, pre-push hook, Release deploy), NewGame files for new-game.sh
 scripts/             verify (fast + --full test runner), new-game.sh, device-test/, bundle-game-script.sh
 docs/                This site (VitePress)
 ```

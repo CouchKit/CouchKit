@@ -246,13 +246,9 @@ private final class HarnessHost {
     }
 
     private func installBindings() {
-        ctx.exceptionHandler = { [weak self] _, exc in
-            let base = exc?.toString() ?? "unknown JS exception"
-            let line = exc?.objectForKeyedSubscript("line")?.toInt32() ?? 0
-            let col = exc?.objectForKeyedSubscript("column")?.toInt32() ?? 0
-            let msg = line > 0 ? "\(base) (line \(line):\(col))" : base
-            self?.exceptions.append(msg)
-            fputs("[couchkit-harness JS EXC] \(msg)\n", stderr)
+        CouchJSBridge.installExceptionHandler(into: ctx, showsOverlay: false) { [weak self] error in
+            self?.exceptions.append(error.description)
+            fputs("[couchkit-harness JS EXC] \(error)\n", stderr)
         }
 
         CouchJSBridge.installNow(into: ctx) { [weak self] in self?.fakeNow ?? 0 }

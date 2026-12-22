@@ -1,6 +1,6 @@
 # CLI & CI
 
-CouchKit ships two macOS executables: `couchkit-preview` for interactive development and `couchkit-harness` for headless checks. Both load the bundled `couchkit-shim.js` and render with the real `CouchCanvasEngine`.
+CouchKit ships two macOS executables: `couchkit-preview` for interactive development and `couchkit-harness` for headless checks. Both load the bundled `couchkit-shim.js` and render with the real `CouchCanvasEngine`. They use its CoreGraphics renderer; Apple TV uses Metal by default, so check speed and final pixels on a device.
 
 ## `couchkit-preview`
 
@@ -33,6 +33,8 @@ swift run couchkit-preview <game.js|game.ts> \
 - Audio plays through `CouchAudioEngine`.
 - Gamepad position 0 is the keyboard, with `Gamepad.index` set to `maxSeats` (like a tvOS hardware gamepad). The keyboard reserves one seat, so up to `maxSeats − 1` phones join and fill the following positions. Each phone's `Gamepad.index` is its server seat, the same number `onPadMessage`, `sendToPad`, and `getPadProfile` use, exactly as on tvOS.
 - `localStorage` is in memory for the process lifetime.
+- `console` output goes to stdout with a `[JS]` prefix.
+- An uncaught exception goes to stderr and covers the canvas with its message, file, and line until the next reload. Headless frames show it too.
 - `loadText` reads files next to the script.
 
 **`--watch` semantics** (see [Live Reload & Dev Loop](/guide/live-reload) for the workflow)
@@ -225,6 +227,8 @@ Optional environment variables:
 CI additionally builds the `CardNight` tvOS app through `CouchKitTypeScriptPlugin` and the release CLIs (`couchkit-preview`, `couchkit-harness`), runs `--check-ts` on all TypeScript examples, executes `scripts/test-scaffold.sh`, runs headless `couchkit-harness` budget gates, and builds the VitePress docs site.
 
 ## Downstream game template
+
+This template is for a repository with its own Xcode project. For a new game, start with [`scripts/new-game.sh`](/guide/quickstart#_1-write-a-game).
 
 `Templates/DownstreamGame/` contains drop-in guardrails for a game repository that vendors CouchKit at `Packages/CouchKit`.
 

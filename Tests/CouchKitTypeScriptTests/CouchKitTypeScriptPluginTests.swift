@@ -92,6 +92,15 @@ final class CouchKitTypeScriptPluginTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: output.path))
     }
 
+    func testToolReportsSyntaxErrorAtItsLine() throws {
+        let directory = try temporaryDirectory()
+        let script = directory.appendingPathComponent("broken.ts")
+        try "const ok: number = 1;\ndraw(ok;\n".write(to: script, atomically: true, encoding: .utf8)
+        let result = try runTool([script.path, directory.appendingPathComponent("broken.js").path])
+        XCTAssertEqual(result.status, 1)
+        XCTAssertTrue(result.stderr.contains("\(script.path):2: error: SyntaxError: "), result.stderr)
+    }
+
     func testToolReportsUnreadableInputAndUsage() throws {
         let directory = try temporaryDirectory()
         let missing = directory.appendingPathComponent("missing.ts").path

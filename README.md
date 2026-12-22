@@ -17,7 +17,7 @@ git clone https://github.com/CouchKit/CouchKit.git && cd CouchKit
 swift run couchkit-preview Examples/CouchPoker/game.ts --watch
 ```
 
-Scan the on-screen QR code from any phone on the same Wi-Fi (or play with keyboard arrows + `Space`). You can also gate frame budgets headlessly and run the repo verification suite:
+Scan the on-screen QR code from any phone on the same Wi-Fi (or play with keyboard arrows + `Space`). To start your own game, run `./scripts/new-game.sh ../my-game --name "My Game"`. You can also gate frame budgets headlessly and run the repo verification suite:
 
 ```bash
 # Headless native frame-budget & snapshot check
@@ -58,7 +58,7 @@ tvOS has no `WKWebView`, so CouchKit provides a native Canvas2D + JavaScriptCore
 | `CouchKit` | tvOS 15+, macOS 13+ | Core zero-dependency runtime: `CouchGameViewController`, `CouchCanvasEngine`, `CouchAudioEngine`, `CouchPadServer`, `CouchInputManager`, bundled shims & `.d.ts` |
 | `CouchKitTypeScriptPlugin` | Build tool plugin (runs on the Mac) | Strips erasable `game.ts` to `game.js` during Xcode and SwiftPM builds with 1:1 line numbers; no Node.js |
 | `CouchKitTypeScript` | macOS 13+ | `CouchTypeScriptStripper` library behind the plugin and the two CLIs, for custom Mac tooling. Do not link it into a tvOS app |
-| `couchkit-preview` | macOS 13+ | Live-reload desktop window (`--watch`) with real LAN phone controllers |
+| `couchkit-preview` | macOS 13+ | Live-reload desktop window (`--watch`) with real LAN phone controllers. Draws with the CoreGraphics renderer, not Metal |
 | `couchkit-harness` | macOS 13+ | Headless PNG snapshots, `--check-ts` / `--strip-ts` / `--print-types`, and CI frame-budget gate (`--json`) |
 | `CouchKit3D` *(experimental)* | tvOS 15+ (`Packages/CouchKit3D/`) | Experimental opt-in WebGL 1/2 companion package composited beneath the 2D HUD (separate `Package.swift`; core `CouchKit` stays zero-dependency) |
 
@@ -94,7 +94,11 @@ import CouchKit
 
 var pad = CouchPadConfig.default
 pad.pageTitle = "My Game"
-let cfg = CouchCanvasConfig(scriptResource: "game", padConfig: pad)   // game.js in the app bundle
+let cfg = CouchCanvasConfig(
+    scriptResource: "game",   // game.js in the app bundle
+    pixelated: false,         // smooth scaling; true is for pixel art
+    padConfig: pad
+)
 window.rootViewController = CouchGameViewController(config: cfg, audioBridge: CouchAudioEngine())
 ```
 

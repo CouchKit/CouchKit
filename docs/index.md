@@ -1404,14 +1404,14 @@ CouchKit Phone Pad URL: http://192.0.2.23:7742/pad
 [couchkit-preview] Watching game.ts for changes
 <span class="ck-t-ok">[couchkit-preview] Reloaded game.ts</span>
 <span class="ck-t-err">[couchkit-preview] Reload failed — keeping previous version running.
-  game.ts:42:18: error: SyntaxError: Unexpected token '}'</span>
+  game.ts:42: error: SyntaxError: Unexpected token '}'</span>
 <span class="ck-t-ok">[couchkit-preview] Reloaded game.ts</span></code></pre>
   </div>
   <ul class="ck-reload-points">
     <li>Phones stay connected across saves — nobody has to re-scan the QR code.</li>
     <li>A typo doesn't end the session: the last working version keeps running and the error prints in your terminal.</li>
     <li>Anything you save sticks across reloads, so a few lines can drop you back into the round you're tuning.</li>
-    <li>The Mac preview runs the same engine as Apple TV, so what you see is what ships.</li>
+    <li>The Mac preview runs the same script and Canvas2D API as Apple TV. It draws with CoreGraphics, while Apple TV uses Metal by default, so check speed and final pixels on a real TV.</li>
   </ul>
 </div>
 

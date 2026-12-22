@@ -6,14 +6,45 @@
   const __log = typeof global.__CK_LOG === 'function' ? global.__CK_LOG : () => {};
 
   // ---- Console & Performance ----
-  if (!global.console) {
-    global.console = {
-      __ckShimmed: true,
-      log: (...a) => __log(a.map(String).join(' ')),
-      warn: (...a) => __log('WARN: ' + a.map(String).join(' ')),
-      error: (...a) => __log('ERROR: ' + a.map(String).join(' ')),
+  // JavaScriptCore's own console only reaches Safari's Web Inspector, so each method also forwards to the host log.
+  // A logged object graph is cut off here: shared references would otherwise repeat without limit.
+  const MAX_LOGGED_OBJECTS = 1000;
+
+  function logReplacer() {
+    const ancestors = [];
+    let remaining = MAX_LOGGED_OBJECTS;
+    return function (key, value) {
+      if (typeof value === 'bigint') return value + 'n';
+      if (typeof value === 'function') return '[Function ' + (value.name || 'anonymous') + ']';
+      if (typeof value !== 'object' || value === null) return value;
+      while (ancestors.length && ancestors[ancestors.length - 1] !== this) ancestors.pop();
+      if (ancestors.indexOf(value) >= 0) return '[Circular]';
+      if (--remaining < 0) return '[Truncated]';
+      if (value instanceof Error) return String(value);
+      ancestors.push(value);
+      return value;
     };
   }
+
+  function formatLogValue(value) {
+    try {
+      if (typeof value === 'function') return '[Function ' + (value.name || 'anonymous') + ']';
+      if (typeof value !== 'object' || value === null) return String(value);
+      if (value instanceof Error) return String(value) + (value.stack ? '\n' + value.stack : '');
+      return JSON.stringify(value, logReplacer()) || Object.prototype.toString.call(value);
+    } catch (_) {
+      return Object.prototype.toString.call(value);
+    }
+  }
+
+  const logConsole = global.console || (global.console = {});
+  [['log', ''], ['info', ''], ['warn', 'WARN: '], ['error', 'ERROR: ']].forEach(([method, prefix]) => {
+    const native = typeof logConsole[method] === 'function' ? logConsole[method] : null;
+    logConsole[method] = function (...args) {
+      if (native) native.apply(logConsole, args);
+      __log(prefix + args.map(formatLogValue).join(' '));
+    };
+  });
   if (!global.performance) {
     global.performance = { now: () => __now() };
   }
@@ -2840,13 +2871,24 @@
       return entry.image;
     }
 
+    // Native metadata is [id, width, height, needsRaw, sourceWidth, sourceHeight].
+    function warnImageDownscaled(meta) {
+      if (!meta || !(meta[4] > meta[1] || meta[5] > meta[2])) return;
+      if (!host.console || typeof host.console.warn !== 'function') return;
+      host.console.warn('[CouchKit] A ' + meta[4] + 'x' + meta[5] + ' data: image was downscaled to ' + meta[1] + 'x' + meta[2] +
+        ', so drawImage source rectangles measured on the original no longer match. data: images are capped at ' +
+        Math.max(meta[1], meta[2]) + ' px on the longest edge. For full size, use createImageBitmap(blob).');
+    }
+
     // `raw` decodes without colorspace conversion (WebGL's UNPACK_COLORSPACE_CONVERSION_WEBGL = NONE); `needsRaw` on
     // the result says whether that differs from the converted pixels.
     function loadImageFromDataUrl(dataUrl, raw) {
       if (!dataUrl || typeof dataUrl !== 'string') return null;
       return loadImageCached(dataUrl, raw, () => {
         if (typeof bridge.__CK_C_LOAD_IMAGE !== 'function') return null;
-        return bridge.__CK_C_LOAD_IMAGE(dataUrl, !!raw);
+        const meta = bridge.__CK_C_LOAD_IMAGE(dataUrl, !!raw);
+        if (!raw) warnImageDownscaled(meta);
+        return meta;
       });
     }
 
@@ -4002,7 +4044,74 @@
   if (typeof global.ImageBitmap === 'undefined') global.ImageBitmap = ImageBitmapShim;
   if (typeof global.createImageBitmap === 'undefined') global.createImageBitmap = createImageBitmap;
 
+  // ---- Timers ----
+  // Timers have frame precision: due callbacks run at the start of each host tick, before requestAnimationFrame
+  // callbacks. Their clock stops between `pagehide` and `pageshow`.
+  function createTimerQueue(now) {
+    const pending = new Map();
+    let nextId = 1;
+    let hiddenMs = 0;
+    let pausedAt = null;
+    const clock = () => (pausedAt === null ? now() : pausedAt) - hiddenMs;
+    return {
+      add(api, fn, delay, args, repeats) {
+        if (typeof fn !== 'function') throw new TypeError(api + ': the first argument must be a function.');
+        const ms = Number(delay);
+        const wait = ms > 0 && Number.isFinite(ms) ? ms : 0;
+        const id = nextId++;
+        pending.set(id, { id, fn, args, due: clock() + wait, every: repeats ? wait : null });
+        return id;
+      },
+      remove(id) { pending.delete(id); },
+      pause() { if (pausedAt === null) pausedAt = now(); },
+      resume() {
+        if (pausedAt === null) return;
+        hiddenMs += now() - pausedAt;
+        pausedAt = null;
+      },
+      // Returns what the callbacks threw. A timer added by a callback waits for the next tick.
+      runDue() {
+        const errors = [];
+        if (pending.size === 0) return errors;
+        const t = clock();
+        const due = Array.from(pending.values()).filter((timer) => timer.due <= t);
+        due.sort((a, b) => a.due - b.due || a.id - b.id);
+        for (let i = 0; i < due.length; i++) {
+          const timer = due[i];
+          if (pending.get(timer.id) !== timer) continue;
+          if (timer.every === null) {
+            pending.delete(timer.id);
+          } else {
+            // Keep the phase, but skip the runs missed during a long frame.
+            timer.due += timer.every;
+            if (timer.due <= t) timer.due = t + timer.every;
+          }
+          try {
+            timer.fn(...timer.args);
+          } catch (e) {
+            errors.push(e);
+          }
+        }
+        return errors;
+      },
+    };
+  }
+
+  // ---- Browser APIs that Apple TV does not have ----
+  [
+    ['Audio', 'Use CouchKit.playSound(name) or CouchKit.playMusic(name).'],
+    ['AudioContext', 'Use CouchKit.playTone(), CouchKit.playNoise() or CouchKit.playFoley().'],
+    ['WebSocket', 'Use CouchKit.onPadMessage() and CouchKit.sendToPad() to talk to phones.'],
+    ['XMLHttpRequest', 'Use CouchKit.loadText(name) to read a file that ships with the game.'],
+  ].forEach(([name, replacement]) => {
+    if (typeof global[name] !== 'undefined') return;
+    global[name] = function () {
+      throw new Error(name + " isn't available on Apple TV. " + replacement);
+    };
+  });
+
   // ---- Events & rAF ----
+  const timers = createTimerQueue(__now);
   const listeners = Object.create(null);
   function addEventListener(type, fn) {
     if (!listeners[type]) listeners[type] = [];
@@ -4015,6 +4124,8 @@
     if (i >= 0) arr.splice(i, 1);
   }
   function dispatchEvent(type, payload) {
+    if (type === 'pagehide') timers.pause();
+    else if (type === 'pageshow') timers.resume();
     const arr = listeners[type];
     if (!arr) return;
     const ev = payload && typeof payload === 'object' ? payload : { type };
@@ -4036,7 +4147,25 @@
   global.cancelAnimationFrame = function (id) {
     rafQueue = rafQueue.filter((item) => item.id !== id);
   };
+  if (typeof global.setTimeout !== 'function') {
+    global.setTimeout = (fn, delay, ...args) => timers.add('setTimeout', fn, delay, args, false);
+    global.setInterval = (fn, delay, ...args) => timers.add('setInterval', fn, delay, args, true);
+    global.clearTimeout = global.clearInterval = (id) => { timers.remove(id); };
+  }
+
   const tick = function (nowMs) {
+    const errors = timers.runDue();
+    try {
+      runFrame(nowMs);
+    } catch (e) {
+      errors.push(e);
+    }
+    if (errors.length === 0) return;
+    // The host reports one exception per tick, so the rest go to the log.
+    for (let i = 1; i < errors.length; i++) global.console.error('Uncaught', errors[i]);
+    throw errors[0];
+  };
+  function runFrame(nowMs) {
     if (typeof global.__CK_GET_CONFIG === 'function' &&
         (lastPadLayoutJSON !== null || inlineBroadcastLayoutJSON !== null || Object.keys(inlineLayoutsBySlot).length)) {
       currentTransportConfig();
@@ -4049,7 +4178,7 @@
     for (let i = 0; i < current.length; i++) {
       current[i].cb(nowMs);
     }
-    if (activeDevErrors.length > 0) {
+    if (hasDeveloperErrors()) {
       const mc = getMainCanvas();
       const gen = currentCanvasGen();
       if (!devErrorCanvas || devErrorCanvasGen !== gen ||
@@ -4057,7 +4186,7 @@
         syncDeveloperErrorOverlay();
       }
     }
-  };
+  }
   global.__CK_TICK = drawBatching ? function (nowMs) { try { tick(nowMs); } finally { flushPaths(); } } : tick;
 
   // ---- Storage ----
@@ -4454,6 +4583,8 @@
   let inlineLayoutsBySlot = Object.create(null); // slot -> jsonString
   let layoutIssuesBySource = Object.create(null); // source -> issue[]
   let activeDevErrors = [];
+  const scriptErrors = [];
+  const MAX_SCRIPT_ERRORS = 20;
 
   function updateKnownLayoutPhases(jsonStr) {
     knownLayoutPhases = Object.create(null);
@@ -4595,13 +4726,17 @@
     return issues;
   }
 
+  function hasDeveloperErrors() {
+    return scriptErrors.length > 0 || activeDevErrors.length > 0;
+  }
+
   function syncDeveloperErrorOverlay() {
     const gen = currentCanvasGen();
     if (devErrorCanvas && devErrorCanvasGen !== gen) {
       devErrorCanvas = null;
       devErrorCanvasGen = gen;
     }
-    if (activeDevErrors.length === 0) {
+    if (!hasDeveloperErrors()) {
       if (typeof global.__CK_C_SET_DEV_OVERLAY === 'function') {
         global.__CK_C_SET_DEV_OVERLAY(0);
       }
@@ -4625,7 +4760,8 @@
     }
     const octx = devErrorCanvas.getContext('2d');
     octx.clearRect(0, 0, W, H);
-    drawDeveloperErrorOverlay(octx, activeDevErrors, W, H);
+    if (scriptErrors.length > 0) drawScriptErrorOverlay(octx, scriptErrors, W, H);
+    else drawDeveloperErrorOverlay(octx, activeDevErrors, W, H);
     if (typeof global.__CK_C_SET_DEV_OVERLAY === 'function') {
       global.__CK_C_SET_DEV_OVERLAY(devErrorCanvas._id);
     }
@@ -4683,15 +4819,25 @@
     for (let i = 0; i < issues.length; i++) {
       const it = issues[i];
       const errLine = '[CouchKit] ' + it.message + (it.fixHint ? ' ' + it.fixHint : '');
-      if (global.console && typeof global.console.error === 'function') {
-        global.console.error(errLine);
-      }
-      if (typeof global.__CK_LOG === 'function' && (!global.console || !global.console.__ckShimmed)) {
-        __log('ERROR: ' + errLine);
-      }
+      global.console.error(errLine);
     }
     return issues;
   }
+
+  // Called by hosts that show script errors on screen, once per uncaught exception. The overlay stays up until the
+  // script is loaded again.
+  global.__CK_SCRIPT_ERROR = function (message, location) {
+    const text = String(message);
+    const at = location ? String(location) : '';
+    if (scriptErrors.length >= MAX_SCRIPT_ERRORS ||
+        scriptErrors.some((e) => e.message === text && e.location === at)) return;
+    scriptErrors.push({ message: text, location: at });
+    try {
+      syncDeveloperErrorOverlay();
+    } finally {
+      if (drawBatching) flushPaths();
+    }
+  };
 
   // Called by live-reload hosts (e.g. couchkit-preview) before evaluating a reloaded script so named
   // phase lookups know the retained layout's phases without prematurely validating it.
@@ -4734,18 +4880,29 @@
     return s.slice(0, Math.max(0, lo)) + '…';
   }
 
-  function drawDeveloperErrorOverlay(ctx, issues, width, height) {
-    if (!ctx || !issues || !issues.length) return;
-    const mc = getMainCanvas();
-    const W = width || mc.width || 1280;
-    const H = height || mc.height || 720;
-    const scale = Math.min(W / 1280, H / 720);
-    const first = issues[0];
-    const transportName = (first && first.transport) || currentTransportConfig().transport || 'lan';
-    const transportWantsSecure = transportName === 'relay' || transportName === 'localTls';
-    const firstType = (first && first.widgetType) || 'tilt';
-    const fallbackVal = firstType === 'tilt' ? 'drag' : 'flick';
+  function wrapText(ctx, text, maxWidth, maxLines) {
+    const lines = [];
+    const paragraphs = String(text).split('\n');
+    for (let p = 0; p < paragraphs.length; p++) {
+      let rest = paragraphs[p];
+      while (ctx.measureText(rest).width > maxWidth) {
+        if (lines.length === maxLines - 1) break;
+        const fits = clipText(ctx, rest, maxWidth).length - 1;
+        const space = rest.lastIndexOf(' ', fits);
+        const cut = space > 0 ? space : Math.max(1, fits);
+        lines.push(rest.slice(0, cut));
+        rest = rest.slice(cut).trim();
+      }
+      const last = lines.length === maxLines - 1 && p < paragraphs.length - 1;
+      lines.push(clipText(ctx, last ? rest + ' …' : rest, maxWidth));
+      if (lines.length === maxLines) break;
+    }
+    return lines;
+  }
 
+  // Dims the frame and draws the empty error card in a logical 1280x720 space. The caller restores `ctx`.
+  function beginDeveloperErrorCard(ctx, W, H, cardH) {
+    const scale = Math.min(W / 1280, H / 720);
     ctx.save();
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.globalAlpha = 1;
@@ -4765,12 +4922,7 @@
     ctx.translate((W - 1280 * scale) / 2, (H - 720 * scale) / 2);
     ctx.scale(scale, scale);
 
-    const shown = Math.min(3, issues.length);
-    const extraCount = issues.length - shown;
-    const listH = 40 + shown * 28 + (extraCount > 0 ? 22 : 0) + 12;
-    const fixH = 158;
     const cardW = 1088;
-    const cardH = 164 + listH + 18 + fixH + 58;
     const cardX = (1280 - cardW) / 2;
     const cardY = Math.round((720 - cardH) / 2);
 
@@ -4803,6 +4955,71 @@
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.fillText('COUCHKIT DEVELOPER ERROR', padX + 124, cardY + 47);
+    return { cardX, cardY, cardW, padX, innerW };
+  }
+
+  // Shows the first error, which usually causes the rest.
+  function drawScriptErrorOverlay(ctx, errors, W, H) {
+    const messageFont = '600 20px ui-monospace, monospace';
+    const lineH = 30;
+    ctx.save();
+    ctx.font = messageFont;
+    const lines = wrapText(ctx, errors[0].message, 1088 - 88 - 40, 8);
+    ctx.restore();
+    const boxH = 32 + lines.length * lineH + (errors[0].location ? 38 : 0);
+    const cardH = 136 + boxH + 62;
+    const { cardY, padX, innerW } = beginDeveloperErrorCard(ctx, W, H, cardH);
+
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'top';
+    ctx.fillStyle = '#f8fafc';
+    ctx.font = '800 34px system-ui, sans-serif';
+    ctx.fillText('Game script error', padX, cardY + 78);
+
+    const boxY = cardY + 136;
+    drawRoundedCard(ctx, padX, boxY, innerW, boxH, 12);
+    ctx.fillStyle = '#0b0e17';
+    ctx.fill();
+    ctx.lineWidth = 1;
+    ctx.strokeStyle = 'rgba(255, 77, 94, 0.30)';
+    ctx.stroke();
+
+    ctx.fillStyle = '#f8fafc';
+    ctx.font = messageFont;
+    for (let i = 0; i < lines.length; i++) ctx.fillText(lines[i], padX + 20, boxY + 18 + i * lineH);
+    if (errors[0].location) {
+      ctx.fillStyle = '#5ce1ff';
+      ctx.fillText(clipText(ctx, errors[0].location, innerW - 40), padX + 20, boxY + 18 + lines.length * lineH + 8);
+    }
+
+    ctx.fillStyle = 'rgba(242, 244, 248, 0.56)';
+    ctx.font = '500 16px system-ui, sans-serif';
+    const more = errors.length - 1;
+    ctx.fillText(
+      (more > 0 ? '+ ' + more + ' more error' + (more === 1 ? '' : 's') + ' in the log. ' : '') +
+        'Fix the script and load the game again.',
+      padX, cardY + cardH - 40
+    );
+    ctx.restore();
+  }
+
+  function drawDeveloperErrorOverlay(ctx, issues, width, height) {
+    if (!ctx || !issues || !issues.length) return;
+    const mc = getMainCanvas();
+    const W = width || mc.width || 1280;
+    const H = height || mc.height || 720;
+    const first = issues[0];
+    const transportName = (first && first.transport) || currentTransportConfig().transport || 'lan';
+    const transportWantsSecure = transportName === 'relay' || transportName === 'localTls';
+    const firstType = (first && first.widgetType) || 'tilt';
+    const fallbackVal = firstType === 'tilt' ? 'drag' : 'flick';
+
+    const shown = Math.min(3, issues.length);
+    const extraCount = issues.length - shown;
+    const listH = 40 + shown * 28 + (extraCount > 0 ? 22 : 0) + 12;
+    const fixH = 158;
+    const cardH = 164 + listH + 18 + fixH + 58;
+    const { cardX, cardY, cardW, padX, innerW } = beginDeveloperErrorCard(ctx, W, H, cardH);
 
     // Transport pill on the right
     const transportPill = transportWantsSecure

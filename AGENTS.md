@@ -16,7 +16,7 @@ CouchKit is a native Apple TV (tvOS 15+) and macOS (13+) runtime for TypeScript 
   - `CouchPadServer.swift`, `CouchPadTransport.swift`, `CouchPadTelemetry.swift` — LAN HTTP + WebSocket phone controller server (`:7742`)
   - `CouchAudioEngine.swift` — Procedural Web-Audio-style foley, mixed voices, ducking, and music loop
   - `CouchInputManager.swift`, `CouchTVInputSupport.swift` — GameController (Siri Remote, DualSense, Xbox, Switch, MFi) + Wi-Fi pad bridge
-  - `CouchScriptResource.swift` — Finds the bundled JavaScript game script and reports raw `.ts` that was never stripped
+  - `CouchScriptResource.swift`, `CouchScriptError.swift` — Finds the bundled JavaScript game script and reports raw `.ts` that was never stripped; describes uncaught script exceptions with their script location
   - `Resources/` — Bundled `couchkit-shim.js`, `couchkit-phone.js`, `couchkit.d.ts`, `couchkit-phone.d.ts`
 - `Sources/CouchKitTypeScript/` — Mac-only erasable TypeScript stripper: `CouchTypeScriptStripper` (facade), `Lexer`, `DelimiterMap`, `TypeScanner` + `TypeArgumentCursor` (type grammar), `Eraser` + extensions (statements, declarations, expressions), `Diagnostics`
 - `Sources/CouchKitTypeScriptTool/` + `Plugins/CouchKitTypeScriptPlugin/` — SwiftPM/Xcode build tool plugin that turns a target's `.ts` into bundled `.js`
@@ -31,7 +31,7 @@ CouchKit is a native Apple TV (tvOS 15+) and macOS (13+) runtime for TypeScript 
 - `Packages/CouchKit3D/` — Experimental opt-in WebGL 1/2 (`CanvasNative`) layer beneath the 2D HUD (clone-based local package via `path: "../.."`)
 - `Tools/DeviceTest/` + `scripts/device-test/` — Apple TV device test kit: golden frames vs browser reference, perf A/B, memory soak, sanitizers (`docs/guide/testing-on-apple-tv.md`)
 - `Examples/` — Playable examples (`CouchPoker`, `Tsumiki`, `CouchWords`, `CouchSudoku`, `CouchShowcase`, `CouchDotsTS`) + `web-play.html`; `Examples/Package.swift` builds the TypeScript ones through the plugin
-- `Templates/DownstreamGame/` & `skills/` — Game starter templates and portable agent skills (`couchkit-game`, `couchkit-phone-ui`)
+- `Templates/DownstreamGame/`, `Templates/NewGame/` & `skills/` — Downstream repo guardrails, the `AGENTS.md` that `new-game.sh` copies, and portable agent skills (`couchkit-game`, `couchkit-phone-ui`)
 - `scripts/` — `verify` (single verification entrypoint), `sync-web-play.mjs` (`web-play.html` sync/check), `new-game.sh`, `bundle-game-script.sh`, `test-scaffold.sh`
 - `docs/` — VitePress docs site (canonical `https://couchkit.github.io/` built by `CouchKit/couchkit.github.io`; `deploy-docs.yml` dispatches that workflow on `main` pushes touching `docs/**` or `Examples/**` when `DOCS_DISPATCH_TOKEN` is set, with `workflow_dispatch` as a manual fallback for project Pages)
 

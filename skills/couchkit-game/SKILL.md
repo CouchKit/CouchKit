@@ -9,7 +9,7 @@ Use this workflow whenever you create or modify a CouchKit game (`game.ts` or `g
 
 ## 1. Know the Runtime Boundaries
 
-- **TV screen (`game.ts`):** Runs inside Apple's JavaScriptCore with a `1280×720` logical Canvas2D surface (`document.getElementById('game').getContext('2d')`), standard `navigator.getGamepads()`, `requestAnimationFrame`, `localStorage`, and the `CouchKit.*` namespace. There is **no DOM, CSS, `fetch`, or `WKWebView`** on Apple TV.
+- **TV screen (`game.ts`):** Runs inside Apple's JavaScriptCore with a `1280×720` logical Canvas2D surface (`document.getElementById('game').getContext('2d')`), standard `navigator.getGamepads()`, `requestAnimationFrame`, `setTimeout` / `setInterval` (frame precision), `localStorage`, and the `CouchKit.*` namespace. There is **no DOM, CSS, network `fetch`, `Audio`, or `WKWebView`** on Apple TV.
 - **Phones (`/pad`):** Real Safari/Chrome web pages served over home Wi-Fi (`:7742`). Configure declaratively with `CouchKit.setPadLayout(spec)` or serve full custom HTML/CSS/Canvas with `CouchKit.setPadHTML(html)` + `/couchkit-phone.js`.
 - **No-build TypeScript (`game.ts`):** Keep `"erasableSyntaxOnly": true` in `tsconfig.json`. Allowed: type annotations, `interface`, `type`, generics, `as`, `satisfies`, `import type`. Avoid `enum`, runtime `namespace`, constructor parameter properties, and decorators (use `as const` objects instead).
 - **Exact API types:** Read `Sources/CouchKit/Resources/couchkit.d.ts` (or run `swift run couchkit-harness --print-types` in a downstream repo).
@@ -27,6 +27,7 @@ From the CouchKit repo root, scaffold a clean starter with:
 
 1. **Draw the join QR code** when seats are open using `CouchKit.padUrl()` and `CouchKit.drawQR(ctx, url, x, y, size)` (poll `padUrl()` in the frame loop until non-empty).
 2. **Support the Siri Remote by default alongside phones and gamepads:** Read `navigator.getGamepads()` each frame (`axes` `[lx, ly, rx, ry]`, 17 standard buttons) so the Siri Remote, DualSense, Xbox, and Wi-Fi phones all drive the game.
+   - Key players and haptics by `pad.index` in an object or `Map`. Array position is not a player ID: it changes when someone joins or drops.
    - **Default Siri Remote rule (tvOS App Review §2.4.3):** Support the Siri Remote for both menu navigation and gameplay by default, unless the game requires an extended or MFi gamepad.
    - A Siri Remote (`gp.isMicroGamepad` or `gp.style === 'siri'`) provides only `axes[0..1]` (raw touchpad position), `buttons[12..15]` (discrete swipe/clickpad ring pulses), `buttons[0]` (Select), `buttons[2]` (Play/Pause), and `buttons[9]` (Menu). Do not gate required menu or gameplay actions behind `B` (`1`), `Y` (`3`), shoulders/triggers (`4..7`), stick clicks (`10..11`), or the right stick (`axes[2..3]`) without a Siri Remote equivalent.
    - Drive menus from `buttons[12..15]` and ignore raw `axes[0..1]` when `gp.isMicroGamepad` is true so thumb-down position never misfires a direction.

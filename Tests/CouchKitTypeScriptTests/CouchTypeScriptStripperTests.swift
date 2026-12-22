@@ -200,6 +200,30 @@ final class CouchTypeScriptStripperTests: XCTestCase {
         }
     }
 
+    func testSyntaxErrorsAreNotReportedAsUnsupportedTypeScript() {
+        func failure(_ source: String, _ path: String) -> CouchTypeScriptError? {
+            do {
+                _ = try CouchTypeScriptStripper.validateAndStrip(source: source, url: URL(fileURLWithPath: path))
+                return nil
+            } catch {
+                return error as? CouchTypeScriptError
+            }
+        }
+        let broken = "const ok = 1;\ndraw(ok;\n"
+        guard case let .syntaxError(file, line, column, message, hint)? = failure(broken, "/tmp/game.js") else {
+            return XCTFail("expected a syntax error")
+        }
+        XCTAssertEqual(file, "/tmp/game.js")
+        XCTAssertEqual(line, 2)
+        XCTAssertNil(column, "JavaScriptCore reports no column here, so none is made up")
+        XCTAssertTrue(message.hasPrefix("SyntaxError: Unexpected token ';'"), message)
+        XCTAssertNil(hint)
+        XCTAssertEqual(failure(broken, "/tmp/game.js")?.errorDescription, "/tmp/game.js:2: error: \(message)")
+
+        let typed = failure(broken, "/tmp/game.ts")?.errorDescription ?? ""
+        XCTAssertTrue(typed.hasPrefix("/tmp/game.ts:2: error: \(message) If this line is valid TypeScript"), typed)
+    }
+
     func testPrepareScriptPassesThroughJavaScriptUnchanged() throws {
         let js = "const x = 1 + 2;\n"
         let out = try CouchTypeScriptStripper.prepareScript(source: js, url: URL(fileURLWithPath: "/tmp/game.js"))

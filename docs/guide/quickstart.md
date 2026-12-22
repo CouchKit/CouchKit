@@ -24,6 +24,17 @@ All remaining commands below run from the `CouchKit` package root unless noted.
 
 ## 1. Write a game
 
+**Start from a template.** From the CouchKit clone, create a typed game folder that already runs in the preview:
+
+```bash
+./scripts/new-game.sh ../my-game --name "My Game"
+swift run couchkit-preview ../my-game/game.ts --watch
+```
+
+The folder holds `game.ts`, `couchkit.d.ts`, `tsconfig.json`, `probes.json`, and an `AGENTS.md`. It does not include an Xcode project; [step 5](#_5-ship-to-apple-tv-release-only) adds one. Pass `--template dual-stick`, `cards`, or `custom-html` for a different controller.
+
+To write the file yourself instead, read on.
+
 **No bundler is required** — write either plain `game.js` or single-file erasable TypeScript (`game.ts`) and run it directly:
 
 - **TypeScript without a bundler (`game.ts`):** `couchkit-preview`, `couchkit-harness`, and `CouchKitTypeScriptPlugin` (in your Xcode build) strip erasable TypeScript (`interface`, `type` aliases, annotations, generics, `as const`, `satisfies`, `import type`, empty `export {}`) while keeping line numbers in stack traces 1:1. See [Examples/CouchDotsTS/game.ts](https://github.com/CouchKit/CouchKit/tree/main/Examples/CouchDotsTS) for a complete runnable starter.
@@ -35,38 +46,36 @@ Your script runs in JavaScriptCore on top of `couchkit-shim.js` — a browser-sh
 | Available on the TV | Not available on the TV |
 |---|---|
 | 1280×720 `CouchKit.canvas` (`getContext('2d')`), offscreen canvases, `Path2D`, `DOMMatrix` | HTML/CSS DOM layout |
-| `requestAnimationFrame`, `performance.now()`, `localStorage` | `fetch`, `XMLHttpRequest`, or client `WebSocket` |
-| `navigator.getGamepads()`, `new Image()` (base64 `data:` URLs), `CouchKit.*` | `setTimeout` / `setInterval` (use `requestAnimationFrame`), browser `AudioContext` |
+| `requestAnimationFrame`, `setTimeout` / `setInterval` (frame precision), `performance.now()`, `localStorage`, `console` | Network `fetch`, `XMLHttpRequest`, or client `WebSocket` |
+| `navigator.getGamepads()`, `new Image()` (base64 `data:` URLs; see [Draw a sprite](/guide/rendering-and-perf#draw-a-sprite)), `CouchKit.*` | Browser `Audio` and `AudioContext` (use `CouchKit.playSound`, `playTone`, `playFoley`) |
 
 ```js
 // game.js
 // @ts-check
 /// <reference path="Sources/CouchKit/Resources/couchkit.d.ts" />
 const ctx = CouchKit.canvas.getContext('2d');
-const players = [0, 1, 2, 3].map((i) => ({ x: 340 + i * 200, y: 360, wasA: false }));
+const colors = ['#f5d365', '#5ce1ff', '#6ef57a', '#ff7396'];
+/** @type {Record<number, { x: number, y: number, wasA: boolean }>} */
+const players = {}; // keyed by pad.index
 
 function frame(now) {
-  const pads = navigator.getGamepads();
-  for (let s = 0; s < 4; s++) {
-    const gp = pads[s];
-    if (!gp) continue;
-    const p = players[s];
-    p.x = Math.max(24, Math.min(1256, p.x + gp.axes[0] * 6));
-    p.y = Math.max(24, Math.min(696, p.y + gp.axes[1] * 6));
-    const a = gp.buttons[0].pressed;
-    if (a && !p.wasA) { CouchKit.playFoley('confirm'); CouchKit.haptic('light'); }
-    p.wasA = a;
-  }
-
   ctx.fillStyle = '#0b1020';
   ctx.fillRect(0, 0, 1280, 720);
-  players.forEach((p, s) => {
-    if (!pads[s]) return;
-    ctx.fillStyle = ['#f5d365', '#5ce1ff', '#6ef57a', '#ff7396'][s];
+
+  for (const pad of navigator.getGamepads()) {
+    if (!pad) continue;
+    const p = (players[pad.index] ??= { x: 640, y: 360, wasA: false });
+    p.x = Math.max(24, Math.min(1256, p.x + pad.axes[0] * 6));
+    p.y = Math.max(24, Math.min(696, p.y + pad.axes[1] * 6));
+    const a = pad.buttons[0].pressed;
+    if (a && !p.wasA) { CouchKit.playFoley('confirm'); CouchKit.haptic('light', pad.index); }
+    p.wasA = a;
+
+    ctx.fillStyle = colors[pad.index % colors.length];
     ctx.beginPath();
     ctx.arc(p.x, p.y, 24, 0, Math.PI * 2);
     ctx.fill();
-  });
+  }
 
   const url = CouchKit.padUrl(); // '' until the pad server is listening
   if (url) CouchKit.drawQR(ctx, url, 1136, 24, 120);
@@ -75,6 +84,8 @@ function frame(now) {
 }
 requestAnimationFrame(frame);
 ```
+
+A pad's position in the `navigator.getGamepads()` array is not a player ID, because it changes when someone joins or drops, so key players by `pad.index`.
 
 ::: tip TypeScript guardrails & optional build step
 `Sources/CouchKit/Resources/couchkit.d.ts` declares the full TV runtime (`CouchKit`, `CouchPadLayoutSpec` widgets, `CouchLobby`, `CouchGamepad`, and experimental `CouchKit3D` members), and `couchkit-phone.d.ts` types `window.CouchPhone` for custom phone controllers.
@@ -103,6 +114,7 @@ What `--watch` does on each save:
 
 - Builds a new JavaScriptCore context from disk and swaps it in. Game state resets. `localStorage` is kept in memory for the whole preview session.
 - Keeps the **previous** version running if the new script throws during evaluation. The error goes to stderr.
+- Covers the window with the message, file, and line if the running game throws later.
 - Leaves the pad server running, so connected phones keep their seats.
 - Stops music, because the old context can no longer stop it.
 
@@ -171,6 +183,8 @@ Exit codes: `0` pass, `1` JS exception, `2` usage error, `10` failed probe (blan
 See [Apple TV Setup & Troubleshooting](/guide/apple-tv-setup) for wireless Xcode 15+ pairing, free Personal Team vs. Apple Developer Program signing, caching provisioning profiles for CLI deploys, and Wi-Fi troubleshooting.
 :::
 
+**Create a tvOS App project.** In Xcode, choose **File → New → Project…**, then **tvOS → App**. Choose **SwiftUI** for the interface, enter a bundle identifier that no other app uses, and select your team. Skip this step if you already have a tvOS app target.
+
 **Add the package.** Add CouchKit via Swift Package Manager, either from GitHub (**File → Add Package Dependencies…** with `https://github.com/CouchKit/CouchKit.git`, `from: "0.5.0"`, or `branch: "main"` to track unreleased commits) or as a local checkout (**Add Local…**; the CI templates in `Templates/DownstreamGame/` assume `Packages/CouchKit`). Link the `CouchKit` library product to your tvOS app target:
 
 ```swift
@@ -180,8 +194,8 @@ See [Apple TV Setup & Troubleshooting](/guide/apple-tv-setup) for wireless Xcode
 // .package(url: "https://github.com/CouchKit/CouchKit.git", branch: "main")
 ```
 
-::: warning The TypeScript plugin needs `main` until 0.6.0 is tagged
-`CouchKitTypeScriptPlugin` and the `scriptBundle` parameter below are new in 0.6.0, which is not released yet. To use them now, depend on `branch: "main"` or a local checkout.
+::: warning Some features need `main` until 0.6.0 is tagged
+`CouchKitTypeScriptPlugin`, the `scriptBundle` and `showsScriptErrors` parameters below, and `setTimeout` / `setInterval` on Apple TV are new in 0.6.0, which is not released yet. To use them now, depend on `branch: "main"` or a local checkout.
 :::
 
 ### Bundle the script
@@ -196,7 +210,7 @@ The tvOS runtime evaluates JavaScript. `CouchCanvasConfig.scriptResource` is the
 2. In **Build Phases → Run Build Tool Plug-ins**, click **+** and choose `CouchKitTypeScriptPlugin`. Choose **Trust & Enable** if Xcode asks on the first build.
 3. In **Build Settings**, set **Excluded Source File Names** (`EXCLUDED_SOURCE_FILE_NAMES`) to `*.ts *.mts *.cts`. Xcode then bundles only the generated `game.js`, not your source.
 
-Line numbers in `game.js` match `game.ts`. Columns match too, unless non-ASCII text (such as an emoji in a comment inside a type) was erased earlier on the same line. Unsupported TypeScript or a syntax error fails the build with a clickable `file:line:col: error:` message. The plugin runs on your Mac and needs no Node.js.
+Line numbers in `game.js` match `game.ts`. Columns match too, unless non-ASCII text (such as an emoji in a comment inside a type) was erased earlier on the same line. Unsupported TypeScript or a syntax error fails the build with a clickable `error:` message at the right line. The plugin runs on your Mac and needs no Node.js.
 
 ::: tip Command-line and CI builds
 `xcodebuild` cannot show the trust prompt, so pass `-skipPackagePluginValidation`.
@@ -265,6 +279,10 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
 ```
 
 `CouchGameViewController` evaluates your `shimResource` from the main bundle, or the bundled `couchkit-shim.js` if there is none. It then evaluates your script from `scriptBundle` (the main bundle by default), starts the pad server, and drives `__CK_TICK` from a `CADisplayLink`. See [Swift Configuration](/reference/configuration) for all `CouchCanvasConfig` and `CouchPadConfig` fields and defaults.
+
+::: tip Show script errors on the TV
+Pass `showsScriptErrors: true` to `CouchCanvasConfig` while you develop. An uncaught exception then covers the game with its message, file, and line, in Release builds too. Remove it before you ship.
+:::
 
 **Info.plist.** Phones connect over the local network:
 

@@ -656,6 +656,7 @@ final class CouchKitContractParityTests: XCTestCase {
         let coreLookupAllowlist: Set<String> = [
             "__CK_DISPATCH",
             "__CK_FLUSH_DRAWS",
+            "__CK_SCRIPT_ERROR",
             "__CK_TICK",
         ]
         // Preview-only live-reload layout retention hooks defined in couchkit-shim.js and looked up by CouchKitPreview.

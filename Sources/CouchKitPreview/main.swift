@@ -176,15 +176,11 @@ final class PreviewHost {
         let gameSrc = try CouchTypeScriptStripper.validateAndStrip(source: rawSrc, url: scriptURL)
         let ctx = JSContext()!
         let errors = BootErrorBox()
-        ctx.exceptionHandler = { [errors] _, exc in
-            let base = exc?.toString() ?? "unknown"
-            let line = exc?.objectForKeyedSubscript("line")?.toInt32() ?? 0
-            let col = exc?.objectForKeyedSubscript("column")?.toInt32() ?? 0
-            let message = line > 0 ? "\(base) (line \(line):\(col))" : base
+        CouchJSBridge.installExceptionHandler(into: ctx, showsOverlay: true) { [errors] error in
             if errors.isBooting {
-                errors.messages.append(message)
+                errors.messages.append(error.description)
             } else {
-                fputs("[couchkit-preview JS Exception] \(message)\n", stderr)
+                fputs("[couchkit-preview JS Exception] \(error)\n", stderr)
             }
         }
         return StagedContext(
@@ -295,7 +291,10 @@ final class PreviewHost {
             }
             return (CFAbsoluteTimeGetCurrent() - self.startTime) * 1000.0
         }
-        CouchJSBridge.installLog(into: jsCtx) { msg in print("[JS] \(msg)") }
+        CouchJSBridge.installLog(into: jsCtx) { msg in
+            print("[JS] \(msg)")
+            fflush(stdout)
+        }
         CouchJSBridge.installStorage(
             into: jsCtx,
             get: { [weak self, weak staged] key in

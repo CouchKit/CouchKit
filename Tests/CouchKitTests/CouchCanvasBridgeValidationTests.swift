@@ -1339,7 +1339,7 @@ final class CouchCanvasBridgeValidationTests: XCTestCase {
 
         // Loading an image now succeeds into the freed slot.
         let loaded = capEngine.loadImageFromDataURL(oneByOnePNG)
-        XCTAssertEqual(loaded.count, 4)
+        XCTAssertEqual(loaded.count, 6)
         let loadedId = loaded[0]
         XCTAssertGreaterThan(loadedId, capEngine.mainCanvasId)
         XCTAssertEqual(capEngine.activeOffscreenCanvasCount, 4)

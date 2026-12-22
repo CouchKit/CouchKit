@@ -12,6 +12,27 @@ public enum CouchJSBridge {
         jsCtx.setObject(logFn, forKeyedSubscript: "__CK_LOG" as NSString)
     }
 
+    /// Reports every uncaught exception in `jsCtx` to `onError`. With `showsOverlay`, the exception also covers the
+    /// canvas with the developer error overlay once the shim is loaded.
+    public static func installExceptionHandler(
+        into jsCtx: JSContext,
+        showsOverlay: Bool,
+        shimName: String = "couchkit-shim.js",
+        onError: @escaping (CouchScriptError) -> Void
+    ) {
+        jsCtx.exceptionHandler = { ctx, exception in
+            let error = CouchScriptError(exception: exception, shimName: shimName)
+            onError(error)
+            if showsOverlay, let ctx { showScriptError(error, in: ctx) }
+        }
+    }
+
+    /// Draws `error` on the developer error overlay. Does nothing before the shim is loaded.
+    public static func showScriptError(_ error: CouchScriptError, in jsCtx: JSContext) {
+        guard let show = jsCtx.objectForKeyedSubscript("__CK_SCRIPT_ERROR"), !show.isUndefined else { return }
+        show.call(withArguments: [error.message, error.location?.description ?? ""])
+    }
+
     /// Installs `__CK_NOW()` — the shim's monotonic-clock source for performance.now() and the frame scheduler.
     public static func installNow(into jsCtx: JSContext, _ now: @escaping () -> Double) {
         let nowFn: @convention(block) () -> Double = now

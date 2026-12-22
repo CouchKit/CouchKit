@@ -307,9 +307,36 @@ Recording is capture-only (no pixels are drawn until `ctx.drawList(…)` runs) a
 On tvOS's default Metal Canvas2D backend, supported draw-list commands (`fillRect`, integer `clearRect`, `drawImage`, solid unantialiased `fill`, solid `stroke`, and cached `fillText` / `strokeText`) replay directly on resident Metal with `0` GPU-to-CPU readbacks. Unsupported commands inside a list (such as `strokeRect`, antialiased path fills, or color emoji text) fall back per-command to CoreGraphics and resume Metal on subsequent commands. Keep pure-GPU HUD draw lists free of `strokeRect` (use thin `fillRect` borders or `stroke()` paths instead) to keep `metalReadbacks` at `0` in `CouchKit.perf()`.
 :::
 
+### Draw a sprite
+
+CouchKit cannot load `hero.png` by name yet. Encode it as text next to your script, and add the `.b64` file to **Copy Bundle Resources** for Apple TV:
+
+```bash
+base64 -i hero.png -o hero.b64
+```
+
+```js
+const hero = new Image();
+hero.src = 'data:image/png;base64,' + CouchKit.loadText('hero.b64').trim();
+
+// In your frame function:
+ctx.drawImage(hero, 600, 320);                         // the whole image
+ctx.drawImage(hero, 64, 0, 64, 64, 600, 320, 64, 64);  // the second 64×64 frame of a sheet
+```
+
+`new Image()` and `CouchKit.loadImage` shrink a `data:` image whose longest edge is over **512 px** and log a warning, which breaks the source rectangles of a large sprite sheet. Load those at full size with `createImageBitmap`:
+
+```js
+let sheet = null; // draw it once it is ready
+fetch('data:image/png;base64,' + CouchKit.loadText('sheet.b64').trim())
+  .then((response) => response.blob())
+  .then((blob) => createImageBitmap(blob))
+  .then((bitmap) => { sheet = bitmap; });
+```
+
 ### Decode images once
 
-`CouchKit.loadImage(dataUrl)` decodes a `data:` URL into an offscreen canvas and caches it by URL string. Images are downscaled so the longest edge is at most **512 px**. Each decoded image counts toward `offscreenCount`.
+`CouchKit.loadImage(dataUrl)` decodes a `data:` URL into an offscreen canvas and caches it by URL string. Images are downscaled so the longest edge is at most **512 px**, with a warning in the log. Each decoded image counts toward `offscreenCount`.
 
 ## Zero-copy presentation {#zero-copy-presentation-iosurface}
 

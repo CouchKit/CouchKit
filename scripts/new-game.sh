@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Scaffold a new no-build TypeScript CouchKit game with strict tsconfig, probes, and AGENTS.md.
+# Scaffold a new no-build TypeScript CouchKit game with couchkit.d.ts, strict tsconfig, probes, and AGENTS.md.
 # Usage:
 #   ./scripts/new-game.sh <dest-dir> [--name "My Game"] [--template arcade|dual-stick|cards|custom-html]
 
@@ -118,22 +118,6 @@ escape_html_in_js_template() {
   }'
 }
 
-escape_json_string() {
-  V="$1" awk 'BEGIN {
-    s = ENVIRON["V"]; out = ""
-    for (i = 1; i <= length(s); i++) {
-      c = substr(s, i, 1)
-      if (c == "\\") out = out "\\\\"
-      else if (c == "\"") out = out "\\\""
-      else if (c == "\n") out = out "\\n"
-      else if (c == "\r") out = out "\\r"
-      else if (c == "\t") out = out "\\t"
-      else out = out c
-    }
-    printf "%s", out
-  }'
-}
-
 replace_literal() {
   local needle="$1" replacement="$2" src="$3" dst="$4"
   NEEDLE="$needle" REPL="$replacement" awk '
@@ -156,11 +140,10 @@ GAME_NAME_HTML_TPL="$(escape_html_in_js_template "$GAME_NAME")"
 mkdir -p "$DEST_DIR"
 DEST_ABS="$(cd "$DEST_DIR" && pwd)"
 
-# Compute relative path from DEST_ABS to couchkit.d.ts (fallback to absolute if python3 unavailable)
-REL_TYPES="$(python3 -c 'import os,sys; print(os.path.relpath(sys.argv[1], sys.argv[2]))' "$TYPES_PATH" "$DEST_ABS" 2>/dev/null || echo "$TYPES_PATH")"
-REL_TYPES_JSON="$(escape_json_string "$REL_TYPES")"
+# Copied, so the game still type-checks after it moves or on a machine without a CouchKit clone.
+cp "$TYPES_PATH" "$DEST_ABS/couchkit.d.ts"
 
-cat > "$DEST_ABS/tsconfig.json" <<EOF
+cat > "$DEST_ABS/tsconfig.json" <<'EOF'
 {
   "compilerOptions": {
     "target": "ES2022",
@@ -172,7 +155,7 @@ cat > "$DEST_ABS/tsconfig.json" <<EOF
     "skipLibCheck": true
   },
   "files": [
-    "$REL_TYPES_JSON",
+    "couchkit.d.ts",
     "game.ts"
   ]
 }
@@ -191,9 +174,7 @@ cat > "$DEST_ABS/probes.json" <<'EOF'
 ]
 EOF
 
-if [[ -f "$REPO_ROOT/Templates/DownstreamGame/AGENTS.md" ]]; then
-  replace_literal "<Game Name>" "$GAME_NAME_COMMENT" "$REPO_ROOT/Templates/DownstreamGame/AGENTS.md" "$DEST_ABS/AGENTS.md"
-fi
+replace_literal "<Game Name>" "$GAME_NAME_COMMENT" "$REPO_ROOT/Templates/NewGame/AGENTS.md" "$DEST_ABS/AGENTS.md"
 
 write_arcade() {
   cat > "$DEST_ABS/game.ts" <<EOF
@@ -227,23 +208,38 @@ write_arcade() {
   });
 
   const COLORS = ['#7cf0c8', '#5cb8ff', '#f5c451', '#ff7396'] as const;
-  const players = Array.from({ length: 4 }, (_, i) => ({
-    x: 340 + i * 200,
-    y: H * 0.56,
-    color: COLORS[i],
-    pulse: 0,
-    prevA: false,
-  }));
+
+  interface Player {
+    label: string;
+    x: number;
+    y: number;
+    color: string;
+    pulse: number;
+    prevA: boolean;
+  }
+
+  // Keyed by pad.index. A pad's array position is not a player ID: it changes when someone joins or drops.
+  const players: Record<number, Player> = {};
+
+  function createPlayer(): Player {
+    const n = Object.keys(players).length;
+    return {
+      label: 'P' + (n + 1),
+      x: 340 + (n % 4) * 200,
+      y: H * 0.56,
+      color: COLORS[n % COLORS.length],
+      pulse: 0,
+      prevA: false,
+    };
+  }
   let isSiri = false;
 
   function update(): void {
-    const pads = navigator.getGamepads();
     let anySiri = false;
     let anyOther = false;
-    for (let i = 0; i < players.length; i++) {
-      const p = players[i];
-      const pad = pads[i];
+    for (const pad of navigator.getGamepads()) {
       if (!pad || !pad.connected) continue;
+      const p = (players[pad.index] ??= createPlayer());
       if (pad.isMicroGamepad || pad.style === 'siri') anySiri = true;
       else anyOther = true;
       let dx = Math.abs(pad.axes[0] ?? 0) > 0.14 ? (pad.axes[0] ?? 0) : 0;
@@ -260,7 +256,7 @@ write_arcade() {
       if (aDown && !p.prevA) {
         p.pulse = 1;
         CouchKit.playFoley('confirm');
-        CouchKit.haptic('light', i);
+        CouchKit.haptic('light', pad.index);
       }
       p.prevA = aDown;
       if (p.pulse > 0) p.pulse = Math.max(0, p.pulse - 0.06);
@@ -292,8 +288,9 @@ write_arcade() {
       CouchKit.drawQR(ctx, url, W - 210, 56, 138);
     }
 
-    for (let i = 0; i < players.length; i++) {
-      const p = players[i];
+    for (const pad of navigator.getGamepads()) {
+      const p = pad ? players[pad.index] : undefined;
+      if (!p) continue;
       if (p.pulse > 0) {
         ctx.strokeStyle = p.color;
         ctx.lineWidth = 4;
@@ -311,7 +308,7 @@ write_arcade() {
       ctx.fillStyle = '#090e1a';
       ctx.font = '800 18px -apple-system, BlinkMacSystemFont, sans-serif';
       ctx.textAlign = 'center';
-      ctx.fillText('P' + (i + 1), p.x, p.y + 6);
+      ctx.fillText(p.label, p.x, p.y + 6);
     }
   }
 
@@ -383,7 +380,7 @@ write_dual_stick() {
         });
         ship.cooldown = 8;
         CouchKit.playFoley('uiTick');
-        CouchKit.haptic('light', 0);
+        CouchKit.haptic('light', pad.index);
       }
     }
     if (ship.cooldown > 0) ship.cooldown--;

@@ -53,7 +53,7 @@ check_case() {
 
   "$REPO_ROOT/scripts/new-game.sh" "$dest" --name "$game_name" --template "$template" >/dev/null
 
-  for required in game.ts tsconfig.json probes.json AGENTS.md; do
+  for required in game.ts couchkit.d.ts tsconfig.json probes.json AGENTS.md; do
     if [[ ! -f "$dest/$required" ]]; then
       echo "FAIL [$dir_name/$template]: missing $required" >&2
       exit 1
@@ -67,6 +67,16 @@ check_case() {
 
   if ! grep -Fq "$game_name" "$dest/AGENTS.md"; then
     echo "FAIL [$dir_name/$template]: expected literal name in AGENTS.md" >&2
+    exit 1
+  fi
+
+  # The game folder must work without the CouchKit clone that created it.
+  if grep -rnF "$REPO_ROOT" "$dest" || grep -nF '../' "$dest/tsconfig.json"; then
+    echo "FAIL [$dir_name/$template]: generated files point back into the CouchKit clone" >&2
+    exit 1
+  fi
+  if grep -nE 'Copy this template|deploy-tvos|Packages/CouchKit|tvos-probes|githooks' "$dest/AGENTS.md"; then
+    echo "FAIL [$dir_name/$template]: AGENTS.md mentions files the scaffold does not create" >&2
     exit 1
   fi
 

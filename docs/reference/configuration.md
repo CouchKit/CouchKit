@@ -44,6 +44,7 @@ let vc = CouchGameViewController(config: config, audioBridge: CouchAudioEngine()
 | `remoteHapticDurationMs` | `[String: Int]` | `[:]` | Custom phone vibration durations in milliseconds keyed by `kind` for `CouchKit.haptic(kind, slot?)`. Unlisted kinds default to `28` ms (`"heavy"`, `"impact"`), `22` ms (`"error"`), or `16` ms (all others). |
 | `microNavTuning` | `CouchMicroNavTuning` | `.default` | Siri Remote clickpad swipe and ring-press thresholds forwarded to `CouchInputManager`. |
 | `metalCanvas` | `CouchMetalCanvasConfig` | `.enabledDefault` | Resident Metal Canvas2D configuration. Pass `.disabled` to force CPU CoreGraphics rendering. |
+| `showsScriptErrors` | `Bool` | `false` | Covers the game with the message, file, and line of an uncaught script exception or a missing script. Works in Release builds. Turn it on while you develop and off in the build you ship. Exceptions always go to `NSLog`. |
 
 Build custom CoreHaptics steps with `CouchInputManager.HapticStep`:
 

@@ -24,7 +24,8 @@ Apple TV has no system `WKWebView`, so CouchKit splits the two screens cleanly:
 |---|---|
 | 1280×720 `CouchKit.canvas` (`getContext('2d')`), offscreen canvases, `Path2D`, `DOMMatrix`, `new Image()` (`data:` URLs) | HTML/CSS DOM layout (`document.body.appendChild` is a no-op) |
 | `requestAnimationFrame`, `performance.now()`, `localStorage` (with optional iCloud KVS sync) | `fetch`, `XMLHttpRequest`, or outbound `WebSocket` |
-| `navigator.getGamepads()` merging Wi-Fi phones, Siri Remote, DualSense, Xbox, and MFi pads | `setTimeout` / `setInterval` (drive game timing from `requestAnimationFrame(nowMs)`) |
+| `navigator.getGamepads()` merging Wi-Fi phones, Siri Remote, DualSense, Xbox, and MFi pads | Browser `Audio` files and elements (use `CouchKit.playSound`, `playMusic`) |
+| `setTimeout` / `setInterval` with frame precision; they pause with the app | Loading images by filename or HTTP URL |
 | `CouchKit.*` — QR drawing, JSON phone layouts, live phone patches, procedural audio/foley, lobby, haptics, Game Center | Browser `AudioContext` (use `CouchKit.playFoley`, `playTone`, `playNoise`, `playSound`, `playMusic`) |
 
 Connected **phones and iPads** load `http://<tv-ip>:7742/pad` in real Safari or Chrome by default (LAN-only unless you enable the [relay transport](/guide/secure-transports)), so custom phone controller UIs (`setPadHTML` or `CouchPhone.defineWidget`) have full HTML, CSS, and Web Audio support — plus `navigator.vibrate` on Android, iPhone Taptic Engine ticks (`<input type="checkbox" switch>` in Safari 17.4+ / iOS 18+) on local taps with an automatic Web Audio + accent-ring fallback for async TV pulses, and Screen Wake Lock or motion/tilt sensors when you opt into a secure transport (`relay` or `localTls`).

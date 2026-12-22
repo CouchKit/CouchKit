@@ -22,7 +22,7 @@ When working inside the CouchKit repository (or copying them into your own game 
 
 ## 3. Scaffold a Runnable Game in One Command
 
-Instead of hand-wiring boilerplate, scaffold a strict TypeScript starter with pre-wired `couchkit.d.ts` types, `probes.json`, and `AGENTS.md`:
+Instead of hand-wiring boilerplate, scaffold a strict TypeScript starter with its own copy of `couchkit.d.ts`, `probes.json`, and `AGENTS.md`. The folder does not depend on the CouchKit clone, so you can create it anywhere:
 
 ```bash
 ./scripts/new-game.sh Examples/MyGame --name "My Game" --template arcade

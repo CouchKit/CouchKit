@@ -449,6 +449,8 @@ fileInput.addEventListener('change', async () => {
 
 All inputs appear in `navigator.getGamepads()` (`CouchPadConfig.maxSeats` slots, default 4, up to 16). `gp.style` is one of `'ps' | 'xbox' | 'nintendo' | 'siri' | 'phone'`, and `gp.remote` is `true` for phones.
 
+A pad's position in the `navigator.getGamepads()` array is not a player ID, because it changes when someone joins or drops, so key players by `pad.index`.
+
 **Seat priority on tvOS:**
 
 1. Extended gamepads (DualSense, Xbox, MFi) take the first slots. Each keeps a stable `gp.index` (`maxSeats + n`) across reconnects.
@@ -509,7 +511,8 @@ Ring presses are ignored while an extended gamepad's D-pad is held, so a control
 `CouchKit.haptic(kindOrMs, slot?)` plays a CoreHaptics pattern on connected extended gamepads and sends a pulse to connected phones. Omit `slot` (or pass `-1`) to broadcast to every seat, or pass a player's `pad.index` / `seat.slot` (`>= 0`) to buzz only that phone seat (`0..<maxSeats`) or only that physical gamepad (`>= maxSeats`):
 
 ```js
-CouchKit.haptic('success', seat.slot); // buzz only the winning player's phone or controller
+CouchKit.haptic('light', pad.index);   // buzz the phone or controller that pressed the button
+CouchKit.haptic('success', seat.slot); // buzz only the winning player in a createLobby roster
 CouchKit.haptic('heavy');              // broadcast to everyone
 ```
 
@@ -536,7 +539,7 @@ let cfg = CouchCanvasConfig(
 Draw on-screen prompts that match each player's controller:
 
 ```js
-const gp = navigator.getGamepads()[seat];
+const gp = navigator.getGamepads().find((pad) => pad?.index === seat);
 CouchKit.drawPadBadge(ctx, 80, 650, 16, 'A', gp ? gp.style : 'xbox');
 ctx.fillText('Confirm', 104, 650);
 ```

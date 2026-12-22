@@ -60,9 +60,9 @@ Not provided on the TV runtime: HTML/CSS DOM layout (`document.body.appendChild`
 
 ### JavaScript baseline
 
-CouchKit's minimum Apple TV target is **tvOS 15.0**, so TV game scripts should stick to **ES2021** syntax and standard library APIs. The `tsconfig.json` templates set `"target": "ES2021"` and `"lib": ["ES2021", "DOM"]` so `tsc` catches newer built-ins at type-check time.
+CouchKit's minimum Apple TV target is **tvOS 15.0**, so TV game scripts should stick to **ES2021** syntax and standard library APIs. The `tsconfig.json` templates set `"target": "ES2021"` and `"lib": ["ES2021", "DOM"]` so `tsc` catches newer ECMAScript built-ins at type-check time (note that `DOM` still declares browser globals such as `structuredClone()`).
 
-Because `CouchKitTypeScriptPlugin`, `couchkit-preview`, and `couchkit-harness` run on your Mac's newer JavaScriptCore, they do not reject syntax or built-ins added after tvOS 15.0. If your app ships to tvOS 15.0, avoid post-ES2021 features such as `Array.prototype.at()`, `Object.hasOwn()`, and `structuredClone()` (tvOS 15.4+), `Array.prototype.findLast()` and `toSorted()` (tvOS 16.0+), and class `static { }` initialization blocks (tvOS 16.4+).
+Because `CouchKitTypeScriptPlugin`, `couchkit-preview`, and `couchkit-harness` run on your Mac's newer JavaScriptCore, they do not reject syntax or built-ins added after tvOS 15.0. If your app ships to tvOS 15.0, avoid post-ES2021 features such as `Array.prototype.at()`, `Array.prototype.findLast()`, `Object.hasOwn()`, and `structuredClone()` (tvOS 15.4+), `Array.prototype.toSorted()` (tvOS 16.0+), and class `static { }` initialization blocks (tvOS 16.4+).
 
 ### Events
 

@@ -873,7 +873,7 @@ final class CouchPadServerHardeningTests: XCTestCase {
     func testListenerFailureAfterReadyRecoversConfiguredPort() throws {
         let configuredPort = try pickFreePort()
         let srv = CouchPadServer(config: CouchPadConfig(httpPort: configuredPort))
-        srv.setRetryDelayForTesting(0.03)
+        srv.setRetryDelayForTesting(0.05)
         server = srv
 
         srv.start()
@@ -899,7 +899,7 @@ final class CouchPadServerHardeningTests: XCTestCase {
 
     func testEphemeralListenerFailureRetriesAndRecovers() throws {
         let srv = CouchPadServer(config: CouchPadConfig(httpPort: 0))
-        srv.setRetryDelayForTesting(0.03)
+        srv.setRetryDelayForTesting(0.05)
         server = srv
 
         srv.start()

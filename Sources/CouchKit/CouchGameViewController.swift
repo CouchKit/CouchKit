@@ -115,6 +115,7 @@ public struct CouchCanvasConfig: Sendable {
 public final class CouchGameViewController: GCEventViewController {
     private final class SessionTeardown: @unchecked Sendable {
         var displayLink: CADisplayLink?
+        private(set) var isStopped = false
         let audioBridge: CouchAudioBridge?
         let remoteServer: CouchPadServer
 
@@ -125,6 +126,7 @@ public final class CouchGameViewController: GCEventViewController {
 
         @MainActor
         func stopOnMain(stopServer: Bool = true) {
+            isStopped = true
             UIApplication.shared.isIdleTimerDisabled = false
             displayLink?.invalidate()
             displayLink = nil
@@ -260,6 +262,7 @@ public final class CouchGameViewController: GCEventViewController {
     }
 
     @objc private func onWillResignActive() {
+        guard !teardown.isStopped else { return }
         // Auto-pause active match, pause 60fps loop, flush iCloud KVS, and quiet audio cleanly when Home button is pressed!
         menuPressFilter.resetForBackground()
         UIApplication.shared.isIdleTimerDisabled = false
@@ -270,6 +273,7 @@ public final class CouchGameViewController: GCEventViewController {
     }
 
     @objc private func onDidBecomeActive() {
+        guard !teardown.isStopped else { return }
         UIApplication.shared.isIdleTimerDisabled = true
         audioBridge?.resumeFromBackground()
         displayLink?.isPaused = false

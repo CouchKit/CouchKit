@@ -276,7 +276,7 @@ Steps, each stopping the script on failure (`set -euo pipefail`):
 
 0. For `.ts` / `.mts` / `.cts` bundles: `couchkit-harness --check-ts "$GAME_BUNDLE"`
 1. `couchkit-harness` snapshot and frame-budget gate
-2. `xcodebuild … -configuration Release -destination "id=$DEVICE_ID" -skipPackagePluginValidation build -quiet`, then a check that a `.ts` game produced a bundled `.js`
+2. `xcodebuild … -configuration Release -destination "id=$DEVICE_ID" -skipPackagePluginValidation build -quiet`, then a check that a `.ts` game produced a nonempty `.js` of the same name and that the app contains no raw `.ts`, `.mts`, or `.cts` source
 3. `xcrun devicectl device install app --device "$DEVICE_ID" "$DERIVED_DATA/Build/Products/Release-appletvos/$SCHEME.app"`
 
 ### CI example

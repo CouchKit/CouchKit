@@ -5,8 +5,9 @@ import Foundation
 /// Erases erasable TypeScript syntax (type annotations, `interface`, `type` aliases, `declare`,
 /// `import type` / `export type`, empty `export {}`, generics, `as`, `satisfies`, `!` non-null
 /// assertions, class modifiers and `implements`, overload signatures) by overwriting erased bytes
-/// with ASCII spaces while preserving every newline verbatim so `JSContext` stack traces keep exact
-/// 1:1 line and column numbers with the original `.ts` source.
+/// with ASCII spaces and keeping every CR and LF. Line numbers and UTF-8 byte offsets always match the
+/// original `.ts` source. `JSContext` columns count UTF-16 units, so they also match unless non-ASCII
+/// text was erased earlier on the same line (`é` in an erased comment leaves two spaces).
 ///
 /// Rejects non-erasable TypeScript constructs (`enum`, runtime `namespace`, constructor parameter
 /// properties, legacy decorators, and runtime `import` / `export`) with actionable diagnostics.
@@ -33,7 +34,7 @@ public enum CouchTypeScriptStripper {
         return jsSource
     }
 
-    /// Strips erasable TypeScript syntax from `source`, preserving line and column numbers.
+    /// Strips erasable TypeScript syntax from `source`, preserving line numbers and UTF-8 byte offsets.
     public static func strip(_ source: String, filename: String? = nil) throws -> String {
         let bytes = Array(source.utf8)
         var lexer = Lexer(bytes: bytes)

@@ -1,5 +1,6 @@
 import JavaScriptCore
 import XCTest
+@testable import CouchKit
 import CouchKitTypeScript
 
 /// Covers the build-time path: `CouchKitTypeScriptPlugin` runs on this test target, so its
@@ -29,6 +30,30 @@ final class CouchKitTypeScriptPluginTests: XCTestCase {
         context.evaluateScript(generated, withSourceURL: generatedURL)
         XCTAssertEqual(context.objectForKeyedSubscript("pluginResult").toString(), "play:42")
         XCTAssertEqual(context.objectForKeyedSubscript("pluginErrorLine").toInt32(), 21)
+    }
+
+    /// The path `CouchGameViewController(scriptBundle: .module)` takes for a script in a subdirectory.
+    func testRuntimeResolvesPluginOutputInModuleBundle() throws {
+        let generated = try XCTUnwrap(Bundle.module.url(forResource: "build-time-game", withExtension: "js"))
+        for name in ["build-time-game", "PluginFixtures/build-time-game", "PluginFixtures/build-time-game.ts"] {
+            XCTAssertEqual(CouchScriptResource.resolve(name, in: .module), .javaScript(generated), name)
+        }
+        XCTAssertEqual(CouchScriptResource.resolve("build-time-game", in: .main), .missing)
+    }
+
+    func testErasedNonASCIITextKeepsLinesAndByteOffsetsButNotUTF16Columns() throws {
+        let source = "let x: /* é🎮 */ string = 'ü'; throwHere();\nlet y: 'é' = 'é';\n"
+        let output = try CouchTypeScriptStripper.strip(source)
+        assertSameLineLayout(source, output)
+        func byteOffset(_ text: String) throws -> Int {
+            text.utf8.distance(from: text.startIndex, to: try XCTUnwrap(text.range(of: "throwHere")).lowerBound)
+        }
+        func utf16Offset(_ text: String) throws -> Int {
+            text.utf16.distance(from: text.startIndex, to: try XCTUnwrap(text.range(of: "throwHere")).lowerBound)
+        }
+        XCTAssertEqual(try byteOffset(source), try byteOffset(output))
+        // é is 2 bytes and 1 UTF-16 unit; 🎮 is 4 bytes and 2 units.
+        XCTAssertEqual(try utf16Offset(output) - utf16Offset(source), 3)
     }
 
     func testPluginSkipsDeclarationsAndDoesNotBundleSource() {
@@ -83,7 +108,7 @@ final class CouchKitTypeScriptPluginTests: XCTestCase {
 
     // MARK: Helpers
 
-    /// Same byte count and the same newline offsets means every line and column still matches.
+    /// Same byte count and the same newline offsets: every line number and UTF-8 byte offset still matches.
     private func assertSameLineLayout(_ source: String, _ output: String, _ message: String = "") {
         func newlines(_ text: String) -> [Int] {
             text.utf8.enumerated().filter { $0.element == 0x0A || $0.element == 0x0D }.map(\.offset)

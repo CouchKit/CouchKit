@@ -19,7 +19,7 @@ By default (`transport: 'lan'`), `CouchPadServer` listens on your local network 
 - HTTP request headers are capped at **16 KiB** (`16384` bytes), and unseated pending connections are capped at **32** by default (`4 × maxSeats` when higher) with a **10 s** timeout.
 - WebSocket frames from phones must be masked with zero RSV bits (RFC 6455) and are capped at **64 KiB** with **128 KiB** per-connection receive buffers (framing violations or overflow disconnect the client).
 - Profile fields are truncated (`name` 18 chars, `emoji` 8 chars, `color` 24 chars). `CouchPhone` normalizes `avatar` to a `data:image/` URL on the phone, and on the TV `photo` decodes as base64 through `ImageIO` capped at **512 px**.
-- `CouchKit.loadText` on tvOS resolves strictly through `Bundle.main` (no filesystem path traversal).
+- `CouchKit.loadText` on tvOS resolves strictly through the `scriptBundle` passed to `CouchGameViewController`, then `Bundle.main` (no filesystem path traversal).
 
 ## App Store submission checklist
 

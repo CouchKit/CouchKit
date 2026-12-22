@@ -7,22 +7,23 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [0.6.0] - Unreleased
 
 ### Added
-- `CouchKitTypeScriptPlugin`, a SwiftPM build tool plugin for Xcode app targets and SwiftPM targets. It strips each `.ts`, `.mts`, and `.cts` file in the target to a bundled `.js` file at build time, ignores `.d.ts`, keeps line and column numbers 1:1, and reports unsupported TypeScript and JavaScript syntax errors as clickable `file:line:col: error:` diagnostics. It has no Node.js or third-party dependency.
+- `CouchKitTypeScriptPlugin`, a SwiftPM build tool plugin for Xcode app targets and SwiftPM targets. It strips each `.ts`, `.mts`, and `.cts` file in the target to a bundled `.js` file at build time, ignores `.d.ts`, keeps line numbers and UTF-8 byte offsets 1:1, and reports unsupported TypeScript and JavaScript syntax errors as clickable `file:line:col: error:` diagnostics. It has no Node.js or third-party dependency.
 - `CouchKitTypeScript`, a Mac library product containing `CouchTypeScriptStripper` and `CouchTypeScriptError`, for custom tooling. `couchkit-preview` and `couchkit-harness` now link it; live `.ts` reload, `--check-ts`, and `--strip-ts` work as before.
+- `CouchGameViewController(scriptBundle:)`, which loads the game script and `CouchKit.loadText` files from a bundle other than `Bundle.main`. Pass `.module` when a SwiftPM target owns the script.
 - `Examples/Package.swift`, which builds every TypeScript example through the plugin (`swift build --package-path Examples`).
 
 ### Changed
 - **Breaking (TypeScript on tvOS):** the `CouchKit` library no longer contains the TypeScript stripper, and `CouchGameViewController` evaluates only JavaScript. An app that bundles raw `game.ts` logs an error and runs no script until you add the plugin.
 - **Breaking (Swift API):** `CouchTypeScriptStripper` and `CouchTypeScriptError` moved from `CouchKit` to `CouchKitTypeScript`.
-- `CouchCanvasConfig.scriptResource` values ending in `.ts`, `.mts`, or `.cts` load the generated `.js` file.
-- `scripts/bundle-game-script.sh` strips only with a prebuilt `couchkit-harness`. It no longer falls back to Node.js or to copying raw `.ts`; without a harness it removes the old output and fails the build.
-- `Templates/DownstreamGame/deploy-tvos.sh` drops `STRIPPED_OUT`, passes `-skipPackagePluginValidation` to `xcodebuild`, and stops before installing if a `.ts` game produced no bundled `.js`.
+- `CouchCanvasConfig.scriptResource` values ending in `.ts`, `.mts`, or `.cts` load the generated `.js` file. A name with a subdirectory, such as `"Scripts/game"`, also matches a `game.js` that the build flattened into the bundle root.
+- `scripts/bundle-game-script.sh` strips only with a prebuilt `couchkit-harness`. It no longer falls back to Node.js or to copying raw `.ts`; without a harness it removes the old output and fails the build. It refuses to run when the source and destination are the same file.
+- `Templates/DownstreamGame/deploy-tvos.sh` drops `STRIPPED_OUT`, passes `-skipPackagePluginValidation` to `xcodebuild`, and stops before installing if a `.ts` game did not produce a nonempty `.js` of the same name or if the app contains raw TypeScript source.
 - `AppleTVPlaytest` bundles its TypeScript games with the plugin instead of Run Script phases.
 
 ### Migrating from 0.5
 1. Keep `game.ts` in your tvOS app target's **Copy Bundle Resources** phase, or add it there if a Run Script phase used to bundle it.
 2. Add `CouchKitTypeScriptPlugin` under **Build Phases → Run Build Tool Plug-ins**, and remove any Run Script phase that stripped the same file.
-3. Set `EXCLUDED_SOURCE_FILE_NAMES = *.ts` on the target so the app contains only the generated `game.js`.
+3. Set `EXCLUDED_SOURCE_FILE_NAMES = *.ts *.mts *.cts` on the target so the app contains only the generated `game.js`.
 4. Pass `-skipPackagePluginValidation` to `xcodebuild` in scripts and CI, where Xcode cannot show its trust prompt.
 5. In Mac tools that call the stripper from Swift, add the `CouchKitTypeScript` product and `import CouchKitTypeScript`.
 

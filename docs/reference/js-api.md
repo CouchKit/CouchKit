@@ -559,7 +559,7 @@ loadText(filename: string): string | null
 
 Reads a UTF-8 file that ships with the game:
 
-- **tvOS:** `Bundle.main`, by name and extension
+- **tvOS:** the `scriptBundle` passed to `CouchGameViewController`, then `Bundle.main`, by name and extension
 - **Preview:** next to the script
 - **Harness:** next to the bundle, falling back to the base name
 

@@ -41,6 +41,8 @@ struct Eraser {
 
     // MARK: Blanking & Expression Boundaries
 
+    /// Writes one space per UTF-8 byte and keeps CR and LF, so lines and byte offsets do not move.
+    /// Erased non-ASCII text therefore widens the line in UTF-16 units.
     mutating func blankBytes(_ start: Int, _ end: Int) {
         let lo = max(0, start)
         let hi = min(out.count, end)

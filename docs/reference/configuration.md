@@ -25,9 +25,11 @@ let vc = CouchGameViewController(config: config, audioBridge: CouchAudioEngine()
 
 **Platform:** tvOS (`Sendable`). Passed to `CouchGameViewController(config:audioBridge:surface:)`. Use `CouchCanvasConfig.default` for all default values.
 
+`CouchGameViewController` also takes `scriptBundle: Bundle = .main`, the bundle that holds `scriptResource` and the files read by `CouchKit.loadText`. Pass `.module` when a SwiftPM target owns the script. `loadText` falls back to `Bundle.main`. Audio files, a custom shim, and `CouchKit3D` assets do not use `scriptBundle`.
+
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `scriptResource` | `String` | `"game-tvos"` | Bundle resource name of the game script. `"game"`, `"game.js"`, and `"game.ts"` all load `game.js`, which [`CouchKitTypeScriptPlugin`](/guide/quickstart#bundle-the-script) generates from `game.ts` at build time. If only raw TypeScript is bundled, the host logs an error and runs no script. |
+| `scriptResource` | `String` | `"game-tvos"` | Resource name of the game script in the view controller's `scriptBundle`. `"game"`, `"game.js"`, and `"game.ts"` all load `game.js`, which [`CouchKitTypeScriptPlugin`](/guide/quickstart#bundle-the-script) generates from `game.ts` at build time. If only raw TypeScript is bundled, the host logs an error and runs no script. |
 | `shimResource` | `String` | `"couchkit-shim"` | Bundle resource name (`.js`) for a custom shim in `Bundle.main`. Falls back to CouchKit's bundled `couchkit-shim.js` when absent. |
 | `logTag` | `String` | `"CouchCanvas"` | Prefix used in `NSLog` output for JS logs, exceptions, frame hitches, Metal setup, and Game Center messages. |
 | `backgroundColor` | `UIColor` | `#05070d` (`r: 5/255, g: 7/255, b: 13/255, a: 1`) | View background and letterbox clear color when no `CouchRenderSurface` is mounted. Ignored on the 2D canvas view when a 3D surface is present (the 2D view becomes transparent). |

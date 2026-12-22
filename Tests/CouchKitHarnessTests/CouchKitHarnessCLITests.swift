@@ -570,6 +570,99 @@ final class CouchKitHarnessCLITests: XCTestCase {
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: outDir.path), [])
     }
 
+    func testBundleGameScriptRejectsSameSourceAndDestinationWithoutTouchingIt() throws {
+        let dir = try makeTempDir()
+        let script = repoRootURL().appendingPathComponent("scripts/bundle-game-script.sh")
+        let contents = "const version: number = 2;\n"
+        let source = dir.appendingPathComponent("game.ts")
+        try contents.write(to: source, atomically: true, encoding: .utf8)
+        let symlink = dir.appendingPathComponent("symlink.js")
+        try FileManager.default.createSymbolicLink(at: symlink, withDestinationURL: source)
+        let hardLink = dir.appendingPathComponent("hardlink.js")
+        try FileManager.default.linkItem(at: source, to: hardLink)
+        try FileManager.default.createDirectory(at: dir.appendingPathComponent("sub"), withIntermediateDirectories: true)
+
+        for destination in [source.path, "\(dir.path)/sub/../game.ts", "game.ts", symlink.path, hardLink.path] {
+            let result = try runProcess(
+                executableURL: URL(fileURLWithPath: "/bin/bash"),
+                arguments: [script.path, source.path, destination],
+                environment: ["PATH": "/usr/bin:/bin"],
+                currentDirectoryURL: dir
+            )
+            XCTAssertEqual(result.status, 1, destination)
+            XCTAssertTrue(result.stderr.contains("same file"), "\(destination): \(result.stderr)")
+            XCTAssertEqual(try String(contentsOf: source, encoding: .utf8), contents, destination)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: symlink.path))
+            XCTAssertTrue(FileManager.default.fileExists(atPath: hardLink.path))
+        }
+    }
+
+    func testDeployTemplateInstallsOnlyAppsWithTheGeneratedGameScript() throws {
+        /// Runs deploy-tvos.sh with stub `swift`, `xcodebuild` and `xcrun`; the stub build bundles `files`.
+        func deploy(_ game: String, bundling files: [String: String]) throws -> (result: ProcessResult, installed: Bool) {
+            let dir = try makeTempDir("deploy")
+            let bin = dir.appendingPathComponent("bin")
+            let fixture = dir.appendingPathComponent("fixture")
+            let installed = dir.appendingPathComponent("installed")
+            for (path, contents) in files {
+                let url = fixture.appendingPathComponent(path)
+                try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try contents.write(to: url, atomically: true, encoding: .utf8)
+            }
+            try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+            let stubs = [
+                "swift": "exit 0",
+                "xcodebuild": "app=\"$DERIVED_DATA/Build/Products/Release-appletvos/$SCHEME.app\"; mkdir -p \"$app\" && cp -R \"$FIXTURE/.\" \"$app/\"",
+                "xcrun": "touch \"$INSTALLED\"",
+            ]
+            for (name, body) in stubs {
+                let url = bin.appendingPathComponent(name)
+                try "#!/bin/bash\n\(body)\n".write(to: url, atomically: true, encoding: .utf8)
+                try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+            }
+            let result = try runProcess(
+                executableURL: URL(fileURLWithPath: "/bin/bash"),
+                arguments: [repoRootURL().appendingPathComponent("Templates/DownstreamGame/deploy-tvos.sh").path],
+                environment: [
+                    "PATH": "\(bin.path):/usr/bin:/bin",
+                    "GAME_BUNDLE": game, "PROJECT": "App.xcodeproj", "SCHEME": "App", "DEVICE_ID": "stub",
+                    "DERIVED_DATA": dir.appendingPathComponent("dd").path,
+                    "FIXTURE": fixture.path, "INSTALLED": installed.path,
+                ],
+                currentDirectoryURL: dir
+            )
+            return (result, FileManager.default.fileExists(atPath: installed.path))
+        }
+
+        // CouchKit's own resource bundle always ships its shims and declaration files.
+        let runtime = ["CouchKit_CouchKit.bundle/couchkit-shim.js": "1", "CouchKit_CouchKit.bundle/couchkit.d.ts": "1"]
+        func app(_ files: [String: String]) -> [String: String] { runtime.merging(files) { $1 } }
+
+        for (game, files) in [
+            ("src/game.ts", ["game.js": "1"]),
+            ("game.mts", ["Scripts/game.js": "1"]),
+            ("game.ts", ["MyGame_MyGame.bundle/game.js": "1"]),
+            ("dist/game.js", ["game.js": "1"]),
+        ] {
+            let run = try deploy(game, bundling: app(files))
+            XCTAssertEqual(run.result.status, 0, "\(game) \(files): \(run.result.stderr)")
+            XCTAssertTrue(run.installed, "\(game) \(files)")
+        }
+        for (game, files, message) in [
+            ("game.ts", [:], "game.js"),
+            ("game.ts", ["other.js": "1"], "game.js"),
+            ("game.ts", ["game.js": ""], "game.js"),
+            ("game.ts", ["game.js": "1", "game.ts": "1"], "EXCLUDED_SOURCE_FILE_NAMES"),
+            ("game.mts", ["game.js": "1", "Scripts/game.mts": "1"], "EXCLUDED_SOURCE_FILE_NAMES"),
+            ("game.cts", ["game.js": "1", "game.cts": "1"], "EXCLUDED_SOURCE_FILE_NAMES"),
+        ] as [(String, [String: String], String)] {
+            let run = try deploy(game, bundling: app(files))
+            XCTAssertEqual(run.result.status, 1, "\(game) \(files)")
+            XCTAssertTrue(run.result.stderr.contains(message), run.result.stderr)
+            XCTAssertFalse(run.installed, "\(game) \(files)")
+        }
+    }
+
     func testSetFrameRateUpdatesHarnessStepIntervalAcross30And60And0() throws {
         let dir = try makeTempDir()
         let gameURL = dir.appendingPathComponent("fps-game.ts")

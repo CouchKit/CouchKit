@@ -10,7 +10,7 @@ Copy this template into your CouchKit game repository's root `AGENTS.md` and cus
 ## 2. Pre-Deploy Regression Gates
 1. **Static TypeScript & syntax gate (for no-build `game.ts`):**
    - Keep `tsconfig.json` (`"erasableSyntaxOnly": true`, `"noEmit": true`) in the repo root so `tsc --noEmit` catches non-erasable TS (`enum`, runtime `namespace`, constructor parameter properties) immediately.
-   - Add `game.ts` to the tvOS app target and `CouchKitTypeScriptPlugin` to its **Run Build Tool Plug-ins** phase. Each build strips `game.ts` to `game.js` in the app; the tvOS runtime does not run raw `.ts`. Set `EXCLUDED_SOURCE_FILE_NAMES = *.ts` on the target to keep the source out of the app.
+   - Add `game.ts` to the tvOS app target and `CouchKitTypeScriptPlugin` to its **Run Build Tool Plug-ins** phase. Each build strips `game.ts` to `game.js` in the app; the tvOS runtime does not run raw `.ts`. Set `EXCLUDED_SOURCE_FILE_NAMES = *.ts *.mts *.cts` on the target to keep the source out of the app.
    - Run `couchkit-harness --check-ts game.ts` for the same check without a build. Any unsupported TS construct exits non-zero with an Xcode-formatted `file:line:col: error:` message and exact workaround.
    - If your game needs `enum`, decorators, multi-file ES module `import`s, or npm packages, add an optional bundler (`esbuild src/main.ts --bundle --format=iife --outfile=game.js`) instead of no-build `.ts`.
 2. Run your syntax/typecheck + bundle build + `couchkit-harness` before every hardware deploy:

@@ -146,6 +146,7 @@ public final class CouchGameViewController: GCEventViewController {
     }
 
     private let config: CouchCanvasConfig
+    private let scriptBundle: Bundle
     private let canvasView = UIView()
     private var metalHostView: MetalCanvasHostView?
     private var metalClearColor: MTLClearColor = MTLClearColorMake(0, 0, 0, 1)
@@ -178,8 +179,16 @@ public final class CouchGameViewController: GCEventViewController {
     private var preferredFramesPerSecond: Int
     private var menuPressFilter = CouchTVMenuPressFilter()
 
-    public init(config: CouchCanvasConfig = .default, audioBridge: CouchAudioBridge? = nil, surface: CouchRenderSurface? = nil) {
+    /// - Parameter scriptBundle: Bundle holding `config.scriptResource` and `CouchKit.loadText` files.
+    ///   Pass `.module` when a SwiftPM target owns the game script. `loadText` falls back to `.main`.
+    public init(
+        config: CouchCanvasConfig = .default,
+        audioBridge: CouchAudioBridge? = nil,
+        surface: CouchRenderSurface? = nil,
+        scriptBundle: Bundle = .main
+    ) {
         self.config = config
+        self.scriptBundle = scriptBundle
         self.preferredFramesPerSecond = CouchFrameRate.configured(config.preferredFramesPerSecond, displayMaximum: UIScreen.main.maximumFramesPerSecond).linkValue
         self.audioBridge = audioBridge
         self.surface = surface
@@ -373,11 +382,12 @@ public final class CouchGameViewController: GCEventViewController {
         }
         jsCtx.setObject(setFrameRateFn, forKeyedSubscript: "__CK_SET_FRAME_RATE" as NSString)
 
-        CouchJSBridge.installLoadText(into: jsCtx) { name in
+        CouchJSBridge.installLoadText(into: jsCtx) { [scriptBundle] name in
             let url = URL(fileURLWithPath: name)
             let ext = url.pathExtension.isEmpty ? nil : url.pathExtension
             let base = ext != nil ? url.deletingPathExtension().lastPathComponent : url.lastPathComponent
-            guard let found = Bundle.main.url(forResource: base, withExtension: ext) else { return nil }
+            guard let found = scriptBundle.url(forResource: base, withExtension: ext)
+                ?? Bundle.main.url(forResource: base, withExtension: ext) else { return nil }
             return try? String(contentsOf: found, encoding: .utf8)
         }
 
@@ -454,7 +464,7 @@ public final class CouchGameViewController: GCEventViewController {
         }
         surface?.install(into: jsCtx)
 
-        switch CouchScriptResource.resolve(config.scriptResource, find: { Bundle.main.url(forResource: $0, withExtension: $1) }) {
+        switch CouchScriptResource.resolve(config.scriptResource, in: scriptBundle) {
         case let .javaScript(url):
             do {
                 jsCtx.evaluateScript(try String(contentsOf: url, encoding: .utf8), withSourceURL: url)
@@ -462,9 +472,9 @@ public final class CouchGameViewController: GCEventViewController {
                 NSLog("[%@] ERROR: Failed to read %@: %@", tag, url.lastPathComponent, error.localizedDescription)
             }
         case let .unstrippedTypeScript(url):
-            NSLog("[%@] ERROR: %@ was bundled as TypeScript source. Add CouchKitTypeScriptPlugin to the app target's Run Build Tool Plug-ins phase to generate %@.js at build time.", tag, url.lastPathComponent, url.deletingPathExtension().lastPathComponent)
+            NSLog("[%@] ERROR: %@ was bundled as TypeScript source. Add CouchKitTypeScriptPlugin to the target that bundles it to generate %@.js at build time.", tag, url.lastPathComponent, url.deletingPathExtension().lastPathComponent)
         case .missing:
-            NSLog("[%@] ERROR: Failed to find %@ (.js) in the app bundle", tag, config.scriptResource)
+            NSLog("[%@] ERROR: Failed to find %@ (.js) in %@", tag, config.scriptResource, scriptBundle.bundleURL.lastPathComponent)
         }
 
         tickFn = jsCtx.objectForKeyedSubscript("__CK_TICK")

@@ -130,7 +130,7 @@ See [Swift Configuration](/reference/configuration) for every public Swift confi
 | `CouchInputManager` | tvOS | Controller discovery, seat priority, Siri Remote nav, CoreHaptics. |
 | `CouchMicroNavState` / `CouchMicroNavTuning` | all | Pure, testable Siri Remote swipe and ring-press state machine. |
 | `CouchKitResources` | all | Bundled shim/phone-SDK URLs and loaders. |
-| `CouchTypeScriptStripper` (`import CouchKitTypeScript`) | macOS | Zero-dependency erasable TypeScript stripper with 1:1 line/column preservation and static validation. |
+| `CouchTypeScriptStripper` (`import CouchKitTypeScript`) | macOS | Zero-dependency erasable TypeScript stripper that preserves line numbers and byte offsets, with static validation. |
 
 ## TypeScript build path
 
@@ -142,7 +142,7 @@ TypeScript never reaches the Apple TV. The stripper lives in `CouchKitTypeScript
 | `couchkit-preview` | In process, on launch and on every `--watch` reload |
 | `couchkit-harness` | In process for `--bundle`, `--script`, `--check-ts`, and `--strip-ts` |
 
-Inside the target, `Lexer` produces tokens, `TypeScanner` knows the type grammar, `Eraser` walks statements and expressions and blanks what TypeScript added, and `Diagnostics` formats errors and runs JavaScriptCore's syntax check. Erased bytes become spaces and newlines stay put, so line and column numbers match the source.
+Inside the target, `Lexer` produces tokens, `TypeScanner` knows the type grammar, `Eraser` walks statements and expressions and blanks what TypeScript added, and `Diagnostics` formats errors and runs JavaScriptCore's syntax check. Each erased UTF-8 byte becomes one space and newlines stay put, so line numbers and byte offsets match the source. JavaScript columns match too, unless non-ASCII text was erased earlier on the same line.
 
 ## Repository map
 

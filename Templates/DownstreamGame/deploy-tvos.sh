@@ -80,8 +80,19 @@ if [ ! -d "$APP_PATH" ]; then
 fi
 case "$GAME_BUNDLE" in
   *.ts|*.mts|*.cts)
-    if ! compgen -G "$APP_PATH/*.js" >/dev/null; then
-      echo "deploy-tvos: no generated .js script in $APP_PATH. Add CouchKitTypeScriptPlugin to the $SCHEME target (Build Phases > Run Build Tool Plug-ins)." >&2
+    GAME_FILE="$(basename "$GAME_BUNDLE")"
+    GAME_SCRIPT="${GAME_FILE%.*}.js"
+    # Search subdirectories too: a SwiftPM target's script is in a nested resource bundle.
+    if [ -z "$(find "$APP_PATH" -type f -name "$GAME_SCRIPT" -size +0c)" ]; then
+      echo "deploy-tvos: $APP_PATH has no $GAME_SCRIPT generated from $GAME_BUNDLE, or it is empty. Add CouchKitTypeScriptPlugin to the target that bundles $GAME_FILE (Build Phases > Run Build Tool Plug-ins)." >&2
+      exit 1
+    fi
+    RAW_TS="$(find "$APP_PATH" -type f \( -name '*.ts' -o -name '*.mts' -o -name '*.cts' \) \
+      ! -name '*.d.ts' ! -name '*.d.mts' ! -name '*.d.cts')"
+    if [ -n "$RAW_TS" ]; then
+      echo "deploy-tvos: the app contains TypeScript source, which tvOS does not run:" >&2
+      echo "$RAW_TS" >&2
+      echo "Set EXCLUDED_SOURCE_FILE_NAMES = *.ts *.mts *.cts on the target." >&2
       exit 1
     fi
     ;;

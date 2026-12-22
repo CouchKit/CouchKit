@@ -10,6 +10,12 @@ set -euo pipefail
 SRC="${1:?Usage: bundle-game-script.sh <src.ts|src.js> <dest.js>}"
 DST="${2:?Usage: bundle-game-script.sh <src.ts|src.js> <dest.js>}"
 
+# -ef follows symlinks and hard links. Check before anything below removes or overwrites $DST.
+if [ "$SRC" -ef "$DST" ]; then
+  echo "$SRC:1:1: error: bundle-game-script.sh source and destination are the same file ($DST). Write the generated .js to a different path." >&2
+  exit 1
+fi
+
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 mkdir -p "$(dirname "$DST")"

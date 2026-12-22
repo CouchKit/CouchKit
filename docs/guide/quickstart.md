@@ -26,7 +26,7 @@ All remaining commands below run from the `CouchKit` package root unless noted.
 
 **No bundler is required** — write either plain `game.js` or single-file erasable TypeScript (`game.ts`) and run it directly:
 
-- **TypeScript without a bundler (`game.ts`):** `couchkit-preview`, `couchkit-harness`, and `CouchKitTypeScriptPlugin` (in your Xcode build) strip erasable TypeScript (`interface`, `type` aliases, annotations, generics, `as const`, `satisfies`, `import type`, empty `export {}`) while preserving exact 1:1 line and column numbers in stack traces. See [Examples/CouchDotsTS/game.ts](https://github.com/CouchKit/CouchKit/tree/main/Examples/CouchDotsTS) for a complete runnable starter.
+- **TypeScript without a bundler (`game.ts`):** `couchkit-preview`, `couchkit-harness`, and `CouchKitTypeScriptPlugin` (in your Xcode build) strip erasable TypeScript (`interface`, `type` aliases, annotations, generics, `as const`, `satisfies`, `import type`, empty `export {}`) while keeping line numbers in stack traces 1:1. See [Examples/CouchDotsTS/game.ts](https://github.com/CouchKit/CouchKit/tree/main/Examples/CouchDotsTS) for a complete runnable starter.
 - **Zero-build JavaScript (`game.js`):** plain JS works directly and still gets full TypeScript type checking and autocomplete with `// @ts-check` + `couchkit.d.ts`.
 - **Optional build step:** if your game outgrows one file or uses runtime-emitting TypeScript (`enum`, runtime `namespace`, constructor parameter properties, decorators, or multi-file `import`s), bundle to `game.js` with `esbuild src/main.ts --bundle --format=iife --outfile=game.js --watch`.
 
@@ -171,18 +171,22 @@ Exit codes: `0` pass, `1` JS exception, `2` usage error, `10` failed probe (blan
 See [Apple TV Setup & Troubleshooting](/guide/apple-tv-setup) for wireless Xcode 15+ pairing, free Personal Team vs. Apple Developer Program signing, caching provisioning profiles for CLI deploys, and Wi-Fi troubleshooting.
 :::
 
-**Add the package.** Add CouchKit via Swift Package Manager, either from GitHub (**File → Add Package Dependencies…** with `https://github.com/CouchKit/CouchKit.git`, `from: "0.6.0"`, or `branch: "main"` to track unreleased commits) or as a local checkout (**Add Local…**; the CI templates in `Templates/DownstreamGame/` assume `Packages/CouchKit`). Link the `CouchKit` library product to your tvOS app target:
+**Add the package.** Add CouchKit via Swift Package Manager, either from GitHub (**File → Add Package Dependencies…** with `https://github.com/CouchKit/CouchKit.git`, `from: "0.5.0"`, or `branch: "main"` to track unreleased commits) or as a local checkout (**Add Local…**; the CI templates in `Templates/DownstreamGame/` assume `Packages/CouchKit`). Link the `CouchKit` library product to your tvOS app target:
 
 ```swift
 // Package.swift (when declaring CouchKit as a remote dependency)
-.package(url: "https://github.com/CouchKit/CouchKit.git", from: "0.6.0")
+.package(url: "https://github.com/CouchKit/CouchKit.git", from: "0.5.0")
 // Or track the latest unreleased commits on main:
 // .package(url: "https://github.com/CouchKit/CouchKit.git", branch: "main")
 ```
 
+::: warning The TypeScript plugin needs `main` until 0.6.0 is tagged
+`CouchKitTypeScriptPlugin` and the `scriptBundle` parameter below are new in 0.6.0, which is not released yet. To use them now, depend on `branch: "main"` or a local checkout.
+:::
+
 ### Bundle the script
 
-The tvOS runtime evaluates JavaScript. `CouchCanvasConfig.scriptResource` is the script's file name without an extension (`"game"` loads `game.js`).
+The tvOS runtime evaluates JavaScript. `CouchCanvasConfig.scriptResource` is the script's file name without an extension (`"game"` loads `game.js`). Xcode and the plugin flatten subdirectories, so `"Scripts/game"` loads `Scripts/game.js` if the bundle has it, and `game.js` otherwise.
 
 **For `game.js`,** add the file to your app target's **Copy Bundle Resources** phase.
 
@@ -190,9 +194,9 @@ The tvOS runtime evaluates JavaScript. `CouchCanvasConfig.scriptResource` is the
 
 1. Add `game.ts` to your app target's **Copy Bundle Resources** phase. The plugin strips every `.ts`, `.mts`, and `.cts` file in the target and ignores `.d.ts`.
 2. In **Build Phases → Run Build Tool Plug-ins**, click **+** and choose `CouchKitTypeScriptPlugin`. Choose **Trust & Enable** if Xcode asks on the first build.
-3. In **Build Settings**, set **Excluded Source File Names** (`EXCLUDED_SOURCE_FILE_NAMES`) to `*.ts`. Xcode then bundles only the generated `game.js`, not your source.
+3. In **Build Settings**, set **Excluded Source File Names** (`EXCLUDED_SOURCE_FILE_NAMES`) to `*.ts *.mts *.cts`. Xcode then bundles only the generated `game.js`, not your source.
 
-Line and column numbers in `game.js` match `game.ts`. Unsupported TypeScript or a syntax error fails the build with a clickable `file:line:col: error:` message. The plugin runs on your Mac and needs no Node.js.
+Line numbers in `game.js` match `game.ts`. Columns match too, unless non-ASCII text (such as an emoji in a comment inside a type) was erased earlier on the same line. Unsupported TypeScript or a syntax error fails the build with a clickable `file:line:col: error:` message. The plugin runs on your Mac and needs no Node.js.
 
 ::: tip Command-line and CI builds
 `xcodebuild` cannot show the trust prompt, so pass `-skipPackagePluginValidation`.
@@ -206,6 +210,12 @@ If a target can't use build tool plugins, strip the script in a **Run Script** p
 "$SRCROOT/Packages/CouchKit/scripts/bundle-game-script.sh" \
   "$SRCROOT/game.ts" \
   "$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/game.js"
+```
+
+**If a SwiftPM target owns `game.ts`,** add the plugin to that target in `Package.swift` with `plugins: [.plugin(name: "CouchKitTypeScriptPlugin", package: "CouchKit")]`. The generated `game.js` lands in the target's resource bundle, so pass that bundle to the view controller from code in the same target:
+
+```swift
+CouchGameViewController(config: cfg, audioBridge: CouchAudioEngine(), scriptBundle: .module)
 ```
 
 ::: details Upgrading from 0.5
@@ -254,7 +264,7 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
 }
 ```
 
-`CouchGameViewController` evaluates your `shimResource` from the main bundle, or the bundled `couchkit-shim.js` if there is none. It then evaluates your script, starts the pad server, and drives `__CK_TICK` from a `CADisplayLink`. See [Swift Configuration](/reference/configuration) for all `CouchCanvasConfig` and `CouchPadConfig` fields and defaults.
+`CouchGameViewController` evaluates your `shimResource` from the main bundle, or the bundled `couchkit-shim.js` if there is none. It then evaluates your script from `scriptBundle` (the main bundle by default), starts the pad server, and drives `__CK_TICK` from a `CADisplayLink`. See [Swift Configuration](/reference/configuration) for all `CouchCanvasConfig` and `CouchPadConfig` fields and defaults.
 
 **Info.plist.** Phones connect over the local network:
 

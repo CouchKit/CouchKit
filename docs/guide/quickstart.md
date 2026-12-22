@@ -196,6 +196,8 @@ Line and column numbers in `game.js` match `game.ts`. Unsupported TypeScript or 
 
 ::: tip Command-line and CI builds
 `xcodebuild` cannot show the trust prompt, so pass `-skipPackagePluginValidation`.
+
+If the build succeeds but the app has no `game.js`, Xcode did not run the plugin. In a hand-edited or generated `.xcodeproj` that uses a local CouchKit checkout, remove the `package = …` line from the `plugin:CouchKitTypeScriptPlugin` product dependency. With that line, Xcode 27.3 can skip the plugin without an error when `xcodebuild` runs outside the project folder.
 :::
 
 If a target can't use build tool plugins, strip the script in a **Run Script** phase instead. [`scripts/bundle-game-script.sh`](https://github.com/CouchKit/CouchKit/blob/main/scripts/bundle-game-script.sh) runs a prebuilt `couchkit-harness --strip-ts` and fails the build if the harness is missing:

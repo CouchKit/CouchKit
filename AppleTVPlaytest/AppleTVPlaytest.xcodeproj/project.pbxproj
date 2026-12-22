@@ -721,17 +721,14 @@
 		};
 		BB0000090000000000000003 /* CouchKitTypeScriptPlugin */ = {
 			isa = XCSwiftPackageProductDependency;
-			package = AA0000090000000000000001 /* XCLocalSwiftPackageReference ".." */;
 			productName = "plugin:CouchKitTypeScriptPlugin";
 		};
 		CC0000090000000000000003 /* CouchKitTypeScriptPlugin */ = {
 			isa = XCSwiftPackageProductDependency;
-			package = AA0000090000000000000001 /* XCLocalSwiftPackageReference ".." */;
 			productName = "plugin:CouchKitTypeScriptPlugin";
 		};
 		A10000090000000000000003 /* CouchKitTypeScriptPlugin */ = {
 			isa = XCSwiftPackageProductDependency;
-			package = AA0000090000000000000001 /* XCLocalSwiftPackageReference ".." */;
 			productName = "plugin:CouchKitTypeScriptPlugin";
 		};
 /* End XCSwiftPackageProductDependency section */

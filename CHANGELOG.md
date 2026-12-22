@@ -13,7 +13,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - `CouchGameViewController(configureContext:)` and `CouchJSBridge.bootContext(_:shimSource:shimURL:configureContext:evaluateScript:)`, allowing host apps to register custom native JS bindings after the shim and render surface install and before the game script runs.
 - `Examples/Package.swift`, which builds every TypeScript example through the plugin (`swift build --package-path Examples`).
 - `setTimeout`, `setInterval`, `clearTimeout`, and `clearInterval` on the TV runtime. Callbacks run at the start of a frame and pause while the app is in the background. A callback that throws does not stop the others.
-- `CouchCanvasConfig.showsScriptErrors` (default `false`), which covers the game with the message, file, and line of an uncaught script exception, in Release builds too. `couchkit-preview` always shows it.
+- `CouchCanvasConfig.showsScriptErrors` (default `true` in `DEBUG`, `false` in Release), which covers the game with the message, file, and line of an uncaught script exception, in Release builds too. Script load failures always show the overlay. `couchkit-preview` always shows it.
 - `CouchScriptError`, `CouchJSBridge.installExceptionHandler(into:showsOverlay:shimName:onError:)`, and `CouchJSBridge.showScriptError(_:in:)` for custom hosts.
 - `CouchTypeScriptError.syntaxError`, for scripts JavaScriptCore cannot parse.
 - `Audio`, `AudioContext`, `WebSocket`, and `XMLHttpRequest` now exist on the TV runtime and throw an error that names the CouchKit replacement. Code that tests for them with `typeof` or `window.AudioContext` now finds them.
@@ -21,7 +21,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Changed
 - **Breaking (TypeScript on tvOS):** the `CouchKit` library no longer contains the TypeScript stripper, and `CouchGameViewController` evaluates only JavaScript. An app that bundles raw `game.ts` logs an error and runs no script until you add the plugin.
 - **Breaking (Swift API):** `CouchTypeScriptStripper` and `CouchTypeScriptError` moved from `CouchKit` to `CouchKitTypeScript`.
-- `CouchCanvasConfig.scriptResource` values ending in `.ts`, `.mts`, or `.cts` load the generated `.js` file. A name with a subdirectory, such as `"Scripts/game"`, also matches a `game.js` that the build flattened into the bundle root.
+- `CouchCanvasConfig.scriptResource` now defaults to `"game"` (matching the docs and examples), and values ending in `.ts`, `.mts`, or `.cts` load the generated `.js` file. A name with a subdirectory, such as `"Scripts/game"`, also matches a `game.js` that the build flattened into the bundle root.
+- `CouchKitTypeScriptPlugin` emits a build warning when a target has no `.ts`, `.mts`, or `.cts` scripts (for example, when scripts live inside a folder reference or SwiftPM `.copy` directory).
 - `scripts/bundle-game-script.sh` strips only with a prebuilt `couchkit-harness`. It no longer falls back to Node.js or to copying raw `.ts`; without a harness it removes the old output and fails the build. It refuses to run when the source and destination are the same file.
 - `Templates/DownstreamGame/deploy-tvos.sh` drops `STRIPPED_OUT`, passes `-skipPackagePluginValidation` to `xcodebuild`, and stops before installing if a `.ts` game did not produce a nonempty `.js` of the same name or if the app contains raw TypeScript source.
 - `AppleTVPlaytest` bundles its TypeScript games with the plugin instead of Run Script phases.

@@ -31,7 +31,7 @@ let vc = CouchGameViewController(config: config, audioBridge: CouchAudioEngine()
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `scriptResource` | `String` | `"game-tvos"` | Resource name of the game script in the view controller's `scriptBundle`. `"game"`, `"game.js"`, and `"game.ts"` all load `game.js`, which [`CouchKitTypeScriptPlugin`](/guide/quickstart#bundle-the-script) generates from `game.ts` at build time. If only raw TypeScript is bundled, the host logs an error and runs no script. |
+| `scriptResource` | `String` | `"game"` | Resource name of the game script in the view controller's `scriptBundle`. `"game"`, `"game.js"`, and `"game.ts"` all load `game.js`, which [`CouchKitTypeScriptPlugin`](/guide/quickstart#bundle-the-script) generates from `game.ts` at build time. If the script is missing or only raw TypeScript is bundled, the host logs an error, shows the on-screen script error overlay, and runs no script. |
 | `shimResource` | `String` | `"couchkit-shim"` | Bundle resource name (`.js`) for a custom shim in `Bundle.main`. Falls back to CouchKit's bundled `couchkit-shim.js` when absent. |
 | `logTag` | `String` | `"CouchCanvas"` | Prefix used in `NSLog` output for JS logs, exceptions, frame hitches, Metal setup, and Game Center messages. |
 | `backgroundColor` | `UIColor` | `#05070d` (`r: 5/255, g: 7/255, b: 13/255, a: 1`) | View background and letterbox clear color when no `CouchRenderSurface` is mounted. Ignored on the 2D canvas view when a 3D surface is present (the 2D view becomes transparent). |
@@ -46,7 +46,7 @@ let vc = CouchGameViewController(config: config, audioBridge: CouchAudioEngine()
 | `remoteHapticDurationMs` | `[String: Int]` | `[:]` | Custom phone vibration durations in milliseconds keyed by `kind` for `CouchKit.haptic(kind, slot?)`. Unlisted kinds default to `28` ms (`"heavy"`, `"impact"`), `22` ms (`"error"`), or `16` ms (all others). |
 | `microNavTuning` | `CouchMicroNavTuning` | `.default` | Siri Remote clickpad swipe and ring-press thresholds forwarded to `CouchInputManager`. |
 | `metalCanvas` | `CouchMetalCanvasConfig` | `.enabledDefault` | Resident Metal Canvas2D configuration. Pass `.disabled` to force CPU CoreGraphics rendering. |
-| `showsScriptErrors` | `Bool` | `false` | Covers the game with the message, file, and line of an uncaught script exception or a missing script. Works in Release builds. Turn it on while you develop and off in the build you ship. Exceptions always go to `NSLog`. |
+| `showsScriptErrors` | `Bool` | `true` (`DEBUG`) / `false` (Release) | Covers the game with the message, file, and line of an uncaught script exception. Works in Release builds. Turn it on while you develop in Release and off in the build you ship. Script load failures always show the overlay, and exceptions always go to `NSLog`. |
 
 Build custom CoreHaptics steps with `CouchInputManager.HapticStep`:
 

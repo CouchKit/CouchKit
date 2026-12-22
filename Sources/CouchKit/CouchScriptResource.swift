@@ -1,4 +1,5 @@
 import Foundation
+import JavaScriptCore
 
 /// Where `CouchCanvasConfig.scriptResource` points inside the script bundle.
 enum CouchScriptResource: Equatable {
@@ -37,5 +38,52 @@ enum CouchScriptResource: Equatable {
             }
         }
         return .missing
+    }
+
+    /// Human-readable message for a script that could not be resolved to JavaScript, or `nil` for `.javaScript`.
+    func loadFailureMessage(requestedName: String, bundleName: String) -> String? {
+        switch self {
+        case .javaScript:
+            return nil
+        case let .unstrippedTypeScript(url):
+            let outputName = url.deletingPathExtension().lastPathComponent
+            return "\(url.lastPathComponent) was bundled as TypeScript source. Add CouchKitTypeScriptPlugin to the target that bundles it to generate \(outputName).js at build time. If the plugin is already added, the file is probably inside a folder reference or a copied directory, which the plugin cannot see."
+        case .missing:
+            return "Failed to find \(requestedName) (.js) in \(bundleName)"
+        }
+    }
+
+    /// Resolves and evaluates `name` from `bundle` into `jsCtx`.
+    /// Load failures always invoke `onFailure` and surface the on-screen script error overlay,
+    /// even when runtime exception overlays (`showsScriptErrors`) are disabled.
+    @discardableResult
+    static func evaluate(
+        _ name: String,
+        in bundle: Bundle,
+        into jsCtx: JSContext,
+        onFailure: (String) -> Void
+    ) -> Bool {
+        let resolved = resolve(name, in: bundle)
+        switch resolved {
+        case let .javaScript(url):
+            do {
+                let source = try String(contentsOf: url, encoding: .utf8)
+                jsCtx.evaluateScript(source, withSourceURL: url)
+                return true
+            } catch {
+                let message = "Failed to read \(url.lastPathComponent): \(error.localizedDescription)"
+                onFailure(message)
+                CouchJSBridge.showScriptError(CouchScriptError(message: message), in: jsCtx)
+                return false
+            }
+        case .unstrippedTypeScript, .missing:
+            let message = resolved.loadFailureMessage(
+                requestedName: name,
+                bundleName: bundle.bundleURL.lastPathComponent
+            )!
+            onFailure(message)
+            CouchJSBridge.showScriptError(CouchScriptError(message: message), in: jsCtx)
+            return false
+        }
     }
 }

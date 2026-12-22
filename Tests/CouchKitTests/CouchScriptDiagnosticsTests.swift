@@ -259,6 +259,101 @@ final class CouchScriptDiagnosticsTests: XCTestCase {
         XCTAssertEqual(errors, 1)
     }
 
+    func testScriptLoadFailureShowsOverlayEvenWhenShowsScriptErrorsIsOff() throws {
+        func makeBundle(files: [String: Data]) throws -> Bundle {
+            let root = FileManager.default.temporaryDirectory
+                .appendingPathComponent("couchkit-load-\(UUID().uuidString).bundle")
+            addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            for (name, data) in files {
+                try data.write(to: root.appendingPathComponent(name))
+            }
+            return try XCTUnwrap(Bundle(url: root))
+        }
+
+        func installScriptErrorSpy(in host: Host) {
+            host.run("""
+            var __recordedScriptErrors = [];
+            const __origScriptError = globalThis.__CK_SCRIPT_ERROR;
+            globalThis.__CK_SCRIPT_ERROR = function (message, location) {
+                __recordedScriptErrors.push({ message, location });
+                return __origScriptError(message, location);
+            };
+            """)
+        }
+
+        // Missing resource with showsOverlay off still calls __CK_SCRIPT_ERROR and draws the overlay.
+        let missingHost = try Host(showsOverlay: false)
+        installScriptErrorSpy(in: missingHost)
+        let emptyBundle = try makeBundle(files: [:])
+        var missingLogs: [String] = []
+        XCTAssertFalse(CouchScriptResource.evaluate("missing-game", in: emptyBundle, into: missingHost.ctx) {
+            missingLogs.append($0)
+        })
+        XCTAssertEqual(missingLogs.count, 1)
+        XCTAssertTrue(missingLogs[0].contains("Failed to find missing-game (.js) in \(emptyBundle.bundleURL.lastPathComponent)"), missingLogs[0])
+        XCTAssertEqual(missingHost.run("__recordedScriptErrors.length").toInt32(), 1)
+        XCTAssertEqual(missingHost.run("__recordedScriptErrors[0].message").toString(), missingLogs[0])
+        XCTAssertEqual(missingHost.run("__recordedScriptErrors[0].location").toString(), "")
+        XCTAssertTrue(missingHost.engine.hasDevOverlay)
+        let missingImage = try XCTUnwrap(missingHost.engine.presentMainImage())
+        XCTAssertGreaterThan(redRows(missingImage, x: 640), 4, "script load failure draws the error card")
+
+        // Unstripped TypeScript with showsOverlay off still calls __CK_SCRIPT_ERROR with folder-reference guidance.
+        let tsHost = try Host(showsOverlay: false)
+        installScriptErrorSpy(in: tsHost)
+        let tsBundle = try makeBundle(files: ["game.ts": Data("const x: number = 1;\n".utf8)])
+        var tsLogs: [String] = []
+        XCTAssertFalse(CouchScriptResource.evaluate("game", in: tsBundle, into: tsHost.ctx) {
+            tsLogs.append($0)
+        })
+        XCTAssertEqual(tsLogs.count, 1)
+        XCTAssertTrue(tsLogs[0].contains("game.ts was bundled as TypeScript source."), tsLogs[0])
+        XCTAssertTrue(tsLogs[0].contains("Add CouchKitTypeScriptPlugin"), tsLogs[0])
+        XCTAssertTrue(tsLogs[0].contains("folder reference or a copied directory"), tsLogs[0])
+        XCTAssertEqual(tsHost.run("__recordedScriptErrors.length").toInt32(), 1)
+        XCTAssertEqual(tsHost.run("__recordedScriptErrors[0].message").toString(), tsLogs[0])
+        XCTAssertTrue(tsHost.engine.hasDevOverlay)
+
+        // Unreadable JavaScript file with showsOverlay off also calls __CK_SCRIPT_ERROR.
+        let unreadableHost = try Host(showsOverlay: false)
+        installScriptErrorSpy(in: unreadableHost)
+        let unreadableBundle = try makeBundle(files: ["broken.js": Data([0xFF, 0xFE, 0x80])])
+        var unreadableLogs: [String] = []
+        XCTAssertFalse(CouchScriptResource.evaluate("broken", in: unreadableBundle, into: unreadableHost.ctx) {
+            unreadableLogs.append($0)
+        })
+        XCTAssertEqual(unreadableLogs.count, 1)
+        XCTAssertTrue(unreadableLogs[0].hasPrefix("Failed to read broken.js: "), unreadableLogs[0])
+        XCTAssertEqual(unreadableHost.run("__recordedScriptErrors.length").toInt32(), 1)
+        XCTAssertEqual(unreadableHost.run("__recordedScriptErrors[0].message").toString(), unreadableLogs[0])
+        XCTAssertTrue(unreadableHost.engine.hasDevOverlay)
+
+        // Valid JavaScript evaluates cleanly without triggering the overlay.
+        let okHost = try Host(showsOverlay: false)
+        installScriptErrorSpy(in: okHost)
+        let okBundle = try makeBundle(files: ["game.js": Data("var __loadedOk = 42;\n".utf8)])
+        var okLogs: [String] = []
+        XCTAssertTrue(CouchScriptResource.evaluate("game", in: okBundle, into: okHost.ctx) {
+            okLogs.append($0)
+        })
+        XCTAssertEqual(okLogs, [])
+        XCTAssertEqual(okHost.run("__loadedOk").toInt32(), 42)
+        XCTAssertEqual(okHost.run("__recordedScriptErrors.length").toInt32(), 0)
+        XCTAssertFalse(okHost.engine.hasDevOverlay)
+    }
+
+    #if os(tvOS)
+    func testCanvasConfigScriptDefaults() {
+        XCTAssertEqual(CouchCanvasConfig.default.scriptResource, "game")
+        #if DEBUG
+        XCTAssertTrue(CouchCanvasConfig.default.showsScriptErrors)
+        #else
+        XCTAssertFalse(CouchCanvasConfig.default.showsScriptErrors)
+        #endif
+    }
+    #endif
+
     // MARK: - Image downscale warning
 
     func testDownscaledDataImageLogsOneWarning() throws {

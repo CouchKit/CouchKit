@@ -70,11 +70,11 @@ public struct CouchCanvasConfig: Sendable {
     /// Prefer Metal for Canvas2D. Use .disabled to force CPU rendering.
     public var metalCanvas: CouchMetalCanvasConfig
     /// Covers the game with the message, file and line of an uncaught script exception. Works in Release builds.
-    /// Turn it on while you develop and off in the build you ship.
+    /// Defaults to `true` in `DEBUG` builds and `false` in Release builds. Script load failures always show the overlay.
     public var showsScriptErrors: Bool
 
     public init(
-        scriptResource: String = "game-tvos",
+        scriptResource: String = "game",
         shimResource: String = "couchkit-shim",
         logTag: String = "CouchCanvas",
         backgroundColor: UIColor = UIColor(red: 5.0 / 255.0, green: 7.0 / 255.0, blue: 13.0 / 255.0, alpha: 1.0),
@@ -89,7 +89,13 @@ public struct CouchCanvasConfig: Sendable {
         remoteHapticDurationMs: [String: Int] = [:],
         microNavTuning: CouchMicroNavTuning = .default,
         metalCanvas: CouchMetalCanvasConfig = .enabledDefault,
-        showsScriptErrors: Bool = false
+        showsScriptErrors: Bool = {
+            #if DEBUG
+            return true
+            #else
+            return false
+            #endif
+        }()
     ) {
         self.scriptResource = scriptResource
         self.shimResource = shimResource
@@ -490,28 +496,12 @@ public final class CouchGameViewController: GCEventViewController {
                 configureContext?(ctx)
             }
         ) {
-            switch CouchScriptResource.resolve(config.scriptResource, in: scriptBundle) {
-            case let .javaScript(url):
-                do {
-                    jsCtx.evaluateScript(try String(contentsOf: url, encoding: .utf8), withSourceURL: url)
-                } catch {
-                    reportLoadFailure("Failed to read \(url.lastPathComponent): \(error.localizedDescription)")
-                }
-            case let .unstrippedTypeScript(url):
-                reportLoadFailure("\(url.lastPathComponent) was bundled as TypeScript source. Add CouchKitTypeScriptPlugin to the target that bundles it to generate \(url.deletingPathExtension().lastPathComponent).js at build time.")
-            case .missing:
-                reportLoadFailure("Failed to find \(config.scriptResource) (.js) in \(scriptBundle.bundleURL.lastPathComponent)")
+            CouchScriptResource.evaluate(config.scriptResource, in: scriptBundle, into: jsCtx) { message in
+                NSLog("[%@] ERROR: %@", tag, message)
             }
         }
 
         tickFn = jsCtx.objectForKeyedSubscript("__CK_TICK")
-    }
-
-    private func reportLoadFailure(_ message: String) {
-        NSLog("[%@] ERROR: %@", config.logTag, message)
-        if config.showsScriptErrors {
-            CouchJSBridge.showScriptError(CouchScriptError(message: message), in: jsCtx)
-        }
     }
 
     private func startLoop() {

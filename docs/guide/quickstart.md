@@ -206,7 +206,7 @@ The tvOS runtime evaluates JavaScript. `CouchCanvasConfig.scriptResource` is the
 
 **For `game.ts`,** let `CouchKitTypeScriptPlugin` generate `game.js` on every build:
 
-1. Add `game.ts` to your app target's **Copy Bundle Resources** phase. The plugin strips every `.ts`, `.mts`, and `.cts` file in the target and ignores `.d.ts`.
+1. Add `game.ts` to your app target's **Copy Bundle Resources** phase. The plugin strips every `.ts`, `.mts`, and `.cts` file in the target and ignores `.d.ts`. Add scripts as individual target members rather than inside an Xcode folder reference or SwiftPM `.copy` directory, which the plugin cannot see; the plugin emits a build warning if it finds no matching scripts.
 2. In **Build Phases → Run Build Tool Plug-ins**, click **+** and choose `CouchKitTypeScriptPlugin`. Choose **Trust & Enable** if Xcode asks on the first build.
 3. In **Build Settings**, set **Excluded Source File Names** (`EXCLUDED_SOURCE_FILE_NAMES`) to `*.ts *.mts *.cts`. Xcode then bundles only the generated `game.js`, not your source.
 
@@ -233,7 +233,7 @@ CouchGameViewController(config: cfg, audioBridge: CouchAudioEngine(), scriptBund
 ```
 
 ::: details Upgrading from 0.5
-CouchKit 0.5 stripped a bundled `game.ts` on the Apple TV at launch. CouchKit 0.6 does not. Follow the `game.ts` steps above. If the app starts to a blank screen, look for `was bundled as TypeScript source` in the device log.
+CouchKit 0.5 stripped a bundled `game.ts` on the Apple TV at launch. CouchKit 0.6 does not. Follow the `game.ts` steps above. If an app still bundles raw `game.ts`, the TV shows an on-screen script error (and logs `was bundled as TypeScript source` to the device log).
 
 - `scriptResource: "game"` needs no change, and `"game.ts"` now loads the generated `game.js`.
 - Remove any Run Script phase that called `bundle-game-script.sh` or `couchkit-harness --strip-ts`, or keep it and skip the plugin. Using both writes `game.js` twice and can fail the build.
@@ -281,7 +281,7 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
 `CouchGameViewController` evaluates your `shimResource` from the main bundle, or the bundled `couchkit-shim.js` if there is none. It then evaluates your script from `scriptBundle` (the main bundle by default), starts the pad server, and drives `__CK_TICK` from a `CADisplayLink`. See [Swift Configuration](/reference/configuration) for all `CouchCanvasConfig` and `CouchPadConfig` fields and defaults.
 
 ::: tip Show script errors on the TV
-Pass `showsScriptErrors: true` to `CouchCanvasConfig` while you develop. An uncaught exception then covers the game with its message, file, and line, in Release builds too. Remove it before you ship.
+Script load failures (missing script or unstripped TypeScript) always appear on screen. For uncaught runtime exceptions, `showsScriptErrors` defaults to `true` in `DEBUG` builds and `false` in Release builds; pass `showsScriptErrors: true` to `CouchCanvasConfig` while you develop in Release, and turn it off before you ship.
 :::
 
 **Info.plist.** Phones connect over the local network:

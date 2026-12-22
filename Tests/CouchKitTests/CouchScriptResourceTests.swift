@@ -61,4 +61,21 @@ final class CouchScriptResourceTests: XCTestCase {
         XCTAssertEqual(resolve("game", bundled: []), .missing)
         XCTAssertEqual(resolve("game.js", bundled: ["game.ts"]), .missing)
     }
+
+    func testLoadFailureMessagesExplainMissingAndUnstrippedScripts() throws {
+        XCTAssertNil(CouchScriptResource.javaScript(url("game.js")).loadFailureMessage(requestedName: "game", bundleName: "App.app"))
+
+        let tsMessage = try XCTUnwrap(
+            CouchScriptResource.unstrippedTypeScript(url("game.ts")).loadFailureMessage(requestedName: "game", bundleName: "App.app")
+        )
+        XCTAssertTrue(tsMessage.contains("game.ts was bundled as TypeScript source."), tsMessage)
+        XCTAssertTrue(tsMessage.contains("Add CouchKitTypeScriptPlugin"), tsMessage)
+        XCTAssertTrue(tsMessage.contains("generate game.js at build time."), tsMessage)
+        XCTAssertTrue(tsMessage.contains("If the plugin is already added, the file is probably inside a folder reference or a copied directory, which the plugin cannot see."), tsMessage)
+
+        let missingMessage = try XCTUnwrap(
+            CouchScriptResource.missing.loadFailureMessage(requestedName: "game", bundleName: "App.app")
+        )
+        XCTAssertEqual(missingMessage, "Failed to find game (.js) in App.app")
+    }
 }

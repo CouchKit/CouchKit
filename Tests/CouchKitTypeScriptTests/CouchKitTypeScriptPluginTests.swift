@@ -63,6 +63,73 @@ final class CouchKitTypeScriptPluginTests: XCTestCase {
         XCTAssertNil(Bundle.module.url(forResource: "ambient", withExtension: "js"))
     }
 
+    func testPluginWarnsWhenTargetHasZeroTypeScriptScripts() throws {
+        let fixture = try temporaryDirectory()
+        let sourcesDir = fixture.appendingPathComponent("Sources/ZeroScriptsFixture")
+        let copiedDir = sourcesDir.appendingPathComponent("CopiedScripts")
+        try FileManager.default.createDirectory(at: copiedDir, withIntermediateDirectories: true)
+
+        let escapedRepoPath = repoRoot.path
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        let manifest = """
+        // swift-tools-version: 5.9
+        import PackageDescription
+
+        let package = Package(
+            name: "ZeroScriptsFixturePkg",
+            platforms: [.macOS(.v13)],
+            dependencies: [
+                .package(name: "CouchKit", path: "\(escapedRepoPath)"),
+            ],
+            targets: [
+                .target(
+                    name: "ZeroScriptsFixture",
+                    resources: [
+                        .copy("ambient.d.ts"),
+                        .copy("CopiedScripts"),
+                    ],
+                    plugins: [
+                        .plugin(name: "CouchKitTypeScriptPlugin", package: "CouchKit"),
+                    ]
+                ),
+            ]
+        )
+        """
+        try manifest.write(to: fixture.appendingPathComponent("Package.swift"), atomically: true, encoding: .utf8)
+        try "public let zeroScriptsFixtureLoaded = true\n".write(
+            to: sourcesDir.appendingPathComponent("Empty.swift"), atomically: true, encoding: .utf8
+        )
+        try "declare const ambientOnly: number;\n".write(
+            to: sourcesDir.appendingPathComponent("ambient.d.ts"), atomically: true, encoding: .utf8
+        )
+        try "const hidden: number = 1;\n".write(
+            to: copiedDir.appendingPathComponent("hidden.ts"), atomically: true, encoding: .utf8
+        )
+
+        let scratchDir = fixture.appendingPathComponent(".build")
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/swift")
+        process.arguments = [
+            "build",
+            "--package-path", fixture.path,
+            "--scratch-path", scratchDir.path,
+        ]
+        let combined = Pipe()
+        process.standardOutput = combined
+        process.standardError = combined
+        try process.run()
+        let outputData = combined.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        let output = String(decoding: outputData, as: UTF8.self)
+
+        XCTAssertEqual(process.terminationStatus, 0, "Expected fixture build to succeed with warning:\n\(output)")
+        XCTAssertTrue(output.contains("warning:"), "Expected build warning in output:\n\(output)")
+        XCTAssertTrue(output.contains("ZeroScriptsFixture"), "Expected target name in warning:\n\(output)")
+        XCTAssertTrue(output.contains("CouchKitTypeScriptPlugin found no .ts, .mts, or .cts scripts"), "Expected zero-scripts diagnostic:\n\(output)")
+        XCTAssertTrue(output.contains("folder reference or SwiftPM .copy directory"), "Expected folder/.copy guidance:\n\(output)")
+    }
+
     func testToolStripsEveryExampleLineForLine() throws {
         let examples = repoRoot.appendingPathComponent("Examples")
         let scripts = try FileManager.default.contentsOfDirectory(at: examples, includingPropertiesForKeys: nil)

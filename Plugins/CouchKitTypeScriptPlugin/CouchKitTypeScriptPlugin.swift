@@ -21,6 +21,12 @@ struct CouchKitTypeScriptPlugin: BuildToolPlugin {
         outputDirectory: Path
     ) throws -> [Command] {
         let scripts = files.filter(Self.isGameScript)
+        if scripts.isEmpty {
+            Diagnostics.warning(
+                "CouchKitTypeScriptPlugin found no .ts, .mts, or .cts scripts in target '\(targetName)'. Add each script as an individual target member (not inside a folder reference or SwiftPM .copy directory), or remove the plugin from this target."
+            )
+            return []
+        }
         var sourceByOutput = Dictionary(
             files.filter { $0.extension?.lowercased() == "js" }.map { ($0.lastComponent.lowercased(), $0) },
             uniquingKeysWith: { first, _ in first }

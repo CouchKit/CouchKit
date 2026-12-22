@@ -159,6 +159,7 @@ public final class CouchGameViewController: GCEventViewController {
     private let canvasEngine = CouchCanvasEngine()
     private let audioBridge: CouchAudioBridge?
     private let surface: CouchRenderSurface?
+    private let configureContext: ((JSContext) -> Void)?
     private let inputManager: CouchInputManager
     private let remoteServer: CouchPadServer
     private let teardown: SessionTeardown
@@ -186,17 +187,21 @@ public final class CouchGameViewController: GCEventViewController {
 
     /// - Parameter scriptBundle: Bundle holding `config.scriptResource` and `CouchKit.loadText` files.
     ///   Pass `.module` when a SwiftPM target owns the game script. `loadText` falls back to `.main`.
+    /// - Parameter configureContext: Optional hook called on the game's `JSContext` after the CouchKit shim
+    ///   and any render surface are installed, and before the game script is evaluated.
     public init(
         config: CouchCanvasConfig = .default,
         audioBridge: CouchAudioBridge? = nil,
         surface: CouchRenderSurface? = nil,
-        scriptBundle: Bundle = .main
+        scriptBundle: Bundle = .main,
+        configureContext: ((JSContext) -> Void)? = nil
     ) {
         self.config = config
         self.scriptBundle = scriptBundle
         self.preferredFramesPerSecond = CouchFrameRate.configured(config.preferredFramesPerSecond, displayMaximum: UIScreen.main.maximumFramesPerSecond).linkValue
         self.audioBridge = audioBridge
         self.surface = surface
+        self.configureContext = configureContext
         let server = CouchPadServer(config: config.padConfig)
         self.remoteServer = server
         self.teardown = SessionTeardown(audioBridge: audioBridge, remoteServer: server)
@@ -268,6 +273,7 @@ public final class CouchGameViewController: GCEventViewController {
         UIApplication.shared.isIdleTimerDisabled = true
         audioBridge?.resumeFromBackground()
         displayLink?.isPaused = false
+        remoteServer.start()
         jsCtx.objectForKeyedSubscript("__CK_DISPATCH")?.call(withArguments: ["pageshow"])
     }
 
@@ -463,25 +469,35 @@ public final class CouchGameViewController: GCEventViewController {
         CouchJSBridge.installPadSend(into: jsCtx, server: remoteServer)
         CouchJSBridge.routePadEvents(from: remoteServer) { [weak self] in self?.jsCtx }
 
+        let shimSrc: String?
         if let shimUrl = shimUrl,
-           let shimSrc = try? String(contentsOf: shimUrl, encoding: .utf8) {
-            jsCtx.evaluateScript(shimSrc, withSourceURL: shimUrl)
+           let loaded = try? String(contentsOf: shimUrl, encoding: .utf8) {
+            shimSrc = loaded
         } else {
+            shimSrc = nil
             NSLog("[%@] ERROR: Failed to load %@.js from bundle", tag, config.shimResource)
         }
-        surface?.install(into: jsCtx)
-
-        switch CouchScriptResource.resolve(config.scriptResource, in: scriptBundle) {
-        case let .javaScript(url):
-            do {
-                jsCtx.evaluateScript(try String(contentsOf: url, encoding: .utf8), withSourceURL: url)
-            } catch {
-                reportLoadFailure("Failed to read \(url.lastPathComponent): \(error.localizedDescription)")
+        CouchJSBridge.bootContext(
+            jsCtx,
+            shimSource: shimSrc,
+            shimURL: shimUrl,
+            configureContext: { [surface, configureContext] ctx in
+                surface?.install(into: ctx)
+                configureContext?(ctx)
             }
-        case let .unstrippedTypeScript(url):
-            reportLoadFailure("\(url.lastPathComponent) was bundled as TypeScript source. Add CouchKitTypeScriptPlugin to the target that bundles it to generate \(url.deletingPathExtension().lastPathComponent).js at build time.")
-        case .missing:
-            reportLoadFailure("Failed to find \(config.scriptResource) (.js) in \(scriptBundle.bundleURL.lastPathComponent)")
+        ) {
+            switch CouchScriptResource.resolve(config.scriptResource, in: scriptBundle) {
+            case let .javaScript(url):
+                do {
+                    jsCtx.evaluateScript(try String(contentsOf: url, encoding: .utf8), withSourceURL: url)
+                } catch {
+                    reportLoadFailure("Failed to read \(url.lastPathComponent): \(error.localizedDescription)")
+                }
+            case let .unstrippedTypeScript(url):
+                reportLoadFailure("\(url.lastPathComponent) was bundled as TypeScript source. Add CouchKitTypeScriptPlugin to the target that bundles it to generate \(url.deletingPathExtension().lastPathComponent).js at build time.")
+            case .missing:
+                reportLoadFailure("Failed to find \(config.scriptResource) (.js) in \(scriptBundle.bundleURL.lastPathComponent)")
+            }
         }
 
         tickFn = jsCtx.objectForKeyedSubscript("__CK_TICK")

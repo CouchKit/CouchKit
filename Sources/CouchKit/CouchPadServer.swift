@@ -225,9 +225,14 @@ public final class CouchPadServer: @unchecked Sendable {
         }
     }
     private var httpListener: NWListener?
+    private var activeRequestedPort: UInt16?
     private var isRunning = false
     private var listenerGeneration: UInt64 = 0
     private var liveListeners: Set<ObjectIdentifier> = []
+    private var configuredPortRetriesRemaining = 0
+    private var ephemeralRetriesRemaining = 0
+    private var retryWorkItem: DispatchWorkItem?
+    private var retryBaseDelaySeconds: TimeInterval = CouchPadServer.defaultRetryBaseDelaySeconds
     private let queue: DispatchQueue
     private let lock = NSLock()
     private var slots: [CouchPadState]
@@ -258,6 +263,9 @@ public final class CouchPadServer: @unchecked Sendable {
     static let maxWSFrameBytes = 64 * 1024
     static let defaultMaxPendingConnections = 32
     static let defaultPendingTimeoutSeconds: CFAbsoluteTime = 10.0
+    static let defaultConfiguredPortRetries = 3
+    static let defaultEphemeralRetries = 3
+    static let defaultRetryBaseDelaySeconds: TimeInterval = 0.25
     private static let httpHeaderTerminator = Data([0x0D, 0x0A, 0x0D, 0x0A])
     private static let reservationSeconds: CFAbsoluteTime = 600
     static let phoneSDKPath = "/couchkit-phone.js"
@@ -292,6 +300,7 @@ public final class CouchPadServer: @unchecked Sendable {
     }
 
     deinit {
+        retryWorkItem?.cancel()
         pendingSweepTimer?.cancel()
         httpListener?.cancel()
         for c in slotConns { c?.cancel() }
@@ -327,6 +336,26 @@ public final class CouchPadServer: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return liveListeners.count
+    }
+
+    func setRetryDelayForTesting(_ seconds: TimeInterval) {
+        lock.lock()
+        retryBaseDelaySeconds = max(0, seconds)
+        lock.unlock()
+    }
+
+    @discardableResult
+    func simulateListenerFailureForTesting() -> Bool {
+        lock.lock()
+        guard isRunning, let listener = httpListener else {
+            lock.unlock()
+            return false
+        }
+        let gen = listenerGeneration
+        let reqPort = activeRequestedPort
+        lock.unlock()
+        handleListenerFailure(listener: listener, requestedPort: reqPort, generation: gen)
+        return true
     }
 
     public func setTransport(_ transport: CouchPadTransport) {
@@ -479,6 +508,7 @@ public final class CouchPadServer: @unchecked Sendable {
     }
 
     public func start() {
+        var oldRetryWork: DispatchWorkItem?
         lock.lock()
         if isRunning {
             lock.unlock()
@@ -487,7 +517,12 @@ public final class CouchPadServer: @unchecked Sendable {
         isRunning = true
         listenerGeneration &+= 1
         let gen = listenerGeneration
+        configuredPortRetriesRemaining = 0
+        ephemeralRetriesRemaining = Self.defaultEphemeralRetries
+        oldRetryWork = retryWorkItem
+        retryWorkItem = nil
         lock.unlock()
+        oldRetryWork?.cancel()
         startHTTP(port: config.httpPort, generation: gen)
     }
 
@@ -517,6 +552,10 @@ public final class CouchPadServer: @unchecked Sendable {
                         self.cachedJoinURL = ""
                         self.cachedJoinURLPort = 0
                         self.cachedJoinURLAt = 0
+                        if requestedPort != nil {
+                            self.configuredPortRetriesRemaining = Self.defaultConfiguredPortRetries
+                        }
+                        self.ephemeralRetriesRemaining = Self.defaultEphemeralRetries
                         isCurrent = true
                     }
                     self.lock.unlock()
@@ -524,23 +563,8 @@ public final class CouchPadServer: @unchecked Sendable {
                         NSLog("[%@] QR Phone Pad ready at %@", self.config.logTag, self.joinURL())
                     }
                 case .failed:
-                    var toCancel: NWListener?
-                    var shouldRetry = false
-                    self.lock.lock()
-                    if self.isRunning && self.listenerGeneration == generation && self.httpListener === l {
-                        toCancel = self.httpListener
-                        self.httpListener = nil
-                        if requestedPort != nil {
-                            shouldRetry = true
-                        } else {
-                            self.isRunning = false
-                        }
-                    }
-                    self.lock.unlock()
-                    toCancel?.cancel()
-                    if shouldRetry {
-                        self.startHTTP(port: nil, generation: generation)
-                    }
+                    guard let l else { return }
+                    self.handleListenerFailure(listener: l, requestedPort: requestedPort, generation: generation)
                 case .cancelled:
                     self.lock.lock()
                     self.liveListeners.remove(listenerKey)
@@ -559,24 +583,90 @@ public final class CouchPadServer: @unchecked Sendable {
                 return
             }
             httpListener = l
+            activeRequestedPort = requestedPort
             liveListeners.insert(listenerKey)
             // NWListener.start(queue:) only dispatches callbacks asynchronously on `queue`, so calling it under
             // `lock` cannot deadlock and orders start strictly before any concurrent stop()'s cancel().
             l.start(queue: queue)
             lock.unlock()
         } catch {
+            handleListenerFailure(listener: nil, requestedPort: requestedPort, generation: generation)
+        }
+    }
+
+    private func handleListenerFailure(listener: NWListener?, requestedPort: UInt16?, generation: UInt64) {
+        var toCancel: NWListener?
+        var oldRetryWork: DispatchWorkItem?
+        var workToSchedule: DispatchWorkItem?
+        var retryDelay: TimeInterval = 0
+
+        lock.lock()
+        let matchesCurrent: Bool
+        if let listener {
+            matchesCurrent = isRunning && listenerGeneration == generation && httpListener === listener
+        } else {
+            matchesCurrent = isRunning && listenerGeneration == generation && httpListener == nil
+        }
+
+        if matchesCurrent {
+            toCancel = httpListener
+            httpListener = nil
+            activeRequestedPort = nil
+            activeHttpPort = 0
+            cachedJoinURL = ""
+            cachedJoinURLPort = 0
+            cachedJoinURLAt = 0
+
             var shouldRetry = false
-            lock.lock()
-            if isRunning && listenerGeneration == generation {
-                if requestedPort != nil {
+            var retryPort: UInt16?
+            if let reqPort = requestedPort {
+                if configuredPortRetriesRemaining > 0 {
+                    let attemptIndex = Self.defaultConfiguredPortRetries - configuredPortRetriesRemaining
+                    configuredPortRetriesRemaining -= 1
                     shouldRetry = true
+                    retryPort = reqPort
+                    retryDelay = retryBaseDelaySeconds * Double(1 << attemptIndex)
                 } else {
-                    isRunning = false
+                    shouldRetry = true
+                    retryPort = nil
+                    retryDelay = 0
                 }
+            } else if ephemeralRetriesRemaining > 0 {
+                let attemptIndex = Self.defaultEphemeralRetries - ephemeralRetriesRemaining
+                ephemeralRetriesRemaining -= 1
+                shouldRetry = true
+                retryPort = nil
+                retryDelay = retryBaseDelaySeconds * Double(1 << attemptIndex)
+            } else {
+                isRunning = false
             }
-            lock.unlock()
+
             if shouldRetry {
-                startHTTP(port: nil, generation: generation)
+                oldRetryWork = retryWorkItem
+                let work = DispatchWorkItem { [weak self] in
+                    guard let self else { return }
+                    self.lock.lock()
+                    guard self.isRunning && self.listenerGeneration == generation else {
+                        self.lock.unlock()
+                        return
+                    }
+                    self.retryWorkItem = nil
+                    self.lock.unlock()
+                    self.startHTTP(port: retryPort, generation: generation)
+                }
+                retryWorkItem = work
+                workToSchedule = work
+            }
+        }
+        lock.unlock()
+
+        oldRetryWork?.cancel()
+        toCancel?.cancel()
+        if let workToSchedule {
+            if retryDelay > 0 {
+                queue.asyncAfter(deadline: .now() + retryDelay, execute: workToSchedule)
+            } else {
+                queue.async(execute: workToSchedule)
             }
         }
     }
@@ -584,12 +674,18 @@ public final class CouchPadServer: @unchecked Sendable {
     public func stop() {
         var listenerToCancel: NWListener?
         var timerToCancel: DispatchSourceTimer?
+        var retryToCancel: DispatchWorkItem?
         var toCancel: [NWConnection] = []
         lock.lock()
         isRunning = false
         listenerGeneration &+= 1
         listenerToCancel = httpListener
         httpListener = nil
+        activeRequestedPort = nil
+        configuredPortRetriesRemaining = 0
+        ephemeralRetriesRemaining = 0
+        retryToCancel = retryWorkItem
+        retryWorkItem = nil
         timerToCancel = pendingSweepTimer
         pendingSweepTimer = nil
         activeHttpPort = 0
@@ -611,6 +707,7 @@ public final class CouchPadServer: @unchecked Sendable {
         connToSlot.removeAll()
         wsBuffers.removeAll()
         lock.unlock()
+        retryToCancel?.cancel()
         timerToCancel?.cancel()
         listenerToCancel?.cancel()
         for c in toCancel { c.cancel() }

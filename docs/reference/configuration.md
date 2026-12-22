@@ -23,9 +23,11 @@ let vc = CouchGameViewController(config: config, audioBridge: CouchAudioEngine()
 
 ## `CouchCanvasConfig`
 
-**Platform:** tvOS (`Sendable`). Passed to `CouchGameViewController(config:audioBridge:surface:)`. Use `CouchCanvasConfig.default` for all default values.
+**Platform:** tvOS (`Sendable`). Passed to `CouchGameViewController(config:audioBridge:surface:scriptBundle:configureContext:)`. Use `CouchCanvasConfig.default` for all default values.
 
-`CouchGameViewController` also takes `scriptBundle: Bundle = .main`, the bundle that holds `scriptResource` and the files read by `CouchKit.loadText`. Pass `.module` when a SwiftPM target owns the script. `loadText` falls back to `Bundle.main`. Audio files, a custom shim, and `CouchKit3D` assets do not use `scriptBundle`.
+`CouchGameViewController` also takes:
+- `scriptBundle: Bundle = .main` — the bundle that holds `scriptResource` and the files read by `CouchKit.loadText`. Pass `.module` when a SwiftPM target owns the script. `loadText` falls back to `Bundle.main`. Audio files, a custom shim, and `CouchKit3D` assets do not use `scriptBundle`.
+- `configureContext: ((JSContext) -> Void)? = nil` — an optional hook invoked on the game's `JSContext` after the CouchKit shim and any `CouchRenderSurface` are installed, and before the game script is evaluated. Use it to expose app-specific native functions (such as in-app purchases, analytics, or custom native UI) to JavaScript.
 
 | Field | Type | Default | Description |
 |---|---|---|---|

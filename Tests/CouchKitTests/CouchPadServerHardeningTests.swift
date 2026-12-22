@@ -845,6 +845,101 @@ final class CouchPadServerHardeningTests: XCTestCase {
         }
     }
 
+    // MARK: - Listener failure & port recovery
+
+    private func pickFreePort() throws -> UInt16 {
+        let probe = try NWListener(using: .tcp)
+        let readySem = DispatchSemaphore(value: 0)
+        let cancelledSem = DispatchSemaphore(value: 0)
+        probe.stateUpdateHandler = { state in
+            switch state {
+            case .ready:
+                readySem.signal()
+            case .cancelled:
+                cancelledSem.signal()
+            default:
+                break
+            }
+        }
+        probe.newConnectionHandler = { conn in conn.cancel() }
+        probe.start(queue: DispatchQueue(label: "test.free-port-probe"))
+        XCTAssertEqual(readySem.wait(timeout: .now() + 3.0), .success, "free-port probe failed to become ready")
+        let port = try XCTUnwrap(probe.port?.rawValue)
+        probe.cancel()
+        XCTAssertEqual(cancelledSem.wait(timeout: .now() + 3.0), .success, "free-port probe failed to cancel")
+        return port
+    }
+
+    func testListenerFailureAfterReadyRecoversConfiguredPort() throws {
+        let configuredPort = try pickFreePort()
+        let srv = CouchPadServer(config: CouchPadConfig(httpPort: configuredPort))
+        srv.setRetryDelayForTesting(0.03)
+        server = srv
+
+        srv.start()
+        XCTAssertTrue(
+            waitUntil(timeout: 3.0) { srv.boundHTTPPort == configuredPort && srv.hasActiveListenerForTesting },
+            "Expected initial bind on configuredPort \(configuredPort), got \(srv.boundHTTPPort)"
+        )
+
+        XCTAssertTrue(srv.simulateListenerFailureForTesting())
+        XCTAssertTrue(
+            waitUntil(timeout: 3.0) {
+                srv.boundHTTPPort == configuredPort
+                    && srv.hasActiveListenerForTesting
+                    && srv.liveListenerCountForTesting == 1
+            },
+            "Expected configured port \(configuredPort) to recover after listener failure; bound=\(srv.boundHTTPPort), hasListener=\(srv.hasActiveListenerForTesting), live=\(srv.liveListenerCountForTesting)"
+        )
+
+        // Confirm the recovered listener is actually accepting TCP connections on configuredPort.
+        let conn = try connectRawTCPReady(port: configuredPort)
+        conn.cancel()
+    }
+
+    func testEphemeralListenerFailureRetriesAndRecovers() throws {
+        let srv = CouchPadServer(config: CouchPadConfig(httpPort: 0))
+        srv.setRetryDelayForTesting(0.03)
+        server = srv
+
+        srv.start()
+        XCTAssertTrue(
+            waitUntil(timeout: 3.0) { srv.boundHTTPPort != 0 && srv.hasActiveListenerForTesting },
+            "Expected initial ephemeral bind"
+        )
+
+        XCTAssertTrue(srv.simulateListenerFailureForTesting())
+        XCTAssertTrue(
+            waitUntil(timeout: 3.0) {
+                srv.boundHTTPPort != 0
+                    && srv.hasActiveListenerForTesting
+                    && srv.liveListenerCountForTesting == 1
+            },
+            "Expected ephemeral listener failure to retry and recover instead of stopping the server"
+        )
+    }
+
+    func testStopDuringPendingRetryCancelsRetryAndLeavesNoOrphans() throws {
+        let configuredPort = try pickFreePort()
+        let srv = CouchPadServer(config: CouchPadConfig(httpPort: configuredPort))
+        srv.setRetryDelayForTesting(0.5)
+        server = srv
+
+        srv.start()
+        XCTAssertTrue(waitUntil(timeout: 3.0) { srv.boundHTTPPort == configuredPort && srv.hasActiveListenerForTesting })
+
+        XCTAssertTrue(srv.simulateListenerFailureForTesting())
+        XCTAssertFalse(srv.hasActiveListenerForTesting)
+        srv.stop()
+
+        XCTAssertTrue(waitUntil(timeout: 3.0) { srv.liveListenerCountForTesting == 0 })
+        // Wait briefly past the scheduled retry window to confirm the cancelled retry does not resurrect a listener.
+        Thread.sleep(forTimeInterval: 0.6)
+        XCTAssertFalse(srv.hasActiveListenerForTesting)
+        XCTAssertEqual(srv.boundHTTPPort, 0)
+        XCTAssertEqual(srv.liveListenerCountForTesting, 0)
+    }
+
     // MARK: - renderMobilePadHTML readyStatusText JS escaping
 
     func testRenderMobilePadHTMLJSONEscapesReadyStatusText() throws {

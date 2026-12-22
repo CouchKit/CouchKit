@@ -146,8 +146,8 @@ cp "$TYPES_PATH" "$DEST_ABS/couchkit.d.ts"
 cat > "$DEST_ABS/tsconfig.json" <<'EOF'
 {
   "compilerOptions": {
-    "target": "ES2022",
-    "lib": ["ES2022", "DOM"],
+    "target": "ES2021",
+    "lib": ["ES2021", "DOM"],
     "module": "none",
     "strict": true,
     "erasableSyntaxOnly": true,

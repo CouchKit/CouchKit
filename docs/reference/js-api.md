@@ -58,6 +58,12 @@ Not provided on the TV runtime: HTML/CSS DOM layout (`document.body.appendChild`
 
 **`localStorage` on tvOS** is backed by `UserDefaults` under `CouchCanvasConfig.localStoragePrefix` (default `tv_`). With `useCloudStorage: true`, writes are mirrored to iCloud key-value storage under `cloudStoragePrefix` (default `icloud_`), and reads prefer the cloud value. `couchkit-preview` and `couchkit-harness` keep storage in memory.
 
+### JavaScript baseline
+
+CouchKit's minimum Apple TV target is **tvOS 15.0**, so TV game scripts should stick to **ES2021** syntax and standard library APIs. The `tsconfig.json` templates set `"target": "ES2021"` and `"lib": ["ES2021", "DOM"]` so `tsc` catches newer built-ins at type-check time.
+
+Because `CouchKitTypeScriptPlugin`, `couchkit-preview`, and `couchkit-harness` run on your Mac's newer JavaScriptCore, they do not reject syntax or built-ins added after tvOS 15.0. If your app ships to tvOS 15.0, avoid post-ES2021 features such as `Array.prototype.at()`, `Object.hasOwn()`, and `structuredClone()` (tvOS 15.4+), `Array.prototype.findLast()` and `toSorted()` (tvOS 16.0+), and class `static { }` initialization blocks (tvOS 16.4+).
+
 ### Events
 
 | Event | Payload | Dispatched by |

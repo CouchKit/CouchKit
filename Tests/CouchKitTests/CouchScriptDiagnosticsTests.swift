@@ -280,6 +280,43 @@ final class CouchScriptDiagnosticsTests: XCTestCase {
         XCTAssertEqual(host.errors, [])
     }
 
+    // MARK: - configureContext boot hook
+
+    func testConfigureContextRunsAfterShimAndBeforeGameScript() throws {
+        let ctx = try XCTUnwrap(JSContext())
+        let engine = CouchCanvasEngine(prefersIOSurface: false)
+        var errors: [CouchScriptError] = []
+        CouchJSBridge.installExceptionHandler(into: ctx, showsOverlay: false) { errors.append($0) }
+        CouchJSBridge.installNow(into: ctx) { 0 }
+        CouchJSBridge.installLog(into: ctx) { _ in }
+        engine.install(into: ctx)
+
+        let shimSource = try XCTUnwrap(CouchKitResources.loadBundledShim())
+        var shimPresentInHook = false
+        var receivedPings: [String] = []
+
+        CouchJSBridge.bootContext(
+            ctx,
+            shimSource: shimSource,
+            shimURL: CouchKitResources.bundledShimURL,
+            configureContext: { jsCtx in
+                shimPresentInHook = !(jsCtx.objectForKeyedSubscript("CouchKit")?.isUndefined ?? true)
+                let ping: @convention(block) (String) -> String = { payload in
+                    receivedPings.append(payload)
+                    return "pong:\(payload)"
+                }
+                jsCtx.setObject(ping, forKeyedSubscript: "__native_ping" as NSString)
+            }
+        ) {
+            ctx.evaluateScript("var pingResult = __native_ping('tvos');", withSourceURL: URL(fileURLWithPath: "/games/hook.js"))
+        }
+
+        XCTAssertTrue(shimPresentInHook, "configureContext must run after the CouchKit shim is evaluated")
+        XCTAssertEqual(receivedPings, ["tvos"])
+        XCTAssertEqual(ctx.objectForKeyedSubscript("pingResult")?.toString(), "pong:tvos")
+        XCTAssertEqual(errors, [])
+    }
+
     // MARK: - Pixels
 
     private func pixel(_ image: CGImage, x: Int, y: Int) throws -> [UInt8] {

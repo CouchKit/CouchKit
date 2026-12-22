@@ -147,6 +147,26 @@ public enum CouchJSBridge {
         jsCtx.setObject(validateFn, forKeyedSubscript: "__CK_VALIDATE_LAYOUT" as NSString)
     }
 
+    /// Evaluates the shim (when present), runs any host-provided `configureContext` hook after the shim is live,
+    /// and then runs `evaluateScript`.
+    public static func bootContext(
+        _ jsCtx: JSContext,
+        shimSource: String?,
+        shimURL: URL?,
+        configureContext: ((JSContext) -> Void)? = nil,
+        evaluateScript: () -> Void
+    ) {
+        if let shimSource {
+            if let shimURL {
+                jsCtx.evaluateScript(shimSource, withSourceURL: shimURL)
+            } else {
+                jsCtx.evaluateScript(shimSource)
+            }
+        }
+        configureContext?(jsCtx)
+        evaluateScript()
+    }
+
     /// Routes `server`'s seat events and custom messages to `__CK_DISPATCH` in the context `target` returns.
     /// `target` is asked per event so a host can swap contexts (live reload) without re-routing.
     public static func routePadEvents(from server: CouchPadServer, to target: @escaping () -> JSContext?) {

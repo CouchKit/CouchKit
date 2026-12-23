@@ -1,4 +1,5 @@
 import Foundation
+import JavaScriptCore
 import Metal
 import QuartzCore
 
@@ -272,7 +273,7 @@ final class CanvasMetalDiscovery {
 
     func session(_ engine: CouchCanvasEngine) -> ImmediateMetalSession? {
         if let route = engine.resident {
-            return route
+            return route.failure == nil ? route : nil
         }
         guard let main = engine.stateCanvas(for: engine.mainCanvasId),
             let route = try? ImmediateMetalSession(device: device, main: main, limit: limit, options: options)
@@ -1069,9 +1070,48 @@ extension CouchCanvasEngine {
         case metal, cpu, keepPrevious
     }
 
+    enum MetalPresentationRecovery: Equatable {
+        case recoveredCPU
+        case fatalOverlayPresented
+        case fatalNoOverlay
+    }
+
     func hostPresentation(encoded: Bool) -> HostPresentation {
         if encoded { return .metal }
         return resident == nil ? .cpu : .keepPrevious
+    }
+
+    /// Handles an error thrown by `presentResidentMetal`. When the resident session can still be retired
+    /// cleanly, disables Metal and presents through CPU. When retirement failed or the resident session
+    /// is already failed, renders the developer error overlay through the CPU canvas before stopping the
+    /// display loop so the pad server stays alive and the TV is not left blank.
+    @discardableResult
+    func recoverFromMetalPresentationFailure(
+        _ error: Error,
+        jsCtx: JSContext,
+        presentCPU: () -> Any?,
+        stopLoopKeepingServer: () -> Void
+    ) -> MetalPresentationRecovery {
+        let fatalError: Error
+        if resident?.failure == nil {
+            do {
+                try disableMetalCanvas()
+                _ = presentCPU()
+                return .recoveredCPU
+            } catch {
+                fatalError = error
+            }
+        } else {
+            metalDegraded = true
+            fatalError = error
+        }
+        CouchJSBridge.showScriptError(
+            CouchScriptError(message: "Metal rendering failed: \(fatalError.localizedDescription)"),
+            in: jsCtx
+        )
+        let drawable = presentCPU()
+        stopLoopKeepingServer()
+        return drawable != nil ? .fatalOverlayPresented : .fatalNoOverlay
     }
 
     /// Flushes queued GPU Canvas2D operations and presents the resident main canvas directly into a `CAMetalLayer`

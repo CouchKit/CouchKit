@@ -2643,10 +2643,10 @@ final class ImmediateMetalSession {
     }
 
     func observe(_ id: Int, overwrite: Bool = false) throws {
+        guard let backing = backings[id] else { return }
         if let failure { throw failure }
         do {
             try gpu.checkHealth()
-            guard let backing = backings[id] else { return }
             // A CPU write must not change the input of an already queued sample.
             if backing.referenced || queuedSources.contains(id) { try flush() }
             if !overwrite { try backing.observe(gpu) }

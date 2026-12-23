@@ -940,6 +940,133 @@ final class CouchPadServerHardeningTests: XCTestCase {
         XCTAssertEqual(srv.liveListenerCountForTesting, 0)
     }
 
+    func testSevenConsecutiveListenerFailuresRecoverConfiguredPortWithoutSecondStart() throws {
+        let configuredPort = try pickFreePort()
+        let srv = CouchPadServer(config: CouchPadConfig(httpPort: configuredPort))
+        srv.setRetryDelayForTesting(0.01, slowSeconds: 0.02)
+        server = srv
+
+        srv.start()
+        XCTAssertTrue(
+            waitUntil(timeout: 3.0) { srv.boundHTTPPort == configuredPort && srv.hasActiveListenerForTesting },
+            "Expected initial bind on configuredPort \(configuredPort), got \(srv.boundHTTPPort)"
+        )
+
+        // Fail 7 consecutive times (1 active listener failure + 6 scripted start failures:
+        // 3 configured retries -> ephemeral fallback -> 2 ephemeral retries -> slow retry of configuredPort).
+        srv.failNextListenerStartsForTesting(6)
+        XCTAssertTrue(srv.simulateListenerFailureForTesting())
+        XCTAssertTrue(
+            waitUntil(timeout: 3.0) {
+                srv.boundHTTPPort == configuredPort
+                    && srv.hasActiveListenerForTesting
+                    && srv.liveListenerCountForTesting == 1
+            },
+            "Expected configuredPort \(configuredPort) to recover via slow retry without a second start(); bound=\(srv.boundHTTPPort), hasListener=\(srv.hasActiveListenerForTesting), live=\(srv.liveListenerCountForTesting)"
+        )
+
+        // Verify the recovered listener on configuredPort actually accepts TCP connections.
+        let conn = try connectRawTCPReady(port: configuredPort)
+        conn.cancel()
+
+        // Confirm slow retry also repeats when the first slow retry attempt itself fails (9 consecutive failures).
+        srv.failNextListenerStartsForTesting(8)
+        XCTAssertTrue(srv.simulateListenerFailureForTesting())
+        XCTAssertTrue(
+            waitUntil(timeout: 3.0) {
+                srv.boundHTTPPort == configuredPort
+                    && srv.hasActiveListenerForTesting
+                    && srv.liveListenerCountForTesting == 1
+            },
+            "Expected slow retry to keep repeating and recover configuredPort \(configuredPort)"
+        )
+
+        // Also confirm stop() cleanly cancels a pending slow retry without resurrecting a listener.
+        srv.setRetryDelayForTesting(0.01, slowSeconds: 0.5)
+        srv.failNextListenerStartsForTesting(6)
+        XCTAssertTrue(srv.simulateListenerFailureForTesting())
+        XCTAssertTrue(waitUntil(timeout: 2.0) { !srv.hasActiveListenerForTesting && srv.liveListenerCountForTesting == 0 })
+        srv.stop()
+        Thread.sleep(forTimeInterval: 0.6)
+        XCTAssertFalse(srv.hasActiveListenerForTesting)
+        XCTAssertEqual(srv.boundHTTPPort, 0)
+        XCTAssertEqual(srv.liveListenerCountForTesting, 0)
+    }
+
+    func testForegroundRebindReturnsToConfiguredPortWhenIdleAndPreservesConnectedSeat() throws {
+        // Occupy a port so CouchPadServer falls back to an ephemeral port on start().
+        let occupier = try NWListener(using: .tcp)
+        let occReadySem = DispatchSemaphore(value: 0)
+        let occCancelSem = DispatchSemaphore(value: 0)
+        occupier.stateUpdateHandler = { state in
+            switch state {
+            case .ready: occReadySem.signal()
+            case .cancelled: occCancelSem.signal()
+            default: break
+            }
+        }
+        occupier.newConnectionHandler = { conn in conn.cancel() }
+        occupier.start(queue: DispatchQueue(label: "test.rebind.occupier"))
+        var occupierCancelled = false
+        defer {
+            if !occupierCancelled {
+                occupier.stateUpdateHandler = nil
+                occupier.newConnectionHandler = nil
+                occupier.cancel()
+            }
+        }
+        XCTAssertEqual(occReadySem.wait(timeout: .now() + 3.0), .success)
+        let configuredPort = try XCTUnwrap(occupier.port?.rawValue)
+
+        let srv = CouchPadServer(config: CouchPadConfig(httpPort: configuredPort))
+        srv.setRetryDelayForTesting(0.01, slowSeconds: 0.02)
+        server = srv
+
+        srv.start()
+        XCTAssertTrue(waitUntil(timeout: 3.0) { srv.boundHTTPPort != 0 && srv.hasActiveListenerForTesting })
+        let ephemeralPort = srv.boundHTTPPort
+        XCTAssertNotEqual(ephemeralPort, configuredPort, "Expected fallback to an ephemeral port while configuredPort is occupied")
+
+        // Connect a phone seat on the ephemeral port.
+        let seatConn = try connectRawTCPReady(port: ephemeralPort)
+        let key = "dGhlIHNhbXBsZSBub25jZQ=="
+        try sendRaw(Data("GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: \(key)\r\n\r\n".utf8), on: seatConn)
+        _ = try receiveUntil(on: seatConn, marker: Data("\r\n\r\n".utf8))
+        try sendRaw(Self.makeClientWSFrame(fin: true, opcode: 0x1, payload: Data("{\"t\":\"hi\",\"n\":\"Seat1\",\"tok\":\"tokREBIND01\"}".utf8)), on: seatConn)
+        _ = try receiveUntil(on: seatConn, marker: Data("\"slot\":1}".utf8))
+        XCTAssertTrue(waitUntil(timeout: 2.0) { srv.occupant(ofSlot: 0) != 0 })
+        let activeOccupant = srv.occupant(ofSlot: 0)
+
+        // Free configuredPort, then simulate foreground activation while a seat is still connected.
+        occupier.cancel()
+        occupierCancelled = true
+        XCTAssertEqual(occCancelSem.wait(timeout: .now() + 3.0), .success)
+
+        XCTAssertFalse(srv.rebindConfiguredPortIfIdle(), "Must not rebind while a seat is connected")
+        XCTAssertEqual(srv.boundHTTPPort, ephemeralPort)
+        XCTAssertEqual(srv.occupant(ofSlot: 0), activeOccupant, "Connected seat must not be disrupted")
+
+        // Disconnect the phone seat, then simulate foreground activation with zero seats connected.
+        try sendRaw(Self.makeClientWSFrame(fin: true, opcode: 0x8, payload: Data([0x03, 0xE8])), on: seatConn)
+        _ = try readAllUntilClose(on: seatConn, timeout: 3.0)
+        XCTAssertTrue(waitUntil(timeout: 2.0) { srv.occupant(ofSlot: 0) == 0 })
+
+        XCTAssertTrue(srv.rebindConfiguredPortIfIdle(), "Idle server on ephemeral port must rebind to configuredPort")
+        XCTAssertTrue(
+            waitUntil(timeout: 3.0) {
+                srv.boundHTTPPort == configuredPort
+                    && srv.hasActiveListenerForTesting
+                    && srv.liveListenerCountForTesting == 1
+            },
+            "Expected boundHTTPPort to return to configuredPort \(configuredPort), got \(srv.boundHTTPPort)"
+        )
+
+        // Calling rebind again while already on configuredPort is a no-op.
+        XCTAssertFalse(srv.rebindConfiguredPortIfIdle())
+        let probe = try connectRawTCPReady(port: configuredPort)
+        probe.cancel()
+    }
+
     // MARK: - renderMobilePadHTML readyStatusText JS escaping
 
     func testRenderMobilePadHTMLJSONEscapesReadyStatusText() throws {

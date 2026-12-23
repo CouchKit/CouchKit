@@ -704,11 +704,20 @@ public final class CouchCanvasEngine {
     }
 
     private func compositeMainWithDevOverlay(onlyIfDirty: Bool) -> CGImage? {
-        guard let main = canvas(for: mainCanvasId), main.width > 0, main.height > 0 else { return nil }
         guard devOverlayCanvasId > 0,
               let overlay = canvas(for: devOverlayCanvasId),
               overlay.width > 0, overlay.height > 0 else {
+            guard let main = canvas(for: mainCanvasId), main.width > 0, main.height > 0 else { return nil }
             return onlyIfDirty ? main.presentImage() : main.snapshotImage()
+        }
+        guard let main = canvas(for: mainCanvasId), main.width > 0, main.height > 0 else {
+            // Main canvas is inaccessible (e.g. after a failed Metal retirement kept stale CPU backing
+            // protected); present the standalone CPU error overlay so the TV is never left blank.
+            if onlyIfDirty && !overlay.dirty && !devOverlayDirty {
+                return nil
+            }
+            devOverlayDirty = false
+            return onlyIfDirty ? overlay.presentImage() : overlay.snapshotImage()
         }
         if onlyIfDirty && !main.dirty && !overlay.dirty && !devOverlayDirty {
             return nil

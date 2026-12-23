@@ -125,8 +125,8 @@ final class MetalHostIntegrationTests: XCTestCase {
             const c = CouchKit.canvas.getContext('2d');
             c.fillStyle = '#336699'; c.fillRect(0, 0, 64, 32);
         """)
-        let route = try XCTUnwrap(engine.resident)
         _ = try engine.flushResident()
+        let route = try XCTUnwrap(engine.resident)
         try route.gpu.drain()
         // Simulate loss of the GPU backing before a subsequent submission.
         try route.gpu.dispose()
@@ -136,6 +136,79 @@ final class MetalHostIntegrationTests: XCTestCase {
         XCTAssertTrue(engine.resident === route)
         XCTAssertNil(engine.presentMainDrawable())
         XCTAssertFalse(engine.acquireCPU(engine.mainCanvasId))
+    }
+
+    func testResidentMetalFailureShowsCPUErrorOverlayAndKeepsPadServerActive() throws {
+        let server = CouchPadServer(config: CouchPadConfig(httpPort: 0))
+        defer { server.stop() }
+        server.start()
+        let deadline = Date().addingTimeInterval(3.0)
+        while server.boundHTTPPort == 0 && Date() < deadline {
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.005))
+        }
+        XCTAssertTrue(server.hasActiveListenerForTesting)
+        let padPort = server.boundHTTPPort
+        XCTAssertNotEqual(padPort, 0)
+
+        let (engine, js) = try makeHost(metal: CouchMetalCanvasConfig.enabledDefault.forStandardHost())
+        js.evaluateScript("""
+            CouchKit.canvas.width = 640;
+            CouchKit.canvas.height = 360;
+            const c = CouchKit.canvas.getContext('2d');
+            c.fillStyle = '#336699';
+            c.fillRect(0, 0, 640, 360);
+        """)
+        _ = try engine.flushResident()
+        let route = try XCTUnwrap(engine.resident)
+        try route.gpu.drain()
+
+        // Inject a resident GPU failure so flushResident throws and leaves route.failure != nil.
+        try route.gpu.dispose()
+        var caughtError: Error?
+        do {
+            _ = try engine.flushResident { _, _ in false }
+            XCTFail("Expected resident flush to fail after GPU disposal")
+        } catch {
+            caughtError = error
+        }
+        let failure = try XCTUnwrap(caughtError)
+        XCTAssertNotNil(engine.resident?.failure)
+
+        var events: [String] = []
+        var presentedDrawable: Any?
+        let outcome = engine.recoverFromMetalPresentationFailure(
+            failure,
+            jsCtx: js,
+            presentCPU: {
+                events.append("presentCPU")
+                let d = engine.presentMainDrawable()
+                presentedDrawable = d
+                return d
+            },
+            stopLoopKeepingServer: {
+                events.append("stopLoop")
+            }
+        )
+
+        XCTAssertEqual(outcome, .fatalOverlayPresented)
+        XCTAssertEqual(events, ["presentCPU", "stopLoop"], "CPU error overlay must be presented before stopping the loop")
+        XCTAssertTrue(engine.metalCanvasTelemetry().degraded)
+        XCTAssertTrue(engine.hasDevOverlay)
+        XCTAssertFalse(engine.acquireCPU(engine.mainCanvasId), "Stale main canvas backing must remain inaccessible")
+        XCTAssertTrue(server.hasActiveListenerForTesting, "Pad server listener must remain active after Metal frame failure")
+        XCTAssertEqual(server.boundHTTPPort, padPort)
+
+        // Confirm the presented CPU drawable actually rendered the error card's crimson accent bar.
+        let drawable = try XCTUnwrap(presentedDrawable)
+        XCTAssertEqual(CFGetTypeID(drawable as AnyObject), CGImage.typeID)
+        let image = drawable as! CGImage
+        let data = try XCTUnwrap(image.dataProvider?.data as Data?)
+        let midX = image.width / 2
+        let crimsonRows = (0..<image.height).filter { y in
+            let offset = y * image.bytesPerRow + midX * 4
+            return data[offset] > 200 && data[offset + 1] < 120 && data[offset + 2] < 140
+        }.count
+        XCTAssertGreaterThan(crimsonRows, 2, "Error overlay card must be visibly drawn on the CPU canvas")
     }
 
     func testActivationAndObservableTelemetry() throws {

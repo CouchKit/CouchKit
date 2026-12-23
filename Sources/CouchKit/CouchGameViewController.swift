@@ -70,7 +70,7 @@ public struct CouchCanvasConfig: Sendable {
     /// Prefer Metal for Canvas2D. Use .disabled to force CPU rendering.
     public var metalCanvas: CouchMetalCanvasConfig
     /// Covers the game with the message, file and line of an uncaught script exception. Works in Release builds.
-    /// Defaults to `true` in `DEBUG` builds and `false` in Release builds. Script load failures always show the overlay.
+    /// Defaults to `true` in `DEBUG` builds and `false` in Release builds. Script load and parse failures always show the overlay.
     public var showsScriptErrors: Bool
 
     public init(
@@ -284,6 +284,7 @@ public final class CouchGameViewController: GCEventViewController {
         audioBridge?.resumeFromBackground()
         displayLink?.isPaused = false
         remoteServer.start()
+        remoteServer.rebindConfiguredPortIfIdle()
         jsCtx.objectForKeyedSubscript("__CK_DISPATCH")?.call(withArguments: ["pageshow"])
     }
 
@@ -291,10 +292,11 @@ public final class CouchGameViewController: GCEventViewController {
         let tag = config.logTag
         let shimUrl = Bundle.main.url(forResource: config.shimResource, withExtension: "js")
             ?? Bundle.module.url(forResource: "couchkit-shim", withExtension: "js")
+        let shimName = shimUrl?.lastPathComponent ?? "couchkit-shim.js"
         CouchJSBridge.installExceptionHandler(
             into: jsCtx,
             showsOverlay: config.showsScriptErrors,
-            shimName: shimUrl?.lastPathComponent ?? "couchkit-shim.js"
+            shimName: shimName
         ) { error in
             NSLog("[%@ JS Exception] %@", tag, error.description)
         }
@@ -496,7 +498,12 @@ public final class CouchGameViewController: GCEventViewController {
                 configureContext?(ctx)
             }
         ) {
-            CouchScriptResource.evaluate(config.scriptResource, in: scriptBundle, into: jsCtx) { message in
+            CouchScriptResource.evaluate(
+                config.scriptResource,
+                in: scriptBundle,
+                into: jsCtx,
+                shimName: shimName
+            ) { message in
                 NSLog("[%@] ERROR: %@", tag, message)
             }
         }
@@ -575,14 +582,17 @@ public final class CouchGameViewController: GCEventViewController {
         }
     }
 
-    private func presentCPUCanvas() {
+    @discardableResult
+    private func presentCPUCanvas() -> Any? {
         metalHostView?.isHidden = true
-        if let drawable = canvasEngine.presentMainDrawable() {
+        let drawable = canvasEngine.presentMainDrawable()
+        if let drawable {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             canvasView.layer.contents = drawable
             CATransaction.commit()
         }
+        return drawable
     }
 
     fileprivate func onFrame() {
@@ -630,17 +640,14 @@ public final class CouchGameViewController: GCEventViewController {
                 }
             } catch {
                 NSLog("[%@] Metal presentation failed (%@)", config.logTag, error.localizedDescription)
-                // A failed flush leaves the CPU backing stale and cannot be retired safely.
-                if canvasEngine.resident?.failure != nil {
-                    teardown.stopOnMain()
-                    return
-                }
-                do {
-                    try canvasEngine.disableMetalCanvas()
-                    presentCPUCanvas()
-                } catch {
-                    NSLog("[%@] Canvas recovery failed (%@), stopping session", config.logTag, error.localizedDescription)
-                    teardown.stopOnMain()
+                let outcome = canvasEngine.recoverFromMetalPresentationFailure(
+                    error,
+                    jsCtx: jsCtx,
+                    presentCPU: { self.presentCPUCanvas() },
+                    stopLoopKeepingServer: { self.teardown.stopOnMain(stopServer: false) }
+                )
+                if outcome != .recoveredCPU {
+                    NSLog("[%@] Metal session degraded; stopping display loop while keeping pad server active", config.logTag)
                     return
                 }
             }

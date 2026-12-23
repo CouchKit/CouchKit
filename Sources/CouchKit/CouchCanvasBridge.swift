@@ -246,7 +246,7 @@ extension CouchCanvasEngine {
             if next + 3 <= end, q[next + 1] == Double(id),
                let discovery = self.discovery, discovery.options.fastFills,
                !cv.state.clipped || (discovery.options.clippedDraws && !discovery.options.frostedClippedDraws),
-               cv.recorder == nil, let route = self.resident {
+               cv.recorder == nil, let route = self.resident, route.failure == nil {
                 let res = route.actionFillRun(cv, q + next, end - next,
                                               fillOp: Double(drawOpBase),
                                               styleOp: Double(drawOpBase + 2),

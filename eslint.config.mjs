@@ -15,7 +15,7 @@ export default tseslint.config(
   {
     files: ['Examples/Couch*/game.ts'],
     languageOptions: {
-      ecmaVersion: 2022,
+      ecmaVersion: 2021,
       sourceType: 'module',
     },
     rules: {

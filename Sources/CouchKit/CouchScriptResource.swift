@@ -54,13 +54,15 @@ enum CouchScriptResource: Equatable {
     }
 
     /// Resolves and evaluates `name` from `bundle` into `jsCtx`.
-    /// Load failures always invoke `onFailure` and surface the on-screen script error overlay,
-    /// even when runtime exception overlays (`showsScriptErrors`) are disabled.
+    /// Load failures, parse errors, and top-level load-time exceptions always surface the on-screen
+    /// script error overlay, even when runtime exception overlays (`showsScriptErrors`) are disabled.
+    /// Later runtime exceptions keep following the context's installed exception handler.
     @discardableResult
     static func evaluate(
         _ name: String,
         in bundle: Bundle,
         into jsCtx: JSContext,
+        shimName: String = "couchkit-shim.js",
         onFailure: (String) -> Void
     ) -> Bool {
         let resolved = resolve(name, in: bundle)
@@ -68,7 +70,23 @@ enum CouchScriptResource: Equatable {
         case let .javaScript(url):
             do {
                 let source = try String(contentsOf: url, encoding: .utf8)
+                let previousHandler = jsCtx.exceptionHandler
+                var loadError: CouchScriptError?
+                jsCtx.exceptionHandler = { ctx, exception in
+                    if loadError == nil {
+                        loadError = CouchScriptError(exception: exception, shimName: shimName)
+                    }
+                    previousHandler?(ctx, exception)
+                }
                 jsCtx.evaluateScript(source, withSourceURL: url)
+                jsCtx.exceptionHandler = previousHandler
+                if let loadError {
+                    if previousHandler == nil {
+                        onFailure(loadError.description)
+                    }
+                    CouchJSBridge.showScriptError(loadError, in: jsCtx)
+                    return false
+                }
                 return true
             } catch {
                 let message = "Failed to read \(url.lastPathComponent): \(error.localizedDescription)"

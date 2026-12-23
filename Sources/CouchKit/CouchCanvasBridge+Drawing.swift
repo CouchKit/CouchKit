@@ -53,7 +53,7 @@ extension CouchCanvasEngine {
             if discovery.reflectionFill(self, cv, x, y, w, h) { return true }
             let rect = CGRect(x: x, y: y, width: w, height: h)
             if discovery.residualSolidDraw(self, cv, .fillRect(rect)) { return true }
-            if options.fastFills, resident?.residualFillRect(cv, rect) == true {
+            if options.fastFills, resident?.failure == nil, resident?.residualFillRect(cv, rect) == true {
                 discovery.record(.fillRect, accepted: true)
                 return true
             }

@@ -341,6 +341,46 @@ final class CouchScriptDiagnosticsTests: XCTestCase {
         XCTAssertEqual(okHost.run("__loadedOk").toInt32(), 42)
         XCTAssertEqual(okHost.run("__recordedScriptErrors.length").toInt32(), 0)
         XCTAssertFalse(okHost.engine.hasDevOverlay)
+
+        // Parse error during initial script evaluation (e.g. ES2022 static block syntax error) still
+        // shows the error overlay even when showsOverlay is false (Release default).
+        let parseHost = try Host(showsOverlay: false)
+        installScriptErrorSpy(in: parseHost)
+        let parseBundle = try makeBundle(files: ["game.js": Data("class A { static {\n".utf8)])
+        var parseLogs: [String] = []
+        XCTAssertFalse(CouchScriptResource.evaluate("game", in: parseBundle, into: parseHost.ctx) {
+            parseLogs.append($0)
+        })
+        XCTAssertEqual(parseLogs, [], "installed exceptionHandler already reports the parse error")
+        XCTAssertEqual(parseHost.errors.count, 1)
+        XCTAssertTrue(parseHost.errors[0].message.hasPrefix("SyntaxError:"), parseHost.errors[0].message)
+        XCTAssertEqual(parseHost.run("__recordedScriptErrors.length").toInt32(), 1)
+        XCTAssertTrue(parseHost.engine.hasDevOverlay)
+        let parseImage = try XCTUnwrap(parseHost.engine.presentMainImage())
+        XCTAssertGreaterThan(redRows(parseImage, x: 640), 4, "parse failure draws the error card")
+
+        // Top-level runtime throw during initial script evaluation also shows the overlay when showsOverlay is false.
+        let bootThrowHost = try Host(showsOverlay: false)
+        installScriptErrorSpy(in: bootThrowHost)
+        let bootThrowBundle = try makeBundle(files: ["game.js": Data("throw new Error('boot boom');\n".utf8)])
+        XCTAssertFalse(CouchScriptResource.evaluate("game", in: bootThrowBundle, into: bootThrowHost.ctx) { _ in })
+        XCTAssertEqual(bootThrowHost.errors.count, 1)
+        XCTAssertEqual(bootThrowHost.run("__recordedScriptErrors.length").toInt32(), 1)
+        XCTAssertTrue(bootThrowHost.engine.hasDevOverlay)
+
+        // Later runtime exceptions after initial script evaluation stay gated by showsOverlay.
+        let runtimeHost = try Host(showsOverlay: false)
+        installScriptErrorSpy(in: runtimeHost)
+        let runtimeBundle = try makeBundle(files: [
+            "game.js": Data("requestAnimationFrame(() => { throw new Error('late boom'); });\n".utf8),
+        ])
+        XCTAssertTrue(CouchScriptResource.evaluate("game", in: runtimeBundle, into: runtimeHost.ctx) { _ in })
+        XCTAssertFalse(runtimeHost.engine.hasDevOverlay)
+        runtimeHost.tick(at: 16)
+        XCTAssertEqual(runtimeHost.errors.count, 1)
+        XCTAssertEqual(runtimeHost.errors[0].message, "Error: late boom")
+        XCTAssertEqual(runtimeHost.run("__recordedScriptErrors.length").toInt32(), 0)
+        XCTAssertFalse(runtimeHost.engine.hasDevOverlay)
     }
 
     #if os(tvOS)

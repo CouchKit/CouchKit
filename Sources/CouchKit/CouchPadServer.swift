@@ -355,6 +355,14 @@ public final class CouchPadServer: @unchecked Sendable {
         lock.unlock()
     }
 
+    func ageSeatLastSeenForTesting(slot: Int, by seconds: CFAbsoluteTime) {
+        lock.lock()
+        if slot >= 0 && slot < slots.count && slots[slot].connected {
+            slots[slot].lastSeen -= seconds
+        }
+        lock.unlock()
+    }
+
     @discardableResult
     func simulateListenerFailureForTesting() -> Bool {
         lock.lock()
@@ -539,13 +547,12 @@ public final class CouchPadServer: @unchecked Sendable {
     }
 
     /// Rebinds back to `config.httpPort` on foreground activation when currently running on an
-    /// ephemeral fallback port with zero connected seats (or waiting on a slow retry timer).
-    /// Connected seats are never disrupted.
+    /// ephemeral fallback port with zero connected seats and no live seat reservations (or waiting
+    /// on a slow retry timer). Connected seats and live reservations are never disrupted or evicted.
     @discardableResult
     public func rebindConfiguredPortIfIdle() -> Bool {
         var listenerToCancel: NWListener?
         var retryToCancel: DispatchWorkItem?
-        var staleConns: [NWConnection] = []
         var targetPort: UInt16?
         var gen: UInt64 = 0
 
@@ -554,9 +561,10 @@ public final class CouchPadServer: @unchecked Sendable {
             lock.unlock()
             return false
         }
-        staleConns = evictStaleLocked(now: CFAbsoluteTimeGetCurrent())
+        pruneReservationsLocked(now: CFAbsoluteTimeGetCurrent())
         let shouldRebindEphemeral = config.httpPort != 0
             && activeCount == 0
+            && tokenToSlot.isEmpty
             && httpListener != nil
             && activeRequestedPort == nil
             && activeHttpPort != config.httpPort
@@ -566,7 +574,6 @@ public final class CouchPadServer: @unchecked Sendable {
 
         guard shouldRebindEphemeral || shouldWakeSlowRetry else {
             lock.unlock()
-            for c in staleConns { c.cancel() }
             return false
         }
 
@@ -587,7 +594,6 @@ public final class CouchPadServer: @unchecked Sendable {
         targetPort = config.httpPort == 0 ? nil : config.httpPort
         lock.unlock()
 
-        for c in staleConns { c.cancel() }
         retryToCancel?.cancel()
         listenerToCancel?.cancel()
         startHTTP(port: targetPort, generation: gen)

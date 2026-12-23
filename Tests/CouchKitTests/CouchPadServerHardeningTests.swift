@@ -993,8 +993,7 @@ final class CouchPadServerHardeningTests: XCTestCase {
         XCTAssertEqual(srv.liveListenerCountForTesting, 0)
     }
 
-    func testForegroundRebindReturnsToConfiguredPortWhenIdleAndPreservesConnectedSeat() throws {
-        // Occupy a port so CouchPadServer falls back to an ephemeral port on start().
+    private func startOnEphemeralFallback() throws -> (server: CouchPadServer, configuredPort: UInt16, ephemeralPort: UInt16, releaseConfiguredPort: () -> Void) {
         let occupier = try NWListener(using: .tcp)
         let occReadySem = DispatchSemaphore(value: 0)
         let occCancelSem = DispatchSemaphore(value: 0)
@@ -1006,15 +1005,7 @@ final class CouchPadServerHardeningTests: XCTestCase {
             }
         }
         occupier.newConnectionHandler = { conn in conn.cancel() }
-        occupier.start(queue: DispatchQueue(label: "test.rebind.occupier"))
-        var occupierCancelled = false
-        defer {
-            if !occupierCancelled {
-                occupier.stateUpdateHandler = nil
-                occupier.newConnectionHandler = nil
-                occupier.cancel()
-            }
-        }
+        occupier.start(queue: DispatchQueue(label: "test.rebind.occupier.\(UUID().uuidString)"))
         XCTAssertEqual(occReadySem.wait(timeout: .now() + 3.0), .success)
         let configuredPort = try XCTUnwrap(occupier.port?.rawValue)
 
@@ -1027,26 +1018,50 @@ final class CouchPadServerHardeningTests: XCTestCase {
         let ephemeralPort = srv.boundHTTPPort
         XCTAssertNotEqual(ephemeralPort, configuredPort, "Expected fallback to an ephemeral port while configuredPort is occupied")
 
-        // Connect a phone seat on the ephemeral port.
-        let seatConn = try connectRawTCPReady(port: ephemeralPort)
+        var released = false
+        let releaseConfiguredPort: () -> Void = {
+            guard !released else { return }
+            released = true
+            occupier.cancel()
+            XCTAssertEqual(occCancelSem.wait(timeout: .now() + 3.0), .success)
+        }
+        addTeardownBlock {
+            if !released {
+                occupier.stateUpdateHandler = nil
+                occupier.newConnectionHandler = nil
+                occupier.cancel()
+            }
+        }
+        return (srv, configuredPort, ephemeralPort, releaseConfiguredPort)
+    }
+
+    private func connectWSSeat(port: UInt16, name: String, token: String?) throws -> NWConnection {
+        let conn = try connectRawTCPReady(port: port)
         let key = "dGhlIHNhbXBsZSBub25jZQ=="
-        try sendRaw(Data("GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: \(key)\r\n\r\n".utf8), on: seatConn)
-        _ = try receiveUntil(on: seatConn, marker: Data("\r\n\r\n".utf8))
-        try sendRaw(Self.makeClientWSFrame(fin: true, opcode: 0x1, payload: Data("{\"t\":\"hi\",\"n\":\"Seat1\",\"tok\":\"tokREBIND01\"}".utf8)), on: seatConn)
-        _ = try receiveUntil(on: seatConn, marker: Data("\"slot\":1}".utf8))
+        try sendRaw(Data("GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: \(key)\r\n\r\n".utf8), on: conn)
+        _ = try receiveUntil(on: conn, marker: Data("\r\n\r\n".utf8))
+        let hiPayload = token.map { #"{"t":"hi","n":"\#(name)","tok":"\#($0)"}"# } ?? #"{"t":"hi","n":"\#(name)"}"#
+        try sendRaw(Self.makeClientWSFrame(fin: true, opcode: 0x1, payload: Data(hiPayload.utf8)), on: conn)
+        _ = try receiveUntil(on: conn, marker: Data("\"slot\":1}".utf8))
+        return conn
+    }
+
+    func testForegroundRebindReturnsToConfiguredPortWhenIdleAndPreservesConnectedSeat() throws {
+        let (srv, configuredPort, ephemeralPort, releaseConfiguredPort) = try startOnEphemeralFallback()
+
+        // Connect a tokenless phone seat on the ephemeral port so disconnecting leaves no live reservation.
+        let seatConn = try connectWSSeat(port: ephemeralPort, name: "Seat1", token: nil)
         XCTAssertTrue(waitUntil(timeout: 2.0) { srv.occupant(ofSlot: 0) != 0 })
         let activeOccupant = srv.occupant(ofSlot: 0)
 
         // Free configuredPort, then simulate foreground activation while a seat is still connected.
-        occupier.cancel()
-        occupierCancelled = true
-        XCTAssertEqual(occCancelSem.wait(timeout: .now() + 3.0), .success)
+        releaseConfiguredPort()
 
         XCTAssertFalse(srv.rebindConfiguredPortIfIdle(), "Must not rebind while a seat is connected")
         XCTAssertEqual(srv.boundHTTPPort, ephemeralPort)
         XCTAssertEqual(srv.occupant(ofSlot: 0), activeOccupant, "Connected seat must not be disrupted")
 
-        // Disconnect the phone seat, then simulate foreground activation with zero seats connected.
+        // Disconnect the phone seat, then simulate foreground activation with zero seats and zero reservations.
         try sendRaw(Self.makeClientWSFrame(fin: true, opcode: 0x8, payload: Data([0x03, 0xE8])), on: seatConn)
         _ = try readAllUntilClose(on: seatConn, timeout: 3.0)
         XCTAssertTrue(waitUntil(timeout: 2.0) { srv.occupant(ofSlot: 0) == 0 })
@@ -1065,6 +1080,57 @@ final class CouchPadServerHardeningTests: XCTestCase {
         XCTAssertFalse(srv.rebindConfiguredPortIfIdle())
         let probe = try connectRawTCPReady(port: configuredPort)
         probe.cancel()
+    }
+
+    func testForegroundRebindDoesNotEvictStaleConnectedSeat() throws {
+        let (srv, _, ephemeralPort, releaseConfiguredPort) = try startOnEphemeralFallback()
+        var receivedMessages: [(Int, String)] = []
+        srv.onCustomMessage = { slot, raw in
+            receivedMessages.append((slot, raw))
+        }
+
+        let seatConn = try connectWSSeat(port: ephemeralPort, name: "SuspendedSeat", token: nil)
+        XCTAssertTrue(waitUntil(timeout: 2.0) { srv.occupant(ofSlot: 0) != 0 })
+        let activeOccupant = srv.occupant(ofSlot: 0)
+
+        // Simulate >5s app suspension: seat's lastSeen is stale while the socket is still connected.
+        srv.ageSeatLastSeenForTesting(slot: 0, by: 10.0)
+        releaseConfiguredPort()
+
+        XCTAssertFalse(srv.rebindConfiguredPortIfIdle(), "Must not evict a stale connected seat or rebind on foreground resume")
+        XCTAssertEqual(srv.boundHTTPPort, ephemeralPort)
+        XCTAssertTrue(srv.hasActiveListenerForTesting)
+        XCTAssertEqual(srv.occupant(ofSlot: 0), activeOccupant, "Stale connected seat must keep its seat")
+
+        // Confirm the existing phone socket still works after foreground resume.
+        try sendRaw(Self.makeClientWSFrame(fin: true, opcode: 0x1, payload: Data(#"{"t":"m","d":{"ok":true}}"#.utf8)), on: seatConn)
+        XCTAssertTrue(waitUntil(timeout: 2.0) { receivedMessages.count == 1 })
+        XCTAssertEqual(receivedMessages.first?.0, 0)
+        XCTAssertEqual(receivedMessages.first?.1, #"{"t":"m","d":{"ok":true}}"#)
+    }
+
+    func testForegroundRebindRefusedWhileDisconnectedReservationIsLive() throws {
+        let (srv, _, ephemeralPort, releaseConfiguredPort) = try startOnEphemeralFallback()
+
+        let seatConn = try connectWSSeat(port: ephemeralPort, name: "ReservedSeat", token: "tokRESERVE01")
+        XCTAssertTrue(waitUntil(timeout: 2.0) { srv.occupant(ofSlot: 0) != 0 })
+        let originalOccupant = srv.occupant(ofSlot: 0)
+
+        // Disconnect the tokenized phone so the seat is empty but holds a live 10-minute reservation.
+        try sendRaw(Self.makeClientWSFrame(fin: true, opcode: 0x8, payload: Data([0x03, 0xE8])), on: seatConn)
+        _ = try readAllUntilClose(on: seatConn, timeout: 3.0)
+        XCTAssertTrue(waitUntil(timeout: 2.0) { srv.occupant(ofSlot: 0) == 0 })
+
+        releaseConfiguredPort()
+
+        XCTAssertFalse(srv.rebindConfiguredPortIfIdle(), "Must refuse rebind while a disconnected seat reservation is still live")
+        XCTAssertEqual(srv.boundHTTPPort, ephemeralPort)
+        XCTAssertTrue(srv.hasActiveListenerForTesting)
+
+        // Confirm the returning phone can still reconnect on the ephemeral port and resume its occupant.
+        let resumedConn = try connectWSSeat(port: ephemeralPort, name: "ReservedSeat", token: "tokRESERVE01")
+        XCTAssertTrue(waitUntil(timeout: 2.0) { srv.occupant(ofSlot: 0) == originalOccupant })
+        resumedConn.cancel()
     }
 
     // MARK: - renderMobilePadHTML readyStatusText JS escaping

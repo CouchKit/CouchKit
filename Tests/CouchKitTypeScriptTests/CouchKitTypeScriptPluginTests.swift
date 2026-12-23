@@ -201,10 +201,16 @@ final class CouchKitTypeScriptPluginTests: XCTestCase {
     }
 
     private func runTool(_ arguments: [String]) throws -> (status: Int32, stderr: String) {
+        let productsDir = Bundle(for: Self.self).bundleURL.deletingLastPathComponent()
+        // SwiftPM's native build system names plugin host tools `*-tool`; SwiftBuild uses the target name.
+        let executableURL = ["CouchKitTypeScriptTool-tool", "CouchKitTypeScriptTool"]
+            .map { productsDir.appendingPathComponent($0) }
+            .first { FileManager.default.isExecutableFile(atPath: $0.path) }
         let process = Process()
-        process.executableURL = Bundle(for: Self.self).bundleURL
-            .deletingLastPathComponent()
-            .appendingPathComponent("CouchKitTypeScriptTool")
+        process.executableURL = try XCTUnwrap(
+            executableURL,
+            "Expected plugin-built CouchKitTypeScriptTool executable next to test bundle in \(productsDir.path)"
+        )
         process.arguments = arguments
         let stderr = Pipe()
         process.standardError = stderr

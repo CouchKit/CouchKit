@@ -76,7 +76,7 @@ let package = Package(
         ),
         .testTarget(
             name: "CouchKitTypeScriptTests",
-            dependencies: ["CouchKit", "CouchKitTypeScript", "CouchKitTypeScriptTool"],
+            dependencies: ["CouchKit", "CouchKitTypeScript"],
             path: "Tests/CouchKitTypeScriptTests",
             // Visible to the plugin, which must ignore declaration files.
             resources: [.copy("PluginFixtures/ambient.d.ts")],
